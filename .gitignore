@@ -1,0 +1,21 @@
+# 本地计划、施工笔记与参考项目源码
+.planning/
+docs/BUILD_GUIDE.md
+reference/
+
+# 凭证与本地配置
+.env
+.env.*
+!.env.example
+*.pem
+
+# 依赖与生成物
+node_modules/
+bin/
+coverage/
+*.tsbuildinfo
+
+# 系统与编辑器
+.DS_Store
+.idea/
+.vscode/

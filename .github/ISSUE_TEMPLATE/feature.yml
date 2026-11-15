@@ -1,0 +1,28 @@
+name: 功能
+description: 提出一项可独立验收的功能或工程任务
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: 目标与使用场景
+      description: 谁在什么情况下需要什么结果？
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: 改动范围与约束
+      description: 涉及哪些包、依赖、不变量与设计章节？
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 验收条件
+      description: 可观察的行为、边界及验证命令。
+    validations:
+      required: true
+  - type: textarea
+    id: risks
+    attributes:
+      label: 风险与待确认事项

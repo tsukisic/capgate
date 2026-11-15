@@ -1,0 +1,27 @@
+name: 缺陷
+description: 报告可复现的问题
+body:
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 复现步骤与环境
+      description: 提交、工具版本、命令与最小输入；不要包含凭证。
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望行为
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际行为与证据
+      description: 脱敏后的日志、错误或截图。
+    validations:
+      required: true
+  - type: textarea
+    id: impact
+    attributes:
+      label: 影响范围与临时应对
