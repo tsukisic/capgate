@@ -1,3 +1,19 @@
+export type RequestStatus =
+  | "running"
+  | "ok"
+  | "rejected"
+  | "upstream_failed"
+  | "broken_after_output"
+  | "client_canceled"
+  | "abandoned";
+export type AttemptOutcome =
+  | "ok"
+  | "retryable_error"
+  | "fatal_error"
+  | "timeout"
+  | "broken_after_output"
+  | "canceled";
+export type UsageStatus = "reported" | "estimated" | "unknown" | null;
 export interface Request {
   id: string;
   consumer_id: string;
@@ -6,10 +22,10 @@ export interface Request {
   capability: string;
   protocol_in: string | null;
   stream: boolean;
-  status: string;
+  status: RequestStatus;
   input_tokens: number | null;
   output_tokens: number | null;
-  usage_status: string | null;
+  usage_status: UsageStatus;
   first_output_ms: number | null;
   duration_ms: number | null;
   started_at: string;
@@ -20,7 +36,7 @@ export interface Attempt {
   upstream_id: string;
   upstream_model: string | null;
   protocol_out: string | null;
-  outcome: string;
+  outcome: AttemptOutcome;
   http_status: number | null;
   error: string | null;
   first_byte_ms: number | null;

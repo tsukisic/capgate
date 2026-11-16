@@ -1,4 +1,5 @@
-{
+import type { RequestDetail } from "../index";
+export default {
   "attempts": [
     {
       "duration_ms": 1000,
@@ -42,4 +43,4 @@
     "trace_id": "trace",
     "usage_status": "reported"
   }
-}
+} satisfies RequestDetail;

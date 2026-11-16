@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/tsukisic/gateway/internal/config"
 	"github.com/tsukisic/gateway/internal/ledger"
+	"github.com/tsukisic/gateway/internal/server"
 	"gorm.io/gorm"
 )
 
@@ -49,103 +51,118 @@ type cursor struct {
 	ID        string    `json:"id"`
 }
 
-func invalid(c *gin.Context, field string) {
-	c.JSON(400, gin.H{"error": "invalid query parameter", "field": field})
+func parseText(value string, target *string) bool {
+	if len(value) > 1024 || strings.ContainsAny(value, "\r\n\x00") {
+		return false
+	}
+	*target = value
+	return true
+}
+func parseLimit(value string, f *ledger.Filter) bool {
+	limit, err := strconv.Atoi(value)
+	if err != nil || limit < 1 || limit > 100 {
+		return false
+	}
+	f.Limit = limit
+	return true
+}
+func parseSince(value string, f *ledger.Filter) bool {
+	since, err := time.Parse(time.RFC3339Nano, value)
+	if err != nil {
+		return false
+	}
+	f.Since = &since
+	return true
+}
+func parseCursor(value string, f *ledger.Filter) bool {
+	raw, err := base64.RawURLEncoding.DecodeString(value)
+	var position cursor
+	if err != nil || len(raw) > 2048 || json.Unmarshal(raw, &position) != nil || position.ID == "" || position.StartedAt.IsZero() {
+		return false
+	}
+	f.Before = &position.StartedAt
+	f.BeforeID = position.ID
+	return true
 }
 func filter(c *gin.Context) (ledger.Filter, bool) {
 	f := ledger.Filter{Limit: 50}
+	parsers := map[string]func(string) bool{
+		"consumer_id": func(value string) bool { return parseText(value, &f.ConsumerID) },
+		"trace_id":    func(value string) bool { return parseText(value, &f.TraceID) },
+		"client":      func(value string) bool { return parseText(value, &f.Client) },
+		"limit":       func(value string) bool { return parseLimit(value, &f) },
+		"since":       func(value string) bool { return parseSince(value, &f) },
+		"cursor":      func(value string) bool { return parseCursor(value, &f) },
+	}
 	for field, values := range c.Request.URL.Query() {
-		if len(values) != 1 || values[0] == "" {
-			invalid(c, field)
-			return f, false
-		}
-		value := values[0]
-		switch field {
-		case "consumer_id", "trace_id", "client":
-			if len(value) > 1024 || strings.ContainsAny(value, "\r\n\x00") {
-				invalid(c, field)
-				return f, false
-			}
-			switch field {
-			case "consumer_id":
-				f.ConsumerID = value
-			case "trace_id":
-				f.TraceID = value
-			case "client":
-				f.Client = value
-			}
-		case "limit":
-			n, e := strconv.Atoi(value)
-			if e != nil || n < 1 || n > 100 {
-				invalid(c, field)
-				return f, false
-			}
-			f.Limit = n
-		case "since":
-			v, e := time.Parse(time.RFC3339Nano, value)
-			if e != nil {
-				invalid(c, field)
-				return f, false
-			}
-			f.Since = &v
-		case "cursor":
-			raw, e := base64.RawURLEncoding.DecodeString(value)
-			var v cursor
-			if e != nil || len(raw) > 2048 || json.Unmarshal(raw, &v) != nil || v.ID == "" || v.StartedAt.IsZero() {
-				invalid(c, field)
-				return f, false
-			}
-			f.Before = &v.StartedAt
-			f.BeforeID = v.ID
-		default:
-			invalid(c, field)
+		parse, known := parsers[field]
+		if !known || len(values) != 1 || values[0] == "" || !parse(values[0]) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid query parameter", "field": field})
 			return f, false
 		}
 	}
 	return f, true
 }
-func Register(g *gin.RouterGroup, l *ledger.Ledger, cfg config.Config) {
-	g.GET("/requests", func(c *gin.Context) {
-		f, ok := filter(c)
-		if !ok {
-			return
-		}
-		rows, err := l.Requests(c.Request.Context(), f)
-		if err != nil {
-			c.JSON(500, gin.H{"error": "request query failed"})
-			return
-		}
-		result := RequestList{Items: rows}
-		if len(rows) > f.Limit {
-			result.Items = rows[:f.Limit]
-			last := result.Items[len(result.Items)-1]
-			raw, _ := json.Marshal(cursor{last.StartedAt, last.ID})
-			result.NextCursor = base64.RawURLEncoding.EncodeToString(raw)
-		}
-		c.JSON(200, result)
-	})
-	g.GET("/requests/:id", func(c *gin.Context) {
-		row, attempts, err := l.Request(c.Request.Context(), c.Param("id"))
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			c.JSON(404, gin.H{"error": "request not found"})
-			return
-		}
-		if err != nil {
-			c.JSON(500, gin.H{"error": "request query failed"})
-			return
-		}
-		c.JSON(http.StatusOK, RequestDetail{row, attempts})
-	})
+
+type handler struct {
+	ledger       *ledger.Ledger
+	log          *slog.Logger
+	capabilities Capabilities
+}
+
+func Register(g *gin.RouterGroup, l *ledger.Ledger, cfg config.Config, log *slog.Logger) {
+	h := handler{ledger: l, log: log, capabilities: capabilitiesFrom(cfg)}
+	g.GET("/requests", h.listRequests)
+	g.GET("/requests/:id", h.getRequest)
+	g.GET("/capabilities", h.getCapabilities)
+}
+func (h *handler) queryFailed(c *gin.Context, err error) {
+	h.log.Error("admin request query failed", "error", err, "request_id", server.RequestID(c.Request.Context()))
+	c.JSON(http.StatusInternalServerError, gin.H{"error": "request query failed"})
+}
+func (h *handler) listRequests(c *gin.Context) {
+	f, ok := filter(c)
+	if !ok {
+		return
+	}
+	rows, err := h.ledger.Requests(c.Request.Context(), f)
+	if err != nil {
+		h.queryFailed(c, err)
+		return
+	}
+	result := RequestList{Items: rows}
+	if len(rows) > f.Limit {
+		result.Items = rows[:f.Limit]
+		last := result.Items[len(result.Items)-1]
+		raw, _ := json.Marshal(cursor{StartedAt: last.StartedAt, ID: last.ID})
+		result.NextCursor = base64.RawURLEncoding.EncodeToString(raw)
+	}
+	c.JSON(http.StatusOK, result)
+}
+func (h *handler) getRequest(c *gin.Context) {
+	row, attempts, err := h.ledger.Request(c.Request.Context(), c.Param("id"))
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "request not found"})
+		return
+	}
+	if err != nil {
+		h.queryFailed(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, RequestDetail{Request: row, Attempts: attempts})
+}
+func (h *handler) getCapabilities(c *gin.Context) { c.JSON(http.StatusOK, h.capabilities) }
+func capabilitiesFrom(cfg config.Config) Capabilities {
 	result := Capabilities{Upstreams: []Upstream{}, Capabilities: []Capability{}}
-	for _, u := range cfg.Upstreams {
-		result.Upstreams = append(result.Upstreams, Upstream{u.ID, u.BaseURL, u.Protocol, u.APIKeyEnv, u.MaxConcurrency})
+	for _, upstream := range cfg.Upstreams {
+		result.Upstreams = append(result.Upstreams, Upstream{ID: upstream.ID, BaseURL: upstream.BaseURL, Protocol: upstream.Protocol, APIKeyEnv: upstream.APIKeyEnv, MaxConcurrency: upstream.MaxConcurrency})
 	}
-	for _, v := range cfg.Capabilities {
-		cap := Capability{Name: v.Name, Kind: v.Kind, Candidates: []Candidate{}}
-		for _, v := range v.Candidates {
-			cap.Candidates = append(cap.Candidates, Candidate{v.Upstream, v.Model})
+	for _, configured := range cfg.Capabilities {
+		capability := Capability{Name: configured.Name, Kind: configured.Kind, Candidates: []Candidate{}}
+		for _, candidate := range configured.Candidates {
+			capability.Candidates = append(capability.Candidates, Candidate{Upstream: candidate.Upstream, Model: candidate.Model})
 		}
-		result.Capabilities = append(result.Capabilities, cap)
+		result.Capabilities = append(result.Capabilities, capability)
 	}
-	g.GET("/capabilities", func(c *gin.Context) { c.JSON(200, result) })
+	return result
 }

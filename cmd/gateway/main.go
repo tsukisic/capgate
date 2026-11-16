@@ -44,7 +44,7 @@ func run(log *slog.Logger) error {
 	defer stopSweep()
 	ui.Mount(router)
 	auth := identity.Middleware(identity.DefaultResolver{StaticToken: cfg.Auth.StaticToken})
-	admin.Register(router.Group("/admin", auth), accounting, cfg)
+	admin.Register(router.Group("/admin", auth), accounting, cfg, log)
 	v1 := router.Group("/v1", auth)
 	server.RegisterChat(v1, log, route.New(cfg), proxy.New(), accounting)
 	srv := &http.Server{

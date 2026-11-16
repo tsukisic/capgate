@@ -949,7 +949,7 @@ v1.0 只有门锁令牌，面板用到的三个只读接口和其他接口一样
 
 只读接口实现见 [internal/admin](../internal/admin/admin.go)，响应类型与账本读模型显式定义。列表默认 50 条、最多 100 条，since 接受 RFC3339 时间并包含边界；next_cursor 为空表示末页，非空游标用于相同过滤条件的下一页。非法查询参数返回 400 与 field。详情在一致快照中按 seq 读取全部 attempts，缺失请求返回 404。能力响应白名单包含 api_key_env 变量名，密钥值始终由环境变量留在服务端。认证与 /v1 共用 identity 中间件。面板遇到 401 清除本地令牌并回到输入界面。
 
-接口集成测试将真实 PG 的 HTTP 响应与 web/src/api/fixtures 中的 JSON 对比，前端以 satisfies 检查夹具和页面共用类型。修改序列化字段会触发 Go 夹具差异；同步夹具后 TypeScript 检查类型兼容性。
+接口集成测试将真实 PG 的 HTTP 响应与 web/src/api/fixtures 中的 JSON 对象表达式对比；夹具以 TypeScript 模块保存，使用 satisfies 检查页面共用类型及状态字面量联合类型。修改序列化字段会触发 Go 夹具差异；同步夹具后 TypeScript 检查类型兼容性。
 
 ## 11. 技术栈
 

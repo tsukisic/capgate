@@ -1,4 +1,5 @@
-{
+import type { Capabilities } from "../index";
+export default {
   "capabilities": [
     {
       "candidates": [
@@ -20,4 +21,4 @@
       "protocol": "chat"
     }
   ]
-}
+} satisfies Capabilities;

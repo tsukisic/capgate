@@ -1,8 +1,10 @@
 package admin
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http/httptest"
 	"net/url"
 	"os"
@@ -11,12 +13,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gin-gonic/gin"
 	"github.com/tsukisic/gateway/internal/call"
 	"github.com/tsukisic/gateway/internal/config"
 	"github.com/tsukisic/gateway/internal/identity"
 	"github.com/tsukisic/gateway/internal/ledger"
 	"github.com/tsukisic/gateway/internal/pg/pgtest"
+	"github.com/tsukisic/gateway/internal/server"
 )
 
 func TestReadAPI(t *testing.T) {
@@ -44,8 +46,10 @@ func TestReadAPI(t *testing.T) {
 	}
 	t.Setenv("ADMIN_TEST_KEY", "secret-must-never-appear")
 	cfg := config.Config{Upstreams: []config.Upstream{{ID: "test", BaseURL: "https://example.com/v1", Protocol: "chat", APIKeyEnv: "ADMIN_TEST_KEY", MaxConcurrency: 2}}, Capabilities: []config.Capability{{Name: "chat-default", Kind: "chat", Candidates: []config.Candidate{{Upstream: "test", Model: "flash"}}}}}
-	r := gin.New()
-	Register(r.Group("/admin", identity.Middleware(identity.DefaultResolver{StaticToken: "door"})), l, cfg)
+	var logs bytes.Buffer
+	log := slog.New(slog.NewJSONHandler(&logs, nil))
+	r := server.New(log, func(context.Context) error { return nil })
+	Register(r.Group("/admin", identity.Middleware(identity.DefaultResolver{StaticToken: "door"})), l, cfg, log)
 	get := func(path, token string, want int) []byte {
 		t.Helper()
 		req := httptest.NewRequest("GET", "/admin/"+path, nil)
@@ -56,6 +60,24 @@ func TestReadAPI(t *testing.T) {
 		r.ServeHTTP(w, req)
 		if w.Code != want {
 			t.Fatalf("%s: %d %s", path, w.Code, w.Body.String())
+		}
+		if want == 500 {
+			var entry struct {
+				Level, Msg, Error string
+				RequestID         string `json:"request_id"`
+			}
+			found := false
+			for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+				if err := json.Unmarshal([]byte(line), &entry); err != nil {
+					t.Fatal(err)
+				}
+				if entry.Level == "ERROR" && entry.Msg == "admin request query failed" && entry.Error != "" && entry.RequestID == w.Header().Get("X-Request-Id") && entry.RequestID != "" {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("missing correlated query error: %s", logs.String())
+			}
 		}
 		return w.Body.Bytes()
 	}
@@ -101,8 +123,9 @@ func TestReadAPI(t *testing.T) {
 			t.Fatal(err)
 		}
 		pretty, _ := json.MarshalIndent(value, "", "  ")
-		pretty = append(pretty, '\n')
-		file := filepath.Join("../../web/src/api/fixtures", name+".json")
+		responseType := map[string]string{"requests": "RequestList", "detail": "RequestDetail", "capabilities": "Capabilities"}[name]
+		pretty = []byte("import type { " + responseType + " } from \"../index\";\nexport default " + string(pretty) + " satisfies " + responseType + ";\n")
+		file := filepath.Join("../../web/src/api/fixtures", name+".ts")
 		if os.Getenv("UPDATE_ADMIN_FIXTURES") == "1" {
 			if err := os.MkdirAll(filepath.Dir(file), 0755); err != nil {
 				t.Fatal(err)
@@ -119,6 +142,15 @@ func TestReadAPI(t *testing.T) {
 			t.Fatalf("%s contract changed; regenerate fixtures and typecheck", name)
 		}
 	}
+	pool, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.Close(); err != nil {
+		t.Fatal(err)
+	}
+	get("requests", "door", 500)
+	get("requests/c", "door", 500)
 }
 
 func decode(t *testing.T, data []byte, target any) {

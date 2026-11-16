@@ -1,4 +1,5 @@
-{
+import type { RequestList } from "../index";
+export default {
   "items": [
     {
       "capability": "chat-default",
@@ -19,4 +20,4 @@
     }
   ],
   "next_cursor": ""
-}
+} satisfies RequestList;
