@@ -11,7 +11,7 @@ import (
 func Open(url string) (*gorm.DB, error) {
 	db, err := gorm.Open(postgres.Open(url), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	if err != nil {
-		return nil, fmt.Errorf("database: connection failed")
+		return nil, fmt.Errorf("database: %w", err)
 	}
 	pool, err := db.DB()
 	if err != nil {

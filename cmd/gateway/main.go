@@ -15,6 +15,9 @@ import (
 	"github.com/tsukisic/gateway/internal/server"
 )
 
+// shutdownTimeout bounds how long in-flight handlers may drain after a stop signal.
+const shutdownTimeout = 120 * time.Second
+
 func run(log *slog.Logger) error {
 	cfg, err := config.Load("config.yaml")
 	if err != nil {
@@ -29,7 +32,11 @@ func run(log *slog.Logger) error {
 		return err
 	}
 	defer func() { _ = pool.Close() }()
-	srv := &http.Server{Addr: cfg.Listen, Handler: server.New(log, pool.PingContext), ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{
+		Addr:              cfg.Listen,
+		Handler:           server.New(log, pool.PingContext),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 	done := make(chan error, 1)
@@ -38,7 +45,7 @@ func run(log *slog.Logger) error {
 	case err := <-done:
 		return err
 	case <-ctx.Done():
-		shutdown, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+		shutdown, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
 		if err := srv.Shutdown(shutdown); err != nil {
 			_ = srv.Close()

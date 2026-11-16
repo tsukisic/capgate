@@ -1,11 +1,34 @@
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
+const INFRA_PATHS = [
+  /^scripts\//,
+  /^\.github\/workflows\//,
+  /^mise\.toml$/,
+];
+
+const GO_PATHS = [
+  /^cmd\//,
+  /^internal\//,
+  /^migrations\//,
+  /^go\.(mod|sum)$/,
+  /^\.golangci\.yml$/,
+  /^deploy\//,
+  /^\.dockerignore$/,
+  /^config\.example\.yaml$/,
+];
+
+const MIGRATION_PATHS = [
+  /^migrations\//,
+  /^kb\/migrations\//,
+];
+
 export function scope(paths) {
-  const infrastructure = paths.some(p => /^(scripts\/|\.github\/workflows\/|mise\.toml$)/.test(p));
+  const matches = rules => paths.some(path => rules.some(rule => rule.test(path)));
+  const infrastructure = matches(INFRA_PATHS);
   return {
-    go: infrastructure || paths.some(p => /^(cmd\/|internal\/|migrations\/|go\.(mod|sum)$|\.golangci\.yml$|deploy\/|\.dockerignore$|config\.example\.yaml$)/.test(p)),
-    migrations: infrastructure || paths.some(p => /^(migrations\/|kb\/migrations\/)/.test(p)),
+    go: infrastructure || matches(GO_PATHS),
+    migrations: infrastructure || matches(MIGRATION_PATHS),
     secrets: true,
   };
 }

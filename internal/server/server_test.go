@@ -12,7 +12,7 @@ import (
 	"github.com/tsukisic/gateway/internal/pg/pgtest"
 )
 
-func TestHealthAndMigration(t *testing.T) {
+func TestMigrationDefaults(t *testing.T) {
 	db := pgtest.Open(t)
 	var count int64
 	if err := db.Table("gw.projects").Where("id = ?", "default").Count(&count).Error; err != nil || count != 1 {
@@ -21,6 +21,10 @@ func TestHealthAndMigration(t *testing.T) {
 	if err := db.Table("gw.consumers").Where("project_id = ?", "default").Count(&count).Error; err != nil || count != 2 {
 		t.Fatalf("consumers: count=%d err=%v", count, err)
 	}
+}
+
+func TestHealthAndRequestID(t *testing.T) {
+	db := pgtest.Open(t)
 	pool, err := db.DB()
 	if err != nil {
 		t.Fatal(err)
