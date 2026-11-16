@@ -40,17 +40,27 @@ mise run check
 
 前端开发在 `web/` 执行 `npm ci && npm run dev`，开发服务器将 JSON 请求代理到 `:8080`。`npm run typecheck && npm run build` 检查并生成嵌入产物，随后重新编译 Go。只有占位文件时 Go 仍可编译，`/ui` 返回 503 并提示构建命令。
 
+配置示例中的 `chat-default` 指向 Command Code 的 DeepSeek Flash；启动前将 `COMMANDCODE_API_KEY` 注入环境。`GET /v1/models` 列出能力名；`POST /v1/chat/completions` 接受该名称并替换成上游模型，保留其余 JSON 字段。流式与非流式响应使用相同上游协议。`max_concurrency` 在 0.3.0 引入执行限制。
+
+```bash
+curl -N localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"chat-default","messages":[{"role":"user","content":"Hello"}],"stream":true}'
+```
+
 ## 包地图
 
 | 路径 | 职责 |
 | --- | --- |
 | `cmd/gateway` | 配置、日志、连接池、HTTP 服务的显式组装与停机 |
 | `internal/config` | YAML、环境变量覆盖、类型解析与边界校验 |
+| `internal/call` | 调用、尝试与结构化 Outcome 契约 |
+| `internal/route` | 能力名到候选列表的静态路由 |
+| `internal/proxy` | Chat 同协议透传、SSE 刷新、取消与用量观察 |
 | `internal/pg` | 单个 GORM 连接池 |
 | `internal/pg/pgtest` | 测试启动真实 PostgreSQL 并执行迁移 |
-| `web` | 控制面板布局、导航与空状态，Vite 开发与构建 |
 | `internal/ui` | 嵌入静态资源、SPA 深层路径回落与 /ui 挂载 |
 | `internal/server` | Gin 路由、request_id、健康检查 |
+| `web` | 控制面板布局、导航与空状态，Vite 开发与构建 |
 | `migrations` | 网关纯 SQL 迁移与基础数据 |
 | `deploy` | 网关和迁移镜像、Compose 编排 |
 | `scripts` | CI 范围、迁移只追加、汇总判定及行为测试 |

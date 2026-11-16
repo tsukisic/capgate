@@ -1,0 +1,59 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/tsukisic/gateway/internal/config"
+	"github.com/tsukisic/gateway/internal/proxy"
+	"github.com/tsukisic/gateway/internal/route"
+)
+
+func TestChatRoutes(t *testing.T) {
+	t.Setenv("CHAT_TEST_KEY", "secret")
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]json.RawMessage
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		if string(body["model"]) != `"actual-model"` || !strings.Contains(string(body["tools"]), "read") || string(body["custom_field"]) != `true` {
+			t.Errorf("unexpected request: %s", body)
+		}
+		if r.Header.Get("Authorization") != "Bearer secret" {
+			t.Error("wrong credentials")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[],"usage":{"total_tokens":5}}`)
+	}))
+	defer upstream.Close()
+	cfg := config.Config{Upstreams: []config.Upstream{{ID: "up", BaseURL: upstream.URL, Protocol: "chat", APIKeyEnv: "CHAT_TEST_KEY"}}, Capabilities: []config.Capability{{Name: "public-model", Kind: "chat", Candidates: []config.Candidate{{Upstream: "up", Model: "actual-model"}}}}}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	r := New(log, func(context.Context) error { return nil })
+	RegisterChat(r, log, route.New(cfg), proxy.New())
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest("GET", "/v1/models", nil))
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"id":"public-model"`) {
+		t.Fatal(w.Body.String())
+	}
+	for _, tc := range []struct {
+		body   string
+		status int
+	}{
+		{`{"model":"public-model","tools":[{"name":"read"}],"custom_field":true}`, 200},
+		{`{"model":"missing"}`, 404},
+		{`{"model":"public-model","stream":"yes"}`, 400},
+		{`{`, 400},
+	} {
+		w = httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(tc.body)))
+		if w.Code != tc.status {
+			t.Fatalf("%s: got %d", tc.body, w.Code)
+		}
+	}
+}

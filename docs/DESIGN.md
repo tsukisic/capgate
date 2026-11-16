@@ -130,6 +130,14 @@ worker 收到 SIGTERM 后停止拉取，处理完当前批次并提交 offset �
 
 ## 4. 协议层 [v1.0]
 
+### 4.0 Chat 同协议透传 [0.1.0]
+
+入口解析能力名与 stream，路由返回一个候选，替换 model 后保留其余 JSON 字段。实现见 [代理层](../internal/proxy/proxy.go) 与 [入口](../internal/server/chat.go)。SSE 按行读取、空行结束一帧并 Flush，以 `[DONE]` 标记正常结束；EOF 提前出现记为 broken_stream。上游响应状态与正文转发给客户端。
+
+HTTP Client 整体超时为零；Transport 等响应头上限 60 秒；流读取有独立的 120 秒空闲计时器，收到一行后重置，超时取消上游 context。SSE 单行上限 8 MiB，入口请求体上限 32 MiB。客户端 context 取消会关闭上游请求，最终状态为 client_canceled；代理返回前关闭响应体并停止计时器。
+
+[call 契约](../internal/call/call.go) 定义 Call、Attempt、Outcome。Outcome 返回终态、可选 usage、可选首包观察时间、结束时间与 attempts；每次 attempt 包含上游、模型、协议、起止时间、HTTP 状态和用量。首包时间指代理首次读到上游响应正文字节的时间。usage 缺失保持 nil，流式使用上游提供的 usage 帧；请求方可设置 stream_options.include_usage。handler 在 Forward 前创建请求记录，返回后用独立于客户端取消的 context 持久化 Outcome，代理层保持与账本解耦。身份与记账由后续入口阶段组装。
+
 ### 4.1 IR
 
 客户端协议和上游协议各写一对编解码器，两两之间不直接转换：
@@ -292,7 +300,7 @@ v1.0 里网关和知识库在同一个内网、只有一个用户：知识库回
 
 ### 6.1 模型 [v1.0；rerank v1.1；HTTP 工具 v1.2]
 
-配置示例：
+0.1.0 的配置以 [config.example.yaml](../config.example.yaml) 为准：仅 Chat 能力、每项一个候选，启动校验引用与 URL；密钥按 api_key_env 从进程环境读取。max_concurrency 的进程内限制在 0.3.0 引入。以下展示后续完整能力配置：
 
 ```yaml
 upstreams:

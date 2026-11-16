@@ -31,3 +31,12 @@ func TestLoad(t *testing.T) {
 		})
 	}
 }
+
+func TestUnknownUpstream(t *testing.T) {
+	c := Config{Listen: ":8080"}
+	c.Database.URL = "postgres://localhost/db"
+	c.Capabilities = []Capability{{Name: "chat", Kind: "chat", Candidates: []Candidate{{Upstream: "missing", Model: "model"}}}}
+	if err := c.validate(); err == nil || !strings.Contains(err.Error(), "unknown upstream") {
+		t.Fatalf("got %v", err)
+	}
+}

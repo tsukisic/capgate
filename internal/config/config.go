@@ -11,8 +11,10 @@ import (
 )
 
 type Config struct {
-	Listen   string `mapstructure:"listen"`
-	Database struct {
+	Upstreams    []Upstream   `mapstructure:"upstreams"`
+	Capabilities []Capability `mapstructure:"capabilities"`
+	Listen       string       `mapstructure:"listen"`
+	Database     struct {
 		URL string `mapstructure:"url"`
 	} `mapstructure:"database"`
 	Auth struct {
@@ -57,6 +59,53 @@ func (c Config) validate() error {
 	u, err := url.Parse(c.Database.URL)
 	if err != nil || u.Hostname() == "" || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
 		return fmt.Errorf("database.url: expected PostgreSQL URL")
+	}
+	return c.validateRoutes()
+}
+
+type Upstream struct {
+	ID             string `mapstructure:"id"`
+	BaseURL        string `mapstructure:"base_url"`
+	Protocol       string `mapstructure:"protocol"`
+	APIKeyEnv      string `mapstructure:"api_key_env"`
+	MaxConcurrency int    `mapstructure:"max_concurrency"`
+}
+type Candidate struct {
+	Upstream string `mapstructure:"upstream"`
+	Model    string `mapstructure:"model"`
+}
+type Capability struct {
+	Name       string      `mapstructure:"name"`
+	Kind       string      `mapstructure:"kind"`
+	Candidates []Candidate `mapstructure:"candidates"`
+}
+
+func (c Config) validateRoutes() error {
+	upstreams := make(map[string]bool)
+	for _, u := range c.Upstreams {
+		parsed, err := url.Parse(u.BaseURL)
+		if err != nil || parsed.Hostname() == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+			return fmt.Errorf("upstreams.base_url: expected HTTP URL without credentials, query or fragment")
+		}
+		if u.ID == "" || upstreams[u.ID] || u.Protocol != "chat" || u.APIKeyEnv == "" || u.MaxConcurrency < 1 {
+			return fmt.Errorf("upstreams: invalid or duplicate upstream")
+		}
+		upstreams[u.ID] = true
+	}
+	names := make(map[string]bool)
+	for _, cap := range c.Capabilities {
+		if cap.Name == "" || names[cap.Name] || cap.Kind != "chat" || len(cap.Candidates) != 1 {
+			return fmt.Errorf("capabilities: expected unique chat name and one candidate")
+		}
+		names[cap.Name] = true
+		for _, candidate := range cap.Candidates {
+			if !upstreams[candidate.Upstream] {
+				return fmt.Errorf("capabilities.candidates: unknown upstream %q", candidate.Upstream)
+			}
+			if candidate.Model == "" {
+				return fmt.Errorf("capabilities.candidates.model: required")
+			}
+		}
 	}
 	return nil
 }
