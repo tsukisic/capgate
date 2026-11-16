@@ -119,6 +119,8 @@ gw 实例                                 Redis                    PostgreSQL   
 - `/healthz`：进程存活即返回 200，供容器重启策略使用。
 - `/readyz`：0.1.0 检查 PG，探测超时为 2s；PG 可达返回 200，否则返回 503。0.1.0 排空时返回 503；v1.3 加入 Redis 探测，供负载均衡摘除实例。
 
+HTTP 生命周期由 [server.Lifecycle](../internal/server/lifecycle.go) 持有排空状态、请求时限、根 context 和在途 handler 计数；[shutdown](../cmd/gateway/main.go) 按以下顺序协调停机。关闭连接后继续等待 handler 的独立限时记账完成，随后关闭连接池。
+
 网关收到 SIGTERM 后按顺序执行：
 
 1. 标记为排空中，`/readyz` 改为返回 503，等待负载均衡摘除（默认 5s）。
@@ -232,7 +234,7 @@ Responses 编码器是一个状态机：它要记住当前打开的 output item 
 
 ### 5.1 IdentityResolver
 
-0.1.0 实现见 [internal/identity](../internal/identity/identity.go)：Principal 持有 ProjectID、ConsumerID，Resolver 返回身份与认证结果。DefaultResolver 以 SHA-256 定长摘要做常量时间比较；中间件作用于 /v1/*，健康检查与 /ui 公开。以下为后续完整身份契约。
+0.1.0 实现见 [internal/identity](../internal/identity/identity.go)：Principal 持有 ProjectID、ConsumerID，Resolver 返回身份与认证结果。DefaultResolver 以 SHA-256 定长摘要做常量时间比较；/v1 路由组统一挂载认证中间件，健康检查与 /ui 公开。以下为后续完整身份契约。
 
 ```go
 type Principal struct {
@@ -513,9 +515,9 @@ service Knowledge {
 
 基础表 `projects`、`consumers` 与默认行定义见 [初始化迁移](../migrations/00001_init.sql)。`plan_id` 在 v1.0 为可空文本；v1.2 创建 `plans` 后追加迁移建立外键与必填约束。
 
-请求与尝试表见 [请求迁移](../migrations/00002_requests.sql)。0.1.0 引入全部列；parent_request_id、caller_id 为 v1.1 委托调用预留（caller_id 当前写默认用户），reserved_amount、cost 为 v1.3 结算预留，分别默认零和空。trace_id 从 X-Trace-Id 读取。consumer_id/trace_id 与 started_at 索引支持过滤，started_at 与 id 支持稳定分页，running 部分索引支持清扫。
+请求与尝试表见 [请求迁移](../migrations/00002_requests.sql)。0.1.0 引入全部列；parent_request_id 为可空的 v1.1 委托调用预留；caller_id 从 0.1.0 起必填，当前写默认用户，v1.1 支持与计费归属不同的调用者，reserved_amount、cost 为 v1.3 结算预留，分别默认零和空。trace_id 从 X-Trace-Id 读取。consumer_id/trace_id 与 started_at 索引支持过滤，started_at 与 id 支持稳定分页，running 部分索引支持清扫。
 
-requests.status 使用 running | ok | rejected | upstream_failed | broken_after_output | client_canceled | abandoned；attempts.outcome 使用 ok | retryable_error | fatal_error | timeout | broken_after_output | canceled。代理内部细分原因由 call.Attempt.Terminal 唯一映射，原因码写 attempts.error。首包时间存在即视为已输出，成功 HTTP 响应在此后中断记 broken_after_output；客户端取消记 client_canceled/canceled。0.1.0 每次代理调用先插入 running，返回后在同一事务插入 attempts 并更新请求，结束写入使用独立五秒 context，写入失败记录 request_id。清扫仅更新过期 running，后续正常结束可补齐终态与用量。
+requests.status 使用 running | ok | rejected | upstream_failed | broken_after_output | client_canceled | abandoned；attempts.outcome 使用 ok | retryable_error | fatal_error | timeout | broken_after_output | canceled。RequestStatus 与 AttemptOutcome 在 call 包定义类型化常量，供账本与查询复用；代理内部细分原因由 call.Attempt.Terminal 唯一映射，原因码写 attempts.error。整体请求 deadline 到期使用 request_timeout，流中空闲超时使用 upstream_idle_timeout；输出前均映射 upstream_failed/timeout，输出后均映射 broken_after_output。首包时间存在即视为已输出，成功 HTTP 响应在此后中断记 broken_after_output；客户端取消记 client_canceled/canceled。0.1.0 每次代理调用先插入 running，返回后在同一事务插入 attempts 并更新请求，结束写入使用独立五秒 context，写入失败记录 request_id。清扫仅更新过期 running，后续正常结束可补齐终态与用量。
 
 以下为后续版本的数据模型：
 

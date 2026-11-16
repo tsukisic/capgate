@@ -5,7 +5,7 @@ CREATE TABLE gw.requests (
   trace_id           text,
   project_id         text NOT NULL,
   consumer_id        text NOT NULL,           -- 承担费用的消费者
-  caller_id          text,           -- 发起调用的身份；服务身份代父请求调用时两者不同
+  caller_id          text NOT NULL,           -- 发起调用的身份；服务身份代父请求调用时两者不同
   client             text,                    -- X-Client 请求头，区分 pi、Codex 等客户端
   kind               text NOT NULL,           -- chat | embedding | tool
   capability         text NOT NULL,

@@ -4,8 +4,9 @@ package identity
 import (
 	"crypto/sha256"
 	"crypto/subtle"
-	"github.com/gin-gonic/gin"
 	"net/http"
+
+	"github.com/gin-gonic/gin"
 )
 
 type Principal struct{ ProjectID, ConsumerID string }

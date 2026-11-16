@@ -86,7 +86,7 @@ func (c Config) validate() error {
 	if c.Lifecycle.DrainTimeout <= 0 || c.Lifecycle.DrainTimeout > time.Hour {
 		return fmt.Errorf("lifecycle.drain_timeout: must be positive and <=1h")
 	}
-	return c.validateRoutes()
+	return nil
 }
 
 type Upstream struct {

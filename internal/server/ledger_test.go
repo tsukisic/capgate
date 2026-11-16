@@ -30,7 +30,7 @@ func TestClientCancellationPersists(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	r := New(log, func(context.Context) error { return nil })
 	r.Use(identity.Middleware(identity.DefaultResolver{}))
-	RegisterChat(r, log, route.New(cfg), proxy.New(), ledger.New(db))
+	RegisterChat(r.Group("/v1"), log, route.New(cfg), proxy.New(), ledger.New(db))
 	srv := httptest.NewServer(r)
 	defer srv.Close()
 	ctx, cancel := context.WithCancel(context.Background())

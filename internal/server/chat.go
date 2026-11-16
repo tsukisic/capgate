@@ -19,15 +19,15 @@ import (
 
 const MaxRequestBytes = 32 * 1024 * 1024
 
-func RegisterChat(r *gin.Engine, log *slog.Logger, routes *route.Router, forwarder *proxy.Proxy, accounting *ledger.Ledger) {
-	r.GET("/v1/models", func(c *gin.Context) {
+func RegisterChat(r *gin.RouterGroup, log *slog.Logger, routes *route.Router, forwarder *proxy.Proxy, accounting *ledger.Ledger) {
+	r.GET("/models", func(c *gin.Context) {
 		models := make([]map[string]string, 0)
 		for _, name := range routes.Names() {
 			models = append(models, map[string]string{"id": name, "object": "model", "owned_by": "gateway"})
 		}
 		c.JSON(200, gin.H{"object": "list", "data": models})
 	})
-	r.POST("/v1/chat/completions", func(c *gin.Context) {
+	r.POST("/chat/completions", func(c *gin.Context) {
 		request, code := parseChatRequest(c.Writer, c.Request.Body)
 		if code != "" {
 			status := http.StatusBadRequest
@@ -61,7 +61,7 @@ func RegisterChat(r *gin.Engine, log *slog.Logger, routes *route.Router, forward
 				log.Error("ledger finish", "request_id", invocation.ID, "error", err)
 			}
 		}
-		terminal := "upstream_failed"
+		terminal := call.RequestUpstreamFailed
 		if len(outcome.Attempts) > 0 {
 			terminal, _, _ = outcome.Attempts[len(outcome.Attempts)-1].Terminal()
 		}

@@ -8,12 +8,15 @@ import (
 func TestTerminal(t *testing.T) {
 	now := time.Now()
 	for _, tc := range []struct {
-		a              Attempt
-		status, result string
+		a      Attempt
+		status RequestStatus
+		result AttemptOutcome
 	}{
 		{Attempt{Status: StatusSucceeded}, "ok", "ok"},
 		{Attempt{Status: StatusClientCanceled, FirstByteAt: &now}, "client_canceled", "canceled"},
 		{Attempt{Status: StatusBrokenStream, FirstByteAt: &now, HTTPStatus: 200}, "broken_after_output", "broken_after_output"},
+		{Attempt{Status: StatusRequestTimeout}, "upstream_failed", "timeout"},
+		{Attempt{Status: StatusRequestTimeout, FirstByteAt: &now, HTTPStatus: 200}, "broken_after_output", "broken_after_output"},
 		{Attempt{Status: StatusUpstreamIdleTimeout}, "upstream_failed", "timeout"},
 		{Attempt{Status: StatusUpstreamError, HTTPStatus: 401, FirstByteAt: &now}, "upstream_failed", "fatal_error"},
 		{Attempt{Status: StatusUpstreamKeyMissing}, "upstream_failed", "fatal_error"},

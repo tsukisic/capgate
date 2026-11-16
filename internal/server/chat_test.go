@@ -35,7 +35,7 @@ func TestChatRoutes(t *testing.T) {
 	cfg := config.Config{Upstreams: []config.Upstream{{ID: "up", BaseURL: upstream.URL, Protocol: "chat", APIKeyEnv: "CHAT_TEST_KEY"}}, Capabilities: []config.Capability{{Name: "public-model", Kind: "chat", Candidates: []config.Candidate{{Upstream: "up", Model: "actual-model"}}}}}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	r := New(log, func(context.Context) error { return nil })
-	RegisterChat(r, log, route.New(cfg), proxy.New(), nil)
+	RegisterChat(r.Group("/v1"), log, route.New(cfg), proxy.New(), nil)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, httptest.NewRequest("GET", "/v1/models", nil))
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"id":"public-model"`) {
@@ -67,7 +67,7 @@ func (failedBody) Close() error             { return nil }
 func TestChatBodyReadErrors(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	r := New(log, func(context.Context) error { return nil })
-	RegisterChat(r, log, route.New(config.Config{}), proxy.New(), nil)
+	RegisterChat(r.Group("/v1"), log, route.New(config.Config{}), proxy.New(), nil)
 	for _, tc := range []struct {
 		name   string
 		body   io.Reader
@@ -105,7 +105,7 @@ func TestStreamUsageInjection(t *testing.T) {
 	cfg := config.Config{Upstreams: []config.Upstream{{ID: "up", BaseURL: up.URL, Protocol: "chat", APIKeyEnv: "CHAT_TEST_KEY"}}, Capabilities: []config.Capability{{Name: "chat", Candidates: []config.Candidate{{Upstream: "up", Model: "actual"}}}}}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	r := New(log, func(context.Context) error { return nil })
-	RegisterChat(r, log, route.New(cfg), proxy.New(), nil)
+	RegisterChat(r.Group("/v1"), log, route.New(cfg), proxy.New(), nil)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"chat","stream":true,"stream_options":{"include_usage":false,"custom":"keep"}}`)))
 	if !strings.Contains(w.Body.String(), "prompt_tokens") || !strings.Contains(w.Body.String(), "[DONE]") {

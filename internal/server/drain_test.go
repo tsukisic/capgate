@@ -29,7 +29,7 @@ func TestShutdownDrainsStream(t *testing.T) {
 	cfg := config.Config{Upstreams: []config.Upstream{{ID: "test", BaseURL: up.URL, Protocol: "chat", APIKeyEnv: "DRAIN_KEY"}}, Capabilities: []config.Capability{{Name: "chat", Candidates: []config.Candidate{{Upstream: "test", Model: "test"}}}}}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	r := New(log, func(context.Context) error { return nil })
-	RegisterChat(r, log, route.New(cfg), proxy.New(), nil)
+	RegisterChat(r.Group("/v1"), log, route.New(cfg), proxy.New(), nil)
 	srv := httptest.NewServer(r)
 	defer srv.Close()
 	response := make(chan string, 1)
