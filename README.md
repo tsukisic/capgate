@@ -36,7 +36,7 @@ go run ./cmd/gateway
 mise run check
 ```
 
-`GW_LISTEN`、`GW_DATABASE_URL`、`GW_AUTH_STATIC_TOKEN` 覆盖 YAML 对应字段，空环境变量也参与覆盖。启动校验失败会退出并报告字段名。`auth.static_token` 保护 `/v1/*`，使用 `Authorization: Bearer <token>`；留空时放行并归属 default/me。`X-Client` 与 `X-Trace-Id` 写入请求记录。`/healthz` 检查进程存活，`/readyz` 在两秒内检查 PostgreSQL。响应头 `X-Request-Id` 与请求 context、JSON 请求日志共享新生成的 ID。
+`GW_LISTEN`、`GW_DATABASE_URL`、`GW_AUTH_STATIC_TOKEN` 覆盖 YAML 对应字段，空环境变量也参与覆盖。启动校验失败会退出并报告字段名。`auth.static_token` 保护 `/v1/*` 与 `/admin/*`，使用 `Authorization: Bearer <token>`；留空时放行并归属 default/me。`X-Client` 与 `X-Trace-Id` 写入请求记录。`/healthz` 检查进程存活，`/readyz` 在两秒内检查 PostgreSQL。响应头 `X-Request-Id` 与请求 context、JSON 请求日志共享新生成的 ID。
 
 前端开发在 `web/` 执行 `npm ci && npm run dev`，开发服务器将 JSON 请求代理到 `:8080`。`npm run typecheck && npm run build` 检查并生成嵌入产物，随后重新编译 Go。只有占位文件时 Go 仍可编译，`/ui` 返回 503 并提示构建命令。
 
@@ -57,12 +57,13 @@ curl -N localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 | `internal/route` | 能力名到候选列表的静态路由 |
 | `internal/proxy` | Chat 同协议透传、SSE 刷新、取消与用量观察 |
 | `internal/identity` | 默认身份与共享令牌中间件 |
+| `internal/admin` | 只读请求列表、详情与能力配置 JSON 接口 |
 | `internal/ledger` | 请求与尝试持久化、过期 running 清扫 |
 | `internal/pg` | 单个 GORM 连接池 |
 | `internal/pg/pgtest` | 测试启动真实 PostgreSQL 并执行迁移 |
 | `internal/ui` | 嵌入静态资源、SPA 深层路径回落与 /ui 挂载 |
 | `internal/server` | Gin 路由、request_id、健康检查 |
-| `web` | 控制面板布局、导航与空状态，Vite 开发与构建 |
+| `web` | 控制面板请求列表、详情、能力页与令牌认证，Vite 开发与构建 |
 | `migrations` | 网关纯 SQL 迁移与基础数据 |
 | `deploy` | 网关和迁移镜像、Compose 编排 |
 | `scripts` | CI 范围、迁移只追加、汇总判定及行为测试 |

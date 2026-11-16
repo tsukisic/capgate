@@ -488,14 +488,14 @@ service Knowledge {
 
 控制面板是一个 React + TypeScript 单页应用，用 Vite 构建，源码在 `web/`。构建产物输出到 `internal/ui/dist`，经 `go:embed` 打进网关二进制，挂在 `/ui`：存在的静态文件按路径返回，其余 `/ui/*` 路径返回 `index.html`，交给前端路由处理。部署时仍然只有一个网关镜像，Node 只在构建阶段使用。new-api（`web/` + `go:embed`）和 1Panel（Vite 输出到 Go 包目录再嵌入）用的是同一种交付方式。
 
-骨架使用普通链接提供请求记录与能力导航，页面内容随只读接口加入。普通链接由服务端回落到入口文档；客户端路由库随页面交互需要再选定。未构建前端时，嵌入目录保留占位文件，Go 可编译；`/ui` 返回 503 与构建提示。构建配置与输出位置见 [Vite 配置](../web/vite.config.ts)，静态文件处理见 [internal/ui](../internal/ui/ui.go)。
+请求记录、详情与能力页使用普通链接导航，服务端回落到入口文档；过滤与分页状态保存在 URL 中。当前页面使用原生表单、表格与 React 状态，不引入组件库、客户端路由库或数据请求库。fetch 配合 AbortController 负责请求和取消，页面交互规模适合直接维护。未构建前端时，嵌入目录保留占位文件，Go 可编译；`/ui` 返回 503 与构建提示。构建配置与输出位置见 [Vite 配置](../web/vite.config.ts)，静态文件处理见 [internal/ui](../internal/ui/ui.go)。
 
 面板是网关 JSON 接口的一个调用方，和 pi、脚本、评测程序使用同一套接口（第 10 节）。后续版本加页面时，后端只新增接口，界面的渲染全部在浏览器里完成。
 
 - **接口调用**：集中在 `web/src/api/`，请求和响应的类型在这里定义一次，页面只调用这一层。
 - **开发**：`npm run dev` 起 Vite 开发服务器，把 `/api`、`/admin`、`/v1` 代理到本机网关；改前端时不需要重新编译网关。
 - **认证**：v1.0 配置了门锁令牌时，面板首次打开要求输入令牌，保存在浏览器本地，之后每个请求带 `Authorization: Bearer <token>`。v1.2 起改为用 admin token 登录。
-- **依赖**：npm + `package-lock.json` 锁定版本，CI 用 `npm ci` 安装。组件库与数据请求库在写第一个页面时选定，只引入页面确实用到的库。
+- **依赖**：npm + `package-lock.json` 锁定版本，CI 用 `npm ci` 安装。只引入页面确实用到的库；当前页面沿用 React 与浏览器 API。
 
 | 版本 | 页面 |
 | --- | --- |
@@ -934,7 +934,7 @@ v1.0 只有门锁令牌，面板用到的三个只读接口和其他接口一样
 
 | 接口 | 版本 | 行为 |
 | --- | --- | --- |
-| `GET /admin/requests?consumer_id=&trace_id=&since=` | v1.0 | 请求列表 |
+| `GET /admin/requests?consumer_id=&trace_id=&since=&client=&limit=&cursor=` | v1.0 | 请求列表，按 started_at DESC、id DESC 的 keyset 分页 |
 | `GET /admin/requests/{id}` | v1.0 | 请求详情、全部 attempts、子请求 |
 | `GET /admin/capabilities` | v1.0 | 当前生效的上游与能力配置，不含密钥 |
 | `GET /admin/traces/{trace_id}` | v1.1 | 一个 trace 下的全部请求与子请求，汇总调用次数、token、成本、耗时；评测按题读取 |
@@ -946,6 +946,10 @@ v1.0 只有门锁令牌，面板用到的三个只读接口和其他接口一样
 | `GET /admin/usage?consumer_id=&day=` | v1.4 | 读 `usage_daily` |
 | `GET /admin/reconcile` | v1.4 | 返回余额与流水合计不一致的钱包、已结束但未扣费的请求数、outbox 积压数、死信数 |
 | `POST /admin/dlq/{topic}/replay` | v1.4 | 把死信重新投回原 topic |
+
+只读接口实现见 [internal/admin](../internal/admin/admin.go)，响应类型与账本读模型显式定义。管理响应时间统一序列化为 UTC。列表默认 50 条、最多 100 条，since 接受 RFC3339 时间并包含边界；next_cursor 为空表示末页，非空游标用于相同过滤条件的下一页。非法查询参数返回 400 与 field。详情在一致快照中按 seq 读取全部 attempts，缺失请求返回 404。能力响应白名单包含 api_key_env 变量名，密钥值始终由环境变量留在服务端。认证与 /v1 共用 identity 中间件。面板遇到 401 清除本地令牌并回到输入界面。
+
+接口集成测试将真实 PG 的 HTTP 响应与 web/src/api/fixtures 中的 JSON 对象表达式对比；夹具以 TypeScript 模块保存，使用 satisfies 检查页面共用类型及状态字面量联合类型。修改序列化字段会触发 Go 夹具差异；同步夹具后 TypeScript 检查类型兼容性。
 
 ## 11. 技术栈
 
@@ -1147,5 +1151,4 @@ v1.0 的验收见 MVP.md 第 2.4 节。
 - DeepSeek Responses 接口对 `custom` 类型工具的支持范围（magpie 记录过它只接受 `apply_patch`），决定 Codex 经网关调用 DeepSeek Responses 时是否把 custom 工具转成 function。
 - embedding 与 rerank 的部署：SiliconFlow 等托管 API，或在自有 GPU 机器上用 TEI 自建；两者都作为上游配置，切换不影响知识库代码。
 - 关键词召回的排序：`ts_rank_cd` 与 BM25 有差距，评测显示关键词一路拖后腿时，再评估 ParadeDB `pg_search`。
-- 控制面板的组件库与数据请求库：写第一个页面（0.1.0 的请求记录页）时选定。
 - embedding 维度写死在 `kb.chunks.embedding vector(1024)`。换成维度不同的模型需要一次迁移，届时再定是加一列新维度的向量，还是按模型分表。
