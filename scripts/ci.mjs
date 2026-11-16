@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 export function scope(paths) {
   const infrastructure = paths.some(p => /^(scripts\/|\.github\/workflows\/|mise\.toml$)/.test(p));
   return {
-    go: infrastructure || paths.some(p => /^(cmd\/|internal\/|migrations\/|go\.(mod|sum)$|\.golangci\.yml$|deploy\/|config\.example\.yaml$)/.test(p)),
+    go: infrastructure || paths.some(p => /^(cmd\/|internal\/|migrations\/|go\.(mod|sum)$|\.golangci\.yml$|deploy\/|\.dockerignore$|config\.example\.yaml$)/.test(p)),
     migrations: infrastructure || paths.some(p => /^(migrations\/|kb\/migrations\/)/.test(p)),
     secrets: true,
   };

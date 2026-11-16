@@ -19,6 +19,7 @@ test('文档跳过 Go；相关作业失败、取消、意外跳过均拒绝', ()
     }
   }
   assert.equal(scope(['.github/workflows/ci.yml']).go, true);
+  assert.equal(scope(['.dockerignore']).go, true);
 });
 
 test('真实 Git 提交：已有迁移修改、删除、改名失败；追加通过', () => {
