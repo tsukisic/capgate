@@ -1,0 +1,77 @@
+package ledger
+
+import (
+	"context"
+	"database/sql"
+	"time"
+
+	"github.com/tsukisic/gateway/internal/call"
+	"gorm.io/gorm"
+)
+
+type Request struct {
+	ID            string             `json:"id"`
+	ConsumerID    string             `json:"consumer_id"`
+	Client        *string            `json:"client"`
+	TraceID       *string            `json:"trace_id"`
+	Capability    string             `json:"capability"`
+	ProtocolIn    *string            `json:"protocol_in"`
+	Stream        bool               `json:"stream"`
+	Status        call.RequestStatus `json:"status"`
+	InputTokens   *int64             `json:"input_tokens"`
+	OutputTokens  *int64             `json:"output_tokens"`
+	UsageStatus   *string            `json:"usage_status"`
+	FirstOutputMs *int64             `json:"first_output_ms"`
+	DurationMs    *int64             `json:"duration_ms"`
+	StartedAt     time.Time          `json:"started_at"`
+	FinishedAt    *time.Time         `json:"finished_at"`
+}
+type Attempt struct {
+	Seq           int                 `json:"seq"`
+	UpstreamID    string              `json:"upstream_id"`
+	UpstreamModel *string             `json:"upstream_model"`
+	ProtocolOut   *string             `json:"protocol_out"`
+	Outcome       call.AttemptOutcome `json:"outcome"`
+	HTTPStatus    *int                `json:"http_status"`
+	Error         *string             `json:"error"`
+	FirstByteMs   *int64              `json:"first_byte_ms"`
+	DurationMs    *int64              `json:"duration_ms"`
+	StartedAt     time.Time           `json:"started_at"`
+}
+type Filter struct {
+	ConsumerID, TraceID, Client string
+	Since                       *time.Time
+	Before                      *time.Time
+	BeforeID                    string
+	Limit                       int
+}
+
+func (l *Ledger) Requests(ctx context.Context, f Filter) ([]Request, error) {
+	q := l.db.WithContext(ctx).Table("gw.requests")
+	for column, value := range map[string]string{"consumer_id": f.ConsumerID, "trace_id": f.TraceID, "client": f.Client} {
+		if value != "" {
+			q = q.Where(column+" = ?", value)
+		}
+	}
+	if f.Since != nil {
+		q = q.Where("started_at >= ?", *f.Since)
+	}
+	if f.Before != nil {
+		q = q.Where("(started_at, id) < (?, ?)", *f.Before, f.BeforeID)
+	}
+	rows := []Request{}
+	err := q.Order("started_at DESC, id DESC").Limit(f.Limit + 1).Find(&rows).Error
+	return rows, err
+}
+func (l *Ledger) Request(ctx context.Context, id string) (Request, []Attempt, error) {
+	var row Request
+	// A snapshot keeps terminal request metadata and attempts consistent with Finish's transaction.
+	attempts := []Attempt{}
+	err := l.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Table("gw.requests").Where("id = ?", id).Take(&row).Error; err != nil {
+			return err
+		}
+		return tx.Table("gw.attempts").Where("request_id = ?", id).Order("seq").Find(&attempts).Error
+	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	return row, attempts, err
+}

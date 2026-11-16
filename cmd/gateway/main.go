@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/tsukisic/gateway/internal/admin"
 	"github.com/tsukisic/gateway/internal/config"
 	"github.com/tsukisic/gateway/internal/identity"
 	"github.com/tsukisic/gateway/internal/ledger"
@@ -42,7 +43,9 @@ func run(log *slog.Logger) error {
 	stopSweep := startSweeper(accounting, cfg, log)
 	defer stopSweep()
 	ui.Mount(router)
-	v1 := router.Group("/v1", identity.Middleware(identity.DefaultResolver{StaticToken: cfg.Auth.StaticToken}))
+	auth := identity.Middleware(identity.DefaultResolver{StaticToken: cfg.Auth.StaticToken})
+	admin.Register(router.Group("/admin", auth), accounting, cfg)
+	v1 := router.Group("/v1", auth)
 	server.RegisterChat(v1, log, route.New(cfg), proxy.New(), accounting)
 	srv := &http.Server{
 		Addr:              cfg.Listen,
