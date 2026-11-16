@@ -11,8 +11,10 @@ import (
 )
 
 type Config struct {
-	Listen   string `mapstructure:"listen"`
-	Database struct {
+	Upstreams    []Upstream   `mapstructure:"upstreams"`
+	Capabilities []Capability `mapstructure:"capabilities"`
+	Listen       string       `mapstructure:"listen"`
+	Database     struct {
 		URL string `mapstructure:"url"`
 	} `mapstructure:"database"`
 	Auth struct {
@@ -57,6 +59,76 @@ func (c Config) validate() error {
 	u, err := url.Parse(c.Database.URL)
 	if err != nil || u.Hostname() == "" || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
 		return fmt.Errorf("database.url: expected PostgreSQL URL")
+	}
+	return c.validateRoutes()
+}
+
+type Upstream struct {
+	ID             string `mapstructure:"id"`
+	BaseURL        string `mapstructure:"base_url"`
+	Protocol       string `mapstructure:"protocol"`
+	APIKeyEnv      string `mapstructure:"api_key_env"`
+	MaxConcurrency int    `mapstructure:"max_concurrency"`
+}
+type Candidate struct {
+	Upstream string `mapstructure:"upstream"`
+	Model    string `mapstructure:"model"`
+}
+type Capability struct {
+	Name       string      `mapstructure:"name"`
+	Kind       string      `mapstructure:"kind"`
+	Candidates []Candidate `mapstructure:"candidates"`
+}
+
+func (c Config) validateRoutes() error {
+	upstreams := make(map[string]bool)
+	for i, u := range c.Upstreams {
+		field := fmt.Sprintf("upstreams[%d]", i)
+		parsed, err := url.Parse(u.BaseURL)
+		if err != nil || parsed.Hostname() == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+			return fmt.Errorf("%s.base_url: expected HTTP URL without credentials, query or fragment", field)
+		}
+		if u.ID == "" {
+			return fmt.Errorf("%s.id: required", field)
+		}
+		if upstreams[u.ID] {
+			return fmt.Errorf("%s.id: duplicate %q", field, u.ID)
+		}
+		if u.Protocol != "chat" {
+			return fmt.Errorf("%s.protocol: must be %q", field, "chat")
+		}
+		if u.APIKeyEnv == "" {
+			return fmt.Errorf("%s.api_key_env: required", field)
+		}
+		if u.MaxConcurrency < 1 {
+			return fmt.Errorf("%s.max_concurrency: must be positive", field)
+		}
+		upstreams[u.ID] = true
+	}
+	names := make(map[string]bool)
+	for i, cap := range c.Capabilities {
+		field := fmt.Sprintf("capabilities[%d]", i)
+		if cap.Name == "" {
+			return fmt.Errorf("%s.name: required", field)
+		}
+		if names[cap.Name] {
+			return fmt.Errorf("%s.name: duplicate %q", field, cap.Name)
+		}
+		if cap.Kind != "chat" {
+			return fmt.Errorf("%s.kind: must be %q", field, "chat")
+		}
+		if len(cap.Candidates) != 1 {
+			return fmt.Errorf("%s.candidates: exactly one candidate in 0.1.0", field)
+		}
+		names[cap.Name] = true
+		for j, candidate := range cap.Candidates {
+			if !upstreams[candidate.Upstream] {
+				return fmt.Errorf("%s.candidates[%d].upstream: unknown upstream %q", field, j, candidate.Upstream)
+			}
+			if candidate.Model == "" {
+				return fmt.Errorf("%s.candidates[%d].model: required", field, j)
+			}
+		}
 	}
 	return nil
 }

@@ -3,3 +3,15 @@ database:
   url: postgres://gw:gw@127.0.0.1:5432/gw?sslmode=disable
 auth:
   static_token: ""
+upstreams:
+  - id: commandcode
+    base_url: https://api.commandcode.ai/provider/v1
+    protocol: chat
+    api_key_env: COMMANDCODE_API_KEY
+    max_concurrency: 10
+capabilities:
+  - name: chat-default
+    kind: chat
+    candidates:
+      - upstream: commandcode
+        model: deepseek/deepseek-v4-flash

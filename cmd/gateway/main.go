@@ -12,6 +12,8 @@ import (
 
 	"github.com/tsukisic/gateway/internal/config"
 	"github.com/tsukisic/gateway/internal/pg"
+	"github.com/tsukisic/gateway/internal/proxy"
+	"github.com/tsukisic/gateway/internal/route"
 	"github.com/tsukisic/gateway/internal/server"
 	"github.com/tsukisic/gateway/internal/ui"
 )
@@ -35,6 +37,7 @@ func run(log *slog.Logger) error {
 	defer func() { _ = pool.Close() }()
 	router := server.New(log, pool.PingContext)
 	ui.Mount(router)
+	server.RegisterChat(router, log, route.New(cfg), proxy.New())
 	srv := &http.Server{
 		Addr:              cfg.Listen,
 		Handler:           router,

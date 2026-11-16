@@ -31,3 +31,25 @@ func TestLoad(t *testing.T) {
 		})
 	}
 }
+
+func TestRouteValidationFields(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*Config)
+		want   string
+	}{
+		{"protocol", func(c *Config) { c.Upstreams[0].Protocol = "responses" }, `upstreams[0].protocol: must be "chat"`},
+		{"duplicate upstream", func(c *Config) { c.Upstreams = append(c.Upstreams, c.Upstreams[0]) }, `upstreams[1].id: duplicate "up"`},
+		{"candidate count", func(c *Config) { c.Capabilities[0].Candidates = nil }, `capabilities[0].candidates: exactly one candidate in 0.1.0`},
+		{"unknown upstream", func(c *Config) { c.Capabilities[0].Candidates[0].Upstream = "missing" }, `capabilities[0].candidates[0].upstream: unknown upstream "missing"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := Config{Listen: ":8080", Upstreams: []Upstream{{ID: "up", BaseURL: "http://localhost", Protocol: "chat", APIKeyEnv: "KEY", MaxConcurrency: 1}}, Capabilities: []Capability{{Name: "chat", Kind: "chat", Candidates: []Candidate{{Upstream: "up", Model: "model"}}}}}
+			c.Database.URL = "postgres://localhost/db"
+			tc.change(&c)
+			if err := c.validate(); err == nil || err.Error() != tc.want {
+				t.Fatalf("want %q, got %v", tc.want, err)
+			}
+		})
+	}
+}
