@@ -9,3 +9,45 @@ v1.0 面向单人自部署：pi、Codex 等客户端把 base URL 指向网关即
 - [目标设计](docs/DESIGN.md)：核心抽象、协议层、身份与权益、能力层、数据模型与演进规则。
 - [MVP 与演进路线](docs/MVP.md)：v1.0 的范围与里程碑、预留的接缝、之后各版本的目标。
 - [协作约定](AGENTS.md)：文档维护规则、提交与 PR 约定。
+
+## 运行
+
+安装 Docker Compose v2.24.0 或更新版本后，在仓库根目录执行：
+
+```bash
+docker compose -f deploy/docker-compose.yml up --build
+curl -i localhost:8080/healthz
+curl -i localhost:8080/readyz
+docker compose -f deploy/docker-compose.yml exec postgres psql -U gw -d gw -c 'table gw.projects'
+```
+
+Compose 等 PostgreSQL 健康、一次性迁移成功后启动网关。数据库保存在 `pgdata` 卷中。容器内使用镜像附带的 `config.example.yaml`，运行配置可挂载到 `/app/config.yaml`；`deploy/.env` 可选，供运行时环境变量使用。开发库用户名和密码均为 `gw`，数据库端口只绑定本机。
+
+本地开发：
+
+```bash
+mise install
+cp config.example.yaml config.yaml
+docker compose -f deploy/docker-compose.yml up -d postgres
+export GW_DATABASE_URL='postgres://gw:gw@127.0.0.1:5432/gw?sslmode=disable'
+mise run db:migrate
+go run ./cmd/gateway
+mise run check
+```
+
+`GW_LISTEN`、`GW_DATABASE_URL`、`GW_AUTH_STATIC_TOKEN` 覆盖 YAML 对应字段，空环境变量也参与覆盖。启动校验失败会退出并报告字段名。`auth.static_token` 的认证行为随业务入口加入。`/healthz` 检查进程存活，`/readyz` 在两秒内检查 PostgreSQL。响应头 `X-Request-Id` 与请求 context、JSON 请求日志共享新生成的 ID。
+
+## 包地图
+
+| 路径 | 职责 |
+| --- | --- |
+| `cmd/gateway` | 配置、日志、连接池、HTTP 服务的显式组装与停机 |
+| `internal/config` | YAML、环境变量覆盖、类型解析与边界校验 |
+| `internal/pg` | 单个 GORM 连接池 |
+| `internal/pg/pgtest` | 测试启动真实 PostgreSQL 并执行迁移 |
+| `internal/server` | Gin 路由、request_id、健康检查 |
+| `migrations` | 网关纯 SQL 迁移与基础数据 |
+| `deploy` | 网关和迁移镜像、Compose 编排 |
+| `scripts` | CI 范围、迁移只追加、汇总判定及行为测试 |
+
+后续业务包与版本范围见 [目标目录](docs/DESIGN.md#12-目录结构) 与 [里程碑](docs/MVP.md#26-v10-的里程碑)。

@@ -1,0 +1,40 @@
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+export function scope(paths) {
+  const infrastructure = paths.some(p => /^(scripts\/|\.github\/workflows\/|mise\.toml$)/.test(p));
+  return {
+    go: infrastructure || paths.some(p => /^(cmd\/|internal\/|migrations\/|go\.(mod|sum)$|\.golangci\.yml$|deploy\/|config\.example\.yaml$)/.test(p)),
+    migrations: infrastructure || paths.some(p => /^(migrations\/|kb\/migrations\/)/.test(p)),
+    secrets: true,
+  };
+}
+
+export function accepts(required, results) {
+  if (results.scope !== 'success') return false;
+  return Object.entries(required).every(([job, needed]) =>
+    needed ? results[job] === 'success' : ['success', 'skipped'].includes(results[job]));
+}
+
+export function checkMigrations(base, head, cwd) {
+  const git = args => execFileSync('git', args, { cwd, encoding: 'utf8' }).split('\0').filter(Boolean);
+  const existing = new Set(git(['ls-tree', '-r', '--name-only', '-z', base]).filter(p => /^(migrations|kb\/migrations)\/.*\.sql$/.test(p)));
+  const changed = git(['diff', '--no-renames', '--name-only', '-z', base, head]);
+  const modified = changed.filter(p => existing.has(p));
+  if (modified.length) throw new Error(`已有迁移只能追加新文件：${modified.join(', ')}`);
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const [command, base, head] = process.argv.slice(2);
+  if (command === 'scope') {
+    const paths = execFileSync('git', ['diff', '--name-only', '-z', base, head], { encoding: 'utf8' }).split('\0').filter(Boolean);
+    for (const [key, value] of Object.entries(scope(paths))) console.log(`${key}=${value}`);
+  } else if (command === 'migrations') {
+    checkMigrations(base, head);
+  } else if (command === 'acceptance') {
+    const required = JSON.parse(process.env.SCOPE);
+    const needs = JSON.parse(process.env.NEEDS);
+    const results = Object.fromEntries(Object.entries(needs).map(([job, data]) => [job, data.result]));
+    if (!accepts(required, results)) { console.error('CI acceptance failed', results); process.exit(1); }
+  } else throw new Error('unknown command');
+}

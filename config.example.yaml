@@ -1,0 +1,5 @@
+listen: ":8080"
+database:
+  url: postgres://gw:gw@127.0.0.1:5432/gw?sslmode=disable
+auth:
+  static_token: ""

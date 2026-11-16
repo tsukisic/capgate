@@ -1,0 +1,51 @@
+// Package pgtest starts PostgreSQL and applies the repository migrations.
+package pgtest
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"runtime"
+	"testing"
+
+	"github.com/pressly/goose/v3"
+	"github.com/testcontainers/testcontainers-go/modules/postgres"
+	"github.com/tsukisic/gateway/internal/pg"
+	"gorm.io/gorm"
+)
+
+func Open(t *testing.T) *gorm.DB {
+	t.Helper()
+	ctx := context.Background()
+	container, err := postgres.Run(ctx, "pgvector/pgvector:0.8.1-pg17", postgres.WithDatabase("gw"), postgres.WithUsername("gw"), postgres.WithPassword("gw"), postgres.BasicWaitStrategies())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := container.Terminate(ctx); err != nil {
+			t.Error(err)
+		}
+	})
+	dsn, err := container.ConnectionString(ctx, "sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := pg.Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pool.Close() })
+	_, file, _, _ := runtime.Caller(0)
+	provider, err := goose.NewProvider(goose.DialectPostgres, pool, os.DirFS(filepath.Join(filepath.Dir(file), "../../../migrations")), goose.WithTableName("public.goose_version_gw"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := provider.Up(ctx); err != nil {
+		t.Fatal(err)
+	}
+	return db
+}

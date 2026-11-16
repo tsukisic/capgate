@@ -1,0 +1,13 @@
+FROM golang:1.27.1-bookworm AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY cmd/ cmd/
+COPY internal/ internal/
+RUN CGO_ENABLED=0 go build -trimpath -o /gateway ./cmd/gateway
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
+WORKDIR /app
+COPY --from=build /gateway /app/gateway
+COPY config.example.yaml /app/config.yaml
+EXPOSE 8080
+ENTRYPOINT ["/app/gateway"]
