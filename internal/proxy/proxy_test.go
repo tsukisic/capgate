@@ -33,7 +33,7 @@ func TestForward(t *testing.T) {
 			defer upstream.Close()
 			w := httptest.NewRecorder()
 			outcome := New().Forward(w, httptest.NewRequest("POST", "/", nil), call.Call{Stream: stream}, route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY"}}, []byte(`{}`))
-			if w.Body.String() != expected || outcome.Status != "succeeded" || outcome.Usage == nil || outcome.Usage.TotalTokens != 5 || outcome.FirstByteAt == nil {
+			if w.Body.String() != expected || outcome.Status != call.StatusSucceeded || outcome.Usage == nil || outcome.Usage.TotalTokens != 5 || outcome.FirstByteAt == nil {
 				t.Fatalf("status=%s usage=%v bytes=%d", outcome.Status, outcome.Usage, w.Body.Len())
 			}
 		})
@@ -70,10 +70,22 @@ func TestCancelUpstream(t *testing.T) {
 	}
 	select {
 	case out := <-finished:
-		if out.Status != "client_canceled" {
+		if out.Status != call.StatusClientCanceled {
 			t.Fatal(out.Status)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("proxy did not return")
+	}
+}
+
+func TestOversizedSSELine(t *testing.T) {
+	t.Setenv("TEST_UPSTREAM_KEY", "test-key")
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "data: "+strings.Repeat("x", MaxSSELineBytes+1024)+"\n\n")
+	}))
+	defer upstream.Close()
+	out := New().Forward(httptest.NewRecorder(), httptest.NewRequest("POST", "/", nil), call.Call{Stream: true}, route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY"}}, []byte(`{}`))
+	if out.Status != call.StatusSSELineTooLarge {
+		t.Fatalf("got %s", out.Status)
 	}
 }

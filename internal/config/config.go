@@ -82,28 +82,51 @@ type Capability struct {
 
 func (c Config) validateRoutes() error {
 	upstreams := make(map[string]bool)
-	for _, u := range c.Upstreams {
+	for i, u := range c.Upstreams {
+		field := fmt.Sprintf("upstreams[%d]", i)
 		parsed, err := url.Parse(u.BaseURL)
 		if err != nil || parsed.Hostname() == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
-			return fmt.Errorf("upstreams.base_url: expected HTTP URL without credentials, query or fragment")
+			return fmt.Errorf("%s.base_url: expected HTTP URL without credentials, query or fragment", field)
 		}
-		if u.ID == "" || upstreams[u.ID] || u.Protocol != "chat" || u.APIKeyEnv == "" || u.MaxConcurrency < 1 {
-			return fmt.Errorf("upstreams: invalid or duplicate upstream")
+		if u.ID == "" {
+			return fmt.Errorf("%s.id: required", field)
+		}
+		if upstreams[u.ID] {
+			return fmt.Errorf("%s.id: duplicate %q", field, u.ID)
+		}
+		if u.Protocol != "chat" {
+			return fmt.Errorf("%s.protocol: must be %q", field, "chat")
+		}
+		if u.APIKeyEnv == "" {
+			return fmt.Errorf("%s.api_key_env: required", field)
+		}
+		if u.MaxConcurrency < 1 {
+			return fmt.Errorf("%s.max_concurrency: must be positive", field)
 		}
 		upstreams[u.ID] = true
 	}
 	names := make(map[string]bool)
-	for _, cap := range c.Capabilities {
-		if cap.Name == "" || names[cap.Name] || cap.Kind != "chat" || len(cap.Candidates) != 1 {
-			return fmt.Errorf("capabilities: expected unique chat name and one candidate")
+	for i, cap := range c.Capabilities {
+		field := fmt.Sprintf("capabilities[%d]", i)
+		if cap.Name == "" {
+			return fmt.Errorf("%s.name: required", field)
+		}
+		if names[cap.Name] {
+			return fmt.Errorf("%s.name: duplicate %q", field, cap.Name)
+		}
+		if cap.Kind != "chat" {
+			return fmt.Errorf("%s.kind: must be %q", field, "chat")
+		}
+		if len(cap.Candidates) != 1 {
+			return fmt.Errorf("%s.candidates: exactly one candidate in 0.1.0", field)
 		}
 		names[cap.Name] = true
-		for _, candidate := range cap.Candidates {
+		for j, candidate := range cap.Candidates {
 			if !upstreams[candidate.Upstream] {
-				return fmt.Errorf("capabilities.candidates: unknown upstream %q", candidate.Upstream)
+				return fmt.Errorf("%s.candidates[%d].upstream: unknown upstream %q", field, j, candidate.Upstream)
 			}
 			if candidate.Model == "" {
-				return fmt.Errorf("capabilities.candidates.model: required")
+				return fmt.Errorf("%s.candidates[%d].model: required", field, j)
 			}
 		}
 	}

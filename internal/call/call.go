@@ -24,14 +24,36 @@ type Attempt struct {
 	EndedAt     time.Time
 	FirstByteAt *time.Time
 	HTTPStatus  int
-	Status      string
+	Status      Status
 	Usage       *Usage
 }
 
 type Outcome struct {
-	Status      string
+	Status      Status
 	Usage       *Usage
 	FirstByteAt *time.Time
 	EndedAt     time.Time
 	Attempts    []Attempt
 }
+
+// Status is the terminal result shared by proxy, accounting and presentation.
+type Status string
+
+const (
+	// StatusSucceeded means the complete response was delivered successfully.
+	StatusSucceeded Status = "succeeded"
+	// StatusClientCanceled means the client request context was canceled.
+	StatusClientCanceled Status = "client_canceled"
+	// StatusUpstreamError means request construction, transport, response reading or upstream HTTP status failed.
+	StatusUpstreamError Status = "upstream_error"
+	// StatusUpstreamKeyMissing means the configured key environment variable is empty.
+	StatusUpstreamKeyMissing Status = "upstream_key_missing"
+	// StatusClientWriteError means writing or flushing the client response failed.
+	StatusClientWriteError Status = "client_write_error"
+	// StatusSSELineTooLarge means an upstream SSE line exceeded the configured limit.
+	StatusSSELineTooLarge Status = "sse_line_too_large"
+	// StatusUpstreamIdleTimeout means the stream idle timer canceled the upstream request.
+	StatusUpstreamIdleTimeout Status = "upstream_idle_timeout"
+	// StatusBrokenStream means the stream ended or failed before a complete DONE frame.
+	StatusBrokenStream Status = "broken_stream"
+)

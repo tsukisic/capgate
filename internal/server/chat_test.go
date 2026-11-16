@@ -57,3 +57,32 @@ func TestChatRoutes(t *testing.T) {
 		}
 	}
 }
+
+// failedBody simulates a request connection that fails while reading its body.
+type failedBody struct{}
+
+func (failedBody) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+func (failedBody) Close() error             { return nil }
+
+func TestChatBodyReadErrors(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	r := New(log, func(context.Context) error { return nil })
+	RegisterChat(r, log, route.New(config.Config{}), proxy.New())
+	for _, tc := range []struct {
+		name   string
+		body   io.Reader
+		status int
+		code   string
+	}{
+		{"connection failure", failedBody{}, http.StatusBadRequest, "invalid_request"},
+		{"limit exceeded", strings.NewReader(strings.Repeat("x", MaxRequestBytes+1)), http.StatusRequestEntityTooLarge, "request_too_large"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, httptest.NewRequest("POST", "/v1/chat/completions", tc.body))
+			if w.Code != tc.status || !strings.Contains(w.Body.String(), tc.code) {
+				t.Fatalf("got %d %s", w.Code, w.Body.String())
+			}
+		})
+	}
+}
