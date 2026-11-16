@@ -1,0 +1,31 @@
+/* Radix Slate light: background 1/2, border 6, interactive 4, text 11/12. */
+:root {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  color: #1c2024;
+  background: #fcfcfd;
+  font-synthesis: none;
+}
+* { box-sizing: border-box; }
+body { margin: 0; font-size: 14px; }
+a { color: inherit; text-decoration: none; }
+a:focus-visible { outline: 2px solid #60646c; outline-offset: 4px; }
+.layout { display: flex; min-height: 100vh; }
+aside { width: 224px; padding: 32px 20px; background: #f9f9fb; border-right: .5px solid #d9d9e0; }
+.brand { display: block; padding: 0 12px; font-size: 20px; font-weight: 650; }
+nav { display: grid; gap: 8px; margin-top: 48px; }
+nav a { padding: 12px; border-radius: 4px; color: #60646c; }
+nav a:hover, nav a[aria-current] { background: #e8e8ec; color: #1c2024; }
+nav a[aria-current] { font-weight: 600; }
+main { flex: 1; min-width: 0; padding: 40px 48px; }
+header { border-bottom: .5px solid #d9d9e0; padding-bottom: 24px; }
+h1 { margin: 0; font-size: 24px; font-weight: 600; }
+.empty { display: grid; justify-items: center; align-content: center; min-height: 60vh; gap: 20px; }
+.empty-mark { color: #60646c; font-size: 24px; }
+h2 { font-size: 14px; font-weight: 500; color: #60646c; margin: 0; }
+.empty a { text-decoration: underline; text-underline-offset: 4px; }
+@media (max-width: 600px) {
+  .layout { flex-direction: column; }
+  aside { width: 100%; padding: 20px; border-right: 0; border-bottom: .5px solid #d9d9e0; }
+  nav { display: flex; margin-top: 20px; }
+  main { padding: 28px 24px; }
+}

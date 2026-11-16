@@ -20,3 +20,6 @@ coverage/
 .idea/
 .vscode/
 config.yaml
+
+internal/ui/dist/*
+!internal/ui/dist/.gitkeep
