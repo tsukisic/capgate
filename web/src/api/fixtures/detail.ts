@@ -9,7 +9,7 @@ export default {
       "outcome": "ok",
       "protocol_out": "chat",
       "seq": 1,
-      "started_at": "2026-01-01T08:00:00+08:00",
+      "started_at": "2026-01-01T00:00:00Z",
       "upstream_id": "test",
       "upstream_model": "flash"
     },
@@ -21,7 +21,7 @@ export default {
       "outcome": "ok",
       "protocol_out": "chat",
       "seq": 2,
-      "started_at": "2026-01-01T08:00:00+08:00",
+      "started_at": "2026-01-01T00:00:00Z",
       "upstream_id": "test",
       "upstream_model": "flash"
     }
@@ -31,13 +31,13 @@ export default {
     "client": "pi",
     "consumer_id": "me",
     "duration_ms": 1000,
-    "finished_at": "2026-01-01T08:00:01+08:00",
+    "finished_at": "2026-01-01T00:00:01Z",
     "first_output_ms": 0,
     "id": "c",
     "input_tokens": 3,
     "output_tokens": 7,
     "protocol_in": "chat",
-    "started_at": "2026-01-01T08:00:00+08:00",
+    "started_at": "2026-01-01T00:00:00Z",
     "status": "ok",
     "stream": false,
     "trace_id": "trace",

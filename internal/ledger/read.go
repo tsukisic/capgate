@@ -61,6 +61,9 @@ func (l *Ledger) Requests(ctx context.Context, f Filter) ([]Request, error) {
 	}
 	rows := []Request{}
 	err := q.Order("started_at DESC, id DESC").Limit(f.Limit + 1).Find(&rows).Error
+	for i := range rows {
+		rows[i].timestampsUTC()
+	}
 	return rows, err
 }
 func (l *Ledger) Request(ctx context.Context, id string) (Request, []Attempt, error) {
@@ -73,5 +76,18 @@ func (l *Ledger) Request(ctx context.Context, id string) (Request, []Attempt, er
 		}
 		return tx.Table("gw.attempts").Where("request_id = ?", id).Order("seq").Find(&attempts).Error
 	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	row.timestampsUTC()
+	for i := range attempts {
+		attempts[i].StartedAt = attempts[i].StartedAt.UTC()
+	}
 	return row, attempts, err
+}
+
+// timestampsUTC gives management JSON the same timestamp representation on every host.
+func (r *Request) timestampsUTC() {
+	r.StartedAt = r.StartedAt.UTC()
+	if r.FinishedAt != nil {
+		finished := r.FinishedAt.UTC()
+		r.FinishedAt = &finished
+	}
 }
