@@ -6,11 +6,18 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/spf13/viper"
 )
 
 type Config struct {
+	Lifecycle struct {
+		MaxRequestDuration time.Duration `mapstructure:"max_request_duration"`
+		SweepInterval      time.Duration `mapstructure:"sweep_interval"`
+		ReadinessWait      time.Duration `mapstructure:"readiness_wait"`
+		DrainTimeout       time.Duration `mapstructure:"drain_timeout"`
+	} `mapstructure:"lifecycle"`
 	Upstreams    []Upstream   `mapstructure:"upstreams"`
 	Capabilities []Capability `mapstructure:"capabilities"`
 	Listen       string       `mapstructure:"listen"`
@@ -26,6 +33,10 @@ func Load(path string) (Config, error) {
 	var cfg Config
 	v := viper.New()
 	v.SetConfigFile(path)
+	v.SetDefault("lifecycle.max_request_duration", "30m")
+	v.SetDefault("lifecycle.sweep_interval", "1m")
+	v.SetDefault("lifecycle.readiness_wait", "5s")
+	v.SetDefault("lifecycle.drain_timeout", "120s")
 	v.SetEnvPrefix("GW")
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
 	v.AutomaticEnv()
@@ -60,7 +71,22 @@ func (c Config) validate() error {
 	if err != nil || u.Hostname() == "" || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
 		return fmt.Errorf("database.url: expected PostgreSQL URL")
 	}
-	return c.validateRoutes()
+	if err := c.validateRoutes(); err != nil {
+		return err
+	}
+	if c.Lifecycle.MaxRequestDuration <= 0 || c.Lifecycle.MaxRequestDuration > 24*time.Hour {
+		return fmt.Errorf("lifecycle.max_request_duration: must be positive and <=24h")
+	}
+	if c.Lifecycle.SweepInterval <= 0 || c.Lifecycle.SweepInterval > time.Hour {
+		return fmt.Errorf("lifecycle.sweep_interval: must be positive and <=1h")
+	}
+	if c.Lifecycle.ReadinessWait < 0 || c.Lifecycle.ReadinessWait > time.Minute {
+		return fmt.Errorf("lifecycle.readiness_wait: must be 0..1m")
+	}
+	if c.Lifecycle.DrainTimeout <= 0 || c.Lifecycle.DrainTimeout > time.Hour {
+		return fmt.Errorf("lifecycle.drain_timeout: must be positive and <=1h")
+	}
+	return nil
 }
 
 type Upstream struct {

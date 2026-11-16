@@ -48,7 +48,11 @@ func (p *Proxy) Forward(w http.ResponseWriter, r *http.Request, c call.Call, can
 		Status:    call.StatusUpstreamError,
 	}
 	defer func() {
-		if r.Context().Err() != nil {
+		if errors.Is(context.Cause(r.Context()), call.ErrShutdown) {
+			a.Status = call.StatusBrokenStream
+		} else if errors.Is(r.Context().Err(), context.DeadlineExceeded) {
+			a.Status = call.StatusRequestTimeout
+		} else if r.Context().Err() != nil {
 			a.Status = call.StatusClientCanceled
 		}
 		a.EndedAt = time.Now()

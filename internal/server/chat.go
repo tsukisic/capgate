@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -10,21 +11,23 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/tsukisic/gateway/internal/call"
+	"github.com/tsukisic/gateway/internal/identity"
+	"github.com/tsukisic/gateway/internal/ledger"
 	"github.com/tsukisic/gateway/internal/proxy"
 	"github.com/tsukisic/gateway/internal/route"
 )
 
 const MaxRequestBytes = 32 * 1024 * 1024
 
-func RegisterChat(r *gin.Engine, log *slog.Logger, routes *route.Router, forwarder *proxy.Proxy) {
-	r.GET("/v1/models", func(c *gin.Context) {
+func RegisterChat(r *gin.RouterGroup, log *slog.Logger, routes *route.Router, forwarder *proxy.Proxy, accounting *ledger.Ledger) {
+	r.GET("/models", func(c *gin.Context) {
 		models := make([]map[string]string, 0)
 		for _, name := range routes.Names() {
 			models = append(models, map[string]string{"id": name, "object": "model", "owned_by": "gateway"})
 		}
 		c.JSON(200, gin.H{"object": "list", "data": models})
 	})
-	r.POST("/v1/chat/completions", func(c *gin.Context) {
+	r.POST("/chat/completions", func(c *gin.Context) {
 		request, code := parseChatRequest(c.Writer, c.Request.Body)
 		if code != "" {
 			status := http.StatusBadRequest
@@ -45,8 +48,24 @@ func RegisterChat(r *gin.Engine, log *slog.Logger, routes *route.Router, forward
 			return
 		}
 		invocation := call.Call{ID: RequestID(c.Request.Context()), Capability: request.Model, Stream: request.Stream, StartedAt: time.Now()}
+		if accounting != nil {
+			if err := accounting.Start(c.Request.Context(), invocation, identity.From(c), c.GetHeader("X-Client"), c.GetHeader("X-Trace-Id")); err != nil {
+				log.Error("ledger start", "error", err)
+				proxy.WriteError(c.Writer, 503, "ledger_unavailable")
+				return
+			}
+		}
 		outcome := forwarder.Forward(c.Writer, c.Request, invocation, candidates[0], body)
-		log.InfoContext(c.Request.Context(), "call", "request_id", invocation.ID, "capability", request.Model, "status", outcome.Status, "outcome", outcome)
+		if accounting != nil {
+			if err := accounting.Finish(invocation, outcome); err != nil {
+				log.Error("ledger finish", "request_id", invocation.ID, "error", err)
+			}
+		}
+		terminal := call.RequestUpstreamFailed
+		if len(outcome.Attempts) > 0 {
+			terminal, _, _ = outcome.Attempts[len(outcome.Attempts)-1].Terminal()
+		}
+		log.InfoContext(context.WithoutCancel(c.Request.Context()), "call", "request_id", invocation.ID, "capability", request.Model, "status", terminal)
 	})
 }
 
@@ -83,6 +102,19 @@ func parseChatRequest(w http.ResponseWriter, reader io.ReadCloser) (chatRequest,
 
 func (request chatRequest) bodyFor(model string) ([]byte, string) {
 	request.fields["model"], _ = json.Marshal(model)
+	if request.Stream {
+		options := map[string]json.RawMessage{}
+		if raw, ok := request.fields["stream_options"]; ok && string(raw) != "null" {
+			if json.Unmarshal(raw, &options) != nil {
+				return nil, "invalid_stream_options"
+			}
+		}
+		if options == nil {
+			options = make(map[string]json.RawMessage)
+		}
+		options["include_usage"] = json.RawMessage("true")
+		request.fields["stream_options"], _ = json.Marshal(options)
+	}
 	body, err := json.Marshal(request.fields)
 	if err != nil {
 		return nil, "invalid_request"

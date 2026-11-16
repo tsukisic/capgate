@@ -1,7 +1,12 @@
 // Package call defines the result contract shared by proxy and accounting.
 package call
 
-import "time"
+import (
+	"errors"
+	"time"
+)
+
+var ErrShutdown = errors.New("gateway shutdown")
 
 type Call struct {
 	ID         string
@@ -36,7 +41,7 @@ type Outcome struct {
 	Attempts    []Attempt
 }
 
-// Status is the terminal result shared by proxy, accounting and presentation.
+// Status describes the internal transport result; Terminal maps it to persisted vocabulary.
 type Status string
 
 const (
@@ -54,6 +59,57 @@ const (
 	StatusSSELineTooLarge Status = "sse_line_too_large"
 	// StatusUpstreamIdleTimeout means the stream idle timer canceled the upstream request.
 	StatusUpstreamIdleTimeout Status = "upstream_idle_timeout"
+	// StatusRequestTimeout means the overall request deadline expired.
+	StatusRequestTimeout Status = "request_timeout"
 	// StatusBrokenStream means the stream ended or failed before a complete DONE frame.
 	StatusBrokenStream Status = "broken_stream"
 )
+
+// RequestStatus is the persisted request lifecycle vocabulary.
+type RequestStatus string
+
+const (
+	RequestRunning           RequestStatus = "running"
+	RequestOK                RequestStatus = "ok"
+	RequestRejected          RequestStatus = "rejected"
+	RequestUpstreamFailed    RequestStatus = "upstream_failed"
+	RequestBrokenAfterOutput RequestStatus = "broken_after_output"
+	RequestClientCanceled    RequestStatus = "client_canceled"
+	RequestAbandoned         RequestStatus = "abandoned"
+)
+
+// AttemptOutcome is the persisted result of one upstream attempt.
+type AttemptOutcome string
+
+const (
+	AttemptOK                AttemptOutcome = "ok"
+	AttemptRetryableError    AttemptOutcome = "retryable_error"
+	AttemptFatalError        AttemptOutcome = "fatal_error"
+	AttemptTimeout           AttemptOutcome = "timeout"
+	AttemptBrokenAfterOutput AttemptOutcome = "broken_after_output"
+	AttemptCanceled          AttemptOutcome = "canceled"
+)
+
+// Terminal is the single translation boundary from transport detail to ledger vocabulary.
+// FirstByteAt is the output boundary used for partial-response failures.
+func (a Attempt) Terminal() (status RequestStatus, outcome AttemptOutcome, detail string) {
+	switch a.Status {
+	case StatusSucceeded:
+		return RequestOK, AttemptOK, ""
+	case StatusClientCanceled:
+		return RequestClientCanceled, AttemptCanceled, string(a.Status)
+	}
+	if a.FirstByteAt != nil && (a.HTTPStatus == 0 || a.HTTPStatus >= 200 && a.HTTPStatus < 300) {
+		return RequestBrokenAfterOutput, AttemptBrokenAfterOutput, string(a.Status)
+	}
+	switch a.Status {
+	case StatusUpstreamIdleTimeout, StatusRequestTimeout:
+		return RequestUpstreamFailed, AttemptTimeout, string(a.Status)
+	case StatusUpstreamKeyMissing:
+		return RequestUpstreamFailed, AttemptFatalError, string(a.Status)
+	}
+	if a.HTTPStatus >= 400 && a.HTTPStatus < 500 && a.HTTPStatus != 429 {
+		return RequestUpstreamFailed, AttemptFatalError, string(a.Status)
+	}
+	return RequestUpstreamFailed, AttemptRetryableError, string(a.Status)
+}

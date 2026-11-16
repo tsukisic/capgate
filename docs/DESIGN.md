@@ -117,14 +117,18 @@ gw 实例                                 Redis                    PostgreSQL   
 ### 3.1 健康检查与优雅停机 [v1.0；配合负载均衡排空 v1.3]
 
 - `/healthz`：进程存活即返回 200，供容器重启策略使用。
-- `/readyz`：0.1.0 检查 PG，探测超时为 2s；PG 可达返回 200，否则返回 503。v1.3 加入 Redis 探测与排空状态，供负载均衡摘除实例。
+- `/readyz`：0.1.0 检查 PG，探测超时为 2s；PG 可达返回 200，否则返回 503。0.1.0 排空时返回 503；v1.3 加入 Redis 探测，供负载均衡摘除实例。
+
+HTTP 生命周期由 [server.Lifecycle](../internal/server/lifecycle.go) 持有排空状态、请求时限、根 context 和在途 handler 计数；[shutdown](../cmd/gateway/main.go) 按以下顺序协调停机。关闭连接后继续等待 handler 的独立限时记账完成，随后关闭连接池。
 
 网关收到 SIGTERM 后按顺序执行：
 
 1. 标记为排空中，`/readyz` 改为返回 503，等待负载均衡摘除（默认 5s）。
 2. 调用 `http.Server.Shutdown`：停止接受新连接，等待在途请求结束。流式请求的 handler 返回前连接都算活跃，所以 Shutdown 会等它们输出完。
-3. 超过排空上限（默认 120s）后取消剩余请求的 `context`，这些请求按断流处理，写错误帧并记为 `broken_after_output`。
-4. 每个请求退出时释放自己的租约、执行结束事务；然后关闭 Kafka 消费者并提交 offset，最后关闭 Redis 和 PG 连接池。
+3. 超过排空上限（默认 120s）后取消剩余请求的 `context`，已输出的请求按断流记为 `broken_after_output`，尚未输出的记为 `upstream_failed`。
+4. 0.1.0 等待 handler 完成独立限时记账后关闭 PG；清扫任务随停机取消并等待退出。v1.3 起请求退出时还释放租约，关闭 Kafka 消费者并提交 offset，最后关闭 Redis。
+
+0.1.0 生命周期配置见 [配置示例](../config.example.yaml)：lifecycle.max_request_duration 默认 30m（正值，最大 24h），同时限定请求 context 与清扫年龄；sweep_interval 默认 1m（正值，最大 1h）；readiness_wait 默认 5s（0..1m）；drain_timeout 默认 120s（正值，最大 1h）。Compose stop_grace_period 为 135s，大于默认就绪等待与排空上限之和；自定义配置时同步增加容器宽限。
 
 worker 收到 SIGTERM 后停止拉取，处理完当前批次并提交 offset 再退出。
 
@@ -136,7 +140,7 @@ worker 收到 SIGTERM 后停止拉取，处理完当前批次并提交 offset �
 
 HTTP Client 整体超时为零；Transport 等响应头上限 60 秒；流读取有独立的 120 秒空闲计时器，收到一行后重置，超时取消上游 context。SSE 单行上限 8 MiB，超过上限（含 scanner 缓冲超限）记为 sse_line_too_large；流空闲到期记为 upstream_idle_timeout，其余读错误或缺少完整 `[DONE]` 帧的 EOF 记为 broken_stream。入口请求体上限 32 MiB，超过上限返回 413，其他正文读取失败返回 400。客户端 context 取消会关闭上游请求，最终状态为 client_canceled；代理返回前关闭响应体并停止计时器。
 
-[call 契约](../internal/call/call.go) 定义 Call、Attempt、Outcome 与跨包终态类型 Status，各终态的产生条件由常量注释维护。Outcome 返回终态、可选 usage、可选首包观察时间、结束时间与 attempts；每次 attempt 包含上游、模型、协议、起止时间、HTTP 状态和用量。首包时间指代理首次读到上游响应正文字节的时间。usage 缺失保持 nil，流式使用上游提供的 usage 帧；请求方可设置 stream_options.include_usage。handler 在 Forward 前创建请求记录，返回后用独立于客户端取消的 context 持久化 Outcome，代理层保持与账本解耦。身份与记账由后续入口阶段组装。
+[call 契约](../internal/call/call.go) 定义 Call、Attempt、Outcome 与内部传输原因 Status，持久化终态由 Attempt.Terminal 统一映射。Outcome 返回终态、可选 usage、可选首包观察时间、结束时间与 attempts；每次 attempt 包含上游、模型、协议、起止时间、HTTP 状态和用量。首包时间指代理首次读到上游响应正文字节的时间。usage 缺失保持 nil，流式使用上游提供的 usage 帧；网关对 stream:true 设置 stream_options.include_usage:true，保留其他 stream_options 字段，因为兼容上游依赖此选项才在流末报告 usage；usage 帧原样透传。报告用量时 usage_status=reported，否则 unknown。handler 在 Forward 前创建请求记录，返回后用独立于客户端取消的 context 持久化 Outcome，代理层保持与账本解耦。身份与记账由入口组装。
 
 ### 4.1 IR
 
@@ -229,6 +233,8 @@ Responses 编码器是一个状态机：它要记住当前打开的 output item 
 ## 5. 身份与权益 [默认身份 v1.0，完整 v1.2]
 
 ### 5.1 IdentityResolver
+
+0.1.0 实现见 [internal/identity](../internal/identity/identity.go)：Principal 持有 ProjectID、ConsumerID，Resolver 返回身份与认证结果。DefaultResolver 以 SHA-256 定长摘要做常量时间比较；/v1 路由组统一挂载认证中间件，健康检查与 /ui 公开。以下为后续完整身份契约。
 
 ```go
 type Principal struct {
@@ -509,6 +515,10 @@ service Knowledge {
 
 基础表 `projects`、`consumers` 与默认行定义见 [初始化迁移](../migrations/00001_init.sql)。`plan_id` 在 v1.0 为可空文本；v1.2 创建 `plans` 后追加迁移建立外键与必填约束。
 
+请求与尝试表见 [请求迁移](../migrations/00002_requests.sql)。0.1.0 引入全部列；parent_request_id 为可空的 v1.1 委托调用预留；caller_id 从 0.1.0 起必填，当前写默认用户，v1.1 支持与计费归属不同的调用者，reserved_amount、cost 为 v1.3 结算预留，分别默认零和空。trace_id 从 X-Trace-Id 读取。consumer_id/trace_id 与 started_at 索引支持过滤，started_at 与 id 支持稳定分页，running 部分索引支持清扫。
+
+requests.status 使用 running | ok | rejected | upstream_failed | broken_after_output | client_canceled | abandoned；attempts.outcome 使用 ok | retryable_error | fatal_error | timeout | broken_after_output | canceled。RequestStatus 与 AttemptOutcome 在 call 包定义类型化常量，供账本与查询复用；代理内部细分原因由 call.Attempt.Terminal 唯一映射，原因码写 attempts.error。整体请求 deadline 到期使用 request_timeout，流中空闲超时使用 upstream_idle_timeout；输出前均映射 upstream_failed/timeout，输出后均映射 broken_after_output。首包时间存在即视为已输出，成功 HTTP 响应在此后中断记 broken_after_output；客户端取消记 client_canceled/canceled。0.1.0 每次代理调用先插入 running，返回后在同一事务插入 attempts 并更新请求，结束写入使用独立五秒 context，写入失败记录 request_id。清扫仅更新过期 running，后续正常结束可补齐终态与用量。
+
 以下为后续版本的数据模型：
 
 ```sql
@@ -558,50 +568,6 @@ CREATE TABLE gw.wallet_entries (
   amount             bigint NOT NULL,         -- 充值为正，扣费为负
   request_id         text UNIQUE,
   created_at         timestamptz NOT NULL DEFAULT now()
-);
-
-CREATE TABLE gw.requests (
-  id                 text PRIMARY KEY,        -- 响应头 X-Request-Id
-  parent_request_id  text,
-  trace_id           text,
-  project_id         text NOT NULL,
-  consumer_id        text NOT NULL,           -- 承担费用的消费者
-  caller_id          text NOT NULL,           -- 发起调用的身份；服务身份代父请求调用时两者不同
-  client             text,                    -- X-Client 请求头，区分 pi、Codex 等客户端
-  kind               text NOT NULL,           -- chat | embedding | tool
-  capability         text NOT NULL,
-  protocol_in        text,                    -- chat | responses | mcp
-  stream             bool NOT NULL DEFAULT false,
-  status             text NOT NULL,           -- running | ok | rejected | upstream_failed
-                                              -- | broken_after_output | client_canceled | abandoned
-  reject_reason      text,
-  reserved_amount    bigint NOT NULL DEFAULT 0,
-  input_tokens       bigint,
-  output_tokens      bigint,
-  usage_status       text,                    -- reported | estimated | unknown
-  cost               bigint,                  -- 结束时按价格算出，unknown 时取预留额
-  first_output_ms    int,
-  duration_ms        int,
-  started_at         timestamptz NOT NULL,
-  finished_at        timestamptz
-);
-CREATE INDEX ON gw.requests (consumer_id, started_at);
-CREATE INDEX ON gw.requests (status, started_at) WHERE status = 'running';
-
-CREATE TABLE gw.attempts (
-  request_id         text NOT NULL REFERENCES gw.requests(id),
-  seq                int NOT NULL,
-  upstream_id        text NOT NULL,
-  upstream_model     text,
-  protocol_out       text,
-  outcome            text NOT NULL,           -- ok | retryable_error | fatal_error | timeout
-                                              -- | broken_after_output | canceled
-  http_status        int,
-  error              text,                    -- 错误摘要，不含请求正文
-  first_byte_ms      int,
-  duration_ms        int,
-  started_at         timestamptz NOT NULL,
-  PRIMARY KEY (request_id, seq)
 );
 
 CREATE TABLE gw.outbox (

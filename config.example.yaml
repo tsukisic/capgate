@@ -15,3 +15,10 @@ capabilities:
     candidates:
       - upstream: commandcode
         model: deepseek/deepseek-v4-flash
+
+# 请求上限与进程生命周期
+lifecycle:
+  max_request_duration: 30m
+  sweep_interval: 1m
+  readiness_wait: 5s
+  drain_timeout: 120s

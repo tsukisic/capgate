@@ -89,3 +89,14 @@ func TestOversizedSSELine(t *testing.T) {
 		t.Fatalf("got %s", out.Status)
 	}
 }
+
+func TestRequestDeadlineReason(t *testing.T) {
+	t.Setenv("TEST_UPSTREAM_KEY", "fake")
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	out := New().Forward(httptest.NewRecorder(), httptest.NewRequest("POST", "/", nil).WithContext(ctx), call.Call{}, route.Candidate{Upstream: config.Upstream{BaseURL: "http://127.0.0.1:1", APIKeyEnv: "TEST_UPSTREAM_KEY"}}, []byte(`{}`))
+	status, result, detail := out.Attempts[0].Terminal()
+	if out.Status != call.StatusRequestTimeout || status != call.RequestUpstreamFailed || result != call.AttemptTimeout || detail != "request_timeout" {
+		t.Fatalf("deadline: %+v, %s/%s/%s", out, status, result, detail)
+	}
+}

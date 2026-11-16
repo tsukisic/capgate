@@ -11,15 +11,14 @@ import (
 	"time"
 
 	"github.com/tsukisic/gateway/internal/config"
+	"github.com/tsukisic/gateway/internal/identity"
+	"github.com/tsukisic/gateway/internal/ledger"
 	"github.com/tsukisic/gateway/internal/pg"
 	"github.com/tsukisic/gateway/internal/proxy"
 	"github.com/tsukisic/gateway/internal/route"
 	"github.com/tsukisic/gateway/internal/server"
 	"github.com/tsukisic/gateway/internal/ui"
 )
-
-// shutdownTimeout bounds how long in-flight handlers may drain after a stop signal.
-const shutdownTimeout = 120 * time.Second
 
 func run(log *slog.Logger) error {
 	cfg, err := config.Load("config.yaml")
@@ -35,11 +34,19 @@ func run(log *slog.Logger) error {
 		return err
 	}
 	defer func() { _ = pool.Close() }()
-	router := server.New(log, pool.PingContext)
+	lifecycle := server.NewLifecycle(cfg.Lifecycle.MaxRequestDuration)
+	defer lifecycle.CancelRequests()
+	router := server.New(log, lifecycle.Readiness(pool.PingContext))
+	router.Use(lifecycle.Middleware())
+	accounting := ledger.New(db)
+	stopSweep := startSweeper(accounting, cfg, log)
+	defer stopSweep()
 	ui.Mount(router)
-	server.RegisterChat(router, log, route.New(cfg), proxy.New())
+	v1 := router.Group("/v1", identity.Middleware(identity.DefaultResolver{StaticToken: cfg.Auth.StaticToken}))
+	server.RegisterChat(v1, log, route.New(cfg), proxy.New(), accounting)
 	srv := &http.Server{
 		Addr:              cfg.Listen,
+		BaseContext:       lifecycle.BaseContext,
 		Handler:           router,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
@@ -51,14 +58,37 @@ func run(log *slog.Logger) error {
 	case err := <-done:
 		return err
 	case <-ctx.Done():
-		shutdown, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
-		defer cancel()
-		if err := srv.Shutdown(shutdown); err != nil {
-			_ = srv.Close()
-			return err
-		}
+		shutdown(srv, lifecycle, cfg.Lifecycle.ReadinessWait, cfg.Lifecycle.DrainTimeout, stopSweep)
 		return nil
 	}
+}
+
+func startSweeper(accounting *ledger.Ledger, cfg config.Config, log *slog.Logger) func() {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		accounting.Run(ctx, cfg.Lifecycle.SweepInterval, cfg.Lifecycle.MaxRequestDuration, log)
+	}()
+	return func() { cancel(); <-done }
+}
+
+func shutdown(srv *http.Server, lifecycle *server.Lifecycle, readinessWait, drainTimeout time.Duration, stopSweep func()) {
+	// DESIGN §3.1 step 1: withdraw readiness and allow routing to converge.
+	lifecycle.StartDrain()
+	stopSweep()
+	time.Sleep(readinessWait)
+	// Step 2: stop accepting connections and drain in-flight responses.
+	ctx, cancel := context.WithTimeout(context.Background(), drainTimeout)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		// Step 3: cancel remaining upstream requests and release blocked client I/O.
+		lifecycle.CancelRequests()
+		_ = srv.Close()
+	}
+	// Step 4: Close releases sockets; handlers still need to finish ledger writes
+	// before run's deferred database pool close.
+	lifecycle.WaitHandlers()
 }
 
 func main() {
