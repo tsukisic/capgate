@@ -16,6 +16,7 @@ v1.0 面向单人自部署：pi、Codex 等客户端把 base URL 指向网关即
 
 ```bash
 docker compose -f deploy/docker-compose.yml up --build
+open http://localhost:8080/ui
 curl -i localhost:8080/healthz
 curl -i localhost:8080/readyz
 docker compose -f deploy/docker-compose.yml exec postgres psql -U gw -d gw -c 'table gw.projects'
@@ -37,6 +38,8 @@ mise run check
 
 `GW_LISTEN`、`GW_DATABASE_URL`、`GW_AUTH_STATIC_TOKEN` 覆盖 YAML 对应字段，空环境变量也参与覆盖。启动校验失败会退出并报告字段名。`auth.static_token` 的认证行为随业务入口加入。`/healthz` 检查进程存活，`/readyz` 在两秒内检查 PostgreSQL。响应头 `X-Request-Id` 与请求 context、JSON 请求日志共享新生成的 ID。
 
+前端开发在 `web/` 执行 `npm ci && npm run dev`，开发服务器将 JSON 请求代理到 `:8080`。`npm run typecheck && npm run build` 检查并生成嵌入产物，随后重新编译 Go。只有占位文件时 Go 仍可编译，`/ui` 返回 503 并提示构建命令。
+
 ## 包地图
 
 | 路径 | 职责 |
@@ -45,6 +48,8 @@ mise run check
 | `internal/config` | YAML、环境变量覆盖、类型解析与边界校验 |
 | `internal/pg` | 单个 GORM 连接池 |
 | `internal/pg/pgtest` | 测试启动真实 PostgreSQL 并执行迁移 |
+| `web` | 控制面板布局、导航与空状态，Vite 开发与构建 |
+| `internal/ui` | 嵌入静态资源、SPA 深层路径回落与 /ui 挂载 |
 | `internal/server` | Gin 路由、request_id、健康检查 |
 | `migrations` | 网关纯 SQL 迁移与基础数据 |
 | `deploy` | 网关和迁移镜像、Compose 编排 |

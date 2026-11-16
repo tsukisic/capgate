@@ -11,6 +11,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       go: ${{ steps.scope.outputs.go }}
+      web: ${{ steps.scope.outputs.web }}
       migrations: ${{ steps.scope.outputs.migrations }}
       secrets: ${{ steps.scope.outputs.secrets }}
     steps:
@@ -36,6 +37,24 @@ jobs:
       - uses: actions/checkout@v4.2.2
       - uses: jdx/mise-action@v2.4.0
       - run: mise run check
+  web:
+    name: Frontend checks
+    needs: scope
+    if: needs.scope.outputs.web == 'true'
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - uses: actions/setup-node@v4.4.0
+        with:
+          node-version: '24.21.0'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
   migrations:
     name: Migration append-only
     needs: scope
@@ -76,7 +95,7 @@ jobs:
   acceptance:
     name: CI acceptance
     if: always()
-    needs: [scope, go, migrations, secrets]
+    needs: [scope, go, web, migrations, secrets]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4.2.2
@@ -84,6 +103,6 @@ jobs:
         with:
           node-version: '24.21.0'
       - env:
-          SCOPE: '{"go":${{ needs.scope.outputs.go || ''true'' }},"migrations":${{ needs.scope.outputs.migrations || ''true'' }},"secrets":true}'
+          SCOPE: '{"web":${{ needs.scope.outputs.web || ''true'' }},"go":${{ needs.scope.outputs.go || ''true'' }},"migrations":${{ needs.scope.outputs.migrations || ''true'' }},"secrets":true}'
           NEEDS: ${{ toJSON(needs) }}
         run: node scripts/ci.mjs acceptance
