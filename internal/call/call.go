@@ -1,7 +1,12 @@
 // Package call defines the result contract shared by proxy and accounting.
 package call
 
-import "time"
+import (
+	"errors"
+	"time"
+)
+
+var ErrShutdown = errors.New("gateway shutdown")
 
 type Call struct {
 	ID         string
@@ -57,3 +62,27 @@ const (
 	// StatusBrokenStream means the stream ended or failed before a complete DONE frame.
 	StatusBrokenStream Status = "broken_stream"
 )
+
+// Terminal is the single translation boundary from transport detail to ledger vocabulary.
+// FirstByteAt is the output boundary used for partial-response failures.
+func (a Attempt) Terminal() (status, outcome, detail string) {
+	switch a.Status {
+	case StatusSucceeded:
+		return "ok", "ok", ""
+	case StatusClientCanceled:
+		return "client_canceled", "canceled", string(a.Status)
+	}
+	if a.FirstByteAt != nil && (a.HTTPStatus == 0 || a.HTTPStatus >= 200 && a.HTTPStatus < 300) {
+		return "broken_after_output", "broken_after_output", string(a.Status)
+	}
+	switch a.Status {
+	case StatusUpstreamIdleTimeout:
+		return "upstream_failed", "timeout", string(a.Status)
+	case StatusUpstreamKeyMissing:
+		return "upstream_failed", "fatal_error", string(a.Status)
+	}
+	if a.HTTPStatus >= 400 && a.HTTPStatus < 500 && a.HTTPStatus != 429 {
+		return "upstream_failed", "fatal_error", string(a.Status)
+	}
+	return "upstream_failed", "retryable_error", string(a.Status)
+}
