@@ -1,0 +1,7 @@
+.git
+.planning
+reference
+**/.env
+**/.env.*
+config.yaml
+bin

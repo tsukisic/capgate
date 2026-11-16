@@ -42,3 +42,12 @@
 - Issue 带一个 `type:*` 与至少一个 `area:*` 标签，并归入 Milestone。
 - 每个 PR 从最新 main 建短分支。迭代期保持 Draft，准备合并时转 ready。
 - main 只接受 squash 合并，不直接推送。
+
+## 命令
+
+- `mise install`：安装 `mise.toml` 固定的工具。
+- `mise run check`：vet、golangci-lint、真实 PG 集成测试（race）与 CI 规则测试；需要 Docker。
+- `mise run db:migrate`：用 `GW_DATABASE_URL` 执行 `migrations/`，版本表为 `public.goose_version_gw`。
+- `docker compose -f deploy/docker-compose.yml up --build`：启动数据库、一次性迁移与网关。
+
+Draft 与 ready PR 使用同一套 CI：每个 PR 都运行 Change scope、gitleaks 与 `CI acceptance`；Go 和迁移检查按路径决定，纯文档改动跳过这两项。修改 CI 脚本、workflow 或工具版本会运行全部检查。汇总要求 Change scope 成功、相关作业成功；无关作业允许跳过。旧迁移修改、删除、改名都会失败；追加新迁移允许通过。

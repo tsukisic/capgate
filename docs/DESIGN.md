@@ -117,7 +117,7 @@ gw 实例                                 Redis                    PostgreSQL   
 ### 3.1 健康检查与优雅停机 [v1.0；配合负载均衡排空 v1.3]
 
 - `/healthz`：进程存活即返回 200，供容器重启策略使用。
-- `/readyz`：PG 和 Redis 可达、且实例不在排空中时返回 200，供负载均衡摘除实例。
+- `/readyz`：0.1.0 检查 PG，探测超时为 2s；PG 可达返回 200，否则返回 503。v1.3 加入 Redis 探测与排空状态，供负载均衡摘除实例。
 
 网关收到 SIGTERM 后按顺序执行：
 
@@ -497,13 +497,11 @@ service Knowledge {
 
 各表的引入版本：v1.0 有 `projects`、`consumers`（只有默认行和 `svc:kb`）、`requests`、`attempts`，以及全部 `kb` 表；v1.2 加 `plans`、`api_keys`、`kb_grants`；v1.3 加 `wallets`、`wallet_entries`；v1.4 加 `outbox`、`usage_daily`、`processed_events`。归属列（`project_id`、`consumer_id`）从 v1.0 起就在，加身份时不需要改表。
 
-```sql
-CREATE TABLE gw.projects (
-  id                 text PRIMARY KEY,        -- v1.0 只有 'default'
-  name               text NOT NULL,
-  created_at         timestamptz NOT NULL DEFAULT now()
-);
+基础表 `projects`、`consumers` 与默认行定义见 [初始化迁移](../migrations/00001_init.sql)。`plan_id` 在 v1.0 为可空文本；v1.2 创建 `plans` 后追加迁移建立外键与必填约束。
 
+以下为后续版本的数据模型：
+
+```sql
 CREATE TABLE gw.plans (
   id                 text PRIMARY KEY,
   project_id         text NOT NULL REFERENCES gw.projects(id),
@@ -513,17 +511,6 @@ CREATE TABLE gw.plans (
   tpm                int,                     -- 每分钟 token 上限，空为不限
   enforce_balance    bool NOT NULL DEFAULT true,
   version            bigint NOT NULL DEFAULT 1
-);
-
-CREATE TABLE gw.consumers (
-  id                 text PRIMARY KEY,        -- v1.0 只有 'me' 和 'svc:kb'
-  project_id         text NOT NULL REFERENCES gw.projects(id),
-  kind               text NOT NULL,           -- client | end_user | service
-  name               text NOT NULL,           -- 外部用户 id、"svc:kb"
-  plan_id            text REFERENCES gw.plans(id),   -- v1.2 起必填
-  disabled_at        timestamptz,
-  version            bigint NOT NULL DEFAULT 1,
-  created_at         timestamptz NOT NULL DEFAULT now()
 );
 
 CREATE TABLE gw.api_keys (
@@ -712,6 +699,8 @@ CREATE TABLE kb.ingest_jobs (
 任务状态只看 `ingest_jobs.state` 这一个来源。
 
 ### 7.2 迁移与表结构演进 [v1.0]
+
+网关迁移入口见 [Compose](../deploy/docker-compose.yml)、[迁移镜像](../deploy/migrate.Dockerfile) 与 [mise 任务](../mise.toml)。0.1.0 执行 `gw` 目录；`kb` 目录随知识库服务引入。
 
 两个 schema 各有一个迁移目录，都由 goose 执行纯 SQL，各用一张版本表：
 
@@ -1015,6 +1004,8 @@ v1.0 只有门锁令牌，面板用到的三个只读接口和其他接口一样
 原生 SQL 集中放在对应包的 `queries.go` 里，以常量加注释的形式出现，集成测试覆盖每一条。表结构只由迁移文件定义（第 7.2 节），不用 `AutoMigrate`。
 
 ## 12. 目录结构
+
+现有包职责由 [README 包地图](../README.md#包地图) 维护。以下是各版本完整目标，尚未引入的包随对应能力新增。
 
 ```text
 gateway/
