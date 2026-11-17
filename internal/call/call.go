@@ -22,23 +22,26 @@ type Usage struct {
 }
 
 type Attempt struct {
-	Upstream    string
-	Model       string
-	Protocol    string
-	StartedAt   time.Time
-	EndedAt     time.Time
+	Upstream  string
+	Model     string
+	Protocol  string
+	StartedAt time.Time
+	EndedAt   time.Time
+	// FirstByteAt observes the first upstream response body byte.
 	FirstByteAt *time.Time
-	HTTPStatus  int
-	Status      Status
-	Usage       *Usage
+	// FirstOutputAt observes the first decoded text, reasoning or tool-call start.
+	FirstOutputAt *time.Time
+	HTTPStatus    int
+	Status        Status
+	Usage         *Usage
 }
 
 type Outcome struct {
-	Status      Status
-	Usage       *Usage
-	FirstByteAt *time.Time
-	EndedAt     time.Time
-	Attempts    []Attempt
+	Status        Status
+	Usage         *Usage
+	FirstOutputAt *time.Time
+	EndedAt       time.Time
+	Attempts      []Attempt
 }
 
 // Status describes the internal transport result; Terminal maps it to persisted vocabulary.
@@ -57,6 +60,8 @@ const (
 	StatusClientWriteError Status = "client_write_error"
 	// StatusSSELineTooLarge means an upstream SSE line exceeded the configured limit.
 	StatusSSELineTooLarge Status = "sse_line_too_large"
+	// StatusSSEFrameTooLarge means the data lines of one upstream SSE frame together exceeded the configured limit.
+	StatusSSEFrameTooLarge Status = "sse_frame_too_large"
 	// StatusUpstreamIdleTimeout means the stream idle timer canceled the upstream request.
 	StatusUpstreamIdleTimeout Status = "upstream_idle_timeout"
 	// StatusRequestTimeout means the overall request deadline expired.
@@ -91,7 +96,7 @@ const (
 )
 
 // Terminal is the single translation boundary from transport detail to ledger vocabulary.
-// FirstByteAt is the output boundary used for partial-response failures.
+// FirstOutputAt is the output boundary used for partial-response failures.
 func (a Attempt) Terminal() (status RequestStatus, outcome AttemptOutcome, detail string) {
 	switch a.Status {
 	case StatusSucceeded:
@@ -99,7 +104,7 @@ func (a Attempt) Terminal() (status RequestStatus, outcome AttemptOutcome, detai
 	case StatusClientCanceled:
 		return RequestClientCanceled, AttemptCanceled, string(a.Status)
 	}
-	if a.FirstByteAt != nil && (a.HTTPStatus == 0 || a.HTTPStatus >= 200 && a.HTTPStatus < 300) {
+	if a.FirstOutputAt != nil && (a.HTTPStatus == 0 || a.HTTPStatus >= 200 && a.HTTPStatus < 300) {
 		return RequestBrokenAfterOutput, AttemptBrokenAfterOutput, string(a.Status)
 	}
 	switch a.Status {

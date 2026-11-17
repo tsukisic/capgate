@@ -13,12 +13,13 @@ func TestTerminal(t *testing.T) {
 		result AttemptOutcome
 	}{
 		{Attempt{Status: StatusSucceeded}, "ok", "ok"},
-		{Attempt{Status: StatusClientCanceled, FirstByteAt: &now}, "client_canceled", "canceled"},
-		{Attempt{Status: StatusBrokenStream, FirstByteAt: &now, HTTPStatus: 200}, "broken_after_output", "broken_after_output"},
+		{Attempt{Status: StatusClientCanceled, FirstOutputAt: &now}, "client_canceled", "canceled"},
+		{Attempt{Status: StatusBrokenStream, FirstByteAt: &now, HTTPStatus: 200}, "upstream_failed", "retryable_error"},
+		{Attempt{Status: StatusBrokenStream, FirstOutputAt: &now, HTTPStatus: 200}, "broken_after_output", "broken_after_output"},
 		{Attempt{Status: StatusRequestTimeout}, "upstream_failed", "timeout"},
-		{Attempt{Status: StatusRequestTimeout, FirstByteAt: &now, HTTPStatus: 200}, "broken_after_output", "broken_after_output"},
+		{Attempt{Status: StatusRequestTimeout, FirstOutputAt: &now, HTTPStatus: 200}, "broken_after_output", "broken_after_output"},
 		{Attempt{Status: StatusUpstreamIdleTimeout}, "upstream_failed", "timeout"},
-		{Attempt{Status: StatusUpstreamError, HTTPStatus: 401, FirstByteAt: &now}, "upstream_failed", "fatal_error"},
+		{Attempt{Status: StatusUpstreamError, HTTPStatus: 401, FirstOutputAt: &now}, "upstream_failed", "fatal_error"},
 		{Attempt{Status: StatusUpstreamKeyMissing}, "upstream_failed", "fatal_error"},
 		{Attempt{Status: StatusUpstreamError, HTTPStatus: 503}, "upstream_failed", "retryable_error"},
 	} {

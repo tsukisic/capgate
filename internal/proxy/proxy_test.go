@@ -1,11 +1,16 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"github.com/tsukisic/gateway/internal/protocol/ir"
+	"github.com/tsukisic/gateway/internal/protocol/sse"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -19,7 +24,7 @@ func TestForward(t *testing.T) {
 	for _, stream := range []bool{true, false} {
 		t.Run(fmt.Sprint(stream), func(t *testing.T) {
 			t.Setenv("TEST_UPSTREAM_KEY", "test-key")
-			payload := `{"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5},"text":"` + strings.Repeat("x", 100*1024) + `"}`
+			payload := `{"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5},"choices":[{"delta":{"content":"` + strings.Repeat("x", 100*1024) + `"},"message":{"content":"hello"}}]}`
 			expected := payload
 			if stream {
 				expected = "data: " + payload + "\n\ndata: [DONE]\n\n"
@@ -33,7 +38,7 @@ func TestForward(t *testing.T) {
 			defer upstream.Close()
 			w := httptest.NewRecorder()
 			outcome := New().Forward(w, httptest.NewRequest("POST", "/", nil), call.Call{Stream: stream}, route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY"}}, []byte(`{}`))
-			if w.Body.String() != expected || outcome.Status != call.StatusSucceeded || outcome.Usage == nil || outcome.Usage.TotalTokens != 5 || outcome.FirstByteAt == nil {
+			if w.Body.String() != expected || outcome.Status != call.StatusSucceeded || outcome.Usage == nil || outcome.Usage.TotalTokens != 5 || outcome.FirstOutputAt == nil {
 				t.Fatalf("status=%s usage=%v bytes=%d", outcome.Status, outcome.Usage, w.Body.Len())
 			}
 		})
@@ -81,11 +86,26 @@ func TestCancelUpstream(t *testing.T) {
 func TestOversizedSSELine(t *testing.T) {
 	t.Setenv("TEST_UPSTREAM_KEY", "test-key")
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, "data: "+strings.Repeat("x", MaxSSELineBytes+1024)+"\n\n")
+		_, _ = io.WriteString(w, "data: "+strings.Repeat("x", sse.MaxLineBytes+1024)+"\n\n")
 	}))
 	defer upstream.Close()
 	out := New().Forward(httptest.NewRecorder(), httptest.NewRequest("POST", "/", nil), call.Call{Stream: true}, route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY"}}, []byte(`{}`))
 	if out.Status != call.StatusSSELineTooLarge {
+		t.Fatalf("got %s", out.Status)
+	}
+}
+
+func TestOversizedSSEFrame(t *testing.T) {
+	t.Setenv("TEST_UPSTREAM_KEY", "test-key")
+	line := "data: " + strings.Repeat("x", 1024*1024) + "\n"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for range sse.MaxFrameBytes/(1024*1024) + 1 {
+			_, _ = io.WriteString(w, line)
+		}
+	}))
+	defer upstream.Close()
+	out := New().Forward(httptest.NewRecorder(), httptest.NewRequest("POST", "/", nil), call.Call{Stream: true}, route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY"}}, []byte(`{}`))
+	if out.Status != call.StatusSSEFrameTooLarge {
 		t.Fatalf("got %s", out.Status)
 	}
 }
@@ -98,5 +118,59 @@ func TestRequestDeadlineReason(t *testing.T) {
 	status, result, detail := out.Attempts[0].Terminal()
 	if out.Status != call.StatusRequestTimeout || status != call.RequestUpstreamFailed || result != call.AttemptTimeout || detail != "request_timeout" {
 		t.Fatalf("deadline: %+v, %s/%s/%s", out, status, result, detail)
+	}
+}
+
+func TestRecordedResponses(t *testing.T) {
+	t.Setenv("TEST_UPSTREAM_KEY", "fixture")
+	for _, name := range []string{"text", "tool", "parallel", "reasoning", "length"} {
+		t.Run(name, func(t *testing.T) {
+			raw, err := os.ReadFile("../protocol/chat/testdata/chat/" + name + ".sse")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var golden ir.Result
+			expected, err := os.ReadFile("../protocol/chat/testdata/chat/" + name + ".result.json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = json.Unmarshal(expected, &golden); err != nil {
+				t.Fatal(err)
+			}
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(raw) }))
+			defer upstream.Close()
+			w := httptest.NewRecorder()
+			out := New().Forward(w, httptest.NewRequest("POST", "/", nil), call.Call{Stream: true}, route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY"}}, []byte(`{}`))
+			if !bytes.Equal(w.Body.Bytes(), raw) || out.Status != call.StatusSucceeded || out.FirstOutputAt == nil || out.Usage == nil || out.Usage.PromptTokens != golden.Usage.InputTokens || out.Usage.CompletionTokens != golden.Usage.OutputTokens || out.Usage.TotalTokens != golden.Usage.TotalTokens {
+				t.Fatalf("observation: %+v", out)
+			}
+		})
+	}
+}
+func TestFirstContentBoundary(t *testing.T) {
+	t.Setenv("TEST_UPSTREAM_KEY", "fixture")
+	for _, tc := range []struct {
+		name, frame string
+		content     bool
+	}{
+		{"role", `{"choices":[{"delta":{"role":"assistant","content":""}}]}`, false},
+		{"usage", `{"usage":{"total_tokens":3}}`, false},
+		{"text", `{"choices":[{"delta":{"content":"hello"}}]}`, true},
+		{"reasoning", `{"choices":[{"delta":{"reasoning_content":"think"}}]}`, true},
+		{"tool", `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","type":"function","function":{"name":"lookup"}}]}}]}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, "data: "+tc.frame+"\r\n\r\ndata: [DONE]\r\n\r\n")
+			}))
+			defer upstream.Close()
+			out := New().Forward(httptest.NewRecorder(), httptest.NewRequest("POST", "/", nil), call.Call{Stream: true}, route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY"}}, []byte(`{}`))
+			if out.Attempts[0].FirstByteAt == nil {
+				t.Fatal("missing upstream first byte")
+			}
+			if (out.FirstOutputAt != nil) != tc.content {
+				t.Fatalf("first content: %+v", out)
+			}
+		})
 	}
 }

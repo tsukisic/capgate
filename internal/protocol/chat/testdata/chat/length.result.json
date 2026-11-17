@@ -1,0 +1,14 @@
+{
+  "Parts": [
+    {
+      "Kind": "reasoning",
+      "Text": "We need answer. User"
+    }
+  ],
+  "Stop": "length",
+  "Usage": {
+    "InputTokens": 41,
+    "OutputTokens": 5,
+    "TotalTokens": 46
+  }
+}

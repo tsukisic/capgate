@@ -1,0 +1,18 @@
+{
+  "Parts": [
+    {
+      "Kind": "reasoning",
+      "Text": "The user asks me to reply with exactly \"Hello gateway.\" This is a simple instruction-following request. No conflict with any policy. I should output exactly that."
+    },
+    {
+      "Kind": "text",
+      "Text": "Hello gateway."
+    }
+  ],
+  "Stop": "stop",
+  "Usage": {
+    "InputTokens": 37,
+    "OutputTokens": 38,
+    "TotalTokens": 75
+  }
+}

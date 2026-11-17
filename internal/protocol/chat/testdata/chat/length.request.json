@@ -1,0 +1,16 @@
+{
+  "model": "deepseek/deepseek-v4-flash",
+  "stream": true,
+  "stream_options": {
+    "include_usage": true
+  },
+  "max_tokens": 5,
+  "temperature": 0.2,
+  "top_p": 0.9,
+  "messages": [
+    {
+      "role": "user",
+      "content": "Count from one to one hundred, explaining each number."
+    }
+  ]
+}

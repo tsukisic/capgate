@@ -109,7 +109,7 @@ gw 实例                                 Redis                    PostgreSQL   
 
 - `cmd/gateway`：对外入口，部署两个实例 gw-a 和 gw-b。控制面板的静态资源打包在这个二进制里。
 - `cmd/worker`（v1.4）：outbox relay、settler、rollup、请求清扫，可以起多个实例。v1.4 之前，清扫在网关进程内定时执行。
-- `cmd/fakeupstream`：可控故障的假上游，同时提供 Chat 与 Responses 两种协议，以及一个按次计费的假搜索 API。
+- `cmd/fakeupstream`（v1.4）：可控故障的假上游，同时提供 Chat 与 Responses 两种协议，以及一个按次计费的假搜索 API。v1.0 在 Go 测试内回放真实录制的流并注入故障，整体验收使用真实上游。
 - `kb/`（Python）：知识库服务，包含 gRPC 服务端和入库 worker，经网关 `/v1` 调用 embedding 与 rerank。
 
 两个网关实例是 Redis 租约存在的理由：滚动升级时旧实例还在跑长时间的流式请求，新实例已经开始接新请求，两边必须看到同一个上游账户的并发数。单实例时进程内信号量就够用。
@@ -138,9 +138,9 @@ worker 收到 SIGTERM 后停止拉取，处理完当前批次并提交 offset �
 
 入口解析能力名与 stream，路由返回一个候选，替换 model 后保留其余 JSON 字段。实现见 [代理层](../internal/proxy/proxy.go) 与 [入口](../internal/server/chat.go)。SSE 按行读取、空行结束一帧并 Flush，以 `[DONE]` 标记正常结束；EOF 提前出现记为 broken_stream。上游响应状态与正文转发给客户端。
 
-HTTP Client 整体超时为零；Transport 等响应头上限 60 秒；流读取有独立的 120 秒空闲计时器，收到一行后重置，超时取消上游 context。SSE 单行上限 8 MiB，超过上限（含 scanner 缓冲超限）记为 sse_line_too_large；流空闲到期记为 upstream_idle_timeout，其余读错误或缺少完整 `[DONE]` 帧的 EOF 记为 broken_stream。入口请求体上限 32 MiB，超过上限返回 413，其他正文读取失败返回 400。客户端 context 取消会关闭上游请求，最终状态为 client_canceled；代理返回前关闭响应体并停止计时器。
+HTTP Client 整体超时为零；Transport 等响应头上限 60 秒；流读取有独立的 120 秒空闲计时器，收到一行后重置，超时取消上游 context。SSE 单行上限 8 MiB，超过上限（含 scanner 缓冲超限）记为 sse_line_too_large；一帧内各 data 行累计上限 8 MiB，上游一直不发空行分隔时内存有界，超过记为 sse_frame_too_large；流空闲到期记为 upstream_idle_timeout，其余读错误或缺少完整 `[DONE]` 帧的 EOF 记为 broken_stream。入口请求体上限 32 MiB，超过上限返回 413，其他正文读取失败返回 400。客户端 context 取消会关闭上游请求，最终状态为 client_canceled；代理返回前关闭响应体并停止计时器。
 
-[call 契约](../internal/call/call.go) 定义 Call、Attempt、Outcome 与内部传输原因 Status，持久化终态由 Attempt.Terminal 统一映射。Outcome 返回终态、可选 usage、可选首包观察时间、结束时间与 attempts；每次 attempt 包含上游、模型、协议、起止时间、HTTP 状态和用量。首包时间指代理首次读到上游响应正文字节的时间。usage 缺失保持 nil，流式使用上游提供的 usage 帧；网关对 stream:true 设置 stream_options.include_usage:true，保留其他 stream_options 字段，因为兼容上游依赖此选项才在流末报告 usage；usage 帧原样透传。报告用量时 usage_status=reported，否则 unknown。handler 在 Forward 前创建请求记录，返回后用独立于客户端取消的 context 持久化 Outcome，代理层保持与账本解耦。身份与记账由入口组装。
+[call 契约](../internal/call/call.go) 定义 Call、Attempt、Outcome 与内部传输原因 Status，持久化终态由 Attempt.Terminal 统一映射。Outcome 返回终态、可选 usage、可选首包观察时间、结束时间与 attempts；每次 attempt 包含上游、模型、协议、起止时间、HTTP 状态和用量。Attempt.FirstByteAt 由代理首次读到上游响应正文字节时设置，写入 attempts.first_byte_ms。Attempt.FirstOutputAt 与 Outcome.FirstOutputAt 由 Chat 旁路解码器首次产出 EventTextDelta、EventReasoningDelta 或 EventToolCallStart 时设置，写入 requests.first_output_ms。角色帧、空内容与纯 usage 帧到达时，首字节可已有值，首个有效内容时间保持为空。非流式响应在完整正文解码时观察首个有效内容。Attempt.Terminal 使用 FirstOutputAt 判定部分输出失败。usage 缺失保持 nil，流式使用上游提供的 usage 帧；网关对 stream:true 设置 stream_options.include_usage:true，保留其他 stream_options 字段，因为兼容上游依赖此选项才在流末报告 usage；usage 帧原样透传。报告用量时 usage_status=reported，否则 unknown。handler 在 Forward 前创建请求记录，返回后用独立于客户端取消的 context 持久化 Outcome，代理层保持与账本解耦。身份与记账由入口组装。
 
 ### 4.1 IR
 
@@ -152,54 +152,21 @@ HTTP Client 整体超时为零；Transport 等响应头上限 60 秒；流读取
                         └──collect──▶ ir.Result（非流式客户端）
 ```
 
-```go
-type PartKind string // text | image | tool_call | tool_result | reasoning
+类型、字段与类型化状态以 [IR 契约](../internal/protocol/ir/ir.go) 为维护位置；Chat 的请求映射见 [请求编解码](../internal/protocol/chat/request.go)，响应映射见 [响应编解码](../internal/protocol/chat/response.go)。
 
-type Part struct {
-    Kind      PartKind
-    Text      string          // text、reasoning、tool_result 的输出
-    URL       string          // image
-    CallID    string          // tool_call 的 id，或 tool_result 对应的 call id
-    Name      string          // tool_call 的函数名
-    Args      json.RawMessage // tool_call 的参数（JSON 对象）
-    IsError   bool            // tool_result
-}
+`Request` 携带两种协议都能表达、且会改变模型行为的字段：消息、工具、工具选择、最大输出 token、temperature、top_p、parallel_tool_calls 和 stream。工具选择区分未设置、auto、none、required 与指定函数；指定函数带名称。可选采样值和并行开关用指针保留“未设置”，工具 Strict 同样保留未设置与 false 的区别。Tool 保存名称、描述、JSON 参数 schema 与 Strict。
 
-type Message struct {
-    Role  string // system | user | assistant | tool
-    Parts []Part
-}
+Chat 的 `max_tokens` 与 `max_completion_tokens` 都映射到 MaxTokens，同时给出时后者优先；build 统一输出真实上游接受的 `max_tokens`。stream 为 true 时 build 请求上游报告 usage。文本与图片 URL、工具调用及工具结果映射到 Message 的 Part；工具参数保留 JSON，推理文本映射到 reasoning Part。`reasoning_effort` 与 Responses 的 `reasoning.effort` 留待 Responses 入口根据真实客户端录制确定。
 
-type Request struct {
-    Model       string
-    Messages    []Message
-    Tools       []Tool
-    ToolChoice  string
-    MaxTokens   int
-    Temperature *float64
-    Stream      bool
-}
+只有一种协议拥有的字段（如 Chat 的 stop、seed、response_format、frequency_penalty、n）留在原始请求：同协议路径透传这些字段，跨协议路径经 IR 构建时丢弃。Chat 解码与转换读取第一个 choice；同协议透传保留上游返回的全部 choice。
 
-type EventKind int // Start | TextDelta | ReasoningDelta | ToolCallStart | ToolArgsDelta | Stop | Usage | Error
-
-type Event struct {
-    Kind   EventKind
-    Index  int    // 第几个 output 项，工具调用的参数增量按它归位
-    Text   string // 文本、推理或参数的增量
-    CallID string // ToolCallStart
-    Name   string // ToolCallStart
-    Stop   string // stop | length | tool_calls | content_filter
-    Usage  Usage
-}
-```
-
-`collector` 把 Event 流累积成 `Result`，非流式客户端和编码器共用它来知道“目前回答里有什么”。这个结构参照 magpie 的 `internal/gateway/ir.go`（Part、Event、collector 三件套），只保留两种协议需要的字段。
+Message.Role 使用 RoleSystem、RoleUser、RoleAssistant、RoleTool；Chat 的 developer 角色归一到 RoleSystem。Part.Kind 使用 PartText、PartImage、PartToolCall、PartToolResult、PartReasoning；工具选择模式使用 ToolChoiceAuto、ToolChoiceNone、ToolChoiceRequired、ToolChoiceFunction。Event.Kind 使用 EventStart、EventTextDelta、EventReasoningDelta、EventToolCallStart、EventToolArgsDelta、EventStop、EventUsage、EventError。Event.Stop 与 Result.Stop 使用 StopReason，预定义 StopReasonStop、StopReasonLength、StopReasonToolCalls、StopReasonContentFilter；Chat 解码保留未知结束原因，Responses 编码器按默认分支映射。Usage 保存输入、输出和总 token；Result 保存内容 Parts、结束原因及可选 Usage，usage 缺失保持 nil。Collector 把 Event 流累积成 Result：工具调用的 Index 各自定位 Part 和参数缓冲区，交错参数互不串位；文本和推理的连续增量归并到对应 Part。响应编码器由调用者提供响应 ID、模型名与创建时间；Stop 输出结束原因，Close 在尾部 usage 之后写 DONE。DecodeChunk 解码流式分片，DecodeResponse 解码非流式整包；SSE 流读取使用 [共用帧读取器](../internal/protocol/sse/sse.go)。该包统一维护行长度上限、原始行扫描和 event/data 分帧，Chat 与后续 Responses 解码器复用它。同协议代理逐行转发原始字节，使用同一个 Framer 观察完整帧。流必须有完整 DONE 帧，提前 EOF 返回断流错误。
 
 管线里所有和协议无关的规则都写在 IR 上：
 
-- **首个有效内容**：第一个 `TextDelta`、`ReasoningDelta` 或 `ToolCallStart` 事件。之前的事件缓存在网关里，之前出错可以换上游。
-- **计量**：只读 `Usage` 事件。
-- **断流**：首个有效内容之后解码器报错，编码器按客户端协议写错误帧。
+- **首个有效内容**：第一个 `EventTextDelta`、`EventReasoningDelta` 或 `EventToolCallStart` 事件。0.3.0 起在此之前的事件缓存在网关里，之前出错可以换上游。
+- **计量**：只读 `EventUsage` 事件。
+- **断流**：0.3.0 起首个有效内容之后解码器报错，编码器按客户端协议写错误帧。
 
 客户端协议和上游协议相同时，原始字节直接转发，解码器旁路运行，只用来判断首个有效内容和读取 usage。
 
@@ -517,7 +484,7 @@ service Knowledge {
 
 请求与尝试表见 [请求迁移](../migrations/00002_requests.sql)。0.1.0 引入全部列；parent_request_id 为可空的知识库子调用归属预留（0.4.0）；caller_id 从 0.1.0 起必填，当前写默认用户，v1.2 委托调用支持与计费归属不同的调用者，reserved_amount、cost 为 v1.3 结算预留，分别默认零和空。trace_id 从 X-Trace-Id 读取。consumer_id/trace_id 与 started_at 索引支持过滤，started_at 与 id 支持稳定分页，running 部分索引支持清扫。
 
-requests.status 使用 running | ok | rejected | upstream_failed | broken_after_output | client_canceled | abandoned；attempts.outcome 使用 ok | retryable_error | fatal_error | timeout | broken_after_output | canceled。RequestStatus 与 AttemptOutcome 在 call 包定义类型化常量，供账本与查询复用；代理内部细分原因由 call.Attempt.Terminal 唯一映射，原因码写 attempts.error。整体请求 deadline 到期使用 request_timeout，流中空闲超时使用 upstream_idle_timeout；输出前均映射 upstream_failed/timeout，输出后均映射 broken_after_output。首包时间存在即视为已输出，成功 HTTP 响应在此后中断记 broken_after_output；客户端取消记 client_canceled/canceled。0.1.0 每次代理调用先插入 running，返回后在同一事务插入 attempts 并更新请求，结束写入使用独立五秒 context，写入失败记录 request_id。清扫仅更新过期 running，后续正常结束可补齐终态与用量。
+requests.status 使用 running | ok | rejected | upstream_failed | broken_after_output | client_canceled | abandoned；attempts.outcome 使用 ok | retryable_error | fatal_error | timeout | broken_after_output | canceled。RequestStatus 与 AttemptOutcome 在 call 包定义类型化常量，供账本与查询复用；代理内部细分原因由 call.Attempt.Terminal 唯一映射，原因码写 attempts.error。整体请求 deadline 到期使用 request_timeout，流中空闲超时使用 upstream_idle_timeout；输出前均映射 upstream_failed/timeout，输出后均映射 broken_after_output。首个有效内容时间（FirstOutputAt）存在即视为已输出，成功 HTTP 响应在此后中断记 broken_after_output；客户端取消记 client_canceled/canceled。0.1.0 每次代理调用先插入 running，返回后在同一事务插入 attempts 并更新请求，结束写入使用独立五秒 context，写入失败记录 request_id。清扫仅更新过期 running，后续正常结束可补齐终态与用量。
 
 以下为后续版本的数据模型：
 
@@ -971,7 +938,7 @@ v1.0 只有门锁令牌，面板用到的三个只读接口和其他接口一样
 | 工具版本 | mise（`mise.toml`） | Go、Node、goose、golangci-lint 固定版本，本地与 CI 一致 |
 | CI | GitHub Actions | 按改动范围分别跑 Go 检查（vet、golangci-lint、`go test -race`）和前端检查（类型检查、构建），另检查迁移文件只追加；0.4.0 加入知识库时再加 Python 检查 |
 | 日志 / 指标 | `log/slog`（JSON）、`prometheus/client_golang` | 每行日志带 `request_id`、`consumer_id`、`upstream`、`attempt` |
-| 测试 | `testcontainers-go`（PG、Redis、Kafka）+ 假上游 | 用真实依赖跑集成测试 |
+| 测试 | `testcontainers-go`（PG、Redis、Kafka）+ Go 测试内录制流回放 | 用真实依赖跑集成测试 |
 
 上游 HTTP 调用用标准库 `net/http`，不引入供应商 SDK。
 
@@ -993,13 +960,13 @@ v1.0 只有门锁令牌，面板用到的三个只读接口和其他接口一样
 
 | 版本 | 新增目录与职责 |
 | --- | --- |
-| 0.2.0 | `internal/protocol/`（IR 与协议编解码）、`cmd/fakeupstream/`（协议回放） |
+| 0.2.0 | `internal/protocol/`（IR 与协议编解码；Go 测试内回放真实录制的流） |
 | 0.4.0 | `proto/knowledge/v1/`、`internal/tools/kb/`、`kb/` 与 `kb/migrations/`（知识库服务与迁移） |
 | 1.0.0 | `internal/mcpserver/`（MCP 工具注册、过滤与守卫） |
 | v1.1 | `eval/`（检索评测） |
 | v1.2 | `internal/entitlement/`、`internal/delegation/`、`internal/pricing/`、`internal/tools/httptool/`（权益、委托、价格与 HTTP 工具） |
 | v1.3 | `internal/admission/`（分布式准入） |
-| v1.4 | `cmd/worker/`、`internal/outbox/`、`internal/settle/`、`internal/rollup/`（异步结算与汇总） |
+| v1.4 | `cmd/worker/`、`internal/outbox/`、`internal/settle/`、`internal/rollup/`（异步结算与汇总）、`cmd/fakeupstream/`（完整演示的可控故障上游） |
 | v1.5 | `demo/`（端到端评测与压测脚本） |
 
 规模估计（不含测试）：
@@ -1014,7 +981,7 @@ v1.0 只有门锁令牌，面板用到的三个只读接口和其他接口一样
 | settler、rollup、清扫、对账 | ~400 |
 | MCP、知识库工具、HTTP 工具、委托令牌 | ~450 |
 | admin | ~300 |
-| fakeupstream | ~300 |
+| fakeupstream（v1.4 完整演示） | ~300 |
 | SQL 迁移、proto | ~300 |
 | **Go 合计** | **~4.1k** |
 | 知识库（Python）：服务端、入库、检索、装载 | ~1.3k |

@@ -36,7 +36,7 @@ func TestReadAPI(t *testing.T) {
 		if err := l.Start(context.Background(), c, identity.Principal{ProjectID: "default", ConsumerID: "me"}, client, trace); err != nil {
 			t.Fatal(err)
 		}
-		out := call.Outcome{Usage: &call.Usage{PromptTokens: 3, CompletionTokens: 7}, FirstByteAt: &now, EndedAt: now.Add(time.Second), Attempts: []call.Attempt{{Upstream: "test", Model: "flash", Protocol: "chat", HTTPStatus: 200, Status: call.StatusSucceeded, StartedAt: now, FirstByteAt: &now, EndedAt: now.Add(time.Second)}}}
+		out := call.Outcome{Usage: &call.Usage{PromptTokens: 3, CompletionTokens: 7}, FirstOutputAt: &now, EndedAt: now.Add(time.Second), Attempts: []call.Attempt{{Upstream: "test", Model: "flash", Protocol: "chat", HTTPStatus: 200, Status: call.StatusSucceeded, StartedAt: now, FirstByteAt: &now, FirstOutputAt: &now, EndedAt: now.Add(time.Second)}}}
 		if id == "c" {
 			out.Attempts = append(out.Attempts, out.Attempts[0])
 		}

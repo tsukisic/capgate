@@ -15,13 +15,15 @@ import (
 	"time"
 
 	"github.com/tsukisic/gateway/internal/call"
+	"github.com/tsukisic/gateway/internal/protocol/chat"
+	"github.com/tsukisic/gateway/internal/protocol/ir"
+	"github.com/tsukisic/gateway/internal/protocol/sse"
 	"github.com/tsukisic/gateway/internal/route"
 )
 
 const (
 	ResponseHeaderTimeout = 60 * time.Second
 	StreamIdleTimeout     = 120 * time.Second
-	MaxSSELineBytes       = 8 * 1024 * 1024
 )
 
 type Proxy struct{ client *http.Client }
@@ -57,11 +59,11 @@ func (p *Proxy) Forward(w http.ResponseWriter, r *http.Request, c call.Call, can
 		}
 		a.EndedAt = time.Now()
 		out = call.Outcome{
-			Status:      a.Status,
-			Usage:       a.Usage,
-			FirstByteAt: a.FirstByteAt,
-			EndedAt:     a.EndedAt,
-			Attempts:    []call.Attempt{a},
+			Status:        a.Status,
+			Usage:         a.Usage,
+			FirstOutputAt: a.FirstOutputAt,
+			EndedAt:       a.EndedAt,
+			Attempts:      []call.Attempt{a},
 		}
 	}()
 	ctx, cancel := context.WithCancel(r.Context())
@@ -109,7 +111,8 @@ func copyBody(w http.ResponseWriter, reader io.Reader, status int, a *call.Attem
 	if _, err := w.Write(data); err != nil {
 		return call.StatusClientWriteError
 	}
-	observe(data, a)
+	observer := newObserver(a)
+	_ = observer.decoder.DecodeResponse(data, observer.emit)
 	if readErr != nil || status < 200 || status >= 300 {
 		return call.StatusUpstreamError
 	}
@@ -120,23 +123,24 @@ func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelFu
 	idle := newIdleTimer(cancel)
 	defer idle.stop()
 	scanner := bufio.NewScanner(reader)
-	scanner.Buffer(make([]byte, 64*1024), MaxSSELineBytes+3)
-	scanner.Split(sseLine)
-	done := false
+	scanner.Buffer(make([]byte, 64*1024), sse.MaxLineBytes+3)
+	scanner.Split(sse.ScanLine)
+	observer := newObserver(a)
+	var framer sse.Framer
 	for scanner.Scan() {
 		idle.reset()
 		rawLine := scanner.Bytes()
 		line := bytes.TrimSuffix(bytes.TrimSuffix(rawLine, []byte("\n")), []byte("\r"))
-		if len(line) > MaxSSELineBytes {
+		if len(line) > sse.MaxLineBytes {
 			return call.StatusSSELineTooLarge
 		}
-		if bytes.HasPrefix(line, []byte("data:")) {
-			data := bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:")))
-			if bytes.Equal(data, []byte("[DONE]")) {
-				done = true
-			} else {
-				observe(data, a)
-			}
+		frame, complete, err := framer.AddLine(rawLine)
+		if err != nil {
+			return call.StatusSSEFrameTooLarge
+		}
+		done := complete && bytes.Equal(frame.Data, []byte("[DONE]"))
+		if complete && !done {
+			_ = observer.decoder.DecodeChunk(frame.Data, observer.emit)
 		}
 		if _, err := w.Write(rawLine); err != nil {
 			return call.StatusClientWriteError
@@ -190,29 +194,28 @@ func (idle *idleTimer) expired() bool {
 }
 func (idle *idleTimer) stop() { idle.timer.Stop() }
 
-func observe(data []byte, a *call.Attempt) {
-	var payload struct {
-		Usage *call.Usage `json:"usage"`
-	}
-	if json.Unmarshal(data, &payload) == nil && payload.Usage != nil {
-		a.Usage = payload.Usage
-	}
+type observer struct {
+	decoder chat.Decoder
+	emit    func(ir.Event)
+}
+
+func newObserver(a *call.Attempt) *observer {
+	return &observer{emit: func(e ir.Event) {
+		switch e.Kind {
+		case ir.EventTextDelta, ir.EventReasoningDelta, ir.EventToolCallStart:
+			if a.FirstOutputAt == nil {
+				now := time.Now()
+				a.FirstOutputAt = &now
+			}
+		case ir.EventUsage:
+			a.Usage = &call.Usage{PromptTokens: e.Usage.InputTokens, CompletionTokens: e.Usage.OutputTokens, TotalTokens: e.Usage.TotalTokens}
+		}
+	}}
 }
 func WriteError(w http.ResponseWriter, status int, code string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"message": code, "type": "gateway_error", "code": code}})
-}
-
-// sseLine retains delimiters so CRLF and LF upstream frames keep their bytes.
-func sseLine(data []byte, atEOF bool) (int, []byte, error) {
-	if i := bytes.IndexByte(data, '\n'); i >= 0 {
-		return i + 1, data[:i+1], nil
-	}
-	if atEOF && len(data) > 0 {
-		return len(data), data, nil
-	}
-	return 0, nil, nil
 }
 
 type firstByteReader struct {
