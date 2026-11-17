@@ -35,6 +35,21 @@ func TestProtocolCombinations(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				requestData, err := os.ReadFile(path + scene + ".request.json")
+				if err != nil {
+					t.Fatal(err)
+				}
+				var scenario ir.Request
+				if up == protocol.ProtocolChat {
+					scenario, err = chat.Parse(requestData)
+				} else {
+					var parsed responses.Request
+					parsed, err = responses.Parse(requestData)
+					scenario = parsed.IR
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
 				golden, err := os.ReadFile(path + scene + ".result.json")
 				if err != nil {
 					t.Fatal(err)
@@ -62,14 +77,15 @@ func TestProtocolCombinations(t *testing.T) {
 						t.Errorf("path %s", r.URL.Path)
 					}
 					var request struct {
-						Model  string `json:"model"`
-						Stream bool   `json:"stream"`
-						Store  bool   `json:"store"`
+						Model  string            `json:"model"`
+						Stream bool              `json:"stream"`
+						Store  bool              `json:"store"`
+						Tools  []json.RawMessage `json:"tools"`
 					}
 					if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 						t.Error(err)
 					}
-					if request.Model != "real-model" || request.Store {
+					if request.Model != "real-model" || request.Store || len(request.Tools) != len(scenario.Tools) {
 						t.Errorf("request %+v", request)
 					}
 					if request.Stream {
@@ -88,7 +104,9 @@ func TestProtocolCombinations(t *testing.T) {
 				for _, in := range []protocol.Protocol{protocol.ProtocolChat, protocol.ProtocolResponses} {
 					for _, stream := range []bool{false, true} {
 						t.Run(string(in)+"/"+map[bool]string{false: "nonstream", true: "stream"}[stream], func(t *testing.T) {
-							request := ir.Request{Model: "test", Stream: stream, Messages: []ir.Message{{Role: ir.RoleUser, Parts: []ir.Part{{Kind: ir.PartText, Text: "hello"}}}}}
+							request := scenario
+							request.Model = "test"
+							request.Stream = stream
 							var raw []byte
 							endpoint := "/v1/chat/completions"
 							if in == protocol.ProtocolChat {
