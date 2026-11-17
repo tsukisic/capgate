@@ -55,11 +55,13 @@ curl -N localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 | `internal/config` | YAML、环境变量覆盖、类型解析与边界校验 |
 | `internal/call` | 调用、尝试与结构化 Outcome 契约 |
 | `internal/route` | 能力名到候选列表的静态路由 |
+| `internal/protocol` | 配置、调用与账本共用的协议名类型与常量 |
 | `internal/protocol/ir` | 两种协议共享的请求、内容、事件、用量与按 Index 累积的 Collector |
 | `internal/protocol/chat` | Chat 请求 parse/build、SSE decode/encode 与非流式响应编码 |
+| `internal/protocol/responses` | Responses 请求历史解析、输出事件状态机与非流式结果编码 |
 | `internal/protocol/sse` | 共用 SSE 帧读取、event/data 组装、原始行扫描与单行上限 |
 | `internal/protocol/chat/testdata/chat` | 五组真实请求体、SSE 录制与 Result golden；测试用进程内 HTTP 回放 |
-| `internal/proxy` | Chat 同协议透传、SSE 刷新、取消与用量观察 |
+| `internal/proxy` | 共用 attempt 生命周期、同协议透传与基于 EventReader/ClientOutput 的跨协议路径、取消与用量观察 |
 | `internal/identity` | 默认身份与共享令牌中间件 |
 | `internal/admin` | 只读请求列表、详情与能力配置 JSON 接口 |
 | `internal/ledger` | 请求与尝试持久化、过期 running 清扫 |
@@ -73,3 +75,32 @@ curl -N localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 | `scripts` | CI 范围、迁移只追加、汇总判定及行为测试 |
 
 后续业务包与版本范围见 [目标目录](docs/DESIGN.md#12-目录结构) 与 [里程碑](docs/MVP.md#26-v10-的里程碑)。
+
+## Codex 接入
+
+Codex CLI 0.169.0 用 `codex --profile gw` 加载 `gw.config.toml` profile：
+
+```toml
+model = "chat-default"
+model_provider = "gw"
+web_search = "disabled"
+model_reasoning_effort = "low"
+
+[model_providers.gw]
+name = "Gateway"
+base_url = "http://127.0.0.1:8080/v1"
+wire_api = "responses"
+http_headers = { "X-Client" = "codex@mac" }
+
+[features]
+apps = false
+multi_agent = false
+goals = false
+
+[agents]
+enabled = false
+```
+
+基础配置中启用的 MCP 服务器需在该 profile 的对应 `mcp_servers.<名称>` 表设置 `enabled = false`，保留服务器原有 transport 配置；用 `codex --profile gw mcp list` 检查。该 profile 使用本地文件工具完成多轮调用；内置搜索与 namespace 工具返回 400 unsupported_feature。配置门锁令牌时再为 provider 配置认证环境变量。
+
+`POST /v1/responses` 共享 `/v1` 身份校验，支持流式与非流式，经 IR 调用 Chat 上游。支持范围和字段取舍见 [协议映射](docs/DESIGN.md#42-两种协议的映射要点)。

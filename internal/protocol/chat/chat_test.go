@@ -119,7 +119,7 @@ func TestRequestMappings(t *testing.T) {
 	if err = json.Unmarshal(b, &fields); err != nil {
 		t.Fatal(err)
 	}
-	if fields["stop"] != nil || fields["reasoning_effort"] != nil || string(fields["max_tokens"]) != "256" {
+	if fields["stop"] != nil || string(fields["reasoning_effort"]) != `"high"` || string(fields["max_tokens"]) != "256" {
 		t.Fatalf("fields: %s", b)
 	}
 	rebuilt, err := chat.Parse(b)

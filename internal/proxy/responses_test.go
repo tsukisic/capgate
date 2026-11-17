@@ -1,0 +1,96 @@
+package proxy
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tsukisic/gateway/internal/call"
+	"github.com/tsukisic/gateway/internal/config"
+	"github.com/tsukisic/gateway/internal/protocol/chat"
+	"github.com/tsukisic/gateway/internal/protocol/responses"
+	"github.com/tsukisic/gateway/internal/route"
+)
+
+func TestResponsesReplay(t *testing.T) {
+	t.Setenv("TEST_UPSTREAM_KEY", "test-key")
+	recording, err := os.ReadFile("../protocol/chat/testdata/chat/text.sse")
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(recording) }))
+	defer upstream.Close()
+	for _, stream := range []bool{false, true} {
+		writer := httptest.NewRecorder()
+		out := New().ForwardCross(httptest.NewRequest("POST", "/", nil), route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY", Protocol: "chat"}}, []byte(`{}`), chat.EventReader{}, responses.NewOutput(writer, stream, "test", "m", time.Now().Unix(), nil))
+		if out.Status != call.StatusSucceeded || out.Usage == nil || out.Usage.TotalTokens == 0 || out.FirstOutputAt == nil || out.Attempts[0].FirstByteAt == nil || out.FirstOutputAt.Before(*out.Attempts[0].FirstByteAt) {
+			t.Fatalf("%+v", out)
+		}
+		if !strings.Contains(writer.Body.String(), `"status":"completed"`) {
+			t.Fatal(writer.Body.String())
+		}
+	}
+}
+
+func TestResponsesCancel(t *testing.T) {
+	t.Setenv("TEST_UPSTREAM_KEY", "test-key")
+	started := make(chan struct{})
+	canceled := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "data: {}\n\n")
+		w.(http.Flusher).Flush()
+		close(started)
+		<-r.Context().Done()
+		close(canceled)
+	}))
+	defer upstream.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan call.Outcome, 1)
+	go func() {
+		done <- New().ForwardCross(httptest.NewRequest("POST", "/", nil).WithContext(ctx), route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY"}}, []byte(`{}`), chat.EventReader{}, responses.NewOutput(httptest.NewRecorder(), true, "test", "m", time.Now().Unix(), nil))
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("upstream start timeout")
+	}
+	cancel()
+	select {
+	case <-canceled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("upstream cancel timeout")
+	}
+	select {
+	case out := <-done:
+		if out.Status != call.StatusClientCanceled {
+			t.Fatal(out.Status)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("proxy return timeout")
+	}
+}
+
+func TestCrossUpstreamErrorMessage(t *testing.T) {
+	t.Setenv("TEST_UPSTREAM_KEY", "test-key")
+	for _, tc := range []struct{ name, body, want string }{
+		{"message", `{"error":{"message":"context length exceeded"}}`, "context length exceeded"},
+		{"missing", `{"error":{}}`, "Bad Request"},
+		{"oversized", strings.Repeat("x", maxErrorBodyBytes+1), "Bad Request"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(400); _, _ = io.WriteString(w, tc.body) }))
+			defer upstream.Close()
+			writer := httptest.NewRecorder()
+			out := New().ForwardCross(httptest.NewRequest("POST", "/", nil), route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY"}}, nil, chat.EventReader{}, responses.NewOutput(writer, true, "test", "m", 1, nil))
+			if out.Status != call.StatusUpstreamError || writer.Code != 400 || !strings.Contains(writer.Body.String(), tc.want) || out.Attempts[0].FirstByteAt == nil {
+				t.Fatalf("%+v HTTP %d %s", out, writer.Code, writer.Body.String())
+			}
+		})
+	}
+}

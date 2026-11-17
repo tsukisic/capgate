@@ -15,11 +15,14 @@ import (
 	"github.com/tsukisic/gateway/internal/ledger"
 	"github.com/tsukisic/gateway/internal/proxy"
 	"github.com/tsukisic/gateway/internal/route"
+
+	"github.com/tsukisic/gateway/internal/protocol"
 )
 
 const MaxRequestBytes = 32 * 1024 * 1024
 
 func RegisterChat(r *gin.RouterGroup, log *slog.Logger, routes *route.Router, forwarder *proxy.Proxy, accounting *ledger.Ledger) {
+	RegisterResponses(r, log, routes, forwarder, accounting)
 	r.GET("/models", func(c *gin.Context) {
 		models := make([]map[string]string, 0)
 		for _, name := range routes.Names() {
@@ -47,7 +50,7 @@ func RegisterChat(r *gin.RouterGroup, log *slog.Logger, routes *route.Router, fo
 			proxy.WriteError(c.Writer, http.StatusBadRequest, code)
 			return
 		}
-		invocation := call.Call{ID: RequestID(c.Request.Context()), Capability: request.Model, Stream: request.Stream, StartedAt: time.Now()}
+		invocation := call.Call{Protocol: protocol.ProtocolChat, ID: RequestID(c.Request.Context()), Capability: request.Model, Stream: request.Stream, StartedAt: time.Now()}
 		if accounting != nil {
 			if err := accounting.Start(c.Request.Context(), invocation, identity.From(c), c.GetHeader("X-Client"), c.GetHeader("X-Trace-Id")); err != nil {
 				log.Error("ledger start", "error", err)

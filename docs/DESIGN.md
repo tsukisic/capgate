@@ -154,9 +154,9 @@ HTTP Client 整体超时为零；Transport 等响应头上限 60 秒；流读取
 
 类型、字段与类型化状态以 [IR 契约](../internal/protocol/ir/ir.go) 为维护位置；Chat 的请求映射见 [请求编解码](../internal/protocol/chat/request.go)，响应映射见 [响应编解码](../internal/protocol/chat/response.go)。
 
-`Request` 携带两种协议都能表达、且会改变模型行为的字段：消息、工具、工具选择、最大输出 token、temperature、top_p、parallel_tool_calls 和 stream。工具选择区分未设置、auto、none、required 与指定函数；指定函数带名称。可选采样值和并行开关用指针保留“未设置”，工具 Strict 同样保留未设置与 false 的区别。Tool 保存名称、描述、JSON 参数 schema 与 Strict。
+`Request` 携带两种协议都能表达、且会改变模型行为的字段：消息、工具、工具选择、最大输出 token、temperature、top_p、parallel_tool_calls 、reasoning effort 和 stream。工具选择区分未设置、auto、none、required 与指定函数；指定函数带名称。可选采样值和并行开关用指针保留“未设置”，工具 Strict 同样保留未设置与 false 的区别。Tool 保存名称、描述、JSON 参数 schema 与 Strict。
 
-Chat 的 `max_tokens` 与 `max_completion_tokens` 都映射到 MaxTokens，同时给出时后者优先；build 统一输出真实上游接受的 `max_tokens`。stream 为 true 时 build 请求上游报告 usage。文本与图片 URL、工具调用及工具结果映射到 Message 的 Part；工具参数保留 JSON，推理文本映射到 reasoning Part。`reasoning_effort` 与 Responses 的 `reasoning.effort` 留待 Responses 入口根据真实客户端录制确定。
+Chat 的 `max_tokens` 与 `max_completion_tokens` 都映射到 MaxTokens，同时给出时后者优先；build 统一输出真实上游接受的 `max_tokens`。stream 为 true 时 build 请求上游报告 usage。文本与图片 URL、工具调用及工具结果映射到 Message 的 Part；工具参数保留 JSON，推理文本映射到 reasoning Part。Chat 的 `reasoning_effort` 与 Responses 的 `reasoning.effort` 映射到类型化的 ReasoningEffort；Command Code Chat 接口接受该字段。
 
 只有一种协议拥有的字段（如 Chat 的 stop、seed、response_format、frequency_penalty、n）留在原始请求：同协议路径透传这些字段，跨协议路径经 IR 构建时丢弃。Chat 解码与转换读取第一个 choice；同协议透传保留上游返回的全部 choice。
 
@@ -183,9 +183,24 @@ Message.Role 使用 RoleSystem、RoleUser、RoleAssistant、RoleTool；Chat 的 
 | 结束原因 | `finish_reason` | `response.completed` / `response.incomplete` 的 `incomplete_details.reason` |
 | usage | `prompt_tokens` / `completion_tokens`，需 `stream_options.include_usage` | `response.completed` 里的 `input_tokens` / `output_tokens` |
 
-Responses 编码器是一个状态机：它要记住当前打开的 output item 是文本还是工具调用，在类型切换时补发 `output_item.done` 和下一个 `output_item.added`，最后发 `response.completed`。
+Responses 入口 [0.2.0] 的请求映射见 [请求解析器](../internal/protocol/responses/request.go)，事件状态机及整包响应见 [编码器](../internal/protocol/responses/response.go)，跨协议读取与写出见 [代理](../internal/proxy/cross.go)。请求由类型化线格式直接构造 IR；工具参数的 JSON 对象校验由 IR 维护。事件及 output item 使用具名结构，文本用 Builder 累积，流式与非流式共用结束原因映射；非流式由 Result 直接构造响应。
 
-网关不保存响应：带 `previous_response_id` 的请求和内置工具（`web_search`、`file_search` 等）返回 400 `unsupported_feature`，`store` 字段忽略。
+跨协议统一请求流式 Chat。handler 提供 EventReader 和 ClientOutput，客户端输出对象持有 custom 工具表、流式编码器和非流式 Collector。代理在独立 consume 边界交付事件；流式逐帧 Flush，非流式汇总后输出。attempt 开始、HTTP 请求与收尾由同协议和跨协议路径共用，SSE LineReader 统一读取原始行、检查长度并触发空闲计时器重置。首字节、首个有效内容、usage、取消、行与帧上限和空闲时限沿用 §4.0 的语义。0.3.0 在读取与 consume 之间加入缓存和候选回退，以及输出后的错误帧。协议名由 [Protocol](../internal/protocol/protocol.go) 的类型化常量贯穿配置、调用、attempt 与账本读写。
+
+状态机先发 response.created、response.in_progress，再按首次出现顺序分配 output_index 和网关 item id。文本与 reasoning 类型切换时关闭旧 part 和 item；工具各自保持打开以接收交错参数，尾部 usage 到齐后关闭所有 item 并发 response.completed。length 与 content_filter 对应 response.incomplete。reasoning 使用 reasoning_summary_part 与 reasoning_summary_text 事件，Codex 实际显示推理摘要。sequence_number 从零递增；response id 由 request_id 派生。custom 参数完整到齐后解析 input，发 custom_tool_call_input.delta/done 与 custom_tool_call item，确保字符串转义和 Unicode 完整。
+
+请求字段与历史规则：
+
+- instructions 作为 system 消息；字符串 input 作为 user 消息。message 的 developer/system 归一到 system，input_text/output_text 和 input_image 映射到文本及图片 Part。
+- 连续 function_call/custom_tool_call 归入同一 assistant 消息；call_id 对应 tool_call_id。custom 历史 input 封装为单字符串参数 input，工具结果转换为 tool 消息。
+- function 工具保留名称、描述、schema 和 strict；custom 工具转换为单 input 字符串参数的 function，原描述及 format 加入工具描述，调用编码回 custom_tool_call。
+- model、stream、max_output_tokens、temperature、top_p、parallel_tool_calls、tool_choice、reasoning.effort 映射到 IR。只有 Responses 拥有的 store、include、prompt_cache_key、client_metadata 和其他未知顶层字段丢弃。
+- previous_response_id 和内置工具（web_search、file_search 等），以及未知工具、item、content 类型返回 400 unsupported_feature。请求字段类型错误返回 400。
+- reasoning input item 丢弃。Codex 回传的可读 summary 在真实多轮工具任务中丢弃后正常完成，保持无状态历史规则。
+
+[Codex 请求录制](../testdata/responses/) 包含初始请求及两轮 function_call/function_call_output/reasoning 历史；请求文本中的本地路径和称呼已匿名化，prompt_cache_key 使用固定占位值。录制中的 function 工具映射，namespace 工具拒绝，gw profile 关闭应用、MCP、多代理和搜索后只发送本地函数工具。profile 配置见 [README](../README.md#codex-接入)。
+
+上游非 2xx 在客户端正文输出前转换为 Responses error 对象，沿用 HTTP 状态码；最多读取 64 KiB 错误正文，提取 error.message，缺失时使用 HTTP 状态文本。解析错误通过 ErrUnsupportedFeature 分类，400 message 保留字段位置。网关保存请求与尝试元数据，响应内容由客户端携带历史。
 
 对照：higress `plugins/wasm-go/extensions/ai-proxy/provider/claude_to_openai.go` 为每对协议写一个直接转换器，N 种协议需要 N² 个；IR 方案需要 2N 个编解码器。
 
@@ -877,7 +892,7 @@ Go 客户端用 `github.com/twmb/franz-go`，默认开启幂等 producer。
 | --- | --- |
 | `GET /v1/models` | 0.1.0 返回配置中的能力名；v1.2 起按套餐过滤 |
 | `POST /v1/chat/completions` | Chat Completions 入口，`stream: true/false` |
-| `POST /v1/responses` | Responses 入口，`stream: true/false` |
+| `POST /v1/responses` | [0.2.0] Responses 入口，`stream: true/false` |
 | `POST /v1/embeddings` | 非流式，同样经过准入、回退和记账 |
 | `POST /v1/rerank` | 请求体 `{model, query, documents, top_n}`，转发到上游的 rerank 接口 |
 
