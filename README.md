@@ -40,7 +40,7 @@ mise run check
 
 前端开发在 `web/` 执行 `npm ci && npm run dev`，开发服务器将 JSON 请求代理到 `:8080`。`npm run typecheck && npm run build` 检查并生成嵌入产物，随后重新编译 Go。只有占位文件时 Go 仍可编译，`/ui` 返回 503 并提示构建命令。
 
-配置示例中的 `chat-default` 指向 Command Code 的 DeepSeek Flash；启动前将 `COMMANDCODE_API_KEY` 注入环境。`GET /v1/models` 列出能力名；`POST /v1/chat/completions` 接受该名称并替换成上游模型，保留其余 JSON 字段。流式与非流式响应使用相同上游协议。`max_concurrency` 在 0.3.0 引入执行限制。
+配置示例中的 `chat-default` 与 `responses-default` 分别指向 Command Code 的 Chat 与 Responses 上游，均使用 DeepSeek Flash；启动前将 `COMMANDCODE_API_KEY` 注入环境。`GET /v1/models` 列出能力名；`POST /v1/chat/completions` 接受该名称并替换成上游模型，保留其余 JSON 字段。两个入口均可调用这两个能力，流式与非流式均支持；同协议透传，跨协议经 IR 转换。`max_concurrency` 在 0.3.0 引入执行限制。
 
 ```bash
 curl -N localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
@@ -57,10 +57,11 @@ curl -N localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 | `internal/route` | 能力名到候选列表的静态路由 |
 | `internal/protocol` | 配置、调用与账本共用的协议名类型与常量 |
 | `internal/protocol/ir` | 两种协议共享的请求、内容、事件、用量与按 Index 累积的 Collector |
-| `internal/protocol/chat` | Chat 请求 parse/build、SSE decode/encode 与非流式响应编码 |
-| `internal/protocol/responses` | Responses 请求历史解析、输出事件状态机与非流式结果编码 |
+| `internal/protocol/chat` | Chat 请求 parse/build、SSE decode/encode、流式与非流式客户端输出 |
+| `internal/protocol/responses` | Responses 请求 parse/build、上游事件与整包解码、客户端输出状态机 |
 | `internal/protocol/sse` | 共用 SSE 帧读取、event/data 组装、原始行扫描与单行上限 |
 | `internal/protocol/chat/testdata/chat` | 五组真实请求体、SSE 录制与 Result golden；测试用进程内 HTTP 回放 |
+| `internal/protocol/responses/testdata` | 五组 Responses 上游真实请求、SSE 与 Result golden |
 | `internal/proxy` | 共用 attempt 生命周期、同协议透传与基于 EventReader/ClientOutput 的跨协议路径、取消与用量观察 |
 | `internal/identity` | 默认身份与共享令牌中间件 |
 | `internal/admin` | 只读请求列表、详情与能力配置 JSON 接口 |
@@ -103,4 +104,4 @@ enabled = false
 
 基础配置中启用的 MCP 服务器需在该 profile 的对应 `mcp_servers.<名称>` 表设置 `enabled = false`，保留服务器原有 transport 配置；用 `codex --profile gw mcp list` 检查。该 profile 使用本地文件工具完成多轮调用；内置搜索与 namespace 工具返回 400 unsupported_feature。配置门锁令牌时再为 provider 配置认证环境变量。
 
-`POST /v1/responses` 共享 `/v1` 身份校验，支持流式与非流式，经 IR 调用 Chat 上游。支持范围和字段取舍见 [协议映射](docs/DESIGN.md#42-两种协议的映射要点)。
+`POST /v1/responses` 共享 `/v1` 身份校验，支持流式与非流式；调用 Chat 上游时经 IR 转换，调用 Responses 上游时校验后透传并强制 store:false。支持范围和字段取舍见 [协议映射](docs/DESIGN.md#42-两种协议的映射要点)。

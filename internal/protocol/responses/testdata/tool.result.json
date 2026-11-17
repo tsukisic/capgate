@@ -1,0 +1,22 @@
+{
+  "Parts": [
+    {
+      "Kind": "reasoning",
+      "Text": "The user wants me to call weather for Tokyo."
+    },
+    {
+      "Kind": "tool_call",
+      "CallID": "call_00_et64f2schzi9nplbu0vi4fk6",
+      "Name": "weather",
+      "Args": {
+        "city": "Tokyo"
+      }
+    }
+  ],
+  "Stop": "tool_calls",
+  "Usage": {
+    "InputTokens": 293,
+    "OutputTokens": 47,
+    "TotalTokens": 340
+  }
+}

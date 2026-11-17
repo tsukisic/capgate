@@ -15,8 +15,10 @@ import (
 	"time"
 
 	"github.com/tsukisic/gateway/internal/call"
+	"github.com/tsukisic/gateway/internal/protocol"
 	"github.com/tsukisic/gateway/internal/protocol/chat"
 	"github.com/tsukisic/gateway/internal/protocol/ir"
+	"github.com/tsukisic/gateway/internal/protocol/responses"
 	"github.com/tsukisic/gateway/internal/protocol/sse"
 	"github.com/tsukisic/gateway/internal/route"
 )
@@ -89,7 +91,11 @@ func finishAttempt(ctx context.Context, a call.Attempt) call.Outcome {
 }
 
 func newUpstreamRequest(ctx context.Context, candidate route.Candidate, body []byte) (*http.Request, call.Status) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(candidate.Upstream.BaseURL, "/")+"/chat/completions", bytes.NewReader(body))
+	path := "/chat/completions"
+	if candidate.Upstream.Protocol == protocol.ProtocolResponses {
+		path = "/responses"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(candidate.Upstream.BaseURL, "/")+path, bytes.NewReader(body))
 	if err != nil {
 		return nil, call.StatusUpstreamError
 	}
@@ -109,7 +115,7 @@ func copyBody(w http.ResponseWriter, reader io.Reader, status int, a *call.Attem
 	}
 	observer := newObserver(a)
 	_ = observer.decoder.DecodeResponse(data, observer.emit)
-	if readErr != nil || status < 200 || status >= 300 {
+	if readErr != nil || observer.failed || status < 200 || status >= 300 {
 		return call.StatusUpstreamError
 	}
 	return call.StatusSucceeded
@@ -133,9 +139,15 @@ func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelFu
 		if err != nil {
 			return call.StatusSSEFrameTooLarge
 		}
-		done := complete && bytes.Equal(frame.Data, []byte("[DONE]"))
-		if complete && !done {
-			_ = observer.decoder.DecodeChunk(frame.Data, observer.emit)
+		isDoneFrame := complete && bytes.Equal(frame.Data, []byte("[DONE]"))
+		done := isDoneFrame && a.Protocol != protocol.ProtocolResponses
+		if complete && !isDoneFrame {
+			if err := observer.decoder.DecodeChunk(frame.Data, observer.emit); err != nil && a.Protocol == protocol.ProtocolResponses {
+				return call.StatusBrokenStream
+			}
+			if d, ok := observer.decoder.(*responses.Decoder); ok {
+				done = d.Done
+			}
 		}
 		if _, err := w.Write(rawLine); err != nil {
 			return call.StatusClientWriteError
@@ -143,6 +155,9 @@ func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelFu
 		if len(line) == 0 {
 			if err := http.NewResponseController(w).Flush(); err != nil {
 				return call.StatusClientWriteError
+			}
+			if observer.failed {
+				return call.StatusUpstreamError
 			}
 			if done {
 				return call.StatusSucceeded
@@ -190,12 +205,20 @@ func (idle *idleTimer) expired() bool {
 func (idle *idleTimer) stop() { idle.timer.Stop() }
 
 type observer struct {
-	decoder chat.Decoder
+	decoder responseDecoder
+	failed  bool
 	emit    func(ir.Event)
 }
 
 func newObserver(a *call.Attempt) *observer {
-	return &observer{emit: func(e ir.Event) {
+	o := &observer{decoder: &chat.Decoder{}}
+	if a.Protocol == protocol.ProtocolResponses {
+		o.decoder = &responses.Decoder{}
+	}
+	o.emit = func(e ir.Event) {
+		if e.Kind == ir.EventError {
+			o.failed = true
+		}
 		switch e.Kind {
 		case ir.EventTextDelta, ir.EventReasoningDelta, ir.EventToolCallStart:
 			if a.FirstOutputAt == nil {
@@ -205,8 +228,15 @@ func newObserver(a *call.Attempt) *observer {
 		case ir.EventUsage:
 			a.Usage = &call.Usage{PromptTokens: e.Usage.InputTokens, CompletionTokens: e.Usage.OutputTokens, TotalTokens: e.Usage.TotalTokens}
 		}
-	}}
+	}
+	return o
 }
+
+type responseDecoder interface {
+	DecodeChunk([]byte, func(ir.Event)) error
+	DecodeResponse([]byte, func(ir.Event)) error
+}
+
 func WriteError(w http.ResponseWriter, status int, code string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)

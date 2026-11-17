@@ -17,7 +17,7 @@ v1.0 的每个部分都是真实实现，接真实上游、存真实文档，pi 
 
 | 部分 | v1.0 的状态 |
 | --- | --- |
-| 模型网关（协议转换、流式、回退） | 真实实现，接 DeepSeek 和一个第三方平台 |
+| 模型网关（协议转换、流式、回退） | 真实实现，接同一第三方平台的 Chat 与 Responses 接口 |
 | 知识库（Python 服务） | 真实实现：真实解析与切块，经网关调用真实 embedding 模型，真实的向量 + 关键词混合检索 |
 | gRPC（网关 → 知识库） | 真实实现 |
 | MCP（`/mcp` + 5 个工具） | 真实实现，pi 真实调用 |
@@ -42,7 +42,7 @@ v1.0 简化的是用户和权限这一层：系统里只有一个默认用户，
 | 项 | 内容 |
 | --- | --- |
 | 入口 | `/v1/chat/completions`、`/v1/responses`、`/v1/models`、`/v1/embeddings` |
-| 上游 | 两个真实上游覆盖两种协议：一个第三方 OpenAI 兼容平台（Chat Completions，例如 SiliconFlow），DeepSeek 官方（Responses）。Go 测试内回放真实录制的流并注入故障，整体验收使用真实上游 |
+| 上游 | 同一第三方平台 Command Code 的两个上游条目覆盖 Chat Completions 与 Responses；其他供应商通过上游配置加入。Go 测试内回放真实录制的流并注入故障，整体验收使用真实上游 |
 | 协议 | 入口 2 种 × 上游 2 种，四种组合都可用，流式与非流式都可用 |
 | 可靠性 | 按候选顺序回退；首个有效内容之前出错就换上游，之后出错写错误帧；客户端断开时取消上游请求；每个上游一个进程内并发上限 |
 | 记录 | 每次调用写入 `requests` 和 `attempts`（PG），日志带 `request_id` |
@@ -67,7 +67,7 @@ React + TypeScript 单页应用，构建产物打进网关二进制；页面只�
 ### 2.3 组件与依赖
 
 ```text
-pi / Codex ──/v1、/mcp──▶ gateway（Go）──▶ DeepSeek（Responses）、第三方平台（Chat）
+pi / Codex ──/v1、/mcp──▶ gateway（Go）──▶ Command Code（Chat、Responses 两个上游条目）
 浏览器 ─────/ui────────▶    │  ▲
                             │  └── /v1/embeddings 回调 ── kb（Python）
                             └───── gRPC ──────────────▶   │
@@ -102,7 +102,7 @@ v1.0 分五个里程碑交付。第一个里程碑一次搭好地基，之后每
 | 里程碑 | 交付 | 面板 | 新增依赖 |
 | --- | --- | --- | --- |
 | 0.1.0 地基与透传 | `docker compose up` 起 PG、执行迁移、起网关；pi 用 Chat 协议经网关调用第三方平台，流式输出和按 Esc 取消都正常；每次调用写入 `requests`、`attempts`；门锁令牌、默认身份与归属列就位；SIGTERM 时在途对话输出完再退出；CI 跑 Go 与前端检查 | 请求记录、能力 | Go、Gin、viper、GORM、PostgreSQL（pgvector）、goose、testcontainers、Docker Compose、React + TypeScript + Vite、GitHub Actions |
-| 0.2.0 协议互转 | 协议 IR；Responses 入口 ↔ Chat 上游、Chat 入口 ↔ Responses 上游（DeepSeek），四种组合流式与非流式都可用；Codex 接入；Go 测试内回放真实录制的流；整体验收使用真实上游 | 请求详情显示入口协议与上游协议 | 无（golden 测试） |
+| 0.2.0 协议互转 | 协议 IR；Responses 入口 ↔ Chat 上游、Chat 入口 ↔ Responses 上游（Command Code），四种组合流式与非流式都可用；Codex 接入；Go 测试内回放真实录制的流；整体验收使用真实上游 | 请求详情显示入口协议与上游协议 | 无（golden 测试） |
 | 0.3.0 回退与可靠性 | 首个有效内容之前出错换上游；之后出错写错误帧；错误分为可重试与不可重试；每个上游的进程内并发上限；Go 测试内的录制流与故障场景；整体验收使用真实上游 | 请求详情显示多次尝试 | 无 |
 | 0.4.0 知识库入库 | Python 知识库服务；网关 → 知识库的 gRPC；`/v1/embeddings`；异步入库与版本原子切换；入库的 embedding 子调用出现在请求记录里 | 文档页 | Python（uv）、gRPC + buf、psycopg 与 pgvector 客户端、jieba、pypdf |
 | 1.0.0 检索与 MCP | 混合检索与装载；`/mcp` 与五个工具；第 2.4 节全部验收通过 | 无新页面 | MCP go-sdk |

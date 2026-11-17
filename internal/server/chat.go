@@ -13,6 +13,8 @@ import (
 	"github.com/tsukisic/gateway/internal/call"
 	"github.com/tsukisic/gateway/internal/identity"
 	"github.com/tsukisic/gateway/internal/ledger"
+	"github.com/tsukisic/gateway/internal/protocol/chat"
+	"github.com/tsukisic/gateway/internal/protocol/ir"
 	"github.com/tsukisic/gateway/internal/proxy"
 	"github.com/tsukisic/gateway/internal/route"
 
@@ -50,6 +52,15 @@ func RegisterChat(r *gin.RouterGroup, log *slog.Logger, routes *route.Router, fo
 			proxy.WriteError(c.Writer, http.StatusBadRequest, code)
 			return
 		}
+		var parsed ir.Request
+		if candidates[0].Upstream.Protocol != protocol.ProtocolChat {
+			var err error
+			parsed, err = chat.Parse(body)
+			if err != nil {
+				proxy.WriteError(c.Writer, 400, "invalid_request")
+				return
+			}
+		}
 		invocation := call.Call{Protocol: protocol.ProtocolChat, ID: RequestID(c.Request.Context()), Capability: request.Model, Stream: request.Stream, StartedAt: time.Now()}
 		if accounting != nil {
 			if err := accounting.Start(c.Request.Context(), invocation, identity.From(c), c.GetHeader("X-Client"), c.GetHeader("X-Trace-Id")); err != nil {
@@ -58,7 +69,7 @@ func RegisterChat(r *gin.RouterGroup, log *slog.Logger, routes *route.Router, fo
 				return
 			}
 		}
-		outcome := forwarder.Forward(c.Writer, c.Request, invocation, candidates[0], body)
+		outcome := forwarder.Dispatch(c.Writer, c.Request, invocation, candidates[0], body, parsed, nil)
 		if accounting != nil {
 			if err := accounting.Finish(invocation, outcome); err != nil {
 				log.Error("ledger finish", "request_id", invocation.ID, "error", err)
