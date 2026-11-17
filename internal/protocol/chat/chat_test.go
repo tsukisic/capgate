@@ -23,6 +23,7 @@ func read(t *testing.T, name string) []byte {
 	}
 	return b
 }
+
 func TestRecordings(t *testing.T) {
 	for _, name := range []string{"text", "tool", "parallel", "reasoning", "length"} {
 		t.Run(name, func(t *testing.T) {
@@ -78,7 +79,7 @@ func TestRecordings(t *testing.T) {
 			}
 			var decoder chat.Decoder
 			var nonstream ir.Collector
-			if err = decoder.Decode(whole, false, nonstream.Add); err != nil {
+			if err = decoder.DecodeResponse(whole, nonstream.Add); err != nil {
 				t.Fatal(err)
 			}
 			third, err := nonstream.Result()
@@ -100,13 +101,14 @@ func TestRecordings(t *testing.T) {
 		})
 	}
 }
+
 func TestRequestMappings(t *testing.T) {
 	raw := []byte(`{"model":"m","messages":[{"role":"system","content":"rules"},{"role":"user","content":[{"type":"text","text":"look"},{"type":"image_url","image_url":{"url":"https://example.org/a.png"}}]},{"role":"assistant","content":null,"reasoning_content":"think","tool_calls":[{"id":"c","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c","content":"sunny"}],"tools":[{"type":"function","function":{"name":"lookup","description":"weather","parameters":{"type":"object"},"strict":false}}],"tool_choice":{"type":"function","function":{"name":"lookup"}},"temperature":0,"top_p":0.7,"max_completion_tokens":256,"parallel_tool_calls":false,"stream":true,"stop":["END"],"reasoning_effort":"high"}`)
 	r, err := chat.Parse(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.ToolChoice == nil || r.ToolChoice.Mode != ir.ToolFunction || r.ToolChoice.Name != "lookup" || r.TopP == nil || *r.TopP != 0.7 || r.Temperature == nil || *r.Temperature != 0 || r.MaxTokens != 256 || r.ParallelToolCalls == nil || *r.ParallelToolCalls {
+	if r.ToolChoice == nil || r.ToolChoice.Mode != ir.ToolChoiceFunction || r.ToolChoice.Name != "lookup" || r.TopP == nil || *r.TopP != 0.7 || r.Temperature == nil || *r.Temperature != 0 || r.MaxTokens != 256 || r.ParallelToolCalls == nil || *r.ParallelToolCalls {
 		t.Fatalf("request: %+v", r)
 	}
 	b, err := chat.Build(r)
@@ -142,9 +144,10 @@ func TestRequestMappings(t *testing.T) {
 		t.Fatalf("unset fields: %s", b)
 	}
 }
+
 func TestStreamFraming(t *testing.T) {
 	var c ir.Collector
-	err := chat.Decode(strings.NewReader(": heartbeat\r\ndata: {\"choices\":\r\ndata: [{\"delta\":{\"content\":\"hello\"}}]}\r\n\r\ndata: [DONE]\r\n\r\n"), c.Add)
+	err := chat.Decode(strings.NewReader(": heartbeat\r\ndata:\r\n\r\ndata: {\"choices\":\r\ndata: [{\"delta\":{\"content\":\"hello\"}}]}\r\n\r\ndata: [DONE]\r\n\r\n"), c.Add)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,6 +163,7 @@ func TestStreamFraming(t *testing.T) {
 func equalResults(a, b ir.Result) bool {
 	return equalJSON(a, b)
 }
+
 func equalJSON(a, b any) bool {
 	normalize := func(r any) []byte {
 		raw, _ := json.Marshal(r)
@@ -174,25 +178,60 @@ func equalJSON(a, b any) bool {
 func TestStreamToolIndexes(t *testing.T) {
 	var buf bytes.Buffer
 	encoder := chat.NewEncoder(&buf, "id", "model", 1)
-	if err := encoder.Encode(ir.Event{Kind: ir.ToolCallStart, Index: 0, CallID: "c", Name: "lookup"}); err != nil {
+	if err := encoder.Encode(ir.Event{Kind: ir.EventToolCallStart, Index: 0, CallID: "c", Name: "lookup"}); err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Contains(buf.Bytes(), []byte(`"index":0`)) {
 		t.Fatalf("missing index: %s", buf.Bytes())
 	}
 	buf.Reset()
-	if err := encoder.Encode(ir.Event{Kind: ir.ToolArgsDelta, Index: 0, Text: `{}`}); err != nil {
+	if err := encoder.Encode(ir.Event{Kind: ir.EventToolArgsDelta, Index: 0, Text: `{}`}); err != nil {
 		t.Fatal(err)
 	}
 	if bytes.Contains(buf.Bytes(), []byte(`"name"`)) {
 		t.Fatalf("argument delta changes name: %s", buf.Bytes())
 	}
 }
+
 func TestInvalidRequests(t *testing.T) {
 	for _, patch := range []string{`"tool_choice":"invalid"`, `"tool_choice":{"type":"function","function":{}}`, `"messages":[{"role":"tool","content":"result"}]`, `"messages":[{"role":"assistant","tool_calls":[{"type":"function","id":"c","function":{"name":"f","arguments":"[]"}}]}]`} {
 		raw := `{"model":"m","messages":[{"role":"user","content":"hello"}],` + patch + `}`
 		if _, err := chat.Parse([]byte(raw)); err == nil {
 			t.Fatalf("accepted: %s", raw)
 		}
+	}
+}
+
+func TestDeveloperRole(t *testing.T) {
+	request, err := chat.Parse([]byte(`{"model":"m","messages":[{"role":"developer","content":"rules"}]}`))
+	if err != nil || request.Messages[0].Role != ir.RoleSystem {
+		t.Fatalf("%+v %v", request, err)
+	}
+	body, err := chat.Build(request)
+	if err != nil || !bytes.Contains(body, []byte(`"role":"system"`)) {
+		t.Fatalf("%s %v", body, err)
+	}
+}
+
+func TestStopReasons(t *testing.T) {
+	for _, reason := range []ir.StopReason{ir.StopReasonStop, ir.StopReasonLength, ir.StopReasonToolCalls, ir.StopReasonContentFilter, "future_stop"} {
+		var decoder chat.Decoder
+		var collector ir.Collector
+		raw := []byte(`{"choices":[{"delta":{},"finish_reason":"` + string(reason) + `"}]}`)
+		if err := decoder.DecodeChunk(raw, collector.Add); err != nil {
+			t.Fatal(err)
+		}
+		result, err := collector.Result()
+		if err != nil || result.Stop != reason {
+			t.Fatalf("%+v %v", result, err)
+		}
+	}
+}
+
+func TestParseErrorLocation(t *testing.T) {
+	raw := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","tool_calls":[{"id":"c","type":"function","function":{"name":"lookup","arguments":"[]"}}]}]}`)
+	_, err := chat.Parse(raw)
+	if err == nil || !strings.Contains(err.Error(), "messages[1]: tool_calls[0].function.arguments") {
+		t.Fatalf("error location: %v", err)
 	}
 }

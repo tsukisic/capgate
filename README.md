@@ -57,6 +57,7 @@ curl -N localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 | `internal/route` | 能力名到候选列表的静态路由 |
 | `internal/protocol/ir` | 两种协议共享的请求、内容、事件、用量与按 Index 累积的 Collector |
 | `internal/protocol/chat` | Chat 请求 parse/build、SSE decode/encode 与非流式响应编码 |
+| `internal/protocol/sse` | 共用 SSE 帧读取、event/data 组装、原始行扫描与单行上限 |
 | `internal/protocol/chat/testdata/chat` | 五组真实请求体、SSE 录制与 Result golden；测试用进程内 HTTP 回放 |
 | `internal/proxy` | Chat 同协议透传、SSE 刷新、取消与用量观察 |
 | `internal/identity` | 默认身份与共享令牌中间件 |

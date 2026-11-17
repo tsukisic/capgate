@@ -10,11 +10,11 @@ import (
 type PartKind string
 
 const (
-	Text       PartKind = "text"
-	Image      PartKind = "image"
-	ToolCall   PartKind = "tool_call"
-	ToolResult PartKind = "tool_result"
-	Reasoning  PartKind = "reasoning"
+	PartText       PartKind = "text"
+	PartImage      PartKind = "image"
+	PartToolCall   PartKind = "tool_call"
+	PartToolResult PartKind = "tool_result"
+	PartReasoning  PartKind = "reasoning"
 )
 
 type Part struct {
@@ -26,29 +26,51 @@ type Part struct {
 	Args    json.RawMessage
 	IsError bool
 }
+
+type Role string
+
+const (
+	RoleSystem    Role = "system"
+	RoleUser      Role = "user"
+	RoleAssistant Role = "assistant"
+	RoleTool      Role = "tool"
+)
+
+type StopReason string
+
+const (
+	StopReasonStop          StopReason = "stop"
+	StopReasonLength        StopReason = "length"
+	StopReasonToolCalls     StopReason = "tool_calls"
+	StopReasonContentFilter StopReason = "content_filter"
+)
+
 type Message struct {
-	Role  string
+	Role  Role
 	Parts []Part
 }
+
 type ToolChoiceMode string
 
 const (
-	ToolAuto     ToolChoiceMode = "auto"
-	ToolNone     ToolChoiceMode = "none"
-	ToolRequired ToolChoiceMode = "required"
-	ToolFunction ToolChoiceMode = "function"
+	ToolChoiceAuto     ToolChoiceMode = "auto"
+	ToolChoiceNone     ToolChoiceMode = "none"
+	ToolChoiceRequired ToolChoiceMode = "required"
+	ToolChoiceFunction ToolChoiceMode = "function"
 )
 
 type ToolChoice struct {
 	Mode ToolChoiceMode
 	Name string
 }
+
 type Tool struct {
 	Name        string
 	Description string
 	Parameters  json.RawMessage
 	Strict      *bool
 }
+
 type Request struct {
 	Model             string
 	Messages          []Message
@@ -60,17 +82,18 @@ type Request struct {
 	ParallelToolCalls *bool
 	Stream            bool
 }
+
 type EventKind int
 
 const (
-	Start EventKind = iota
-	TextDelta
-	ReasoningDelta
-	ToolCallStart
-	ToolArgsDelta
-	Stop
-	UsageEvent
-	Error
+	EventStart EventKind = iota
+	EventTextDelta
+	EventReasoningDelta
+	EventToolCallStart
+	EventToolArgsDelta
+	EventStop
+	EventUsage
+	EventError
 )
 
 type Usage struct {
@@ -78,60 +101,67 @@ type Usage struct {
 	OutputTokens int64
 	TotalTokens  int64
 }
+
 type Event struct {
 	Kind   EventKind
 	Index  int
 	Text   string
 	CallID string
 	Name   string
-	Stop   string
+	Stop   StopReason
 	Usage  Usage
 }
+
 type Result struct {
 	Parts []Part
-	Stop  string
+	Stop  StopReason
 	Usage *Usage
 }
 
 // Collector assembles events; tool indexes address independent argument buffers.
 // Its zero value is ready to use. A collector belongs to one response.
 type Collector struct {
-	result Result
-	tools  map[int]int
-	args   map[int]*strings.Builder
-	text   strings.Builder
-	textAt int
-	err    error
+	result   Result
+	tools    map[int]int
+	args     map[int]*strings.Builder
+	openText *openTextPart
+	err      error
 }
 
-func (c *Collector) flush() {
-	if c.textAt > 0 {
-		c.result.Parts[c.textAt-1].Text = c.text.String()
-		c.text.Reset()
-		c.textAt = 0
-	}
+// openTextPart keeps the position and accumulated text of the current text or reasoning part.
+// A Builder avoids copying the entire answer for every delta.
+type openTextPart struct {
+	index int
+	text  strings.Builder
 }
+
+func (c *Collector) closeText() {
+	if c.openText == nil {
+		return
+	}
+	c.result.Parts[c.openText.index].Text = c.openText.text.String()
+	c.openText = nil
+}
+
+func (c *Collector) appendText(kind PartKind, text string) {
+	if c.openText == nil || c.result.Parts[c.openText.index].Kind != kind {
+		c.closeText()
+		c.openText = &openTextPart{index: len(c.result.Parts)}
+		c.result.Parts = append(c.result.Parts, Part{Kind: kind})
+	}
+	c.openText.text.WriteString(text)
+}
+
 func (c *Collector) Add(e Event) {
 	switch e.Kind {
-	case TextDelta, ReasoningDelta:
-		kind := Text
-		if e.Kind == ReasoningDelta {
-			kind = Reasoning
+	case EventTextDelta, EventReasoningDelta:
+		kind := PartText
+		if e.Kind == EventReasoningDelta {
+			kind = PartReasoning
 		}
-		n := len(c.result.Parts)
-		if n == 0 || c.result.Parts[n-1].Kind != kind {
-			c.flush()
-			c.result.Parts = append(c.result.Parts, Part{Kind: kind})
-			n++
-		}
-		if c.textAt != n {
-			c.flush()
-			c.text.WriteString(c.result.Parts[n-1].Text)
-			c.textAt = n
-		}
-		c.text.WriteString(e.Text)
-	case ToolCallStart:
-		c.flush()
+		c.appendText(kind, e.Text)
+	case EventToolCallStart:
+		c.closeText()
 		if c.tools == nil {
 			c.tools = make(map[int]int)
 			c.args = make(map[int]*strings.Builder)
@@ -142,25 +172,28 @@ func (c *Collector) Add(e Event) {
 		}
 		c.tools[e.Index] = len(c.result.Parts)
 		c.args[e.Index] = &strings.Builder{}
-		c.result.Parts = append(c.result.Parts, Part{Kind: ToolCall, CallID: e.CallID, Name: e.Name})
-	case ToolArgsDelta:
+		c.result.Parts = append(c.result.Parts, Part{Kind: PartToolCall, CallID: e.CallID, Name: e.Name})
+	case EventToolArgsDelta:
 		b := c.args[e.Index]
 		if b == nil {
 			c.err = fmt.Errorf("arguments before tool start at index %d", e.Index)
 			return
 		}
 		b.WriteString(e.Text)
-	case Stop:
+	case EventStop:
 		c.result.Stop = e.Stop
-	case UsageEvent:
+	case EventUsage:
 		u := e.Usage
 		c.result.Usage = &u
-	case Error:
+	case EventError:
 		c.err = fmt.Errorf("upstream: %s", e.Text)
 	}
 }
+
 func (c *Collector) Result() (Result, error) {
-	c.flush()
+	if c.openText != nil {
+		c.result.Parts[c.openText.index].Text = c.openText.text.String()
+	}
 	for index, position := range c.tools {
 		args := c.args[index].String()
 		if args == "" {

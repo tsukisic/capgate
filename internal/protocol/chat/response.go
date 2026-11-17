@@ -1,29 +1,28 @@
 package chat
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
-	"strings"
 
 	"github.com/tsukisic/gateway/internal/protocol/ir"
+	"github.com/tsukisic/gateway/internal/protocol/sse"
 )
-
-const MaxSSELineBytes = 8 * 1024 * 1024
 
 type usage struct {
 	Prompt     int64 `json:"prompt_tokens"`
 	Completion int64 `json:"completion_tokens"`
 	Total      int64 `json:"total_tokens"`
 }
+
 type choice struct {
-	Index   int      `json:"index"`
-	Delta   *message `json:"delta,omitempty"`
-	Message *message `json:"message,omitempty"`
-	Finish  *string  `json:"finish_reason"`
+	Index   int            `json:"index"`
+	Delta   *message       `json:"delta,omitempty"`
+	Message *message       `json:"message,omitempty"`
+	Finish  *ir.StopReason `json:"finish_reason"`
 }
+
 type response struct {
 	ID      string          `json:"id"`
 	Object  string          `json:"object"`
@@ -41,32 +40,51 @@ type Decoder struct {
 	tools   map[int]bool
 }
 
-func (d *Decoder) Decode(data []byte, stream bool, emit func(ir.Event)) error {
-	var w response
-	if err := json.Unmarshal(data, &w); err != nil {
+func (d *Decoder) DecodeChunk(data []byte, emit func(ir.Event)) error {
+	var wire response
+	if err := json.Unmarshal(data, &wire); err != nil {
 		return err
 	}
+	return d.decode(wire, emit)
+}
+
+func (d *Decoder) DecodeResponse(data []byte, emit func(ir.Event)) error {
+	var wire response
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	for i := range wire.Choices {
+		choice := &wire.Choices[i]
+		choice.Delta = choice.Message
+		if choice.Delta == nil {
+			continue
+		}
+		for index := range choice.Delta.ToolCalls {
+			choice.Delta.ToolCalls[index].Index = &index
+		}
+	}
+	return d.decode(wire, emit)
+}
+
+func (d *Decoder) decode(w response, emit func(ir.Event)) error {
 	if len(w.Error) > 0 && string(w.Error) != "null" {
-		emit(ir.Event{Kind: ir.Error, Text: string(w.Error)})
+		emit(ir.Event{Kind: ir.EventError, Text: string(w.Error)})
 		return fmt.Errorf("upstream error: %s", w.Error)
 	}
 	if !d.started {
 		d.started = true
-		emit(ir.Event{Kind: ir.Start})
+		emit(ir.Event{Kind: ir.EventStart})
 	}
 	for _, c := range w.Choices {
 		if c.Index != 0 {
 			continue
 		}
 		m := c.Delta
-		if !stream {
-			m = c.Message
-		}
 		if m == nil {
 			m = &message{}
 		}
 		if m.Reasoning != "" {
-			emit(ir.Event{Kind: ir.ReasoningDelta, Text: m.Reasoning})
+			emit(ir.Event{Kind: ir.EventReasoningDelta, Text: m.Reasoning})
 		}
 		if len(m.Content) > 0 && string(m.Content) != "null" {
 			var text string
@@ -74,17 +92,14 @@ func (d *Decoder) Decode(data []byte, stream bool, emit func(ir.Event)) error {
 				return fmt.Errorf("response content: %w", err)
 			}
 			if text != "" {
-				emit(ir.Event{Kind: ir.TextDelta, Text: text})
+				emit(ir.Event{Kind: ir.EventTextDelta, Text: text})
 			}
 		}
-		for i, t := range m.ToolCalls {
-			index := i
-			if stream {
-				if t.Index == nil || *t.Index < 0 {
-					return fmt.Errorf("missing or invalid tool index")
-				}
-				index = *t.Index
+		for _, t := range m.ToolCalls {
+			if t.Index == nil || *t.Index < 0 {
+				return fmt.Errorf("missing or invalid tool index")
 			}
+			index := *t.Index
 			if d.tools == nil {
 				d.tools = make(map[int]bool)
 			}
@@ -93,49 +108,44 @@ func (d *Decoder) Decode(data []byte, stream bool, emit func(ir.Event)) error {
 					return fmt.Errorf("tool arguments before call identity at index %d", index)
 				}
 				d.tools[index] = true
-				emit(ir.Event{Kind: ir.ToolCallStart, Index: index, CallID: t.ID, Name: t.Function.Name})
+				emit(ir.Event{Kind: ir.EventToolCallStart, Index: index, CallID: t.ID, Name: t.Function.Name})
 			}
 			if t.Function.Arguments != "" {
-				emit(ir.Event{Kind: ir.ToolArgsDelta, Index: index, Text: t.Function.Arguments})
+				emit(ir.Event{Kind: ir.EventToolArgsDelta, Index: index, Text: t.Function.Arguments})
 			}
 		}
 		if c.Finish != nil {
-			emit(ir.Event{Kind: ir.Stop, Stop: *c.Finish})
+			emit(ir.Event{Kind: ir.EventStop, Stop: *c.Finish})
 		}
 	}
 	if w.Usage != nil {
-		emit(ir.Event{Kind: ir.UsageEvent, Usage: ir.Usage{InputTokens: w.Usage.Prompt, OutputTokens: w.Usage.Completion, TotalTokens: w.Usage.Total}})
+		emit(ir.Event{Kind: ir.EventUsage, Usage: ir.Usage{InputTokens: w.Usage.Prompt, OutputTokens: w.Usage.Completion, TotalTokens: w.Usage.Total}})
 	}
 	return nil
 }
 
 // Decode reads SSE until a complete DONE frame. emit runs synchronously.
 func Decode(r io.Reader, emit func(ir.Event)) error {
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 64*1024), MaxSSELineBytes+1)
+	reader := sse.NewReader(r)
 	var decoder Decoder
-	var data []string
-	for scanner.Scan() {
-		line := scanner.Text()
-		if line == "" {
-			payload := strings.Join(data, "\n")
-			data = nil
-			if payload == "[DONE]" {
-				return nil
-			}
-			if payload != "" {
-				if err := decoder.Decode([]byte(payload), true, emit); err != nil {
-					return err
-				}
-			}
-		} else if strings.HasPrefix(line, "data:") {
-			data = append(data, strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " "))
+	for {
+		frame, err := reader.Next()
+		if err == io.EOF {
+			return io.ErrUnexpectedEOF
+		}
+		if err != nil {
+			return err
+		}
+		if len(frame.Data) == 0 {
+			continue
+		}
+		if bytes.Equal(frame.Data, []byte("[DONE]")) {
+			return nil
+		}
+		if err = decoder.DecodeChunk(frame.Data, emit); err != nil {
+			return err
 		}
 	}
-	if err := scanner.Err(); err != nil {
-		return err
-	}
-	return io.ErrUnexpectedEOF
 }
 
 // Encoder owns the caller-provided response identity. Stop emits finish_reason;
@@ -149,30 +159,31 @@ type Encoder struct {
 func NewEncoder(w io.Writer, id, model string, created int64) *Encoder {
 	return &Encoder{writer: w, id: id, model: model, created: created}
 }
+
 func (e *Encoder) Encode(event ir.Event) error {
 	w := response{ID: e.id, Model: e.model, Created: e.created, Object: "chat.completion.chunk", Choices: []choice{}}
 	c := choice{Index: 0, Delta: &message{}}
 	switch event.Kind {
-	case ir.Start:
+	case ir.EventStart:
 		c.Delta.Role = "assistant"
-	case ir.TextDelta:
+	case ir.EventTextDelta:
 		c.Delta.Content, _ = json.Marshal(event.Text)
-	case ir.ReasoningDelta:
+	case ir.EventReasoningDelta:
 		c.Delta.Reasoning = event.Text
-	case ir.ToolCallStart:
-		c.Delta.ToolCalls = []toolCall{{Index: &event.Index, ID: event.CallID, Type: "function", Function: function{Name: event.Name}}}
-	case ir.ToolArgsDelta:
-		c.Delta.ToolCalls = []toolCall{{Index: &event.Index, Function: function{Arguments: event.Text}}}
-	case ir.Stop:
+	case ir.EventToolCallStart:
+		c.Delta.ToolCalls = []toolCall{{Index: &event.Index, ID: event.CallID, Type: "function", Function: functionCall{Name: event.Name}}}
+	case ir.EventToolArgsDelta:
+		c.Delta.ToolCalls = []toolCall{{Index: &event.Index, Function: functionCall{Arguments: event.Text}}}
+	case ir.EventStop:
 		c.Finish = &event.Stop
-	case ir.UsageEvent:
+	case ir.EventUsage:
 		w.Usage = &usage{event.Usage.InputTokens, event.Usage.OutputTokens, event.Usage.TotalTokens}
-	case ir.Error:
+	case ir.EventError:
 		return fmt.Errorf("upstream: %s", event.Text)
 	default:
 		return fmt.Errorf("unknown event kind %d", event.Kind)
 	}
-	if event.Kind != ir.UsageEvent {
+	if event.Kind != ir.EventUsage {
 		w.Choices = append(w.Choices, c)
 	}
 	body, err := json.Marshal(w)
@@ -182,18 +193,23 @@ func (e *Encoder) Encode(event ir.Event) error {
 	_, err = fmt.Fprintf(e.writer, "data: %s\n\n", body)
 	return err
 }
-func (e *Encoder) Close() error { _, err := io.WriteString(e.writer, "data: [DONE]\n\n"); return err }
+
+func (e *Encoder) Close() error {
+	_, err := io.WriteString(e.writer, "data: [DONE]\n\n")
+	return err
+}
+
 func EncodeResult(result ir.Result, id, model string, created int64) ([]byte, error) {
 	m := message{Role: "assistant"}
 	var text bytes.Buffer
 	for _, p := range result.Parts {
 		switch p.Kind {
-		case ir.Text:
+		case ir.PartText:
 			text.WriteString(p.Text)
-		case ir.Reasoning:
+		case ir.PartReasoning:
 			m.Reasoning += p.Text
-		case ir.ToolCall:
-			m.ToolCalls = append(m.ToolCalls, toolCall{ID: p.CallID, Type: "function", Function: function{Name: p.Name, Arguments: string(p.Args)}})
+		case ir.PartToolCall:
+			m.ToolCalls = append(m.ToolCalls, toolCall{ID: p.CallID, Type: "function", Function: functionCall{Name: p.Name, Arguments: string(p.Args)}})
 		default:
 			return nil, fmt.Errorf("unsupported response part %q", p.Kind)
 		}

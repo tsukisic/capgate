@@ -2,11 +2,18 @@ package ledger
 
 import (
 	"context"
-	"github.com/tsukisic/gateway/internal/call"
-	"github.com/tsukisic/gateway/internal/identity"
-	"github.com/tsukisic/gateway/internal/pg/pgtest"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/tsukisic/gateway/internal/call"
+	"github.com/tsukisic/gateway/internal/config"
+	"github.com/tsukisic/gateway/internal/identity"
+	"github.com/tsukisic/gateway/internal/pg/pgtest"
+	"github.com/tsukisic/gateway/internal/proxy"
+	"github.com/tsukisic/gateway/internal/route"
 )
 
 func TestPersistenceAndSweep(t *testing.T) {
@@ -18,7 +25,9 @@ func TestPersistenceAndSweep(t *testing.T) {
 	if err := l.Start(context.Background(), c, p, "pi", "trace"); err != nil {
 		t.Fatal(err)
 	}
-	out := call.Outcome{Usage: &call.Usage{PromptTokens: 3, CompletionTokens: 7}, FirstByteAt: &now, EndedAt: now.Add(time.Second), Attempts: []call.Attempt{{Status: call.StatusSucceeded, StartedAt: now, EndedAt: now.Add(time.Second), FirstByteAt: &now, Upstream: "test"}}}
+	firstByte := now.Add(10 * time.Millisecond)
+	firstOutput := now.Add(50 * time.Millisecond)
+	out := call.Outcome{Usage: &call.Usage{PromptTokens: 3, CompletionTokens: 7}, FirstOutputAt: &firstOutput, EndedAt: now.Add(time.Second), Attempts: []call.Attempt{{Status: call.StatusSucceeded, StartedAt: now, EndedAt: now.Add(time.Second), FirstByteAt: &firstByte, Upstream: "test"}}}
 	if err := l.Finish(c, out); err != nil {
 		t.Fatal(err)
 	}
@@ -28,8 +37,13 @@ func TestPersistenceAndSweep(t *testing.T) {
 		FirstOutputMs               *int
 	}
 	db.Raw("SELECT * FROM gw.requests WHERE id='completed'").Scan(&row)
-	if row.Status != "ok" || row.Client != "pi" || row.UsageStatus != "reported" || row.InputTokens != 3 || row.OutputTokens != 7 || row.FirstOutputMs == nil {
+	if row.Status != "ok" || row.Client != "pi" || row.UsageStatus != "reported" || row.InputTokens != 3 || row.OutputTokens != 7 || row.FirstOutputMs == nil || *row.FirstOutputMs != 50 {
 		t.Fatalf("%+v", row)
+	}
+	var attempt struct{ FirstByteMs *int }
+	db.Raw("SELECT first_byte_ms FROM gw.attempts WHERE request_id='completed'").Scan(&attempt)
+	if attempt.FirstByteMs == nil || *attempt.FirstByteMs != 10 {
+		t.Fatalf("attempt timing: %+v", attempt)
 	}
 	var n int64
 	db.Table("gw.attempts").Count(&n)
@@ -60,5 +74,35 @@ func TestPersistenceAndSweep(t *testing.T) {
 		if got != want {
 			t.Fatalf("%s: %s", id, got)
 		}
+	}
+}
+
+func TestRoleFrameTiming(t *testing.T) {
+	t.Setenv("TEST_TIMING_KEY", "fixture")
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+	ledger := New(pgtest.Open(t))
+	invocation := call.Call{ID: "role-only", Capability: "chat", Stream: true, StartedAt: time.Now()}
+	principal := identity.Principal{ProjectID: "default", ConsumerID: "me"}
+	if err := ledger.Start(context.Background(), invocation, principal, "test", ""); err != nil {
+		t.Fatal(err)
+	}
+	candidate := route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_TIMING_KEY"}}
+	outcome := proxy.New().Forward(httptest.NewRecorder(), httptest.NewRequest("POST", "/", nil), invocation, candidate, []byte(`{}`))
+	if outcome.Status != call.StatusSucceeded || outcome.FirstOutputAt != nil || outcome.Attempts[0].FirstByteAt == nil {
+		t.Fatalf("observation: %+v %+v", outcome, outcome.Attempts[0])
+	}
+	if err := ledger.Finish(invocation, outcome); err != nil {
+		t.Fatal(err)
+	}
+	var timing struct {
+		FirstByteMs   *int64
+		FirstOutputMs *int64
+	}
+	ledger.db.Raw("SELECT a.first_byte_ms, r.first_output_ms FROM gw.requests r JOIN gw.attempts a ON a.request_id=r.id WHERE r.id=?", invocation.ID).Scan(&timing)
+	if timing.FirstByteMs == nil || timing.FirstOutputMs != nil {
+		t.Fatalf("stored timings: %+v", timing)
 	}
 }

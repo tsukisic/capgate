@@ -8,200 +8,288 @@ import (
 	"github.com/tsukisic/gateway/internal/protocol/ir"
 )
 
-type function struct {
-	Name        string          `json:"name,omitempty"`
-	Description string          `json:"description,omitempty"`
-	Parameters  json.RawMessage `json:"parameters,omitempty"`
-	Strict      *bool           `json:"strict,omitempty"`
-	Arguments   string          `json:"arguments,omitempty"`
-}
-type tool struct {
-	Type     string   `json:"type"`
-	Function function `json:"function"`
-}
-type toolCall struct {
-	Index    *int     `json:"index,omitempty"`
-	ID       string   `json:"id,omitempty"`
-	Type     string   `json:"type,omitempty"`
-	Function function `json:"function"`
-}
-type message struct {
-	Role       string          `json:"role,omitempty"`
-	Content    json.RawMessage `json:"content,omitempty"`
-	Reasoning  string          `json:"reasoning_content,omitempty"`
-	ToolCalls  []toolCall      `json:"tool_calls,omitempty"`
-	ToolCallID string          `json:"tool_call_id,omitempty"`
-}
-type contentPart struct {
-	Type     string `json:"type"`
-	Text     string `json:"text,omitempty"`
-	ImageURL *struct {
-		URL string `json:"url"`
-	} `json:"image_url,omitempty"`
-}
-type streamOptions struct {
-	IncludeUsage bool `json:"include_usage"`
-}
-type request struct {
-	Model               string          `json:"model"`
-	Messages            []message       `json:"messages"`
-	Tools               []tool          `json:"tools,omitempty"`
-	ToolChoice          json.RawMessage `json:"tool_choice,omitempty"`
-	MaxTokens           int             `json:"max_tokens,omitempty"`
-	MaxCompletionTokens int             `json:"max_completion_tokens,omitempty"`
-	Temperature         *float64        `json:"temperature,omitempty"`
-	TopP                *float64        `json:"top_p,omitempty"`
-	ParallelToolCalls   *bool           `json:"parallel_tool_calls,omitempty"`
-	Stream              bool            `json:"stream"`
-	StreamOptions       *streamOptions  `json:"stream_options,omitempty"`
-}
-
 func Parse(data []byte) (ir.Request, error) {
 	var wire request
 	if err := json.Unmarshal(data, &wire); err != nil {
-		return ir.Request{}, err
+		return ir.Request{}, fmt.Errorf("request: %w", err)
 	}
-	r := ir.Request{Model: wire.Model, Stream: wire.Stream, MaxTokens: wire.MaxTokens, Temperature: wire.Temperature, TopP: wire.TopP, ParallelToolCalls: wire.ParallelToolCalls}
-	if wire.Model == "" || len(wire.Messages) == 0 {
-		return r, fmt.Errorf("model and messages required")
+	if wire.Model == "" {
+		return ir.Request{}, fmt.Errorf("model: required")
+	}
+	if len(wire.Messages) == 0 {
+		return ir.Request{}, fmt.Errorf("messages: required")
+	}
+	r := ir.Request{
+		Model:             wire.Model,
+		Stream:            wire.Stream,
+		MaxTokens:         wire.MaxTokens,
+		Temperature:       wire.Temperature,
+		TopP:              wire.TopP,
+		ParallelToolCalls: wire.ParallelToolCalls,
 	}
 	if wire.MaxCompletionTokens != 0 {
 		r.MaxTokens = wire.MaxCompletionTokens
 	}
-	if len(wire.ToolChoice) > 0 && string(wire.ToolChoice) != "null" {
-		var mode string
-		if json.Unmarshal(wire.ToolChoice, &mode) == nil {
-			switch ir.ToolChoiceMode(mode) {
-			case ir.ToolAuto, ir.ToolNone, ir.ToolRequired:
-				r.ToolChoice = &ir.ToolChoice{Mode: ir.ToolChoiceMode(mode)}
-			default:
-				return r, fmt.Errorf("invalid tool_choice")
-			}
-		} else {
-			var choice tool
-			if err := json.Unmarshal(wire.ToolChoice, &choice); err != nil || choice.Type != "function" || choice.Function.Name == "" {
-				return r, fmt.Errorf("invalid function tool_choice")
-			}
-			r.ToolChoice = &ir.ToolChoice{Mode: ir.ToolFunction, Name: choice.Function.Name}
-		}
+	var err error
+	r.ToolChoice, err = parseToolChoice(wire.ToolChoice)
+	if err != nil {
+		return r, fmt.Errorf("tool_choice: %w", err)
 	}
-	for _, t := range wire.Tools {
-		if t.Type != "function" || t.Function.Name == "" {
-			return r, fmt.Errorf("unsupported tool")
-		}
-		r.Tools = append(r.Tools, ir.Tool{Name: t.Function.Name, Description: t.Function.Description, Parameters: t.Function.Parameters, Strict: t.Function.Strict})
+	r.Tools, err = parseTools(wire.Tools)
+	if err != nil {
+		return r, err
 	}
-	for _, m := range wire.Messages {
-		switch m.Role {
-		case "system", "user", "assistant", "tool":
-		default:
-			return r, fmt.Errorf("unsupported message role %q", m.Role)
+	for i, m := range wire.Messages {
+		parsed, err := parseMessage(m)
+		if err != nil {
+			return r, fmt.Errorf("messages[%d]: %w", i, err)
 		}
-		out := ir.Message{Role: m.Role}
-		if len(m.Content) > 0 && string(m.Content) != "null" {
-			var text string
-			if json.Unmarshal(m.Content, &text) == nil {
-				out.Parts = append(out.Parts, ir.Part{Kind: ir.Text, Text: text})
-			} else {
-				var parts []contentPart
-				if err := json.Unmarshal(m.Content, &parts); err != nil {
-					return r, err
-				}
-				for _, p := range parts {
-					switch p.Type {
-					case "text":
-						out.Parts = append(out.Parts, ir.Part{Kind: ir.Text, Text: p.Text})
-					case "image_url":
-						if p.ImageURL == nil {
-							return r, fmt.Errorf("missing image_url")
-						}
-						out.Parts = append(out.Parts, ir.Part{Kind: ir.Image, URL: p.ImageURL.URL})
-					default:
-						return r, fmt.Errorf("unsupported content type %q", p.Type)
-					}
-				}
-			}
-		}
-		if m.Role == "tool" {
-			if m.ToolCallID == "" {
-				return r, fmt.Errorf("missing tool_call_id")
-			}
-			for i := range out.Parts {
-				if out.Parts[i].Kind == ir.Text {
-					out.Parts[i].Kind = ir.ToolResult
-					out.Parts[i].CallID = m.ToolCallID
-				}
-			}
-		}
-		if m.Reasoning != "" {
-			out.Parts = append(out.Parts, ir.Part{Kind: ir.Reasoning, Text: m.Reasoning})
-		}
-		for _, t := range m.ToolCalls {
-			if t.Type != "function" || t.ID == "" || t.Function.Name == "" {
-				return r, fmt.Errorf("invalid tool call")
-			}
-			args := t.Function.Arguments
-			if args == "" {
-				args = "{}"
-			}
-			var object map[string]json.RawMessage
-			if json.Unmarshal([]byte(args), &object) != nil || object == nil {
-				return r, fmt.Errorf("invalid tool arguments")
-			}
-			out.Parts = append(out.Parts, ir.Part{Kind: ir.ToolCall, CallID: t.ID, Name: t.Function.Name, Args: json.RawMessage(args)})
-		}
-		r.Messages = append(r.Messages, out)
+		r.Messages = append(r.Messages, parsed)
 	}
 	return r, nil
 }
+
+func parseToolChoice(raw json.RawMessage) (*ir.ToolChoice, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, nil
+	}
+	var mode ir.ToolChoiceMode
+	if json.Unmarshal(raw, &mode) == nil {
+		switch mode {
+		case ir.ToolChoiceAuto, ir.ToolChoiceNone, ir.ToolChoiceRequired:
+			return &ir.ToolChoice{Mode: mode}, nil
+		default:
+			return nil, fmt.Errorf("unsupported mode %q", mode)
+		}
+	}
+	var choice toolChoiceObject
+	if err := json.Unmarshal(raw, &choice); err != nil {
+		return nil, err
+	}
+	if choice.Type != "function" {
+		return nil, fmt.Errorf("type: expected function")
+	}
+	if choice.Function.Name == "" {
+		return nil, fmt.Errorf("function.name: required")
+	}
+	return &ir.ToolChoice{Mode: ir.ToolChoiceFunction, Name: choice.Function.Name}, nil
+}
+
+func parseTools(tools []toolDef) ([]ir.Tool, error) {
+	var out []ir.Tool
+	for i, t := range tools {
+		if t.Type != "function" {
+			return nil, fmt.Errorf("tools[%d].type: expected function", i)
+		}
+		if t.Function.Name == "" {
+			return nil, fmt.Errorf("tools[%d].function.name: required", i)
+		}
+		out = append(out, ir.Tool{Name: t.Function.Name, Description: t.Function.Description, Parameters: t.Function.Parameters, Strict: t.Function.Strict})
+	}
+	return out, nil
+}
+
+func parseRole(role string) (ir.Role, error) {
+	switch role {
+	case "system", "developer":
+		return ir.RoleSystem, nil
+	case "user":
+		return ir.RoleUser, nil
+	case "assistant":
+		return ir.RoleAssistant, nil
+	case "tool":
+		return ir.RoleTool, nil
+	default:
+		return "", fmt.Errorf("role: unsupported value %q", role)
+	}
+}
+
+func parseMessage(m message) (ir.Message, error) {
+	role, err := parseRole(m.Role)
+	if err != nil {
+		return ir.Message{}, err
+	}
+	parts, err := parseContent(m.Content)
+	if err != nil {
+		return ir.Message{}, fmt.Errorf("content: %w", err)
+	}
+	if role == ir.RoleTool {
+		parts, err = parseToolResult(parts, m.ToolCallID)
+		if err != nil {
+			return ir.Message{}, err
+		}
+	}
+	if m.Reasoning != "" {
+		parts = append(parts, ir.Part{Kind: ir.PartReasoning, Text: m.Reasoning})
+	}
+	calls, err := parseToolCalls(m.ToolCalls)
+	if err != nil {
+		return ir.Message{}, err
+	}
+	return ir.Message{Role: role, Parts: append(parts, calls...)}, nil
+}
+
+func parseContent(raw json.RawMessage) ([]ir.Part, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, nil
+	}
+	var text string
+	if json.Unmarshal(raw, &text) == nil {
+		return []ir.Part{{Kind: ir.PartText, Text: text}}, nil
+	}
+	var content []contentPart
+	if err := json.Unmarshal(raw, &content); err != nil {
+		return nil, err
+	}
+	var parts []ir.Part
+	for i, p := range content {
+		switch p.Type {
+		case "text":
+			parts = append(parts, ir.Part{Kind: ir.PartText, Text: p.Text})
+		case "image_url":
+			if p.ImageURL == nil || p.ImageURL.URL == "" {
+				return nil, fmt.Errorf("[%d].image_url.url: required", i)
+			}
+			parts = append(parts, ir.Part{Kind: ir.PartImage, URL: p.ImageURL.URL})
+		default:
+			return nil, fmt.Errorf("[%d].type: unsupported value %q", i, p.Type)
+		}
+	}
+	return parts, nil
+}
+
+func parseToolResult(parts []ir.Part, callID string) ([]ir.Part, error) {
+	if callID == "" {
+		return nil, fmt.Errorf("tool_call_id: required")
+	}
+	if len(parts) == 0 {
+		return []ir.Part{{Kind: ir.PartToolResult, CallID: callID}}, nil
+	}
+	for i := range parts {
+		if parts[i].Kind == ir.PartText {
+			parts[i].Kind = ir.PartToolResult
+			parts[i].CallID = callID
+		}
+	}
+	return parts, nil
+}
+
+func parseToolCalls(calls []toolCall) ([]ir.Part, error) {
+	var parts []ir.Part
+	for i, t := range calls {
+		if t.Type != "function" {
+			return nil, fmt.Errorf("tool_calls[%d].type: expected function", i)
+		}
+		if t.ID == "" {
+			return nil, fmt.Errorf("tool_calls[%d].id: required", i)
+		}
+		if t.Function.Name == "" {
+			return nil, fmt.Errorf("tool_calls[%d].function.name: required", i)
+		}
+		args := t.Function.Arguments
+		if args == "" {
+			args = "{}"
+		}
+		var object map[string]json.RawMessage
+		if json.Unmarshal([]byte(args), &object) != nil || object == nil {
+			return nil, fmt.Errorf("tool_calls[%d].function.arguments: expected JSON object", i)
+		}
+		parts = append(parts, ir.Part{Kind: ir.PartToolCall, CallID: t.ID, Name: t.Function.Name, Args: json.RawMessage(args)})
+	}
+	return parts, nil
+}
+
 func Build(r ir.Request) ([]byte, error) {
-	w := request{Model: r.Model, Stream: r.Stream, MaxTokens: r.MaxTokens, Temperature: r.Temperature, TopP: r.TopP, ParallelToolCalls: r.ParallelToolCalls}
+	choice, err := buildToolChoice(r.ToolChoice)
+	if err != nil {
+		return nil, fmt.Errorf("tool_choice: %w", err)
+	}
+	w := request{
+		Model:             r.Model,
+		Stream:            r.Stream,
+		MaxTokens:         r.MaxTokens,
+		Temperature:       r.Temperature,
+		TopP:              r.TopP,
+		ParallelToolCalls: r.ParallelToolCalls,
+		ToolChoice:        choice,
+		Tools:             buildTools(r.Tools),
+	}
 	if r.Stream {
 		w.StreamOptions = &streamOptions{IncludeUsage: true}
 	}
-	if r.ToolChoice != nil {
-		switch r.ToolChoice.Mode {
-		case ir.ToolAuto, ir.ToolNone, ir.ToolRequired:
-			w.ToolChoice, _ = json.Marshal(r.ToolChoice.Mode)
-		case ir.ToolFunction:
-			w.ToolChoice, _ = json.Marshal(tool{Type: "function", Function: function{Name: r.ToolChoice.Name}})
+	for i, m := range r.Messages {
+		built, err := buildMessage(m)
+		if err != nil {
+			return nil, fmt.Errorf("messages[%d]: %w", i, err)
+		}
+		w.Messages = append(w.Messages, built)
+	}
+	body, err := json.Marshal(w)
+	if err != nil {
+		return nil, fmt.Errorf("request: %w", err)
+	}
+	return body, nil
+}
+
+func buildToolChoice(choice *ir.ToolChoice) (json.RawMessage, error) {
+	if choice == nil {
+		return nil, nil
+	}
+	switch choice.Mode {
+	case ir.ToolChoiceAuto, ir.ToolChoiceNone, ir.ToolChoiceRequired:
+		return json.Marshal(choice.Mode)
+	case ir.ToolChoiceFunction:
+		return json.Marshal(toolChoiceObject{Type: "function", Function: functionName{Name: choice.Name}})
+	default:
+		return nil, fmt.Errorf("unsupported mode %q", choice.Mode)
+	}
+}
+
+func buildTools(tools []ir.Tool) []toolDef {
+	var out []toolDef
+	for _, t := range tools {
+		out = append(out, toolDef{Type: "function", Function: functionDef{Name: t.Name, Description: t.Description, Parameters: t.Parameters, Strict: t.Strict}})
+	}
+	return out
+}
+
+func buildMessage(m ir.Message) (message, error) {
+	content, err := buildContent(m.Parts)
+	if err != nil {
+		return message{}, fmt.Errorf("content: %w", err)
+	}
+	out := message{Role: string(m.Role), Content: content}
+	for _, p := range m.Parts {
+		switch p.Kind {
+		case ir.PartReasoning:
+			out.Reasoning += p.Text
+		case ir.PartToolCall:
+			out.ToolCalls = append(out.ToolCalls, toolCall{ID: p.CallID, Type: "function", Function: functionCall{Name: p.Name, Arguments: string(p.Args)}})
+		case ir.PartToolResult:
+			out.ToolCallID = p.CallID
+		}
+	}
+	return out, nil
+}
+
+func buildContent(parts []ir.Part) (json.RawMessage, error) {
+	var content []contentPart
+	for i, p := range parts {
+		switch p.Kind {
+		case ir.PartText, ir.PartToolResult:
+			content = append(content, contentPart{Type: "text", Text: p.Text})
+		case ir.PartImage:
+			content = append(content, contentPart{Type: "image_url", ImageURL: &imageURL{URL: p.URL}})
+		case ir.PartReasoning, ir.PartToolCall: // These parts have dedicated message fields.
 		default:
-			return nil, fmt.Errorf("invalid tool choice mode")
+			return nil, fmt.Errorf("parts[%d].kind: unsupported value %q", i, p.Kind)
 		}
 	}
-	for _, t := range r.Tools {
-		w.Tools = append(w.Tools, tool{Type: "function", Function: function{Name: t.Name, Description: t.Description, Parameters: t.Parameters, Strict: t.Strict}})
+	if len(content) == 0 {
+		return json.RawMessage("null"), nil
 	}
-	for _, m := range r.Messages {
-		out := message{Role: m.Role}
-		var content []contentPart
-		for _, p := range m.Parts {
-			switch p.Kind {
-			case ir.Text:
-				content = append(content, contentPart{Type: "text", Text: p.Text})
-			case ir.Image:
-				content = append(content, contentPart{Type: "image_url", ImageURL: &struct {
-					URL string `json:"url"`
-				}{p.URL}})
-			case ir.Reasoning:
-				out.Reasoning += p.Text
-			case ir.ToolCall:
-				out.ToolCalls = append(out.ToolCalls, toolCall{ID: p.CallID, Type: "function", Function: function{Name: p.Name, Arguments: string(p.Args)}})
-			case ir.ToolResult:
-				out.ToolCallID = p.CallID
-				content = append(content, contentPart{Type: "text", Text: p.Text})
-			default:
-				return nil, fmt.Errorf("unsupported part kind %q", p.Kind)
-			}
-		}
-		if len(content) == 1 && content[0].Type == "text" {
-			out.Content, _ = json.Marshal(content[0].Text)
-		} else if len(content) > 0 {
-			out.Content, _ = json.Marshal(content)
-		} else {
-			out.Content = json.RawMessage("null")
-		}
-		w.Messages = append(w.Messages, out)
+	if len(content) == 1 && content[0].Type == "text" {
+		return json.Marshal(content[0].Text)
 	}
-	return json.Marshal(w)
+	return json.Marshal(content)
 }

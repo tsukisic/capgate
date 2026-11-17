@@ -1,0 +1,44 @@
+package sse_test
+
+import (
+	"bufio"
+	"errors"
+	"io"
+	"strings"
+	"testing"
+
+	"github.com/tsukisic/gateway/internal/protocol/sse"
+)
+
+func TestFrames(t *testing.T) {
+	reader := sse.NewReader(strings.NewReader(": heartbeat\r\nevent: ignored\r\n\r\nevent: response.delta\r\ndata: first\r\ndata: second\r\n\r\ndata: tail\n\ndata: incomplete\n"))
+	first, err := reader.Next()
+	if err != nil || first.Event != "response.delta" || string(first.Data) != "first\nsecond" {
+		t.Fatalf("first: %+v %v", first, err)
+	}
+	second, err := reader.Next()
+	if err != nil || second.Event != "" || string(second.Data) != "tail" {
+		t.Fatalf("second: %+v %v", second, err)
+	}
+	if _, err = reader.Next(); err != io.EOF {
+		t.Fatal(err)
+	}
+}
+
+func TestLineLimit(t *testing.T) {
+	for _, ending := range []string{"\n", "\r\n"} {
+		for _, extra := range []int{0, 1} {
+			body := "data: " + strings.Repeat("x", sse.MaxLineBytes-len("data: ")+extra) + ending + ending
+			frame, err := sse.NewReader(strings.NewReader(body)).Next()
+			if extra == 1 {
+				if !errors.Is(err, bufio.ErrTooLong) {
+					t.Fatalf("expected line limit, got %v", err)
+				}
+				continue
+			}
+			if err != nil || len(frame.Data) != sse.MaxLineBytes-len("data: ") {
+				t.Fatalf("boundary: %d %v", len(frame.Data), err)
+			}
+		}
+	}
+}

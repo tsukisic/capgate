@@ -140,7 +140,7 @@ worker 收到 SIGTERM 后停止拉取，处理完当前批次并提交 offset �
 
 HTTP Client 整体超时为零；Transport 等响应头上限 60 秒；流读取有独立的 120 秒空闲计时器，收到一行后重置，超时取消上游 context。SSE 单行上限 8 MiB，超过上限（含 scanner 缓冲超限）记为 sse_line_too_large；流空闲到期记为 upstream_idle_timeout，其余读错误或缺少完整 `[DONE]` 帧的 EOF 记为 broken_stream。入口请求体上限 32 MiB，超过上限返回 413，其他正文读取失败返回 400。客户端 context 取消会关闭上游请求，最终状态为 client_canceled；代理返回前关闭响应体并停止计时器。
 
-[call 契约](../internal/call/call.go) 定义 Call、Attempt、Outcome 与内部传输原因 Status，持久化终态由 Attempt.Terminal 统一映射。Outcome 返回终态、可选 usage、可选首包观察时间、结束时间与 attempts；每次 attempt 包含上游、模型、协议、起止时间、HTTP 状态和用量。0.2.0 起首包时间指 Chat 旁路解码器首次产出 TextDelta、ReasoningDelta 或 ToolCallStart 的时间；角色帧、空内容与纯 usage 帧保持首包时间为空。非流式响应在完整正文解码时观察该时间。Attempt.Terminal 以此内容边界判定部分输出失败。usage 缺失保持 nil，流式使用上游提供的 usage 帧；网关对 stream:true 设置 stream_options.include_usage:true，保留其他 stream_options 字段，因为兼容上游依赖此选项才在流末报告 usage；usage 帧原样透传。报告用量时 usage_status=reported，否则 unknown。handler 在 Forward 前创建请求记录，返回后用独立于客户端取消的 context 持久化 Outcome，代理层保持与账本解耦。身份与记账由入口组装。
+[call 契约](../internal/call/call.go) 定义 Call、Attempt、Outcome 与内部传输原因 Status，持久化终态由 Attempt.Terminal 统一映射。Outcome 返回终态、可选 usage、可选首包观察时间、结束时间与 attempts；每次 attempt 包含上游、模型、协议、起止时间、HTTP 状态和用量。Attempt.FirstByteAt 由代理首次读到上游响应正文字节时设置，写入 attempts.first_byte_ms。Attempt.FirstOutputAt 与 Outcome.FirstOutputAt 由 Chat 旁路解码器首次产出 EventTextDelta、EventReasoningDelta 或 EventToolCallStart 时设置，写入 requests.first_output_ms。角色帧、空内容与纯 usage 帧到达时，首字节可已有值，首个有效内容时间保持为空。非流式响应在完整正文解码时观察首个有效内容。Attempt.Terminal 使用 FirstOutputAt 判定部分输出失败。usage 缺失保持 nil，流式使用上游提供的 usage 帧；网关对 stream:true 设置 stream_options.include_usage:true，保留其他 stream_options 字段，因为兼容上游依赖此选项才在流末报告 usage；usage 帧原样透传。报告用量时 usage_status=reported，否则 unknown。handler 在 Forward 前创建请求记录，返回后用独立于客户端取消的 context 持久化 Outcome，代理层保持与账本解耦。身份与记账由入口组装。
 
 ### 4.1 IR
 
@@ -160,12 +160,12 @@ Chat 的 `max_tokens` 与 `max_completion_tokens` 都映射到 MaxTokens，同�
 
 只有一种协议拥有的字段（如 Chat 的 stop、seed、response_format、frequency_penalty、n）留在原始请求：同协议路径透传这些字段，跨协议路径经 IR 构建时丢弃。Chat 解码与转换读取第一个 choice；同协议透传保留上游返回的全部 choice。
 
-Event 使用类型化的 Start、TextDelta、ReasoningDelta、ToolCallStart、ToolArgsDelta、Stop、UsageEvent 与 Error。Usage 保存输入、输出和总 token；Result 保存内容 Parts、结束原因及可选 Usage，usage 缺失保持 nil。Collector 把 Event 流累积成 Result：工具调用的 Index 各自定位 Part 和参数缓冲区，交错参数互不串位；文本和推理的连续增量归并到对应 Part。响应编码器由调用者提供响应 ID、模型名与创建时间；Stop 输出结束原因，Close 在尾部 usage 之后写 DONE。流必须有完整 DONE 帧，提前 EOF 返回断流错误。
+Message.Role 使用 RoleSystem、RoleUser、RoleAssistant、RoleTool；Chat 的 developer 角色归一到 RoleSystem。Part.Kind 使用 PartText、PartImage、PartToolCall、PartToolResult、PartReasoning；工具选择模式使用 ToolChoiceAuto、ToolChoiceNone、ToolChoiceRequired、ToolChoiceFunction。Event.Kind 使用 EventStart、EventTextDelta、EventReasoningDelta、EventToolCallStart、EventToolArgsDelta、EventStop、EventUsage、EventError。Event.Stop 与 Result.Stop 使用 StopReason，预定义 StopReasonStop、StopReasonLength、StopReasonToolCalls、StopReasonContentFilter；Chat 解码保留未知结束原因，Responses 编码器按默认分支映射。Usage 保存输入、输出和总 token；Result 保存内容 Parts、结束原因及可选 Usage，usage 缺失保持 nil。Collector 把 Event 流累积成 Result：工具调用的 Index 各自定位 Part 和参数缓冲区，交错参数互不串位；文本和推理的连续增量归并到对应 Part。响应编码器由调用者提供响应 ID、模型名与创建时间；Stop 输出结束原因，Close 在尾部 usage 之后写 DONE。DecodeChunk 解码流式分片，DecodeResponse 解码非流式整包；SSE 流读取使用 [共用帧读取器](../internal/protocol/sse/sse.go)。该包统一维护行长度上限、原始行扫描和 event/data 分帧，Chat 与后续 Responses 解码器复用它。同协议代理逐行转发原始字节，使用同一个 Framer 观察完整帧。流必须有完整 DONE 帧，提前 EOF 返回断流错误。
 
 管线里所有和协议无关的规则都写在 IR 上：
 
-- **首个有效内容**：第一个 `TextDelta`、`ReasoningDelta` 或 `ToolCallStart` 事件。0.3.0 起在此之前的事件缓存在网关里，之前出错可以换上游。
-- **计量**：只读 `Usage` 事件。
+- **首个有效内容**：第一个 `EventTextDelta`、`EventReasoningDelta` 或 `EventToolCallStart` 事件。0.3.0 起在此之前的事件缓存在网关里，之前出错可以换上游。
+- **计量**：只读 `EventUsage` 事件。
 - **断流**：0.3.0 起首个有效内容之后解码器报错，编码器按客户端协议写错误帧。
 
 客户端协议和上游协议相同时，原始字节直接转发，解码器旁路运行，只用来判断首个有效内容和读取 usage。
@@ -484,7 +484,7 @@ service Knowledge {
 
 请求与尝试表见 [请求迁移](../migrations/00002_requests.sql)。0.1.0 引入全部列；parent_request_id 为可空的知识库子调用归属预留（0.4.0）；caller_id 从 0.1.0 起必填，当前写默认用户，v1.2 委托调用支持与计费归属不同的调用者，reserved_amount、cost 为 v1.3 结算预留，分别默认零和空。trace_id 从 X-Trace-Id 读取。consumer_id/trace_id 与 started_at 索引支持过滤，started_at 与 id 支持稳定分页，running 部分索引支持清扫。
 
-requests.status 使用 running | ok | rejected | upstream_failed | broken_after_output | client_canceled | abandoned；attempts.outcome 使用 ok | retryable_error | fatal_error | timeout | broken_after_output | canceled。RequestStatus 与 AttemptOutcome 在 call 包定义类型化常量，供账本与查询复用；代理内部细分原因由 call.Attempt.Terminal 唯一映射，原因码写 attempts.error。整体请求 deadline 到期使用 request_timeout，流中空闲超时使用 upstream_idle_timeout；输出前均映射 upstream_failed/timeout，输出后均映射 broken_after_output。首包时间存在即视为已输出，成功 HTTP 响应在此后中断记 broken_after_output；客户端取消记 client_canceled/canceled。0.1.0 每次代理调用先插入 running，返回后在同一事务插入 attempts 并更新请求，结束写入使用独立五秒 context，写入失败记录 request_id。清扫仅更新过期 running，后续正常结束可补齐终态与用量。
+requests.status 使用 running | ok | rejected | upstream_failed | broken_after_output | client_canceled | abandoned；attempts.outcome 使用 ok | retryable_error | fatal_error | timeout | broken_after_output | canceled。RequestStatus 与 AttemptOutcome 在 call 包定义类型化常量，供账本与查询复用；代理内部细分原因由 call.Attempt.Terminal 唯一映射，原因码写 attempts.error。整体请求 deadline 到期使用 request_timeout，流中空闲超时使用 upstream_idle_timeout；输出前均映射 upstream_failed/timeout，输出后均映射 broken_after_output。首个有效内容时间（FirstOutputAt）存在即视为已输出，成功 HTTP 响应在此后中断记 broken_after_output；客户端取消记 client_canceled/canceled。0.1.0 每次代理调用先插入 running，返回后在同一事务插入 attempts 并更新请求，结束写入使用独立五秒 context，写入失败记录 request_id。清扫仅更新过期 running，后续正常结束可补齐终态与用量。
 
 以下为后续版本的数据模型：
 

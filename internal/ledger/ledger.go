@@ -77,7 +77,7 @@ func (l *Ledger) Finish(c call.Call, out call.Outcome) error {
     first_output_ms = ?, duration_ms = ?, finished_at = ?
    WHERE id = ?`,
 			status, input, output, usage,
-			milliseconds(c.StartedAt, out.FirstByteAt), out.EndedAt.Sub(c.StartedAt).Milliseconds(), out.EndedAt,
+			milliseconds(c.StartedAt, out.FirstOutputAt), out.EndedAt.Sub(c.StartedAt).Milliseconds(), out.EndedAt,
 			c.ID,
 		).Error
 	})

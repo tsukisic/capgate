@@ -17,13 +17,13 @@ import (
 	"github.com/tsukisic/gateway/internal/call"
 	"github.com/tsukisic/gateway/internal/protocol/chat"
 	"github.com/tsukisic/gateway/internal/protocol/ir"
+	"github.com/tsukisic/gateway/internal/protocol/sse"
 	"github.com/tsukisic/gateway/internal/route"
 )
 
 const (
 	ResponseHeaderTimeout = 60 * time.Second
 	StreamIdleTimeout     = 120 * time.Second
-	MaxSSELineBytes       = 8 * 1024 * 1024
 )
 
 type Proxy struct{ client *http.Client }
@@ -59,11 +59,11 @@ func (p *Proxy) Forward(w http.ResponseWriter, r *http.Request, c call.Call, can
 		}
 		a.EndedAt = time.Now()
 		out = call.Outcome{
-			Status:      a.Status,
-			Usage:       a.Usage,
-			FirstByteAt: a.FirstByteAt,
-			EndedAt:     a.EndedAt,
-			Attempts:    []call.Attempt{a},
+			Status:        a.Status,
+			Usage:         a.Usage,
+			FirstOutputAt: a.FirstOutputAt,
+			EndedAt:       a.EndedAt,
+			Attempts:      []call.Attempt{a},
 		}
 	}()
 	ctx, cancel := context.WithCancel(r.Context())
@@ -83,7 +83,7 @@ func (p *Proxy) Forward(w http.ResponseWriter, r *http.Request, c call.Call, can
 	a.HTTPStatus = resp.StatusCode
 	w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
 	w.WriteHeader(resp.StatusCode)
-	reader := resp.Body
+	reader := &firstByteReader{Reader: resp.Body, attempt: &a}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 || !c.Stream {
 		a.Status = copyBody(w, reader, resp.StatusCode, &a)
 	} else {
@@ -112,7 +112,7 @@ func copyBody(w http.ResponseWriter, reader io.Reader, status int, a *call.Attem
 		return call.StatusClientWriteError
 	}
 	observer := newObserver(a)
-	_ = observer.decoder.Decode(data, false, observer.emit)
+	_ = observer.decoder.DecodeResponse(data, observer.emit)
 	if readErr != nil || status < 200 || status >= 300 {
 		return call.StatusUpstreamError
 	}
@@ -123,34 +123,26 @@ func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelFu
 	idle := newIdleTimer(cancel)
 	defer idle.stop()
 	scanner := bufio.NewScanner(reader)
-	scanner.Buffer(make([]byte, 64*1024), MaxSSELineBytes+3)
-	scanner.Split(sseLine)
-	done := false
+	scanner.Buffer(make([]byte, 64*1024), sse.MaxLineBytes+3)
+	scanner.Split(sse.ScanLine)
 	observer := newObserver(a)
-	var frameData [][]byte
+	var framer sse.Framer
 	for scanner.Scan() {
 		idle.reset()
 		rawLine := scanner.Bytes()
 		line := bytes.TrimSuffix(bytes.TrimSuffix(rawLine, []byte("\n")), []byte("\r"))
-		if len(line) > MaxSSELineBytes {
+		if len(line) > sse.MaxLineBytes {
 			return call.StatusSSELineTooLarge
 		}
-		if bytes.HasPrefix(line, []byte("data:")) {
-			data := bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:")))
-			if bytes.Equal(data, []byte("[DONE]")) {
-				done = true
-			} else {
-				frameData = append(frameData, bytes.Clone(data))
-			}
+		frame, complete := framer.AddLine(rawLine)
+		done := complete && bytes.Equal(frame.Data, []byte("[DONE]"))
+		if complete && !done {
+			_ = observer.decoder.DecodeChunk(frame.Data, observer.emit)
 		}
 		if _, err := w.Write(rawLine); err != nil {
 			return call.StatusClientWriteError
 		}
 		if len(line) == 0 {
-			if len(frameData) > 0 {
-				_ = observer.decoder.Decode(bytes.Join(frameData, []byte("\n")), true, observer.emit)
-				frameData = nil
-			}
 			if err := http.NewResponseController(w).Flush(); err != nil {
 				return call.StatusClientWriteError
 			}
@@ -207,12 +199,12 @@ type observer struct {
 func newObserver(a *call.Attempt) *observer {
 	return &observer{emit: func(e ir.Event) {
 		switch e.Kind {
-		case ir.TextDelta, ir.ReasoningDelta, ir.ToolCallStart:
-			if a.FirstByteAt == nil {
+		case ir.EventTextDelta, ir.EventReasoningDelta, ir.EventToolCallStart:
+			if a.FirstOutputAt == nil {
 				now := time.Now()
-				a.FirstByteAt = &now
+				a.FirstOutputAt = &now
 			}
-		case ir.UsageEvent:
+		case ir.EventUsage:
 			a.Usage = &call.Usage{PromptTokens: e.Usage.InputTokens, CompletionTokens: e.Usage.OutputTokens, TotalTokens: e.Usage.TotalTokens}
 		}
 	}}
@@ -223,13 +215,16 @@ func WriteError(w http.ResponseWriter, status int, code string) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"message": code, "type": "gateway_error", "code": code}})
 }
 
-// sseLine retains delimiters so CRLF and LF upstream frames keep their bytes.
-func sseLine(data []byte, atEOF bool) (int, []byte, error) {
-	if i := bytes.IndexByte(data, '\n'); i >= 0 {
-		return i + 1, data[:i+1], nil
+type firstByteReader struct {
+	io.Reader
+	attempt *call.Attempt
+}
+
+func (r *firstByteReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if n > 0 && r.attempt.FirstByteAt == nil {
+		now := time.Now()
+		r.attempt.FirstByteAt = &now
 	}
-	if atEOF && len(data) > 0 {
-		return len(data), data, nil
-	}
-	return 0, nil, nil
+	return n, err
 }

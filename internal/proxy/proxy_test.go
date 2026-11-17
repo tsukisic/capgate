@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/tsukisic/gateway/internal/protocol/ir"
+	"github.com/tsukisic/gateway/internal/protocol/sse"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -37,7 +38,7 @@ func TestForward(t *testing.T) {
 			defer upstream.Close()
 			w := httptest.NewRecorder()
 			outcome := New().Forward(w, httptest.NewRequest("POST", "/", nil), call.Call{Stream: stream}, route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY"}}, []byte(`{}`))
-			if w.Body.String() != expected || outcome.Status != call.StatusSucceeded || outcome.Usage == nil || outcome.Usage.TotalTokens != 5 || outcome.FirstByteAt == nil {
+			if w.Body.String() != expected || outcome.Status != call.StatusSucceeded || outcome.Usage == nil || outcome.Usage.TotalTokens != 5 || outcome.FirstOutputAt == nil {
 				t.Fatalf("status=%s usage=%v bytes=%d", outcome.Status, outcome.Usage, w.Body.Len())
 			}
 		})
@@ -85,7 +86,7 @@ func TestCancelUpstream(t *testing.T) {
 func TestOversizedSSELine(t *testing.T) {
 	t.Setenv("TEST_UPSTREAM_KEY", "test-key")
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, "data: "+strings.Repeat("x", MaxSSELineBytes+1024)+"\n\n")
+		_, _ = io.WriteString(w, "data: "+strings.Repeat("x", sse.MaxLineBytes+1024)+"\n\n")
 	}))
 	defer upstream.Close()
 	out := New().Forward(httptest.NewRecorder(), httptest.NewRequest("POST", "/", nil), call.Call{Stream: true}, route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY"}}, []byte(`{}`))
@@ -125,7 +126,7 @@ func TestRecordedResponses(t *testing.T) {
 			defer upstream.Close()
 			w := httptest.NewRecorder()
 			out := New().Forward(w, httptest.NewRequest("POST", "/", nil), call.Call{Stream: true}, route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY"}}, []byte(`{}`))
-			if !bytes.Equal(w.Body.Bytes(), raw) || out.Status != call.StatusSucceeded || out.FirstByteAt == nil || out.Usage == nil || out.Usage.PromptTokens != golden.Usage.InputTokens || out.Usage.CompletionTokens != golden.Usage.OutputTokens || out.Usage.TotalTokens != golden.Usage.TotalTokens {
+			if !bytes.Equal(w.Body.Bytes(), raw) || out.Status != call.StatusSucceeded || out.FirstOutputAt == nil || out.Usage == nil || out.Usage.PromptTokens != golden.Usage.InputTokens || out.Usage.CompletionTokens != golden.Usage.OutputTokens || out.Usage.TotalTokens != golden.Usage.TotalTokens {
 				t.Fatalf("observation: %+v", out)
 			}
 		})
@@ -149,7 +150,10 @@ func TestFirstContentBoundary(t *testing.T) {
 			}))
 			defer upstream.Close()
 			out := New().Forward(httptest.NewRecorder(), httptest.NewRequest("POST", "/", nil), call.Call{Stream: true}, route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY"}}, []byte(`{}`))
-			if (out.FirstByteAt != nil) != tc.content {
+			if out.Attempts[0].FirstByteAt == nil {
+				t.Fatal("missing upstream first byte")
+			}
+			if (out.FirstOutputAt != nil) != tc.content {
 				t.Fatalf("first content: %+v", out)
 			}
 		})

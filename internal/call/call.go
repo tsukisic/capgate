@@ -27,19 +27,21 @@ type Attempt struct {
 	Protocol  string
 	StartedAt time.Time
 	EndedAt   time.Time
-	// FirstByteAt observes the first decoded text, reasoning or tool-call start.
+	// FirstByteAt observes the first upstream response body byte.
 	FirstByteAt *time.Time
-	HTTPStatus  int
-	Status      Status
-	Usage       *Usage
+	// FirstOutputAt observes the first decoded text, reasoning or tool-call start.
+	FirstOutputAt *time.Time
+	HTTPStatus    int
+	Status        Status
+	Usage         *Usage
 }
 
 type Outcome struct {
-	Status      Status
-	Usage       *Usage
-	FirstByteAt *time.Time
-	EndedAt     time.Time
-	Attempts    []Attempt
+	Status        Status
+	Usage         *Usage
+	FirstOutputAt *time.Time
+	EndedAt       time.Time
+	Attempts      []Attempt
 }
 
 // Status describes the internal transport result; Terminal maps it to persisted vocabulary.
@@ -92,7 +94,7 @@ const (
 )
 
 // Terminal is the single translation boundary from transport detail to ledger vocabulary.
-// FirstByteAt is the output boundary used for partial-response failures.
+// FirstOutputAt is the output boundary used for partial-response failures.
 func (a Attempt) Terminal() (status RequestStatus, outcome AttemptOutcome, detail string) {
 	switch a.Status {
 	case StatusSucceeded:
@@ -100,7 +102,7 @@ func (a Attempt) Terminal() (status RequestStatus, outcome AttemptOutcome, detai
 	case StatusClientCanceled:
 		return RequestClientCanceled, AttemptCanceled, string(a.Status)
 	}
-	if a.FirstByteAt != nil && (a.HTTPStatus == 0 || a.HTTPStatus >= 200 && a.HTTPStatus < 300) {
+	if a.FirstOutputAt != nil && (a.HTTPStatus == 0 || a.HTTPStatus >= 200 && a.HTTPStatus < 300) {
 		return RequestBrokenAfterOutput, AttemptBrokenAfterOutput, string(a.Status)
 	}
 	switch a.Status {
