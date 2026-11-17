@@ -89,7 +89,7 @@ func TestCrossUpstreamErrorMessage(t *testing.T) {
 			defer upstream.Close()
 			writer := httptest.NewRecorder()
 			out := New().DispatchCandidates(writer, httptest.NewRequest("POST", "/", nil), call.Call{Protocol: protocol.ProtocolResponses, Stream: true}, []route.Candidate{{Upstream: config.Upstream{BaseURL: upstream.URL, Protocol: protocol.ProtocolChat, APIKeyEnv: "TEST_UPSTREAM_KEY"}}}, fallbackRequest(t, protocol.ProtocolResponses, true))
-			if out.Status != call.StatusUpstreamError || writer.Code != 502 || !strings.Contains(writer.Body.String(), tc.want) || out.Attempts[0].FirstByteAt == nil {
+			if out.Status != call.StatusUpstreamError || writer.Code != 400 || !strings.Contains(writer.Body.String(), tc.want) || out.Attempts[0].FirstByteAt == nil {
 				t.Fatalf("%+v HTTP %d %s", out, writer.Code, writer.Body.String())
 			}
 		})

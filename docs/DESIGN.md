@@ -212,7 +212,7 @@ Command Code 的 deepseek/deepseek-v4-flash 接受任意名称 custom 工具：e
 
 [Codex 请求录制](../testdata/responses/) 包含初始请求及两轮 function_call/function_call_output/reasoning 历史；请求文本中的本地路径和称呼已匿名化，prompt_cache_key 使用固定占位值。录制中的 function 工具映射，namespace 工具拒绝，gw profile 关闭应用、MCP、多代理和搜索后只发送本地函数工具。profile 配置见 [README](../README.md#codex-接入)。
 
-候选耗尽或停止回退后，同协议非 2xx 沿用上游状态码与原始正文；跨协议非 2xx 由候选循环统一返回 502 upstream_error，message 保留上游 error.message；最多读取 64 KiB 错误正文，提取 error.message，缺失时使用 HTTP 状态文本。上游 2xx 后读取失败（断流、空闲超时、行或帧超限）且客户端尚未收到任何字节时，返回 502 `upstream_error`，message 为失败原因；流式输出已开始时客户端保留已收到的部分，错误帧随 0.3.0 加入。解析错误通过 ErrUnsupportedFeature 分类，400 message 保留字段位置。网关保存请求与尝试元数据，响应内容由客户端携带历史。
+候选耗尽或停止回退后，同协议非 2xx 沿用上游状态码与原始正文；跨协议非 2xx 由候选循环按客户端协议格式返回，沿用上游状态码，code 为 upstream_error，message 保留上游 error.message；最多读取 64 KiB 错误正文，提取 error.message，缺失时使用 HTTP 状态文本。上游 2xx 后读取失败（断流、空闲超时、行或帧超限）且客户端尚未收到任何字节时，返回 502 `upstream_error`，message 为失败原因；流式输出已开始时客户端保留已收到的部分，错误帧随 0.3.0 加入。解析错误通过 ErrUnsupportedFeature 分类，400 message 保留字段位置。网关保存请求与尝试元数据，响应内容由客户端携带历史。
 
 对照：higress `plugins/wasm-go/extensions/ai-proxy/provider/claude_to_openai.go` 为每对协议写一个直接转换器，N 种协议需要 N² 个；IR 方案需要 2N 个编解码器。
 

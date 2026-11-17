@@ -75,13 +75,19 @@ func finishDelivery(w http.ResponseWriter, delivery *bufferedResponse, c call.Ca
 	if out.Status == call.StatusSucceeded {
 		return delivery.commit()
 	}
+	status, code := http.StatusBadGateway, "upstream_error"
 	if len(out.Attempts) > 0 {
 		attempt := out.Attempts[len(out.Attempts)-1]
-		if request.Protocol == candidate.Upstream.Protocol && attempt.HTTPStatus >= 300 {
+		upstreamRejected := attempt.HTTPStatus >= 300
+		// Same protocol: the private output already holds the upstream error body verbatim.
+		if upstreamRejected && request.Protocol == candidate.Upstream.Protocol {
 			return delivery.commit()
 		}
+		// Cross protocol: keep the upstream status code with its error message in the client format.
+		if upstreamRejected {
+			status = attempt.HTTPStatus
+		}
 	}
-	status, code := http.StatusBadGateway, "upstream_error"
 	message := out.ErrorMessage
 	if message == "" {
 		message = string(out.Status)

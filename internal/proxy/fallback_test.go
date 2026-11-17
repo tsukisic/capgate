@@ -273,3 +273,18 @@ func TestFinalTransportErrorReplacesPrivateOutput(t *testing.T) {
 		}
 	}
 }
+
+func TestCrossUpstreamRejectionKeepsStatus(t *testing.T) {
+	t.Setenv("TEST_FALLBACK_KEY", "fixture")
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = fmt.Fprint(w, `{"error":{"message":"temperature out of range"}}`)
+	}))
+	defer up.Close()
+	writer := httptest.NewRecorder()
+	candidate := fallbackCandidate(up.URL, protocol.ProtocolChat)
+	out := New().DispatchCandidates(writer, httptest.NewRequest("POST", "/", nil), call.Call{Protocol: protocol.ProtocolResponses, Stream: true}, []route.Candidate{candidate, candidate}, fallbackRequest(t, protocol.ProtocolResponses, true))
+	if len(out.Attempts) != 1 || writer.Code != http.StatusBadRequest || !strings.Contains(writer.Body.String(), `"message":"temperature out of range"`) {
+		t.Fatalf("%+v %d %s", out, writer.Code, writer.Body.String())
+	}
+}
