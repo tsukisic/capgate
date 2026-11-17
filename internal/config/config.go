@@ -103,9 +103,9 @@ type Candidate struct {
 	Model    string `mapstructure:"model"`
 }
 type Capability struct {
-	Name       string      `mapstructure:"name"`
-	Kind       string      `mapstructure:"kind"`
-	Candidates []Candidate `mapstructure:"candidates"`
+	Name       string         `mapstructure:"name"`
+	Kind       CapabilityKind `mapstructure:"kind"`
+	Candidates []Candidate    `mapstructure:"candidates"`
 }
 
 func (c Config) validateRoutes() error {
@@ -122,8 +122,8 @@ func (c Config) validateRoutes() error {
 		if upstreams[u.ID] {
 			return fmt.Errorf("%s.id: duplicate %q", field, u.ID)
 		}
-		if u.Protocol != protocol.ProtocolChat {
-			return fmt.Errorf("%s.protocol: must be %q", field, protocol.ProtocolChat)
+		if u.Protocol != protocol.ProtocolChat && u.Protocol != protocol.ProtocolResponses {
+			return fmt.Errorf("%s.protocol: must be chat or responses", field)
 		}
 		if u.APIKeyEnv == "" {
 			return fmt.Errorf("%s.api_key_env: required", field)
@@ -142,8 +142,8 @@ func (c Config) validateRoutes() error {
 		if names[cap.Name] {
 			return fmt.Errorf("%s.name: duplicate %q", field, cap.Name)
 		}
-		if cap.Kind != "chat" {
-			return fmt.Errorf("%s.kind: must be %q", field, protocol.ProtocolChat)
+		if cap.Kind != CapabilityChat {
+			return fmt.Errorf("%s.kind: must be %q", field, CapabilityChat)
 		}
 		if len(cap.Candidates) != 1 {
 			return fmt.Errorf("%s.candidates: exactly one candidate in 0.1.0", field)
@@ -160,3 +160,7 @@ func (c Config) validateRoutes() error {
 	}
 	return nil
 }
+
+type CapabilityKind string
+
+const CapabilityChat CapabilityKind = "chat"

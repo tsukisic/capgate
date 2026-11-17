@@ -1,0 +1,30 @@
+{
+  "Parts": [
+    {
+      "Kind": "reasoning",
+      "Text": "The user wants me to call weather twice in parallel, for Tokyo and Paris. I can do that in one block with two invokes."
+    },
+    {
+      "Kind": "tool_call",
+      "CallID": "call_00_r9wtqf7rmsbbu93s0unl3gcw",
+      "Name": "weather",
+      "Args": {
+        "city": "Tokyo"
+      }
+    },
+    {
+      "Kind": "tool_call",
+      "CallID": "call_01_uoyrgjw5fdww6fx86ztv3qcg",
+      "Name": "weather",
+      "Args": {
+        "city": "Paris"
+      }
+    }
+  ],
+  "Stop": "tool_calls",
+  "Usage": {
+    "InputTokens": 300,
+    "OutputTokens": 92,
+    "TotalTokens": 392
+  }
+}

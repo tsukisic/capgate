@@ -1,0 +1,75 @@
+event: response.created
+data: {"type":"response.created","response":{"created_at":1794905670,"id":"resp_2a90f1402rP_7GG_uLgreFCVmr3so_5EIYkJyMmSNbUJmanL0dcdgBELbJ13dqWTrfOXc4YVxXAgMx8C2ug0xzTK2jpZfUm4IzV0Gcg59ReeMgT1iGI6bVtA28KY88VdovcZ5J2UXLauNitN2n1eT5PKW-0Nbkl8MgTLmUi5M-6SAQ0N-UDmkRYfo3a783PFdHJAOqoXK9nUStec","model":"deepseek/deepseek-v4-flash","object":"response","output":[],"thinking":{"type":"enabled"},"service_tier":"default","status":"in_progress","tools":[{"name":"weather","type":"function","description":"Get weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false}}],"caching":{"type":"disabled"},"store":false},"sequence_number":0}
+
+event: response.in_progress
+data: {"type":"response.in_progress","response":{"created_at":1794905670,"id":"resp_2a90f1402rP_7GG_uLgreFCVmr3so_5EIYkJyMmSNbUJmanL0dcdgBELbJ13dqWTrfOXc4YVxXAgMx8C2ug0xzTK2jpZfUm4IzV0Gcg59ReeMgT1iGI6bVtA28KY88VdovcZ5J2UXLauNitN2n1eT5PKW-0Nbkl8MgTLmUi5M-6SAQ0N-UDmkRYfo3a783PFdHJAOqoXK9nUStec","model":"deepseek/deepseek-v4-flash","object":"response","output":[],"thinking":{"type":"enabled"},"service_tier":"default","status":"in_progress","tools":[{"name":"weather","type":"function","description":"Get weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false}}],"caching":{"type":"disabled"},"store":false},"sequence_number":1}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":0,"item":{"id":"72ca0a2c-108c-3a61-83a4-bee544a19a4e","type":"reasoning","summary":[],"status":"in_progress","encrypted_content":"dd7439ac-a649-458d-8ee5-559b5bc32c74-0"},"sequence_number":2}
+
+event: response.reasoning_summary_part.added
+data: {"type":"response.reasoning_summary_part.added","item_id":"72ca0a2c-108c-3a61-83a4-bee544a19a4e","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":""},"sequence_number":3}
+
+event: response.reasoning_summary_text.delta
+data: {"type":"response.reasoning_summary_text.delta","summary_index":0,"delta":"The","item_id":"72ca0a2c-108c-3a61-83a4-bee544a19a4e","output_index":0,"sequence_number":4}
+
+event: response.reasoning_summary_text.delta
+data: {"type":"response.reasoning_summary_text.delta","summary_index":0,"delta":" user wants me to call","item_id":"72ca0a2c-108c-3a61-83a4-bee544a19a4e","output_index":0,"sequence_number":5}
+
+event: response.reasoning_summary_text.delta
+data: {"type":"response.reasoning_summary_text.delta","summary_index":0,"delta":" weather","item_id":"72ca0a2c-108c-3a61-83a4-bee544a19a4e","output_index":0,"sequence_number":6}
+
+event: response.reasoning_summary_text.delta
+data: {"type":"response.reasoning_summary_text.delta","summary_index":0,"delta":" for Tokyo.","item_id":"72ca0a2c-108c-3a61-83a4-bee544a19a4e","output_index":0,"sequence_number":7}
+
+event: response.reasoning_summary_text.done
+data: {"type":"response.reasoning_summary_text.done","summary_index":0,"item_id":"72ca0a2c-108c-3a61-83a4-bee544a19a4e","output_index":0,"text":"The user wants me to call weather for Tokyo.","sequence_number":8}
+
+event: response.reasoning_summary_part.done
+data: {"type":"response.reasoning_summary_part.done","item_id":"72ca0a2c-108c-3a61-83a4-bee544a19a4e","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":"The user wants me to call weather for Tokyo."},"sequence_number":9}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","output_index":0,"item":{"id":"72ca0a2c-108c-3a61-83a4-bee544a19a4e","type":"reasoning","summary":[{"type":"summary_text","text":"The user wants me to call weather for Tokyo."}],"status":"completed","encrypted_content":"dd7439ac-a649-458d-8ee5-559b5bc32c74-0"},"sequence_number":10}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":1,"item":{"call_id":"call_00_et64f2schzi9nplbu0vi4fk6","name":"weather","type":"function_call","id":"6dcba037-492e-39c5-8417-342c3c6d0313","status":"in_progress"},"sequence_number":11}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","delta":"","item_id":"6dcba037-492e-39c5-8417-342c3c6d0313","output_index":1,"sequence_number":12}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","delta":"{","item_id":"6dcba037-492e-39c5-8417-342c3c6d0313","output_index":1,"sequence_number":13}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","delta":"\"","item_id":"6dcba037-492e-39c5-8417-342c3c6d0313","output_index":1,"sequence_number":14}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","delta":"city","item_id":"6dcba037-492e-39c5-8417-342c3c6d0313","output_index":1,"sequence_number":15}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","delta":"\"","item_id":"6dcba037-492e-39c5-8417-342c3c6d0313","output_index":1,"sequence_number":16}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","delta":": ","item_id":"6dcba037-492e-39c5-8417-342c3c6d0313","output_index":1,"sequence_number":17}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","delta":"\"","item_id":"6dcba037-492e-39c5-8417-342c3c6d0313","output_index":1,"sequence_number":18}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","delta":"Tokyo","item_id":"6dcba037-492e-39c5-8417-342c3c6d0313","output_index":1,"sequence_number":19}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","delta":"\"","item_id":"6dcba037-492e-39c5-8417-342c3c6d0313","output_index":1,"sequence_number":20}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","delta":"}","item_id":"6dcba037-492e-39c5-8417-342c3c6d0313","output_index":1,"sequence_number":21}
+
+event: response.function_call_arguments.done
+data: {"type":"response.function_call_arguments.done","item_id":"6dcba037-492e-39c5-8417-342c3c6d0313","output_index":1,"arguments":"{\"city\": \"Tokyo\"}","sequence_number":22}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","output_index":1,"item":{"arguments":"{\"city\": \"Tokyo\"}","call_id":"call_00_et64f2schzi9nplbu0vi4fk6","name":"weather","type":"function_call","id":"6dcba037-492e-39c5-8417-342c3c6d0313","status":"completed"},"sequence_number":23}
+
+event: response.completed
+data: {"type":"response.completed","response":{"created_at":1794905670,"id":"resp_2a90f1402rP_7GG_uLgreFCVmr3so_5EIYkJyMmSNbUJmanL0dcdgBELbJ13dqWTrfOXc4YVxXAgMx8C2ug0xzTK2jpZfUm4IzV0Gcg59ReeMgT1iGI6bVtA28KY88VdovcZ5J2UXLauNitN2n1eT5PKW-0Nbkl8MgTLmUi5M-6SAQ0N-UDmkRYfo3a783PFdHJAOqoXK9nUStec","model":"deepseek/deepseek-v4-flash","object":"response","output":[{"id":"72ca0a2c-108c-3a61-83a4-bee544a19a4e","type":"reasoning","summary":[{"type":"summary_text","text":"The user wants me to call weather for Tokyo."}],"status":"completed","encrypted_content":"dd7439ac-a649-458d-8ee5-559b5bc32c74-0"},{"arguments":"{\"city\": \"Tokyo\"}","call_id":"call_00_et64f2schzi9nplbu0vi4fk6","name":"weather","type":"function_call","id":"6dcba037-492e-39c5-8417-342c3c6d0313","status":"completed"}],"thinking":{"type":"enabled"},"service_tier":"default","status":"completed","tools":[{"name":"weather","type":"function","description":"Get weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false}}],"usage":{"input_tokens":293,"output_tokens":47,"total_tokens":340,"input_tokens_details":{"cached_tokens":0},"output_tokens_details":{"reasoning_tokens":10}},"caching":{"type":"disabled"},"store":false},"sequence_number":24}
+

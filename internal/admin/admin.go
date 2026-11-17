@@ -159,7 +159,7 @@ func capabilitiesFrom(cfg config.Config) Capabilities {
 		result.Upstreams = append(result.Upstreams, Upstream{ID: upstream.ID, BaseURL: upstream.BaseURL, Protocol: upstream.Protocol, APIKeyEnv: upstream.APIKeyEnv, MaxConcurrency: upstream.MaxConcurrency})
 	}
 	for _, configured := range cfg.Capabilities {
-		capability := Capability{Name: configured.Name, Kind: configured.Kind, Candidates: []Candidate{}}
+		capability := Capability{Name: configured.Name, Kind: string(configured.Kind), Candidates: []Candidate{}}
 		for _, candidate := range configured.Candidates {
 			capability.Candidates = append(capability.Candidates, Candidate{Upstream: candidate.Upstream, Model: candidate.Model})
 		}

@@ -215,3 +215,20 @@ func ValidateToolArguments(args json.RawMessage) error {
 	}
 	return nil
 }
+
+// ToolResultParts marks the text parts of a tool message as results of callID. Output without
+// text gets an empty result part first, because the call identity travels on a tool-result part.
+func ToolResultParts(parts []Part, callID string) []Part {
+	hasResult := false
+	for i := range parts {
+		if parts[i].Kind == PartText {
+			parts[i].Kind = PartToolResult
+			parts[i].CallID = callID
+			hasResult = true
+		}
+	}
+	if !hasResult {
+		parts = append([]Part{{Kind: PartToolResult, CallID: callID}}, parts...)
+	}
+	return parts
+}

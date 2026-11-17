@@ -1,0 +1,14 @@
+{
+  "Parts": [
+    {
+      "Kind": "reasoning",
+      "Text": "Okay, the user has asked for a very long story about the moon. This"
+    }
+  ],
+  "Stop": "stop",
+  "Usage": {
+    "InputTokens": 39,
+    "OutputTokens": 16,
+    "TotalTokens": 55
+  }
+}

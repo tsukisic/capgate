@@ -1,6 +1,7 @@
 package config
 
 import (
+	"github.com/tsukisic/gateway/internal/protocol"
 	"os"
 	"path/filepath"
 	"strings"
@@ -38,7 +39,7 @@ func TestRouteValidationFields(t *testing.T) {
 		change func(*Config)
 		want   string
 	}{
-		{"protocol", func(c *Config) { c.Upstreams[0].Protocol = "responses" }, `upstreams[0].protocol: must be "chat"`},
+		{"protocol", func(c *Config) { c.Upstreams[0].Protocol = "invalid" }, `upstreams[0].protocol: must be chat or responses`},
 		{"duplicate upstream", func(c *Config) { c.Upstreams = append(c.Upstreams, c.Upstreams[0]) }, `upstreams[1].id: duplicate "up"`},
 		{"candidate count", func(c *Config) { c.Capabilities[0].Candidates = nil }, `capabilities[0].candidates: exactly one candidate in 0.1.0`},
 		{"unknown upstream", func(c *Config) { c.Capabilities[0].Candidates[0].Upstream = "missing" }, `capabilities[0].candidates[0].upstream: unknown upstream "missing"`},
@@ -49,6 +50,17 @@ func TestRouteValidationFields(t *testing.T) {
 			tc.change(&c)
 			if err := c.validate(); err == nil || err.Error() != tc.want {
 				t.Fatalf("want %q, got %v", tc.want, err)
+			}
+		})
+	}
+}
+
+func TestUpstreamProtocols(t *testing.T) {
+	for _, name := range []string{"chat", "responses"} {
+		t.Run(name, func(t *testing.T) {
+			c := Config{Upstreams: []Upstream{{ID: "up", BaseURL: "https://example.test/v1", Protocol: protocol.Protocol(name), APIKeyEnv: "KEY", MaxConcurrency: 1}}}
+			if err := c.validateRoutes(); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}

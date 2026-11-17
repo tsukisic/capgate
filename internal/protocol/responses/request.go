@@ -35,15 +35,16 @@ type requestWire struct {
 
 type inputItem struct {
 	Type      string          `json:"type"`
-	Role      string          `json:"role"`
-	Content   json.RawMessage `json:"content"`
-	CallID    string          `json:"call_id"`
-	Name      string          `json:"name"`
-	Arguments string          `json:"arguments"`
-	Input     string          `json:"input"`
-	Output    json.RawMessage `json:"output"`
+	Role      string          `json:"role,omitempty"`
+	Content   json.RawMessage `json:"content,omitempty"`
+	CallID    string          `json:"call_id,omitempty"`
+	Name      string          `json:"name,omitempty"`
+	Arguments string          `json:"arguments,omitempty"`
+	Input     string          `json:"input,omitempty"`
+	Output    json.RawMessage `json:"output,omitempty"`
 }
 
+// inputContentPart reads any input content part; build writes textContent or imageContent.
 type inputContentPart struct {
 	Type string `json:"type"`
 	Text string `json:"text"`
@@ -52,11 +53,11 @@ type inputContentPart struct {
 
 type tool struct {
 	Type        string          `json:"type"`
-	Name        string          `json:"name"`
-	Description string          `json:"description"`
-	Parameters  json.RawMessage `json:"parameters"`
-	Strict      *bool           `json:"strict"`
-	Format      json.RawMessage `json:"format"`
+	Name        string          `json:"name,omitempty"`
+	Description string          `json:"description,omitempty"`
+	Parameters  json.RawMessage `json:"parameters,omitempty"`
+	Strict      *bool           `json:"strict,omitempty"`
+	Format      json.RawMessage `json:"format,omitempty"`
 }
 
 type namedToolChoice struct {
@@ -141,19 +142,7 @@ func parseInput(raw json.RawMessage) ([]ir.Message, error) {
 			if err != nil {
 				return nil, fmt.Errorf("input[%d].output: %w", i, err)
 			}
-			hasResult := false
-			for j := range parts {
-				if parts[j].Kind == ir.PartText {
-					parts[j].Kind = ir.PartToolResult
-					parts[j].CallID = it.CallID
-					hasResult = true
-				}
-			}
-			// The call identity travels on a tool-result part, so image-only output gets an empty one.
-			if !hasResult {
-				parts = append([]ir.Part{{Kind: ir.PartToolResult, CallID: it.CallID}}, parts...)
-			}
-			messages = append(messages, ir.Message{Role: ir.RoleTool, Parts: parts})
+			messages = append(messages, ir.Message{Role: ir.RoleTool, Parts: ir.ToolResultParts(parts, it.CallID)})
 			consecutiveCalls = false
 		case "", "message":
 			role, err := parseRole(it.Role)

@@ -48,10 +48,9 @@ func (l *Ledger) Finish(c call.Call, out call.Outcome) error {
 	ctx, cancel := context.WithTimeout(context.Background(), WriteTimeout)
 	defer cancel()
 	return l.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		status := call.RequestUpstreamFailed
+		status := out.RequestStatus()
 		for i, a := range out.Attempts {
-			requestStatus, result, detail := a.Terminal()
-			status = requestStatus
+			_, result, detail := a.Terminal()
 			if err := tx.Exec(`
     INSERT INTO gw.attempts (
      request_id, seq, upstream_id, upstream_model,

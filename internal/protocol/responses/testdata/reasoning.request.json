@@ -1,0 +1,1 @@
+{"model": "deepseek/deepseek-v4-flash", "stream": true, "store": false, "input": "What is 17 times 23? Think briefly then answer.", "reasoning": {"effort": "low"}}

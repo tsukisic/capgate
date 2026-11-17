@@ -1,0 +1,18 @@
+{
+  "Parts": [
+    {
+      "Kind": "reasoning",
+      "Text": "We need answer exactly: \"Hello gateway.\" Need comply."
+    },
+    {
+      "Kind": "text",
+      "Text": "Hello gateway."
+    }
+  ],
+  "Stop": "stop",
+  "Usage": {
+    "InputTokens": 36,
+    "OutputTokens": 16,
+    "TotalTokens": 52
+  }
+}

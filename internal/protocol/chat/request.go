@@ -9,6 +9,12 @@ import (
 )
 
 func Parse(data []byte) (ir.Request, error) {
+	var options struct {
+		StreamOptions map[string]json.RawMessage `json:"stream_options"`
+	}
+	if err := json.Unmarshal(data, &options); err != nil {
+		return ir.Request{}, fmt.Errorf("request.stream_options: %w", err)
+	}
 	var wire request
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return ir.Request{}, fmt.Errorf("request: %w", err)
@@ -163,16 +169,7 @@ func parseToolResult(parts []ir.Part, callID string) ([]ir.Part, error) {
 	if callID == "" {
 		return nil, fmt.Errorf("tool_call_id: required")
 	}
-	if len(parts) == 0 {
-		return []ir.Part{{Kind: ir.PartToolResult, CallID: callID}}, nil
-	}
-	for i := range parts {
-		if parts[i].Kind == ir.PartText {
-			parts[i].Kind = ir.PartToolResult
-			parts[i].CallID = callID
-		}
-	}
-	return parts, nil
+	return ir.ToolResultParts(parts, callID), nil
 }
 
 func parseToolCalls(calls []toolCall) ([]ir.Part, error) {

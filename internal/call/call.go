@@ -47,12 +47,14 @@ type Outcome struct {
 	Attempts      []Attempt
 }
 
-// Status describes the internal transport result; Terminal maps it to persisted vocabulary.
+// Status describes request preparation and transport results.
 type Status string
 
 const (
 	// StatusSucceeded means the complete response was delivered successfully.
 	StatusSucceeded Status = "succeeded"
+	// StatusRejected means the validated request could not be built for a candidate.
+	StatusRejected Status = "rejected"
 	// StatusClientCanceled means the client request context was canceled.
 	StatusClientCanceled Status = "client_canceled"
 	// StatusUpstreamError means request construction, transport, response reading or upstream HTTP status failed.
@@ -120,4 +122,16 @@ func (a Attempt) Terminal() (status RequestStatus, outcome AttemptOutcome, detai
 		return RequestUpstreamFailed, AttemptFatalError, string(a.Status)
 	}
 	return RequestUpstreamFailed, AttemptRetryableError, string(a.Status)
+}
+
+// RequestStatus maps rejection before an attempt and the last transport attempt.
+func (o Outcome) RequestStatus() RequestStatus {
+	if o.Status == StatusRejected {
+		return RequestRejected
+	}
+	if len(o.Attempts) > 0 {
+		status, _, _ := o.Attempts[len(o.Attempts)-1].Terminal()
+		return status
+	}
+	return RequestUpstreamFailed
 }

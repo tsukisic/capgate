@@ -9,11 +9,22 @@ upstreams:
     protocol: chat
     api_key_env: COMMANDCODE_API_KEY
     max_concurrency: 10
+  - id: commandcode-responses
+    base_url: https://api.commandcode.ai/provider/v1
+    protocol: responses
+    api_key_env: COMMANDCODE_API_KEY
+    max_concurrency: 10
 capabilities:
   - name: chat-default
     kind: chat
     candidates:
       - upstream: commandcode
+        model: deepseek/deepseek-v4-flash
+
+  - name: responses-default
+    kind: chat
+    candidates:
+      - upstream: commandcode-responses
         model: deepseek/deepseek-v4-flash
 
 # 请求上限与进程生命周期

@@ -34,7 +34,7 @@ func TestShutdownDrainsStream(t *testing.T) {
 	defer srv.Close()
 	response := make(chan string, 1)
 	go func() {
-		resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"chat","stream":true}`))
+		resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"chat","messages":[{"role":"user","content":"hello"}],"stream":true}`))
 		if err != nil {
 			response <- err.Error()
 			return

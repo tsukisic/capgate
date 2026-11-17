@@ -5,8 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/tsukisic/gateway/internal/protocol/ir"
-	"github.com/tsukisic/gateway/internal/protocol/sse"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +15,9 @@ import (
 
 	"github.com/tsukisic/gateway/internal/call"
 	"github.com/tsukisic/gateway/internal/config"
+	"github.com/tsukisic/gateway/internal/protocol"
+	"github.com/tsukisic/gateway/internal/protocol/ir"
+	"github.com/tsukisic/gateway/internal/protocol/sse"
 	"github.com/tsukisic/gateway/internal/route"
 )
 
@@ -172,5 +173,19 @@ func TestFirstContentBoundary(t *testing.T) {
 				t.Fatalf("first content: %+v", out)
 			}
 		})
+	}
+}
+
+func TestUndecodableFrameStillForwarded(t *testing.T) {
+	t.Setenv("TEST_UPSTREAM_KEY", "test-key")
+	body := "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"id\":\"c\",\"type\":\"function\",\"function\":{\"name\":\"f\"}}]}}]}\n\n" +
+		"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4,\"total_tokens\":7}}\n\n" +
+		"data: [DONE]\n\n"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, body) }))
+	defer upstream.Close()
+	writer := httptest.NewRecorder()
+	out := New().Forward(writer, httptest.NewRequest("POST", "/", nil), call.Call{Stream: true}, route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY", Protocol: protocol.ProtocolChat}}, []byte(`{}`))
+	if out.Status != call.StatusSucceeded || writer.Body.String() != body || out.Usage == nil || out.Usage.TotalTokens != 7 {
+		t.Fatalf("%s usage=%+v body=%q", out.Status, out.Usage, writer.Body.String())
 	}
 }

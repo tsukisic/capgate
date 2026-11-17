@@ -8,7 +8,7 @@
 
 一个用 Go 写的能力网关。Agent 循环留在客户端或产品里，循环要调用的、有成本的能力都挂在网关后面：
 
-- **模型**：OpenAI Chat Completions 和 Responses 两种协议入口，流式按 token 计量。
+- **模型**：OpenAI Chat Completions 和 Responses 两种协议入口，流式按 token 计量；默认连接同一第三方平台 Command Code 的 Chat 与 Responses 两个上游条目，其他供应商通过配置加入。
 - **工具**：经 MCP 暴露。知识检索（RAG 服务）是一种工具，转售的第三方 API（例如 1000 次 5 美元的搜索 API）也是一种工具，按次计量。
 
 每次调用走同一条管线：
@@ -134,11 +134,11 @@ worker 收到 SIGTERM 后停止拉取，处理完当前批次并提交 offset �
 
 ## 4. 协议层 [v1.0]
 
-### 4.0 Chat 同协议透传 [0.1.0]
+### 4.0 同协议透传 [Chat 0.1.0，Responses 0.2.0]
 
-入口解析能力名与 stream，路由返回一个候选，替换 model 后保留其余 JSON 字段。实现见 [代理层](../internal/proxy/proxy.go) 与 [入口](../internal/server/chat.go)。SSE 按行读取、空行结束一帧并 Flush，以 `[DONE]` 标记正常结束；EOF 提前出现记为 broken_stream。上游响应状态与正文转发给客户端。
+两个入口在路由前无条件解析和校验一次，错误 message 带字段位置。入口协议、原始字节、IR 与 custom 表组成请求值；Dispatch 按候选独立构造上游正文，请求值在候选之间保持不变。实现见 [代理层](../internal/proxy/proxy.go) 与 [入口](../internal/server/chat.go)。SSE 按行读取、空行结束一帧并 Flush，Chat 以 `[DONE]` 标记正常结束，Responses 以 response.completed 或 response.incomplete 标记正常结束；EOF 提前出现记为 broken_stream。上游响应状态与正文转发给客户端。
 
-HTTP Client 整体超时为零；Transport 等响应头上限 60 秒；流读取有独立的 120 秒空闲计时器，收到一行后重置，超时取消上游 context。SSE 单行上限 8 MiB，超过上限（含 scanner 缓冲超限）记为 sse_line_too_large；一帧内各 data 行累计上限 8 MiB，上游一直不发空行分隔时内存有界，超过记为 sse_frame_too_large；流空闲到期记为 upstream_idle_timeout，其余读错误或缺少完整 `[DONE]` 帧的 EOF 记为 broken_stream。入口请求体上限 32 MiB，超过上限返回 413，其他正文读取失败返回 400。客户端 context 取消会关闭上游请求，最终状态为 client_canceled；代理返回前关闭响应体并停止计时器。
+HTTP Client 整体超时为零；Transport 等响应头上限 60 秒；流读取有独立的 120 秒空闲计时器，收到一行后重置，超时取消上游 context。SSE 单行上限 8 MiB，超过上限（含 scanner 缓冲超限）记为 sse_line_too_large；一帧内各 data 行累计上限 8 MiB，上游一直不发空行分隔时内存有界，超过记为 sse_frame_too_large；流空闲到期记为 upstream_idle_timeout，其余读错误或缺少协议终止帧的 EOF 记为 broken_stream。入口请求体上限 32 MiB，超过上限返回 413，其他正文读取失败返回 400。客户端 context 取消会关闭上游请求，最终状态为 client_canceled；代理返回前关闭响应体并停止计时器。
 
 [call 契约](../internal/call/call.go) 定义 Call、Attempt、Outcome 与内部传输原因 Status，持久化终态由 Attempt.Terminal 统一映射。Outcome 返回终态、可选 usage、可选首包观察时间、结束时间与 attempts；每次 attempt 包含上游、模型、协议、起止时间、HTTP 状态和用量。Attempt.FirstByteAt 由代理首次读到上游响应正文字节时设置，写入 attempts.first_byte_ms。Attempt.FirstOutputAt 与 Outcome.FirstOutputAt 由 Chat 旁路解码器首次产出 EventTextDelta、EventReasoningDelta 或 EventToolCallStart 时设置，写入 requests.first_output_ms。角色帧、空内容与纯 usage 帧到达时，首字节可已有值，首个有效内容时间保持为空。非流式响应在完整正文解码时观察首个有效内容。Attempt.Terminal 使用 FirstOutputAt 判定部分输出失败。usage 缺失保持 nil，流式使用上游提供的 usage 帧；网关对 stream:true 设置 stream_options.include_usage:true，保留其他 stream_options 字段，因为兼容上游依赖此选项才在流末报告 usage；usage 帧原样透传。报告用量时 usage_status=reported，否则 unknown。handler 在 Forward 前创建请求记录，返回后用独立于客户端取消的 context 持久化 Outcome，代理层保持与账本解耦。身份与记账由入口组装。
 
@@ -168,7 +168,7 @@ Message.Role 使用 RoleSystem、RoleUser、RoleAssistant、RoleTool；Chat 的 
 - **计量**：只读 `EventUsage` 事件。
 - **断流**：0.3.0 起首个有效内容之后解码器报错，编码器按客户端协议写错误帧。
 
-客户端协议和上游协议相同时，原始字节直接转发，解码器旁路运行，只用来判断首个有效内容和读取 usage。
+客户端协议和上游协议相同时，原始字节直接转发，解码器旁路运行，只用来判断首个有效内容、读取 usage、识别正常结束与上游错误；旁路解码不了的帧照常转发，观察只跳过这一帧。
 
 ### 4.2 两种协议的映射要点
 
@@ -185,16 +185,28 @@ Message.Role 使用 RoleSystem、RoleUser、RoleAssistant、RoleTool；Chat 的 
 
 Responses 入口 [0.2.0] 的请求映射见 [请求解析器](../internal/protocol/responses/request.go)，事件状态机及整包响应见 [编码器](../internal/protocol/responses/response.go)，跨协议读取与写出见 [代理](../internal/proxy/cross.go)。请求由类型化线格式直接构造 IR；工具参数的 JSON 对象校验由 IR 维护。事件及 output item 使用具名结构，文本用 Builder 累积，流式与非流式共用结束原因映射；非流式由 Result 直接构造响应。
 
-跨协议统一请求流式 Chat。handler 提供 EventReader 和 ClientOutput，客户端输出对象持有 custom 工具表、流式编码器和非流式 Collector。代理在独立 consume 边界交付事件；流式逐帧 Flush，非流式汇总后输出。attempt 开始、HTTP 请求与收尾由同协议和跨协议路径共用，SSE LineReader 统一读取原始行、检查长度并触发空闲计时器重置。首字节、首个有效内容、usage、取消、行与帧上限和空闲时限沿用 §4.0 的语义。0.3.0 在读取与 consume 之间加入缓存和候选回退，以及输出后的错误帧。协议名由 [Protocol](../internal/protocol/protocol.go) 的类型化常量贯穿配置、调用、attempt 与账本读写。
+跨协议统一请求流式上游，由共用 Dispatch 按候选协议选择请求构建与 EventReader，按入口协议选择 ClientOutput。handler 提供请求与调用信息，客户端输出对象持有 custom 工具表、流式编码器和非流式 Collector。代理在独立 consume 边界交付事件；流式逐帧 Flush，非流式汇总后输出。attempt 开始、HTTP 请求与收尾由同协议和跨协议路径共用，SSE LineReader 统一读取原始行、检查长度并触发空闲计时器重置。首字节、首个有效内容、usage、取消、行与帧上限和空闲时限沿用 §4.0 的语义。0.3.0 在读取与 consume 之间加入缓存和候选回退，以及输出后的错误帧。协议名由 [Protocol](../internal/protocol/protocol.go) 的类型化常量贯穿配置、调用、attempt 与账本读写。
+
+四种组合共用候选分派：Chat → Chat、Responses → Responses 保留原始协议字节；Chat → Responses、Responses → Chat 经 IR 转换。Responses 同协议也先执行 Parse 校验，保持两类上游一致的功能边界。其他供应商通过上游配置加入。
+
+Responses 上游请求构建见 [Build](../internal/protocol/responses/build.go)，流式与整包解码见 [Decoder](../internal/protocol/responses/decode.go)。system 文本按消息顺序合并为 instructions；文本、图片、函数调用与函数结果按原顺序写入 input；工具结果中的文本与图片放在同一个 function_call_output 的内容数组中，纯文本结果用字符串。assistant 历史 reasoning Part 丢弃，避免发送缺少上游签发 id 或加密内容的 reasoning item。MaxTokens 写入 max_output_tokens，推理强度写入 reasoning.effort，store 固定 false。
+
+同协议代理通过协议观察接口读取帧、正常结束状态和上游错误状态。Chat 观察者识别 [DONE]，Responses 观察者识别 completed/incomplete；复制循环统一处理接口结果。
+
+Responses 工具参数按 output_index 归位，reasoning_summary_text 与 reasoning_text 的 delta 映射到 ReasoningDelta；其余 item/part 生命周期和 done 事件作为冗余状态忽略。completed 与 incomplete 才结束正常读取；缺少终止事件的 EOF 记为断流。终止 response 的 usage 用于计量；max_output_tokens、content_filter 分别对应 length、content_filter，正常含函数调用对应 tool_calls。failed 与 error 转为 EventError。
+
+custom_tool_call 在流式 input.done 与整包 output 中统一转换为工具调用；input 封装为单字符串参数对象，正常结束原因对应 tool_calls。
+
+Command Code 的 deepseek/deepseek-v4-flash 接受任意名称 custom 工具：echo（text 格式）实测返回 custom_tool_call，input 为 hello。因此 Responses 同协议保留 custom 工具原始请求；跨协议沿用 custom 与 function 的映射。
 
 状态机先发 response.created、response.in_progress，再按首次出现顺序分配 output_index 和网关 item id。文本与 reasoning 类型切换时关闭旧 part 和 item；工具各自保持打开以接收交错参数，尾部 usage 到齐后关闭所有 item 并发 response.completed。length 与 content_filter 对应 response.incomplete。reasoning 使用 reasoning_summary_part 与 reasoning_summary_text 事件，Codex 实际显示推理摘要。sequence_number 从零递增；response id 由 request_id 派生。custom 参数完整到齐后解析 input，发 custom_tool_call_input.delta/done 与 custom_tool_call item，确保字符串转义和 Unicode 完整。
 
 请求字段与历史规则：
 
 - instructions 作为 system 消息；字符串 input 作为 user 消息。message 的 developer/system 归一到 system，input_text/output_text 和 input_image 映射到文本及图片 Part。
-- 连续 function_call/custom_tool_call 归入同一 assistant 消息；call_id 对应 tool_call_id。custom 历史 input 封装为单字符串参数 input，工具结果转换为 tool 消息；只含图片的工具结果补一个空文本结果，以携带 tool_call_id。
+- 连续 function_call/custom_tool_call 归入同一 assistant 消息；call_id 对应 tool_call_id。custom 历史 input 封装为单字符串参数 input，工具结果转换为 tool 消息。两种协议解析工具结果时，只含图片的结果都先补一个空文本结果，调用标识由它携带（[ToolResultParts](../internal/protocol/ir/ir.go)）；构建上游请求时空文本块保留 `text` 字段。
 - function 工具保留名称、描述、schema 和 strict；custom 工具转换为单 input 字符串参数的 function，原描述及 format 加入工具描述，调用编码回 custom_tool_call。参数到齐后不是完整的 `{"input": ...}` 对象（例如上游在输出上限处截断）时，该 custom_tool_call 以 incomplete 状态和空 input 输出，响应状态仍由结束原因决定。
-- model、stream、max_output_tokens、temperature、top_p、parallel_tool_calls、tool_choice、reasoning.effort 映射到 IR。只有 Responses 拥有的 store、include、prompt_cache_key、client_metadata 和其他未知顶层字段丢弃。
+- model、stream、max_output_tokens、temperature、top_p、parallel_tool_calls、tool_choice、reasoning.effort 映射到 IR。跨协议时 store 固定为 false，include、prompt_cache_key、client_metadata 和其他未知顶层字段丢弃；同协议保留原始字段，仅替换 model 并强制 store:false。
 - previous_response_id 和内置工具（web_search、file_search 等），以及未知工具、item、content 类型返回 400 unsupported_feature。请求字段类型错误返回 400。
 - reasoning input item 丢弃。Codex 回传的可读 summary 在真实多轮工具任务中丢弃后正常完成，保持无状态历史规则。
 
@@ -288,37 +300,37 @@ v1.0 里网关和知识库在同一个内网、只有一个用户：知识库回
 
 ### 6.1 模型 [v1.0；rerank v1.1；HTTP 工具 v1.2]
 
-0.1.0 的配置以 [config.example.yaml](../config.example.yaml) 为准：仅 Chat 能力、每项一个候选，启动校验引用与 URL；密钥按 api_key_env 从进程环境读取。max_concurrency 的进程内限制在 0.3.0 引入。以下展示后续完整能力配置：
+0.2.0 的配置以 [config.example.yaml](../config.example.yaml) 为准：Chat 能力支持两种上游协议、每项一个候选，启动校验引用与 URL；密钥按 api_key_env 从进程环境读取。max_concurrency 的进程内限制在 0.3.0 引入。以下展示后续完整能力配置：
 
 ```yaml
 upstreams:
-  - id: deepseek               # 官方 API，走 Responses 协议
-    base_url: https://api.deepseek.com/v1
+  - id: commandcode-responses  # 同一平台的 Responses 上游
+    base_url: https://api.commandcode.ai/provider/v1
     protocol: responses
-    api_key_env: DEEPSEEK_API_KEY
+    api_key_env: COMMANDCODE_API_KEY
     max_concurrency: 20        # 账户级并发上限；v1.0 为进程内信号量，v1.3 起所有网关实例共享
-  - id: siliconflow            # 第三方平台，OpenAI 兼容的 Chat Completions
-    base_url: https://api.siliconflow.cn/v1
+  - id: commandcode            # 同一平台的 Chat Completions 上游
+    base_url: https://api.commandcode.ai/provider/v1
     protocol: chat
-    api_key_env: SILICONFLOW_API_KEY
+    api_key_env: COMMANDCODE_API_KEY
     max_concurrency: 10
 capabilities:
   - name: chat-default
     kind: chat
     price: { input_per_mtok: 2000000, output_per_mtok: 8000000 }   # 微单位，1 元 = 1,000,000；v1.2 起用于计算成本
     candidates:
-      - { upstream: deepseek,    model: deepseek-v4.1-flash }
-      - { upstream: siliconflow, model: <第三方平台上的模型名> }
+      - { upstream: commandcode-responses, model: deepseek/deepseek-v4-flash }
+      - { upstream: commandcode, model: <第三方平台上的模型名> }
   - name: embed-default
     kind: embedding
     price: { input_per_mtok: 500000 }
     candidates:
-      - { upstream: siliconflow, model: BAAI/bge-m3 }
+      - { upstream: commandcode, model: BAAI/bge-m3 }
   - name: rerank-default
     kind: rerank
     price: { per_call: 1000 }
     candidates:
-      - { upstream: siliconflow, model: BAAI/bge-reranker-v2-m3 }
+      - { upstream: commandcode, model: BAAI/bge-reranker-v2-m3 }
   - name: web_search
     kind: tool
     price: { per_call: 5000 }
@@ -490,6 +502,9 @@ service Knowledge {
 修改标签只更新 `kb.documents.tags`，不重新计算 embedding。
 
 ## 7. 数据模型
+
+构造候选上游正文失败时返回 400，Outcome 带结束时间并映射为 rejected。账本保存请求终态与耗时，attempt 列表为空。请求层映射由 Outcome.RequestStatus 负责，Attempt.Terminal 维护传输结果词汇。
+
 
 一个 PostgreSQL 实例，`gw` schema 归网关和 worker 写。迁移用纯 SQL，执行方式和改表规则见第 7.2 节。
 
@@ -1099,7 +1114,6 @@ v1.0 的验收见 MVP.md 第 2.4 节。
 - 预留额估算的系数（字节数 / 3）用真实请求校准。
 - outbox 已发布行的清理方式：定时 `DELETE` 还是按天分区后整区删除。
 - v1.5 世界模型的规模、文档类型配比与题型配比。
-- DeepSeek Responses 接口对 `custom` 类型工具的支持范围（magpie 记录过它只接受 `apply_patch`），决定 Codex 经网关调用 DeepSeek Responses 时是否把 custom 工具转成 function。
 - embedding 与 rerank 的部署：SiliconFlow 等托管 API，或在自有 GPU 机器上用 TEI 自建；两者都作为上游配置，切换不影响知识库代码。
 - 关键词召回的排序：`ts_rank_cd` 与 BM25 有差距，评测显示关键词一路拖后腿时，再评估 ParadeDB `pg_search`。
 - embedding 维度写死在 `kb.chunks.embedding vector(1024)`。换成维度不同的模型需要一次迁移，届时再定是加一列新维度的向量，还是按模型分表。
