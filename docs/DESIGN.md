@@ -516,7 +516,7 @@ service Knowledge {
 
 请求与尝试表见 [请求迁移](../migrations/00002_requests.sql)。0.1.0 引入全部列；parent_request_id 为可空的知识库子调用归属预留（0.4.0）；caller_id 从 0.1.0 起必填，当前写默认用户，v1.2 委托调用支持与计费归属不同的调用者，reserved_amount、cost 为 v1.3 结算预留，分别默认零和空。trace_id 从 X-Trace-Id 读取。consumer_id/trace_id 与 started_at 索引支持过滤，started_at 与 id 支持稳定分页，running 部分索引支持清扫。
 
-requests.status 使用 running | ok | rejected | upstream_failed | broken_after_output | client_canceled | abandoned；attempts.outcome 使用 ok | retryable_error | fatal_error | timeout | broken_after_output | canceled。RequestStatus 与 AttemptOutcome 在 call 包定义类型化常量，供账本与查询复用；代理内部细分原因由 call.Attempt.Terminal 唯一映射，原因码写 attempts.error。整体请求 deadline 到期使用 request_timeout，流中空闲超时使用 upstream_idle_timeout；输出前均映射 upstream_failed/timeout，输出后均映射 broken_after_output。首个有效内容时间（FirstOutputAt）存在即视为已输出，成功 HTTP 响应在此后中断记 broken_after_output；客户端取消记 client_canceled/canceled。0.1.0 每次代理调用先插入 running，返回后在同一事务插入 attempts 并更新请求，结束写入使用独立五秒 context，写入失败记录 request_id。清扫仅更新过期 running，后续正常结束可补齐终态与用量。
+requests.status 使用 running | ok | rejected | upstream_failed | broken_after_output | client_canceled | abandoned；attempts.outcome 使用 ok | retryable_error | fatal_error | timeout | broken_after_output | canceled。RequestStatus 与 AttemptOutcome 在 call 包定义类型化常量，供账本与查询复用；代理内部细分原因由 call.Attempt.Terminal 唯一映射，原因码写 attempts.error。整体请求 deadline 到期使用 request_timeout，流中空闲超时使用 upstream_idle_timeout；输出前整体请求 deadline 映射 upstream_failed/timeout，空闲超时映射 upstream_failed/retryable_error；输出后均映射 broken_after_output。首个有效内容时间（FirstOutputAt）存在即视为已输出，成功 HTTP 响应在此后中断记 broken_after_output；客户端取消记 client_canceled/canceled。0.1.0 每次代理调用先插入 running，返回后在同一事务插入 attempts 并更新请求，结束写入使用独立五秒 context，写入失败记录 request_id。清扫仅更新过期 running，后续正常结束可补齐终态与用量。
 
 以下为后续版本的数据模型：
 
