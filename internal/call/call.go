@@ -40,6 +40,8 @@ type Attempt struct {
 }
 
 type Outcome struct {
+	// ErrorMessage preserves upstream errors or request construction details for final delivery.
+	ErrorMessage  string
 	Status        Status
 	Usage         *Usage
 	FirstOutputAt *time.Time

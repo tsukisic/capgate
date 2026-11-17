@@ -20,40 +20,82 @@ type Request struct {
 	Custom   map[string]bool
 }
 
+const MaxAttempts = 3
+
 // DispatchCandidates owns ordering, attempt limits and the client commit boundary.
 func (p *Proxy) DispatchCandidates(w http.ResponseWriter, r *http.Request, c call.Call, candidates []route.Candidate, request Request) call.Outcome {
 	var attempts []call.Attempt
 	var out call.Outcome
-	for i, candidate := range candidates {
-		if i == 3 || r.Context().Err() != nil {
+	var delivery *bufferedResponse
+	var last route.Candidate
+	for _, candidate := range candidates[:min(len(candidates), MaxAttempts)] {
+		if r.Context().Err() != nil {
 			break
 		}
-		delivery := newBufferedResponse(w)
+		delivery = newBufferedResponse(w)
+		last = candidate
 		out = p.Dispatch(delivery, r, c, candidate, request)
-		if out.Status != call.StatusSucceeded && delivery.phase == deliveryPending && request.Protocol == candidate.Upstream.Protocol && (len(out.Attempts) == 0 || out.Attempts[0].HTTPStatus < 300) {
-			delivery = newBufferedResponse(w)
-			if c.Protocol == protocol.ProtocolChat {
-				chat.WriteError(delivery, 502, "upstream_error", string(out.Status))
-			} else {
-				responses.WriteError(delivery, 502, "upstream_error", string(out.Status))
-			}
-		}
 		attempts = append(attempts, out.Attempts...)
-		retry := len(out.Attempts) > 0 && out.Attempts[0].Retryable()
-		if delivery.phase == deliveryCommitted || !retry || i+1 == len(candidates) || i == 2 || r.Context().Err() != nil {
-			if r.Context().Err() == nil {
-				if err := delivery.commit(); err != nil {
-					out.Status = call.StatusClientWriteError
-					if len(attempts) > 0 {
-						attempts[len(attempts)-1].Status = call.StatusClientWriteError
-					}
-				}
-			}
+		if !continueCandidates(out, delivery.phase == deliveryCommitted) {
 			break
+		}
+	}
+	if delivery != nil && r.Context().Err() == nil {
+		if err := finishDelivery(w, delivery, c, request, last, out); err != nil {
+			out.Status = call.StatusClientWriteError
+			if len(attempts) > 0 {
+				attempts[len(attempts)-1].Status = call.StatusClientWriteError
+			}
 		}
 	}
 	out.Attempts = attempts
 	return out
+}
+
+// continueCandidates applies the attempt classification before discarding private output.
+func continueCandidates(out call.Outcome, committed bool) bool {
+	if committed {
+		return false
+	}
+	if out.Status == call.StatusSucceeded {
+		return false
+	}
+	if len(out.Attempts) == 0 {
+		return false
+	}
+	// Retryable owns HTTP, content, cancellation, deadline and configuration rules.
+	return out.Attempts[len(out.Attempts)-1].Retryable()
+}
+
+// finishDelivery is the sole client error boundary. Failed private output is discarded.
+func finishDelivery(w http.ResponseWriter, delivery *bufferedResponse, c call.Call, request Request, candidate route.Candidate, out call.Outcome) error {
+	if delivery.phase == deliveryCommitted {
+		return nil
+	}
+	if out.Status == call.StatusSucceeded {
+		return delivery.commit()
+	}
+	if len(out.Attempts) > 0 {
+		attempt := out.Attempts[len(out.Attempts)-1]
+		if request.Protocol == candidate.Upstream.Protocol && attempt.HTTPStatus >= 300 {
+			return delivery.commit()
+		}
+	}
+	status, code := http.StatusBadGateway, "upstream_error"
+	message := out.ErrorMessage
+	if message == "" {
+		message = string(out.Status)
+	}
+	if out.Status == call.StatusRejected {
+		status, code = http.StatusBadRequest, "invalid_request"
+	}
+	response := newBufferedResponse(w)
+	if c.Protocol == protocol.ProtocolChat {
+		chat.WriteError(response, status, code, message)
+	} else {
+		responses.WriteError(response, status, code, message)
+	}
+	return response.commit()
 }
 
 // Dispatch selects the protocol path for one candidate.
@@ -66,8 +108,7 @@ func (p *Proxy) Dispatch(w http.ResponseWriter, r *http.Request, c call.Call, ca
 		output = responses.NewOutput(w, c.Stream, c.ID, c.Capability, c.StartedAt.Unix(), request.Custom)
 	}
 	if err != nil {
-		output.WriteError(400, "invalid_request", err.Error())
-		return call.Outcome{Status: call.StatusRejected, EndedAt: time.Now()}
+		return call.Outcome{Status: call.StatusRejected, ErrorMessage: err.Error(), EndedAt: time.Now()}
 	}
 	if request.Protocol == candidate.Upstream.Protocol {
 		return p.Forward(w, r, c, candidate, body)

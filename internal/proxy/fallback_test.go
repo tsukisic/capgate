@@ -14,6 +14,7 @@ import (
 	"github.com/tsukisic/gateway/internal/config"
 	"github.com/tsukisic/gateway/internal/protocol"
 	"github.com/tsukisic/gateway/internal/protocol/chat"
+	"github.com/tsukisic/gateway/internal/protocol/ir"
 	"github.com/tsukisic/gateway/internal/protocol/responses"
 	"github.com/tsukisic/gateway/internal/route"
 )
@@ -231,5 +232,44 @@ func TestNoClientWritesBeforeContent(t *testing.T) {
 				t.Fatalf("%+v %s", out, w.Body.String())
 			}
 		})
+	}
+}
+
+func TestNonStreamObservationFailurePassesThrough(t *testing.T) {
+	t.Setenv("TEST_FALLBACK_KEY", "fixture")
+	// choices has a legal JSON value with a shape unknown to the observer.
+	body := `{"choices":"provider-extension","opaque":true}`
+	var observer chat.Observer
+	if err := observer.DecodeResponse([]byte(body), func(ir.Event) {}); err == nil {
+		t.Fatal("fixture must exercise an observation decode failure")
+	}
+	hits := 0
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits++; _, _ = fmt.Fprint(w, body) }))
+	defer up.Close()
+	candidate := fallbackCandidate(up.URL, protocol.ProtocolChat)
+	writer := httptest.NewRecorder()
+	out := New().DispatchCandidates(writer, httptest.NewRequest("POST", "/", nil), call.Call{Protocol: protocol.ProtocolChat}, []route.Candidate{candidate, candidate}, fallbackRequest(t, protocol.ProtocolChat, false))
+	if out.Status != call.StatusSucceeded || len(out.Attempts) != 1 || hits != 1 || writer.Code != 200 || writer.Body.String() != body {
+		t.Fatalf("%+v hits=%d body=%s", out, hits, writer.Body.String())
+	}
+	_, result, _ := out.Attempts[0].Terminal()
+	if result != call.AttemptOK {
+		t.Fatal(result)
+	}
+}
+
+func TestFinalTransportErrorReplacesPrivateOutput(t *testing.T) {
+	t.Setenv("TEST_FALLBACK_KEY", "fixture")
+	for _, entry := range []protocol.Protocol{protocol.ProtocolChat, protocol.ProtocolResponses} {
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n")
+		}))
+		candidate := fallbackCandidate(up.URL, protocol.ProtocolChat)
+		writer := httptest.NewRecorder()
+		out := New().DispatchCandidates(writer, httptest.NewRequest("POST", "/", nil), call.Call{Protocol: entry, Stream: true}, []route.Candidate{candidate, candidate}, fallbackRequest(t, entry, true))
+		up.Close()
+		if len(out.Attempts) != 2 || writer.Code != 502 || strings.Contains(writer.Body.String(), "data:") || !strings.Contains(writer.Body.String(), `"message":"broken_stream"`) {
+			t.Fatalf("%+v %d %s", out, writer.Code, writer.Body.String())
+		}
 	}
 }

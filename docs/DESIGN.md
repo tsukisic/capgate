@@ -164,7 +164,7 @@ Message.Role 使用 RoleSystem、RoleUser、RoleAssistant、RoleTool；Chat 的 
 
 管线里所有和协议无关的规则都写在 IR 上：
 
-- **首个有效内容**：第一个 `EventTextDelta`、`EventReasoningDelta` 或 `EventToolCallStart` 事件。首个有效内容之前的事件缓存在网关里；确认后先放出缓存，再实时输出。首个有效内容之前失败可换候选。同协议路径暂存响应头和原始行，非流式路径读取完整正文后再提交。
+- **首个有效内容**：第一个 `EventTextDelta`、`EventReasoningDelta` 或 `EventToolCallStart` 事件。两条路径共用字节暂存：跨协议事件直接交给客户端编码器，编码后的响应头与字节保留在网关；确认首个有效内容后先提交暂存，再实时输出。首个有效内容之前失败可换候选。同协议路径暂存响应头和原始行，非流式路径读取完整正文后再提交。
 - **计量**：只读 `EventUsage` 事件。
 - **断流**：0.3.0 起首个有效内容之后解码器报错，编码器按客户端协议写错误帧。
 
@@ -212,7 +212,7 @@ Command Code 的 deepseek/deepseek-v4-flash 接受任意名称 custom 工具：e
 
 [Codex 请求录制](../testdata/responses/) 包含初始请求及两轮 function_call/function_call_output/reasoning 历史；请求文本中的本地路径和称呼已匿名化，prompt_cache_key 使用固定占位值。录制中的 function 工具映射，namespace 工具拒绝，gw profile 关闭应用、MCP、多代理和搜索后只发送本地函数工具。profile 配置见 [README](../README.md#codex-接入)。
 
-上游非 2xx 在客户端正文输出前转换为 Responses error 对象，沿用 HTTP 状态码；最多读取 64 KiB 错误正文，提取 error.message，缺失时使用 HTTP 状态文本。上游 2xx 后读取失败（断流、空闲超时、行或帧超限）且客户端尚未收到任何字节时，返回 502 `upstream_error`，message 为失败原因；流式输出已开始时客户端保留已收到的部分，错误帧随 0.3.0 加入。解析错误通过 ErrUnsupportedFeature 分类，400 message 保留字段位置。网关保存请求与尝试元数据，响应内容由客户端携带历史。
+候选耗尽或停止回退后，同协议非 2xx 沿用上游状态码与原始正文；跨协议非 2xx 由候选循环统一返回 502 upstream_error，message 保留上游 error.message；最多读取 64 KiB 错误正文，提取 error.message，缺失时使用 HTTP 状态文本。上游 2xx 后读取失败（断流、空闲超时、行或帧超限）且客户端尚未收到任何字节时，返回 502 `upstream_error`，message 为失败原因；流式输出已开始时客户端保留已收到的部分，错误帧随 0.3.0 加入。解析错误通过 ErrUnsupportedFeature 分类，400 message 保留字段位置。网关保存请求与尝试元数据，响应内容由客户端携带历史。
 
 对照：higress `plugins/wasm-go/extensions/ai-proxy/provider/claude_to_openai.go` 为每对协议写一个直接转换器，N 种协议需要 N² 个；IR 方案需要 2N 个编解码器。
 

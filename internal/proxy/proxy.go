@@ -44,7 +44,7 @@ func New() *Proxy {
 // Forward owns the upstream connection until the response has completed.
 // The caller can persist Outcome after Forward returns, even after cancellation.
 func (p *Proxy) Forward(w http.ResponseWriter, r *http.Request, c call.Call, candidate route.Candidate, body []byte) (out call.Outcome) {
-	return p.forward(r, candidate, body, func(status int, code, message string) { WriteError(w, status, code) }, func(resp *http.Response, reader io.Reader, cancel context.CancelFunc, a *call.Attempt) call.Status {
+	return p.forward(r, candidate, body, func(resp *http.Response, reader io.Reader, cancel context.CancelFunc, a *call.Attempt) call.Status {
 		w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
 		w.WriteHeader(resp.StatusCode)
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 || !c.Stream {
@@ -55,7 +55,7 @@ func (p *Proxy) Forward(w http.ResponseWriter, r *http.Request, c call.Call, can
 }
 
 // forward owns the shared attempt and upstream HTTP lifecycle for every protocol path.
-func (p *Proxy) forward(r *http.Request, candidate route.Candidate, body []byte, writeError func(int, string, string), deliver func(*http.Response, io.Reader, context.CancelFunc, *call.Attempt) call.Status) (out call.Outcome) {
+func (p *Proxy) forward(r *http.Request, candidate route.Candidate, body []byte, deliver func(*http.Response, io.Reader, context.CancelFunc, *call.Attempt) call.Status) (out call.Outcome) {
 	a := call.Attempt{Upstream: candidate.Upstream.ID, Model: candidate.Model, Protocol: candidate.Upstream.Protocol, StartedAt: time.Now(), Status: call.StatusUpstreamError}
 	defer func() { out = finishAttempt(r.Context(), a) }()
 	ctx, cancel := context.WithCancel(r.Context())
@@ -63,12 +63,10 @@ func (p *Proxy) forward(r *http.Request, candidate route.Candidate, body []byte,
 	req, status := newUpstreamRequest(ctx, candidate, body)
 	if status != "" {
 		a.Status = status
-		writeError(502, string(status), string(status))
 		return
 	}
 	resp, err := p.client.Do(req)
 	if err != nil {
-		writeError(502, "upstream_error", "upstream connection failed")
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -112,14 +110,14 @@ func copyBody(w http.ResponseWriter, reader io.Reader, status int, a *call.Attem
 	data, readErr := io.ReadAll(reader)
 	observer := newObserver(a)
 	// Read and decode the complete response before committing the client response.
-	decodeErr := observer.decoder.DecodeResponse(data, observer.emit)
+	_ = observer.decoder.DecodeResponse(data, observer.emit)
 	if status < 200 || status >= 300 {
 		if _, err := w.Write(data); err != nil {
 			return call.StatusClientWriteError
 		}
 		return call.StatusUpstreamError
 	}
-	if readErr != nil || decodeErr != nil || !json.Valid(data) || observer.decoder.Failed() {
+	if readErr != nil || !json.Valid(data) || observer.decoder.Failed() {
 		return call.StatusUpstreamError
 	}
 	if err := commitResponse(w); err != nil {

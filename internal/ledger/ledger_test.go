@@ -123,7 +123,7 @@ func TestBuildRejectionPersistence(t *testing.T) {
 	request := proxy.Request{Protocol: protocol.ProtocolChat, IR: ir.Request{Tools: []ir.Tool{{Name: "bad", Parameters: json.RawMessage(`{`)}}}}
 	candidate := route.Candidate{Upstream: config.Upstream{Protocol: protocol.ProtocolResponses}, Model: "m"}
 	writer := httptest.NewRecorder()
-	outcome := proxy.New().Dispatch(writer, httptest.NewRequest("POST", "/", nil), invocation, candidate, request)
+	outcome := proxy.New().DispatchCandidates(writer, httptest.NewRequest("POST", "/", nil), invocation, []route.Candidate{candidate}, request)
 	if writer.Code != 400 || outcome.Status != call.StatusRejected || len(outcome.Attempts) != 0 || outcome.EndedAt.Before(invocation.StartedAt) {
 		t.Fatalf("%d %+v", writer.Code, outcome)
 	}

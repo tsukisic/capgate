@@ -12,6 +12,7 @@ import (
 
 	"github.com/tsukisic/gateway/internal/call"
 	"github.com/tsukisic/gateway/internal/config"
+	"github.com/tsukisic/gateway/internal/protocol"
 	"github.com/tsukisic/gateway/internal/protocol/chat"
 	"github.com/tsukisic/gateway/internal/protocol/responses"
 	"github.com/tsukisic/gateway/internal/route"
@@ -87,8 +88,8 @@ func TestCrossUpstreamErrorMessage(t *testing.T) {
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(400); _, _ = io.WriteString(w, tc.body) }))
 			defer upstream.Close()
 			writer := httptest.NewRecorder()
-			out := New().ForwardCross(httptest.NewRequest("POST", "/", nil), route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY"}}, nil, chat.EventReader{}, responses.NewOutput(writer, true, "test", "m", 1, nil))
-			if out.Status != call.StatusUpstreamError || writer.Code != 400 || !strings.Contains(writer.Body.String(), tc.want) || out.Attempts[0].FirstByteAt == nil {
+			out := New().DispatchCandidates(writer, httptest.NewRequest("POST", "/", nil), call.Call{Protocol: protocol.ProtocolResponses, Stream: true}, []route.Candidate{{Upstream: config.Upstream{BaseURL: upstream.URL, Protocol: protocol.ProtocolChat, APIKeyEnv: "TEST_UPSTREAM_KEY"}}}, fallbackRequest(t, protocol.ProtocolResponses, true))
+			if out.Status != call.StatusUpstreamError || writer.Code != 502 || !strings.Contains(writer.Body.String(), tc.want) || out.Attempts[0].FirstByteAt == nil {
 				t.Fatalf("%+v HTTP %d %s", out, writer.Code, writer.Body.String())
 			}
 		})
@@ -112,7 +113,7 @@ func TestCrossFailureBeforeClientOutput(t *testing.T) {
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, tc.body) }))
 			defer upstream.Close()
 			writer := httptest.NewRecorder()
-			out := New().ForwardCross(httptest.NewRequest("POST", "/", nil), route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY"}}, nil, chat.EventReader{}, responses.NewOutput(writer, tc.stream, "test", "m", 1, nil))
+			out := New().DispatchCandidates(writer, httptest.NewRequest("POST", "/", nil), call.Call{Protocol: protocol.ProtocolResponses, Stream: tc.stream}, []route.Candidate{{Upstream: config.Upstream{BaseURL: upstream.URL, Protocol: protocol.ProtocolChat, APIKeyEnv: "TEST_UPSTREAM_KEY"}}}, fallbackRequest(t, protocol.ProtocolResponses, tc.stream))
 			if out.Status != call.StatusBrokenStream || writer.Code != tc.want {
 				t.Fatalf("%s HTTP %d %s", out.Status, writer.Code, writer.Body.String())
 			}
