@@ -145,8 +145,8 @@ func (c Config) validateRoutes() error {
 		if cap.Kind != CapabilityChat {
 			return fmt.Errorf("%s.kind: must be %q", field, CapabilityChat)
 		}
-		if len(cap.Candidates) != 1 {
-			return fmt.Errorf("%s.candidates: exactly one candidate in 0.1.0", field)
+		if len(cap.Candidates) == 0 {
+			return fmt.Errorf("%s.candidates: at least one candidate required", field)
 		}
 		names[cap.Name] = true
 		for j, candidate := range cap.Candidates {

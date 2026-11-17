@@ -52,7 +52,7 @@ func RegisterResponses(r *gin.RouterGroup, log *slog.Logger, routes *route.Route
 				return
 			}
 		}
-		outcome := forwarder.Dispatch(c.Writer, c.Request, invocation, candidates[0], proxy.Request{Protocol: protocol.ProtocolResponses, Raw: data, IR: request.IR, Custom: request.Custom})
+		outcome := forwarder.DispatchCandidates(c.Writer, c.Request, invocation, candidates, proxy.Request{Protocol: protocol.ProtocolResponses, Raw: data, IR: request.IR, Custom: request.Custom})
 		if accounting != nil {
 			if err := accounting.Finish(invocation, outcome); err != nil {
 				log.Error("ledger finish", "request_id", invocation.ID, "error", err)

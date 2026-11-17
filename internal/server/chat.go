@@ -63,7 +63,7 @@ func RegisterChat(r *gin.RouterGroup, log *slog.Logger, routes *route.Router, fo
 				return
 			}
 		}
-		outcome := forwarder.Dispatch(c.Writer, c.Request, invocation, candidates[0], proxy.Request{Protocol: protocol.ProtocolChat, Raw: body, IR: request})
+		outcome := forwarder.DispatchCandidates(c.Writer, c.Request, invocation, candidates, proxy.Request{Protocol: protocol.ProtocolChat, Raw: body, IR: request})
 		if accounting != nil {
 			if err := accounting.Finish(invocation, outcome); err != nil {
 				log.Error("ledger finish", "request_id", invocation.ID, "error", err)

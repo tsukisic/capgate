@@ -110,14 +110,23 @@ func newUpstreamRequest(ctx context.Context, candidate route.Candidate, body []b
 
 func copyBody(w http.ResponseWriter, reader io.Reader, status int, a *call.Attempt) call.Status {
 	data, readErr := io.ReadAll(reader)
-	if _, err := w.Write(data); err != nil {
+	observer := newObserver(a)
+	// Read and decode the complete response before committing the client response.
+	decodeErr := observer.decoder.DecodeResponse(data, observer.emit)
+	if status < 200 || status >= 300 {
+		if _, err := w.Write(data); err != nil {
+			return call.StatusClientWriteError
+		}
+		return call.StatusUpstreamError
+	}
+	if readErr != nil || decodeErr != nil || !json.Valid(data) || observer.decoder.Failed() {
+		return call.StatusUpstreamError
+	}
+	if err := commitResponse(w); err != nil {
 		return call.StatusClientWriteError
 	}
-	observer := newObserver(a)
-	// The observer only reads usage and output timing; a body it cannot decode still reached the client intact.
-	_ = observer.decoder.DecodeResponse(data, observer.emit)
-	if readErr != nil || observer.decoder.Failed() || status < 200 || status >= 300 {
-		return call.StatusUpstreamError
+	if _, err := w.Write(data); err != nil {
+		return call.StatusClientWriteError
 	}
 	return call.StatusSucceeded
 }
@@ -143,6 +152,11 @@ func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelFu
 		if complete {
 			// Observation never interrupts forwarding: a frame the observer cannot decode is still sent to the client.
 			_ = observer.decoder.Observe(frame, observer.emit)
+		}
+		if a.FirstOutputAt != nil {
+			if err := commitResponse(w); err != nil {
+				return call.StatusClientWriteError
+			}
 		}
 		if _, err := w.Write(rawLine); err != nil {
 			return call.StatusClientWriteError

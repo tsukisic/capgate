@@ -21,7 +21,7 @@ func TestClientCancellationPersists(t *testing.T) {
 	db := pgtest.Open(t)
 	t.Setenv("CANCEL_KEY", "fake")
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, "data: {}\n\n")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n")
 		w.(http.Flusher).Flush()
 		<-r.Context().Done()
 	}))

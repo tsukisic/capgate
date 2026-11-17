@@ -164,7 +164,7 @@ Message.Role 使用 RoleSystem、RoleUser、RoleAssistant、RoleTool；Chat 的 
 
 管线里所有和协议无关的规则都写在 IR 上：
 
-- **首个有效内容**：第一个 `EventTextDelta`、`EventReasoningDelta` 或 `EventToolCallStart` 事件。0.3.0 起在此之前的事件缓存在网关里，之前出错可以换上游。
+- **首个有效内容**：第一个 `EventTextDelta`、`EventReasoningDelta` 或 `EventToolCallStart` 事件。首个有效内容之前的事件缓存在网关里；确认后先放出缓存，再实时输出。首个有效内容之前失败可换候选。同协议路径暂存响应头和原始行，非流式路径读取完整正文后再提交。
 - **计量**：只读 `EventUsage` 事件。
 - **断流**：0.3.0 起首个有效内容之后解码器报错，编码器按客户端协议写错误帧。
 
@@ -219,10 +219,12 @@ Command Code 的 deepseek/deepseek-v4-flash 接受任意名称 custom 工具：e
 ### 4.3 回退规则
 
 - 上游别名对应有序的候选列表，每个候选声明自己的协议（`chat | responses`）。
-- 首个有效内容之前出现连接失败、响应头超时、429、5xx 或流提前结束：这次尝试记为 `retryable_error`，释放上游租约，换下一个候选。400/401/403/404 记为 `fatal_error`，直接返回。
-- 首个有效内容之后断流：写错误帧并关闭，记为 `broken_after_output`，usage 记为 `unknown`。
+- 首个有效内容之前出现连接失败、响应头超时、429、5xx、流提前结束、空闲超时或行/帧超限：这次尝试记为 `retryable_error`，关闭本次连接，换下一个候选。400/401/403/404 记为 `fatal_error`，直接返回。
+- 缺失上游密钥等候选配置错误记为 `retryable_error`，继续下一个候选。整体 deadline 到期、客户端取消和停机停止遍历。
+- 首个有效内容之后失败停止回退，记为 `broken_after_output`；错误帧由 #19 加入。
+- #20 在每次尝试前占用该上游的进程内并发槽；容量满时跳过该候选。
 - 客户端断开：请求 `context` 取消，上游请求随之取消，记为 `client_canceled`，租约立即释放。释放用 `context.WithoutCancel` 派生的 context。
-- 一个请求最多尝试 3 次，总时长受整体 deadline 约束。
+- 一个请求按配置顺序最多尝试 3 次，总时长受整体 deadline 约束；每次独立选择协议路径和构造正文。最后一次尝试决定请求终态与最终错误，最终成功尝试的首个有效内容时间相对请求开始写入 requests.first_output_ms。
 
 ## 5. 身份与权益 [默认身份 v1.0，完整 v1.2]
 
@@ -300,7 +302,7 @@ v1.0 里网关和知识库在同一个内网、只有一个用户：知识库回
 
 ### 6.1 模型 [v1.0；rerank v1.1；HTTP 工具 v1.2]
 
-0.2.0 的配置以 [config.example.yaml](../config.example.yaml) 为准：Chat 能力支持两种上游协议、每项一个候选，启动校验引用与 URL；密钥按 api_key_env 从进程环境读取。max_concurrency 的进程内限制在 0.3.0 引入。以下展示后续完整能力配置：
+0.3.0 的配置以 [config.example.yaml](../config.example.yaml) 为准：Chat 能力支持两种上游协议、每项至少一个有序候选，启动校验引用与 URL；密钥按 api_key_env 从进程环境读取。max_concurrency 的进程内限制在 0.3.0 引入。以下展示后续完整能力配置：
 
 ```yaml
 upstreams:

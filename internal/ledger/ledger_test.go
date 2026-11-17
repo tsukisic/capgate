@@ -3,7 +3,9 @@ package ledger
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"github.com/tsukisic/gateway/internal/protocol"
+	"github.com/tsukisic/gateway/internal/protocol/chat"
 	"github.com/tsukisic/gateway/internal/protocol/ir"
 	"io"
 	"net/http"
@@ -143,5 +145,49 @@ func TestBuildRejectionPersistence(t *testing.T) {
 	db.Table("gw.attempts").Where("request_id = ?", invocation.ID).Count(&count)
 	if count != 0 {
 		t.Fatalf("attempts %d", count)
+	}
+}
+
+func TestFallbackAttemptsPersistence(t *testing.T) {
+	t.Setenv("TEST_FALLBACK_KEY", "fixture")
+	db := pgtest.Open(t)
+	accounting := New(db)
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(500) }))
+	defer bad.Close()
+	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprint(w, `{"choices":[{"message":{"content":"hello"},"finish_reason":"stop"}]}`)
+	}))
+	defer good.Close()
+	invocation := call.Call{ID: "fallback", Protocol: protocol.ProtocolChat, StartedAt: time.Now()}
+	if err := accounting.Start(context.Background(), invocation, identity.Principal{ProjectID: "default", ConsumerID: "me"}, "test", ""); err != nil {
+		t.Fatal(err)
+	}
+	raw := []byte(`{"model":"cap","messages":[{"role":"user","content":"hello"}]}`)
+	parsed, err := chat.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidates := []route.Candidate{}
+	for _, url := range []string{bad.URL, good.URL} {
+		candidates = append(candidates, route.Candidate{Model: "m", Upstream: config.Upstream{ID: "fixture", BaseURL: url, Protocol: protocol.ProtocolChat, APIKeyEnv: "TEST_FALLBACK_KEY"}})
+	}
+	out := proxy.New().DispatchCandidates(httptest.NewRecorder(), httptest.NewRequest("POST", "/", nil), invocation, candidates, proxy.Request{Protocol: protocol.ProtocolChat, Raw: raw, IR: parsed})
+	if err := accounting.Finish(invocation, out); err != nil {
+		t.Fatal(err)
+	}
+	var rows []struct {
+		Seq     int
+		Outcome string
+	}
+	if err := db.Raw("SELECT seq,outcome FROM gw.attempts WHERE request_id=? ORDER BY seq", invocation.ID).Scan(&rows).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 || rows[0].Seq != 1 || rows[0].Outcome != "retryable_error" || rows[1].Seq != 2 || rows[1].Outcome != "ok" {
+		t.Fatalf("%+v", rows)
+	}
+	var status string
+	db.Raw("SELECT status FROM gw.requests WHERE id=?", invocation.ID).Scan(&status)
+	if status != "ok" {
+		t.Fatal(status)
 	}
 }

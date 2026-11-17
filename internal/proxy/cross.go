@@ -42,12 +42,21 @@ func (p *Proxy) ForwardCross(r *http.Request, candidate route.Candidate, body []
 		defer idle.stop()
 		lines := sse.NewLineReader(reader, idle.reset)
 		observer := newObserver(a)
-		// consume is the delivery boundary; 0.3.0 can buffer decoded events before this call.
+		// Pending events remain private until effective content is observed.
+		// After that boundary, Consume delivers every event immediately.
+		var pending []ir.Event
 		consume := func(ev ir.Event) error {
 			observer.emit(ev)
-			if err := output.Consume(ev); err != nil {
-				return deliveryError{err}
+			pending = append(pending, ev)
+			if a.FirstOutputAt == nil {
+				return nil
 			}
+			for _, buffered := range pending {
+				if err := output.Consume(buffered); err != nil {
+					return deliveryError{err}
+				}
+			}
+			pending = nil
 			return nil
 		}
 		if err := source.Read(lines, consume); err != nil {
@@ -58,6 +67,11 @@ func (p *Proxy) ForwardCross(r *http.Request, candidate route.Candidate, body []
 			status := readFailure(err, idle)
 			output.Fail("upstream_error", string(status))
 			return status
+		}
+		for _, ev := range pending {
+			if err := output.Consume(ev); err != nil {
+				return call.StatusClientWriteError
+			}
 		}
 		if err := output.Close(); err != nil {
 			return call.StatusClientWriteError
