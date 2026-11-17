@@ -1,6 +1,8 @@
 package proxy
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"time"
 
@@ -40,7 +42,7 @@ func (p *Proxy) DispatchCandidates(w http.ResponseWriter, r *http.Request, c cal
 			break
 		}
 	}
-	if delivery != nil && r.Context().Err() == nil {
+	if delivery != nil && !clientGone(r.Context()) {
 		if err := finishDelivery(w, delivery, c, request, last, out); err != nil {
 			out.Status = call.StatusClientWriteError
 			if len(attempts) > 0 {
@@ -50,6 +52,15 @@ func (p *Proxy) DispatchCandidates(w http.ResponseWriter, r *http.Request, c cal
 	}
 	out.Attempts = attempts
 	return out
+}
+
+// clientGone reports that the client itself canceled the request. A request deadline or
+// gateway shutdown also cancels the context, but the client can still receive the final error.
+func clientGone(ctx context.Context) bool {
+	if !errors.Is(ctx.Err(), context.Canceled) {
+		return false
+	}
+	return !errors.Is(context.Cause(ctx), call.ErrShutdown)
 }
 
 // continueCandidates applies the attempt classification before discarding private output.

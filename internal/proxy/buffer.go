@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"errors"
 	"net/http"
 
 	"github.com/tsukisic/gateway/internal/protocol/ir"
@@ -64,8 +65,14 @@ func (w *bufferedResponse) commit() error {
 	}
 	w.phase = deliveryCommitted
 	w.target.WriteHeader(status)
-	_, err := w.body.WriteTo(w.target)
-	return err
+	if _, err := w.body.WriteTo(w.target); err != nil {
+		return err
+	}
+	// Flushes made while pending were no-ops, so the first committed content is flushed here.
+	if err := http.NewResponseController(w.target).Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return err
+	}
+	return nil
 }
 
 func commitResponse(w http.ResponseWriter) error {

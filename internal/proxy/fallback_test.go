@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -286,5 +287,63 @@ func TestCrossUpstreamRejectionKeepsStatus(t *testing.T) {
 	out := New().DispatchCandidates(writer, httptest.NewRequest("POST", "/", nil), call.Call{Protocol: protocol.ProtocolResponses, Stream: true}, []route.Candidate{candidate, candidate}, fallbackRequest(t, protocol.ProtocolResponses, true))
 	if len(out.Attempts) != 1 || writer.Code != http.StatusBadRequest || !strings.Contains(writer.Body.String(), `"message":"temperature out of range"`) {
 		t.Fatalf("%+v %d %s", out, writer.Code, writer.Body.String())
+	}
+}
+
+func TestDeadlineBeforeContentDeliversError(t *testing.T) {
+	t.Setenv("TEST_FALLBACK_KEY", "fixture")
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Reading the body lets the server notice the client closing the connection.
+		_, _ = io.Copy(io.Discard, r.Body)
+		<-r.Context().Done()
+	}))
+	defer up.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	writer := httptest.NewRecorder()
+	candidate := fallbackCandidate(up.URL, protocol.ProtocolChat)
+	out := New().DispatchCandidates(writer, httptest.NewRequest("POST", "/", nil).WithContext(ctx), call.Call{Protocol: protocol.ProtocolChat, Stream: true}, []route.Candidate{candidate, candidate}, fallbackRequest(t, protocol.ProtocolChat, true))
+	if out.Status != call.StatusRequestTimeout || len(out.Attempts) != 1 || writer.Code != http.StatusBadGateway || !strings.Contains(writer.Body.String(), "request_timeout") {
+		t.Fatalf("%+v %d %s", out, writer.Code, writer.Body.String())
+	}
+}
+
+// flushRecorder remembers what the client had received at each flush.
+type flushRecorder struct {
+	*httptest.ResponseRecorder
+	flushed chan string
+}
+
+func (w *flushRecorder) Flush() {
+	w.ResponseRecorder.Flush()
+	select {
+	case w.flushed <- w.Body.String():
+	default:
+	}
+}
+
+func TestFirstCommittedContentIsFlushed(t *testing.T) {
+	t.Setenv("TEST_FALLBACK_KEY", "fixture")
+	release := make(chan struct{})
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"first\"}}]}\n\n")
+		w.(http.Flusher).Flush()
+		<-release
+		_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer up.Close()
+	defer close(release)
+	writer := &flushRecorder{ResponseRecorder: httptest.NewRecorder(), flushed: make(chan string, 16)}
+	go New().DispatchCandidates(writer, httptest.NewRequest("POST", "/", nil), call.Call{Protocol: protocol.ProtocolResponses, Stream: true}, []route.Candidate{fallbackCandidate(up.URL, protocol.ProtocolChat)}, fallbackRequest(t, protocol.ProtocolResponses, true))
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case body := <-writer.flushed:
+			if strings.Contains(body, `"delta":"first"`) {
+				return
+			}
+		case <-deadline:
+			t.Fatal("first content was not flushed while the upstream paused")
+		}
 	}
 }
