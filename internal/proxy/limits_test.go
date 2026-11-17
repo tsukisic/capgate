@@ -2,7 +2,6 @@ package proxy
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -141,7 +140,7 @@ func TestConcurrentAdmission(t *testing.T) {
 	}
 	defer release()
 	if _, ok := limits.TryAcquire("up"); ok {
-		t.Fatal(fmt.Errorf("capacity exceeded"))
+		t.Fatal("capacity exceeded")
 	}
 }
 

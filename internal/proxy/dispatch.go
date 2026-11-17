@@ -33,7 +33,7 @@ const MaxAttempts = 3
 
 type gatewayErrorCode string
 
-const capacityErrorCode gatewayErrorCode = "upstream_capacity"
+const gatewayErrorUpstreamCapacity gatewayErrorCode = "upstream_capacity"
 
 // DispatchCandidates owns ordering, attempt limits and the client commit boundary.
 func (p *Proxy) DispatchCandidates(w http.ResponseWriter, r *http.Request, c call.Call, candidates []route.Candidate, request Request) call.Outcome {
@@ -71,7 +71,7 @@ func (p *Proxy) DispatchCandidates(w http.ResponseWriter, r *http.Request, c cal
 	}
 	if delivery == nil && r.Context().Err() == nil {
 		delivery = newBufferedResponse(w)
-		result = candidateResult{Outcome: call.Outcome{Status: call.StatusRejected, ErrorMessage: string(capacityErrorCode), EndedAt: time.Now()}, errorCode: capacityErrorCode}
+		result = candidateResult{Outcome: call.Outcome{Status: call.StatusRejected, ErrorMessage: string(gatewayErrorUpstreamCapacity), EndedAt: time.Now()}, errorCode: gatewayErrorUpstreamCapacity}
 	}
 	if delivery != nil && !clientGone(r.Context()) {
 		shutdown := errors.Is(context.Cause(r.Context()), call.ErrShutdown)
@@ -141,8 +141,8 @@ func finishDelivery(w http.ResponseWriter, delivery *bufferedResponse, c call.Ca
 	}
 	if out.Status == call.StatusRejected {
 		status, code = http.StatusBadRequest, "invalid_request"
-		if result.errorCode == capacityErrorCode {
-			status, code = http.StatusTooManyRequests, string(capacityErrorCode)
+		if result.errorCode == gatewayErrorUpstreamCapacity {
+			status, code = http.StatusTooManyRequests, string(gatewayErrorUpstreamCapacity)
 		}
 	}
 	response := newBufferedResponse(w)
