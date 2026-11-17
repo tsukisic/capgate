@@ -59,6 +59,15 @@ func (f *Framer) AddLine(raw []byte) (Frame, bool, error) {
 	return Frame{}, false, nil
 }
 
+// Pending returns the data lines received since the last blank line, for a stream that
+// ended before the frame's delimiter. The framer state is unchanged.
+func (f *Framer) Pending() (Frame, bool) {
+	if len(f.data) == 0 {
+		return Frame{}, false
+	}
+	return Frame{Event: f.event, Data: bytes.Join(f.data, []byte("\n"))}, true
+}
+
 // LineReader preserves original delimiters and enforces the shared line bound.
 type LineReader struct {
 	scanner *bufio.Scanner

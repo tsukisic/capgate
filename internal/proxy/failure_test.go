@@ -226,3 +226,48 @@ func TestFailuresBeforeOutputFallback(t *testing.T) {
 		}
 	}
 }
+
+func TestFailureSequenceCountsUnfinishedFrame(t *testing.T) {
+	t.Setenv("TEST_FALLBACK_KEY", "fixture")
+	data, err := os.ReadFile("../protocol/responses/testdata/text.sse")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pos := bytes.Index(data, []byte(`"delta":`))
+	end := bytes.Index(data[pos:], []byte("\n\n")) + pos + 2
+	next := bytes.Index(data[end:], []byte("\n\n")) + end
+	// The upstream sends one more complete event line, then disconnects before its blank delimiter.
+	body := append(append([]byte{}, data[:next]...), '\n')
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(body) }))
+	defer up.Close()
+	writer := httptest.NewRecorder()
+	candidate := fallbackCandidate(up.URL, protocol.ProtocolResponses)
+	out := New().DispatchCandidates(writer, httptest.NewRequest("POST", "/", nil), call.Call{Protocol: protocol.ProtocolResponses, Stream: true}, []route.Candidate{candidate}, fallbackRequest(t, protocol.ProtocolResponses, true))
+	if out.Status != call.StatusBrokenStream {
+		t.Fatalf("status %s", out.Status)
+	}
+	frames := sse.NewReader(strings.NewReader(writer.Body.String()))
+	seen := map[int]bool{}
+	var lastType string
+	for {
+		frame, err := frames.Next()
+		if err != nil {
+			break
+		}
+		var event struct {
+			Type     string `json:"type"`
+			Sequence *int   `json:"sequence_number"`
+		}
+		if json.Unmarshal(frame.Data, &event) != nil || event.Sequence == nil {
+			continue
+		}
+		if seen[*event.Sequence] {
+			t.Fatalf("duplicate sequence_number %d in %s", *event.Sequence, writer.Body.String())
+		}
+		seen[*event.Sequence] = true
+		lastType = event.Type
+	}
+	if lastType != "response.failed" {
+		t.Fatalf("last event %q", lastType)
+	}
+}

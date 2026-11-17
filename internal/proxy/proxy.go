@@ -187,6 +187,11 @@ func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelFu
 			}
 		}
 	}
+	// A later error frame completes any unfinished frame for the client, so the frame tracker
+	// must count it before numbering that error frame.
+	if pending, ok := framer.Pending(); ok && observeFrame != nil {
+		observeFrame(pending)
+	}
 	if errors.Is(readErr, bufio.ErrTooLong) {
 		return call.StatusSSELineTooLarge, message
 	}
