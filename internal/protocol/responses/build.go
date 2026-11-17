@@ -57,12 +57,23 @@ func Build(r ir.Request) ([]byte, error) {
 	return json.Marshal(w)
 }
 
+// textContent always writes text, because Responses requires the field even when it is empty.
+type textContent struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type imageContent struct {
+	Type string `json:"type"`
+	URL  string `json:"image_url"`
+}
+
 func buildInput(m ir.Message) []inputItem {
 	if m.Role == ir.RoleTool {
 		return []inputItem{buildToolOutput(m.Parts)}
 	}
 	var items []inputItem
-	var content []inputContentPart
+	var content []any
 	flush := func() {
 		if len(content) == 0 {
 			return
@@ -78,9 +89,9 @@ func buildInput(m ir.Message) []inputItem {
 			if m.Role == ir.RoleAssistant {
 				kind = "output_text"
 			}
-			content = append(content, inputContentPart{Type: kind, Text: p.Text})
+			content = append(content, textContent{Type: kind, Text: p.Text})
 		case ir.PartImage:
-			content = append(content, inputContentPart{Type: "input_image", URL: p.URL})
+			content = append(content, imageContent{Type: "input_image", URL: p.URL})
 		case ir.PartToolCall:
 			flush()
 			items = append(items, inputItem{Type: "function_call", CallID: p.CallID, Name: p.Name, Arguments: string(p.Args)})
@@ -92,7 +103,7 @@ func buildInput(m ir.Message) []inputItem {
 
 func buildToolOutput(parts []ir.Part) inputItem {
 	item := inputItem{Type: "function_call_output"}
-	var content []inputContentPart
+	var content []any
 	var text strings.Builder
 	hasImage := false
 	for _, p := range parts {
@@ -100,10 +111,10 @@ func buildToolOutput(parts []ir.Part) inputItem {
 		case ir.PartToolResult:
 			item.CallID = p.CallID
 			text.WriteString(p.Text)
-			content = append(content, inputContentPart{Type: "input_text", Text: p.Text})
+			content = append(content, textContent{Type: "input_text", Text: p.Text})
 		case ir.PartImage:
 			hasImage = true
-			content = append(content, inputContentPart{Type: "input_image", URL: p.URL})
+			content = append(content, imageContent{Type: "input_image", URL: p.URL})
 		}
 	}
 	if hasImage {

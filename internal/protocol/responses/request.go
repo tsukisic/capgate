@@ -44,10 +44,11 @@ type inputItem struct {
 	Output    json.RawMessage `json:"output,omitempty"`
 }
 
+// inputContentPart reads any input content part; build writes textContent or imageContent.
 type inputContentPart struct {
 	Type string `json:"type"`
-	Text string `json:"text,omitempty"`
-	URL  string `json:"image_url,omitempty"`
+	Text string `json:"text"`
+	URL  string `json:"image_url"`
 }
 
 type tool struct {
@@ -141,19 +142,7 @@ func parseInput(raw json.RawMessage) ([]ir.Message, error) {
 			if err != nil {
 				return nil, fmt.Errorf("input[%d].output: %w", i, err)
 			}
-			hasResult := false
-			for j := range parts {
-				if parts[j].Kind == ir.PartText {
-					parts[j].Kind = ir.PartToolResult
-					parts[j].CallID = it.CallID
-					hasResult = true
-				}
-			}
-			// The call identity travels on a tool-result part, so image-only output gets an empty one.
-			if !hasResult {
-				parts = append([]ir.Part{{Kind: ir.PartToolResult, CallID: it.CallID}}, parts...)
-			}
-			messages = append(messages, ir.Message{Role: ir.RoleTool, Parts: parts})
+			messages = append(messages, ir.Message{Role: ir.RoleTool, Parts: ir.ToolResultParts(parts, it.CallID)})
 			consecutiveCalls = false
 		case "", "message":
 			role, err := parseRole(it.Role)

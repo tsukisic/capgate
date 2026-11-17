@@ -169,16 +169,7 @@ func parseToolResult(parts []ir.Part, callID string) ([]ir.Part, error) {
 	if callID == "" {
 		return nil, fmt.Errorf("tool_call_id: required")
 	}
-	if len(parts) == 0 {
-		return []ir.Part{{Kind: ir.PartToolResult, CallID: callID}}, nil
-	}
-	for i := range parts {
-		if parts[i].Kind == ir.PartText {
-			parts[i].Kind = ir.PartToolResult
-			parts[i].CallID = callID
-		}
-	}
-	return parts, nil
+	return ir.ToolResultParts(parts, callID), nil
 }
 
 func parseToolCalls(calls []toolCall) ([]ir.Part, error) {

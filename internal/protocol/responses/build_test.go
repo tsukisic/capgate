@@ -1,9 +1,12 @@
 package responses
 
 import (
+	"bytes"
 	"encoding/json"
-	"github.com/tsukisic/gateway/internal/protocol/ir"
 	"testing"
+
+	"github.com/tsukisic/gateway/internal/protocol/chat"
+	"github.com/tsukisic/gateway/internal/protocol/ir"
 )
 
 func TestBuildHistory(t *testing.T) {
@@ -45,5 +48,29 @@ func TestInterleavedOutputIndexes(t *testing.T) {
 	}
 	if result.Stop != ir.StopReasonToolCalls || len(result.Parts) != 2 || string(result.Parts[0].Args) != `{"a":1}` || string(result.Parts[1].Args) != `{"b":2}` {
 		t.Fatalf("%+v", result)
+	}
+}
+
+func TestBuildFromChatKeepsEmptyTextAndImageOnlyCallID(t *testing.T) {
+	request, err := chat.Parse([]byte(`{"model":"m","messages":[
+		{"role":"user","content":"shoot"},
+		{"role":"assistant","content":"","tool_calls":[{"id":"c","type":"function","function":{"name":"shot","arguments":"{}"}}]},
+		{"role":"tool","tool_call_id":"c","content":[{"type":"image_url","image_url":{"url":"https://example.org/a.png"}}]}
+	]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := Build(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		`{"type":"output_text","text":""}`,
+		`"type":"function_call_output","call_id":"c"`,
+		`{"type":"input_image","image_url":"https://example.org/a.png"}`,
+	} {
+		if !bytes.Contains(raw, []byte(want)) {
+			t.Fatalf("missing %s in %s", want, raw)
+		}
 	}
 }
