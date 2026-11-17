@@ -158,13 +158,13 @@ type partEvent struct {
 }
 
 type outputItem struct {
-	kind        itemKind
-	id          string
-	index       int
-	callID      string
-	name        string
-	text        strings.Builder
-	closed      bool
+	kind   itemKind
+	id     string
+	index  int
+	callID string
+	name   string
+	text   strings.Builder
+	closed bool
 	// incomplete marks a custom tool call whose arguments did not form a complete {"input": ...} object,
 	// as when the upstream stops at its output-token limit mid-call.
 	incomplete  bool
