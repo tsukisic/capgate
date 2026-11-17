@@ -43,6 +43,10 @@ func (p *Proxy) DispatchCandidates(w http.ResponseWriter, r *http.Request, c cal
 		}
 	}
 	if delivery != nil && !clientGone(r.Context()) {
+		if errors.Is(context.Cause(r.Context()), call.ErrShutdown) {
+			delivery.failureCode = protocol.StreamErrorShutdown
+			delivery.message = "gateway_shutdown"
+		}
 		if err := finishDelivery(w, delivery, c, request, last, out); err != nil {
 			out.Status = call.StatusClientWriteError
 			if len(attempts) > 0 {
@@ -81,6 +85,13 @@ func continueCandidates(out call.Outcome, committed bool) bool {
 // finishDelivery is the sole client error boundary. Failed private output is discarded.
 func finishDelivery(w http.ResponseWriter, delivery *bufferedResponse, c call.Call, request Request, candidate route.Candidate, out call.Outcome) error {
 	if delivery.phase == deliveryCommitted {
+		if c.Stream && out.Status != call.StatusSucceeded && out.Status != call.StatusClientWriteError && delivery.failure != nil {
+			code := streamFailureCode(out.Status)
+			if delivery.failureCode != "" {
+				code = delivery.failureCode
+			}
+			return delivery.failure.WriteFailure(code, streamFailureMessage(delivery, out))
+		}
 		return nil
 	}
 	if out.Status == call.StatusSucceeded {
@@ -118,22 +129,36 @@ func finishDelivery(w http.ResponseWriter, delivery *bufferedResponse, c call.Ca
 // Dispatch selects the protocol path for one candidate.
 func (p *Proxy) Dispatch(w http.ResponseWriter, r *http.Request, c call.Call, candidate route.Candidate, request Request) call.Outcome {
 	body, source, err := request.bodyFor(candidate)
-	var output ClientOutput
+	if err != nil {
+		return call.Outcome{Status: call.StatusRejected, ErrorMessage: err.Error(), EndedAt: time.Now()}
+	}
+	if request.Protocol == candidate.Upstream.Protocol {
+		if delivery, ok := w.(*bufferedResponse); ok {
+			if c.Protocol == protocol.ProtocolChat {
+				delivery.failure = chat.NewFailureWriter(w)
+			} else {
+				failure := responses.NewFailureWriter(w, c.ID, c.Capability, c.StartedAt.Unix())
+				delivery.failure = failure
+				delivery.observeFrame = failure.ObserveFrame
+			}
+		}
+		return p.Forward(w, r, c, candidate, body)
+	}
+	var output interface {
+		ClientOutput
+		protocol.StreamFailureWriter
+	}
 	if c.Protocol == protocol.ProtocolChat {
 		output = chat.NewOutput(w, c.Stream, c.ID, c.Capability, c.StartedAt.Unix())
 	} else {
 		output = responses.NewOutput(w, c.Stream, c.ID, c.Capability, c.StartedAt.Unix(), request.Custom)
 	}
-	if err != nil {
-		return call.Outcome{Status: call.StatusRejected, ErrorMessage: err.Error(), EndedAt: time.Now()}
-	}
-	if request.Protocol == candidate.Upstream.Protocol {
-		return p.Forward(w, r, c, candidate, body)
-	}
+	var clientOutput ClientOutput = output
 	if delivery, ok := w.(*bufferedResponse); ok {
-		output = candidateOutput{ClientOutput: output, delivery: delivery, stream: c.Stream}
+		delivery.failure = output
+		clientOutput = candidateOutput{ClientOutput: output, delivery: delivery, stream: c.Stream}
 	}
-	return p.ForwardCross(r, candidate, body, source, output)
+	return p.ForwardCross(r, candidate, body, source, clientOutput)
 }
 
 func (request Request) bodyFor(candidate route.Candidate) ([]byte, EventReader, error) {
@@ -154,4 +179,25 @@ func (request Request) bodyFor(candidate route.Candidate) ([]byte, EventReader, 
 	}
 	body, err := chat.Build(irRequest)
 	return body, chat.EventReader{}, err
+}
+
+func streamFailureCode(status call.Status) protocol.StreamErrorCode {
+	switch status {
+	case call.StatusUpstreamIdleTimeout, call.StatusRequestTimeout:
+		return protocol.StreamErrorTimeout
+	case call.StatusUpstreamError:
+		return protocol.StreamErrorUpstream
+	default:
+		return protocol.StreamErrorBroken
+	}
+}
+
+func streamFailureMessage(delivery *bufferedResponse, out call.Outcome) string {
+	if delivery.message != "" {
+		return delivery.message
+	}
+	if out.ErrorMessage != "" {
+		return out.ErrorMessage
+	}
+	return string(out.Status)
 }

@@ -29,8 +29,8 @@ func TestResponsesFailuresAndAccounting(t *testing.T) {
 		{"completed", string(recording), call.StatusSucceeded, true},
 		{"disconnect", "", call.StatusBrokenStream, false},
 		{"chat_done_is_not_responses_terminal", "data: [DONE]\n\n", call.StatusBrokenStream, false},
-		{"failed", "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"failed\"}}}\n\n", call.StatusBrokenStream, false},
-		{"error", "data: {\"type\":\"error\",\"message\":\"bad\"}\n\n", call.StatusBrokenStream, false},
+		{"failed", "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"failed\"}}}\n\n", call.StatusUpstreamError, false},
+		{"error", "data: {\"type\":\"error\",\"message\":\"bad\"}\n\n", call.StatusUpstreamError, false},
 		{"incomplete", "data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"content_filter\"},\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"total_tokens\":3}}}\n\n", call.StatusSucceeded, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

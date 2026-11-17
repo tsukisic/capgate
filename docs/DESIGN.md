@@ -168,7 +168,7 @@ Chat 的 `max_tokens` 与 `max_completion_tokens` 都映射到 MaxTokens，同�
 
 - **首个有效内容**：第一个 `EventTextDelta`、`EventReasoningDelta` 或 `EventToolCallStart` 事件。两条路径共用字节暂存：跨协议事件直接交给客户端编码器，编码后的响应头与字节保留在网关；确认首个有效内容后先提交暂存，再实时输出。首个有效内容之前失败可换候选。同协议路径暂存响应头和原始行，非流式路径读取完整正文后再提交。
 - **计量**：只读 `EventUsage` 事件。
-- **断流**：0.3.0 起首个有效内容之后解码器报错，编码器按客户端协议写错误帧。
+- **断流**：首个有效内容提交后，缺少协议终止帧的 EOF、空闲超时、行或帧超限、上游错误事件、整体 deadline 与停机取消，统一由候选交付收口调用客户端协议的错误帧写出接口，随后 Flush 并关闭。Chat 写 `data: {"error":{"message":...,"type":"gateway_error","code":...}}`，省略 `[DONE]`；Responses 写 `response.failed`，response 的 status 为 failed 并携带 error，沿用编码器的 sequence_number，已打开的 output item 保持当前状态。同协议在原始字节之后追加错误帧，并跟踪上游 Responses 的 response ID 与序号；跨协议沿用当前客户端编码器。客户端断开时停止写出。
 
 客户端协议和上游协议相同时，原始字节直接转发，解码器旁路运行，只用来判断首个有效内容、读取 usage、识别正常结束与上游错误；旁路解码不了的帧照常转发，观察只跳过这一帧。
 
@@ -214,7 +214,7 @@ Command Code 的 deepseek/deepseek-v4-flash 接受任意名称 custom 工具：e
 
 [Codex 请求录制](../testdata/responses/) 包含初始请求及两轮 function_call/function_call_output/reasoning 历史；请求文本中的本地路径和称呼已匿名化，prompt_cache_key 使用固定占位值。录制中的 function 工具映射，namespace 工具拒绝，gw profile 关闭应用、MCP、多代理和搜索后只发送本地函数工具。profile 配置见 [README](../README.md#codex-接入)。
 
-候选耗尽或停止回退后，同协议非 2xx 沿用上游状态码与原始正文；跨协议非 2xx 由候选循环按客户端协议格式返回，沿用上游状态码，code 为 upstream_error，message 保留上游 error.message；最多读取 64 KiB 错误正文，提取 error.message，缺失时使用 HTTP 状态文本。上游 2xx 后读取失败（断流、空闲超时、行或帧超限）且客户端尚未收到任何字节时，返回 502 `upstream_error`，message 为失败原因；流式输出已开始时客户端保留已收到的部分，错误帧随 0.3.0 加入。解析错误通过 ErrUnsupportedFeature 分类，400 message 保留字段位置。网关保存请求与尝试元数据，响应内容由客户端携带历史。
+候选耗尽或停止回退后，同协议非 2xx 沿用上游状态码与原始正文；跨协议非 2xx 由候选循环按客户端协议格式返回，沿用上游状态码，code 为 upstream_error，message 保留上游 error.message；最多读取 64 KiB 错误正文，提取 error.message，缺失时使用 HTTP 状态文本。上游 2xx 后读取失败（断流、空闲超时、行或帧超限）且客户端尚未收到任何字节时，返回 502 `upstream_error`，message 为失败原因；流式输出已开始时客户端保留已收到的部分，并收到 §4.1 定义的错误帧。解析错误通过 ErrUnsupportedFeature 分类，400 message 保留字段位置。网关保存请求与尝试元数据，响应内容由客户端携带历史。
 
 对照：higress `plugins/wasm-go/extensions/ai-proxy/provider/claude_to_openai.go` 为每对协议写一个直接转换器，N 种协议需要 N² 个；IR 方案需要 2N 个编解码器。
 
@@ -223,7 +223,7 @@ Command Code 的 deepseek/deepseek-v4-flash 接受任意名称 custom 工具：e
 - 上游别名对应有序的候选列表，每个候选声明自己的协议（`chat | responses`）。
 - 首个有效内容之前出现连接失败、响应头超时、429、5xx、流提前结束、空闲超时或行/帧超限：这次尝试记为 `retryable_error`，关闭本次连接，换下一个候选。400/401/403/404 记为 `fatal_error`，直接返回。
 - 缺失上游密钥等候选配置错误记为 `retryable_error`，继续下一个候选。整体 deadline 到期、客户端取消和停机停止遍历；除客户端自己断开外，客户端仍会收到最后一次尝试的错误。
-- 首个有效内容之后失败停止回退，记为 `broken_after_output`，并按客户端协议写错误帧。
+- 首个有效内容之后失败停止回退，记为 `broken_after_output`，并按客户端协议写错误帧。usage 未报告时记为 unknown，已报告的 usage 保留。
 - 每次尝试前占用该上游的进程内并发槽；容量满时跳过该候选。
 - 客户端断开：请求 `context` 取消，上游请求随之取消，记为 `client_canceled`，租约立即释放。释放用 `context.WithoutCancel` 派生的 context。
 - 一个请求按配置顺序最多尝试 3 次，总时长受整体 deadline 约束；每次独立选择协议路径和构造正文。最后一次尝试决定请求终态与最终错误，最终成功尝试的首个有效内容时间相对请求开始写入 requests.first_output_ms。
@@ -917,6 +917,8 @@ Go 客户端用 `github.com/twmb/franz-go`，默认开启幂等 producer。
 | `POST /v1/rerank` | 请求体 `{model, query, documents, top_n}`，转发到上游的 rerank 接口 |
 
 Chat 入口错误码见 [Chat 入口](../internal/server/chat.go)，0.2.0 Responses 入口的 invalid_request 与 unsupported_feature 见 [Responses 入口](../internal/server/responses.go)；代理错误见 [代理实现](../internal/proxy/proxy.go)；身份校验失败返回空正文 401。后续准入错误使用 OpenAI 错误格式，`error.code` 取值：`consumer_concurrency`、`tpm_exceeded`、`upstream_capacity`、`insufficient_balance`、`forbidden`、`invalid_delegation`、`admission_unavailable`。每个响应带 `X-Request-Id`。
+
+流中错误码由 [StreamErrorCode](../internal/protocol/failure.go) 定义：`upstream_stream_broken` 表示缺少终止帧或行/帧超限；`upstream_timeout` 表示空闲超时或整体 deadline；`upstream_error` 表示上游错误事件；`gateway_shutdown` 表示停机取消。message 带内部原因（如 broken_stream、upstream_idle_timeout、request_timeout、sse_line_too_large、sse_frame_too_large）或上游错误 message。
 
 ### 10.2 `/mcp`
 

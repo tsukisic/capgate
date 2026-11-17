@@ -148,6 +148,7 @@ func (EventReader) Read(lines *sse.LineReader, consume func(ir.Event) error) err
 				return
 			}
 			if e.Kind == ir.EventError {
+				_ = consume(e)
 				deliveryErr = fmt.Errorf("responses stream: %s", e.Text)
 				return
 			}

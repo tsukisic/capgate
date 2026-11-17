@@ -28,12 +28,15 @@ const (
 	StreamIdleTimeout     = 120 * time.Second
 )
 
-type Proxy struct{ client *http.Client }
+type Proxy struct {
+	client      *http.Client
+	idleTimeout time.Duration
+}
 
 func New() *Proxy {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.ResponseHeaderTimeout = ResponseHeaderTimeout
-	return &Proxy{client: &http.Client{
+	return &Proxy{idleTimeout: StreamIdleTimeout, client: &http.Client{
 		Transport: transport,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse
@@ -50,7 +53,7 @@ func (p *Proxy) Forward(w http.ResponseWriter, r *http.Request, c call.Call, can
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 || !c.Stream {
 			return copyBody(w, reader, resp.StatusCode, a)
 		}
-		return copyStream(w, reader, cancel, a)
+		return copyStream(w, reader, cancel, a, p.idleTimeout)
 	})
 }
 
@@ -129,8 +132,8 @@ func copyBody(w http.ResponseWriter, reader io.Reader, status int, a *call.Attem
 	return call.StatusSucceeded
 }
 
-func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelFunc, a *call.Attempt) call.Status {
-	idle := newIdleTimer(cancel)
+func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelFunc, a *call.Attempt, timeout time.Duration) call.Status {
+	idle := newIdleTimer(cancel, timeout)
 	defer idle.stop()
 	lines := sse.NewLineReader(reader, idle.reset)
 	observer := newObserver(a)
@@ -149,7 +152,15 @@ func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelFu
 		}
 		if complete {
 			// Observation never interrupts forwarding: a frame the observer cannot decode is still sent to the client.
-			_ = observer.decoder.Observe(frame, observer.emit)
+			_ = observer.decoder.Observe(frame, func(ev ir.Event) {
+				observer.emit(ev)
+				if delivery, ok := w.(*bufferedResponse); ok && ev.Kind == ir.EventError {
+					delivery.message = ev.Text
+				}
+			})
+			if delivery, ok := w.(*bufferedResponse); ok && delivery.observeFrame != nil {
+				delivery.observeFrame(frame)
+			}
 		}
 		if a.FirstOutputAt != nil {
 			if err := commitResponse(w); err != nil {
@@ -184,12 +195,13 @@ func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelFu
 type idleTimer struct {
 	mu       sync.Mutex
 	timer    *time.Timer
+	timeout  time.Duration
 	timedOut bool
 }
 
-func newIdleTimer(cancel context.CancelFunc) *idleTimer {
-	idle := &idleTimer{}
-	idle.timer = time.AfterFunc(StreamIdleTimeout, func() {
+func newIdleTimer(cancel context.CancelFunc, timeout time.Duration) *idleTimer {
+	idle := &idleTimer{timeout: timeout}
+	idle.timer = time.AfterFunc(timeout, func() {
 		idle.mu.Lock()
 		defer idle.mu.Unlock()
 		idle.timedOut = true
@@ -201,7 +213,7 @@ func (idle *idleTimer) reset() {
 	idle.mu.Lock()
 	defer idle.mu.Unlock()
 	if !idle.timedOut {
-		idle.timer.Reset(StreamIdleTimeout)
+		idle.timer.Reset(idle.timeout)
 	}
 }
 func (idle *idleTimer) expired() bool {
