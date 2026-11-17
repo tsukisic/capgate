@@ -29,6 +29,7 @@ const (
 )
 
 type Proxy struct {
+	leases      UpstreamLeases
 	client      *http.Client
 	idleTimeout time.Duration
 }
@@ -42,6 +43,12 @@ func New() *Proxy {
 			return http.ErrUseLastResponse
 		},
 	}}
+}
+
+// WithUpstreamLeases installs the admission policy before serving requests.
+func (p *Proxy) WithUpstreamLeases(leases UpstreamLeases) *Proxy {
+	p.leases = leases
+	return p
 }
 
 // Forward owns the upstream connection until the response has completed.

@@ -46,7 +46,7 @@ func run(log *slog.Logger) error {
 	auth := identity.Middleware(identity.DefaultResolver{StaticToken: cfg.Auth.StaticToken})
 	admin.Register(router.Group("/admin", auth), accounting, cfg, log)
 	v1 := router.Group("/v1", auth)
-	server.RegisterChat(v1, log, route.New(cfg), proxy.New(), accounting)
+	server.RegisterChat(v1, log, route.New(cfg), proxy.New().WithUpstreamLeases(proxy.NewUpstreamLimits(cfg.Upstreams)), accounting)
 	srv := &http.Server{
 		Addr:              cfg.Listen,
 		BaseContext:       lifecycle.BaseContext,
