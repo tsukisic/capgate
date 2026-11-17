@@ -2,6 +2,7 @@ package chat
 
 import (
 	"bytes"
+
 	"github.com/tsukisic/gateway/internal/protocol/ir"
 	"github.com/tsukisic/gateway/internal/protocol/sse"
 )

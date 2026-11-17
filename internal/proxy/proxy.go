@@ -114,8 +114,9 @@ func copyBody(w http.ResponseWriter, reader io.Reader, status int, a *call.Attem
 		return call.StatusClientWriteError
 	}
 	observer := newObserver(a)
-	decodeErr := observer.decoder.DecodeResponse(data, observer.emit)
-	if readErr != nil || decodeErr != nil || observer.decoder.Failed() || status < 200 || status >= 300 {
+	// The observer only reads usage and output timing; a body it cannot decode still reached the client intact.
+	_ = observer.decoder.DecodeResponse(data, observer.emit)
+	if readErr != nil || observer.decoder.Failed() || status < 200 || status >= 300 {
 		return call.StatusUpstreamError
 	}
 	return call.StatusSucceeded
@@ -139,9 +140,9 @@ func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelFu
 		if err != nil {
 			return call.StatusSSEFrameTooLarge
 		}
-		var decodeErr error
 		if complete {
-			decodeErr = observer.decoder.Observe(frame, observer.emit)
+			// Observation never interrupts forwarding: a frame the observer cannot decode is still sent to the client.
+			_ = observer.decoder.Observe(frame, observer.emit)
 		}
 		if _, err := w.Write(rawLine); err != nil {
 			return call.StatusClientWriteError
@@ -149,9 +150,6 @@ func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelFu
 		if len(line) == 0 {
 			if err := http.NewResponseController(w).Flush(); err != nil {
 				return call.StatusClientWriteError
-			}
-			if decodeErr != nil {
-				return call.StatusBrokenStream
 			}
 			if observer.decoder.Failed() {
 				return call.StatusUpstreamError
