@@ -234,7 +234,7 @@ Responses 编码器是一个状态机：它要记住当前打开的 output item 
 
 ### 5.1 IdentityResolver
 
-0.1.0 实现见 [internal/identity](../internal/identity/identity.go)：Principal 持有 ProjectID、ConsumerID，Resolver 返回身份与认证结果。DefaultResolver 以 SHA-256 定长摘要做常量时间比较；/v1 路由组统一挂载认证中间件，健康检查与 /ui 公开。以下为后续完整身份契约。
+0.1.0 实现见 [internal/identity](../internal/identity/identity.go)：Principal 持有 ProjectID、ConsumerID，Resolver 返回身份与认证结果。DefaultResolver 以 SHA-256 定长摘要做常量时间比较；/v1 与 /admin 路由组统一挂载认证中间件，健康检查与 /ui 公开。以下为后续完整身份契约。
 
 ```go
 type Principal struct {
@@ -515,7 +515,7 @@ service Knowledge {
 
 基础表 `projects`、`consumers` 与默认行定义见 [初始化迁移](../migrations/00001_init.sql)。`plan_id` 在 v1.0 为可空文本；v1.2 创建 `plans` 后追加迁移建立外键与必填约束。
 
-请求与尝试表见 [请求迁移](../migrations/00002_requests.sql)。0.1.0 引入全部列；parent_request_id 为可空的 v1.1 委托调用预留；caller_id 从 0.1.0 起必填，当前写默认用户，v1.1 支持与计费归属不同的调用者，reserved_amount、cost 为 v1.3 结算预留，分别默认零和空。trace_id 从 X-Trace-Id 读取。consumer_id/trace_id 与 started_at 索引支持过滤，started_at 与 id 支持稳定分页，running 部分索引支持清扫。
+请求与尝试表见 [请求迁移](../migrations/00002_requests.sql)。0.1.0 引入全部列；parent_request_id 为可空的知识库子调用归属预留（0.4.0）；caller_id 从 0.1.0 起必填，当前写默认用户，v1.2 委托调用支持与计费归属不同的调用者，reserved_amount、cost 为 v1.3 结算预留，分别默认零和空。trace_id 从 X-Trace-Id 读取。consumer_id/trace_id 与 started_at 索引支持过滤，started_at 与 id 支持稳定分页，running 部分索引支持清扫。
 
 requests.status 使用 running | ok | rejected | upstream_failed | broken_after_output | client_canceled | abandoned；attempts.outcome 使用 ok | retryable_error | fatal_error | timeout | broken_after_output | canceled。RequestStatus 与 AttemptOutcome 在 call 包定义类型化常量，供账本与查询复用；代理内部细分原因由 call.Attempt.Terminal 唯一映射，原因码写 attempts.error。整体请求 deadline 到期使用 request_timeout，流中空闲超时使用 upstream_idle_timeout；输出前均映射 upstream_failed/timeout，输出后均映射 broken_after_output。首包时间存在即视为已输出，成功 HTTP 响应在此后中断记 broken_after_output；客户端取消记 client_canceled/canceled。0.1.0 每次代理调用先插入 running，返回后在同一事务插入 attempts 并更新请求，结束写入使用独立五秒 context，写入失败记录 request_id。清扫仅更新过期 running，后续正常结束可补齐终态与用量。
 
@@ -676,9 +676,9 @@ CREATE TABLE kb.ingest_jobs (
 
 ### 7.2 迁移与表结构演进 [v1.0]
 
-网关迁移入口见 [Compose](../deploy/docker-compose.yml)、[迁移镜像](../deploy/migrate.Dockerfile) 与 [mise 任务](../mise.toml)。0.1.0 执行 `gw` 目录；`kb` 目录随知识库服务引入。
+网关迁移入口见 [Compose](../deploy/docker-compose.yml)、[迁移镜像](../deploy/migrate.Dockerfile) 与 [mise 任务](../mise.toml)。0.1.0 执行 `migrations/`；`kb/migrations/` 随 0.4.0 知识库服务引入。
 
-两个 schema 各有一个迁移目录，都由 goose 执行纯 SQL，各用一张版本表：
+0.1.0 的网关迁移与版本表见上述入口。0.4.0 起两个 schema 各有一个迁移目录，都由 goose 执行纯 SQL，各用一张版本表：
 
 | schema | 迁移目录 | 版本表 |
 | --- | --- | --- |
@@ -686,7 +686,7 @@ CREATE TABLE kb.ingest_jobs (
 | `kb` | `kb/migrations/` | `public.goose_version_kb` |
 
 - **文件**：按递增编号命名，例如 `00001_init.sql`，文件里用 `-- +goose Up` 标出要执行的语句。只写 Up；撤销一次改动也写成一个新的迁移。
-- **执行入口**：compose 里的 `migrate` 是一个一次性容器，里面只有 goose 和两个迁移目录。它依次执行 `gw`、`kb` 两套迁移后退出，`gateway` 和 `kb` 用 `depends_on: condition: service_completed_successfully` 等它完成。服务进程启动时不执行迁移，所以 v1.3 两个网关实例同时启动时，不会争着改表。本地开发用 `mise run db:migrate` 执行同样的 goose 命令；集成测试在 testcontainers 起的 PG 上执行同样的文件。
+- **执行入口**：compose 里的 `migrate` 是一个一次性容器，0.1.0 镜像包含 goose 与 `migrations/`，执行网关迁移后退出，`gateway` 等它成功。0.4.0 加入 `kb/migrations/` 并依次执行两套迁移，`gateway` 和 `kb` 用 `depends_on: condition: service_completed_successfully` 等它完成。服务进程启动时不执行迁移，所以 v1.3 两个网关实例同时启动时，不会争着改表。本地开发用 `mise run db:migrate` 执行同样的 goose 命令；集成测试在 testcontainers 起的 PG 上执行同样的文件。
 - **事务**：goose 把每个迁移文件放在一个事务里执行，失败时整个文件回滚。需要 `CREATE INDEX CONCURRENTLY` 的迁移单独成一个文件，并在开头标 `-- +goose NO TRANSACTION`。
 - **基础数据**：默认项目 `default`、默认用户 `me` 和服务身份 `svc:kb` 由迁移插入，任何环境里都存在。开发和演示用的数据由单独的种子脚本写入。
 
@@ -904,15 +904,17 @@ Go 客户端用 `github.com/twmb/franz-go`，默认开启幂等 producer。
 
 ### 10.1 `/v1`
 
+0.1.0 提供模型发现与 Chat Completions；Responses 随 0.2.0、embeddings 随 0.4.0、rerank 随 v1.1 引入。
+
 | 接口 | 行为 |
 | --- | --- |
-| `GET /v1/models` | 只返回套餐里的模型能力 |
+| `GET /v1/models` | 0.1.0 返回配置中的能力名；v1.2 起按套餐过滤 |
 | `POST /v1/chat/completions` | Chat Completions 入口，`stream: true/false` |
 | `POST /v1/responses` | Responses 入口，`stream: true/false` |
 | `POST /v1/embeddings` | 非流式，同样经过准入、回退和记账 |
 | `POST /v1/rerank` | 请求体 `{model, query, documents, top_n}`，转发到上游的 rerank 接口 |
 
-错误统一用 OpenAI 错误格式，`error.code` 取值：`consumer_concurrency`、`tpm_exceeded`、`upstream_capacity`、`insufficient_balance`、`forbidden`、`invalid_delegation`、`unsupported_feature`、`admission_unavailable`。每个响应带 `X-Request-Id`。
+0.1.0 Chat 入口错误码见 [入口实现](../internal/server/chat.go)，代理错误见 [代理实现](../internal/proxy/proxy.go)；身份校验失败返回空正文 401。后续准入错误使用 OpenAI 错误格式，`error.code` 取值：`consumer_concurrency`、`tpm_exceeded`、`upstream_capacity`、`insufficient_balance`、`forbidden`、`invalid_delegation`、`unsupported_feature`、`admission_unavailable`。每个响应带 `X-Request-Id`。
 
 ### 10.2 `/mcp`
 
@@ -935,7 +937,7 @@ v1.0 只有门锁令牌，面板用到的三个只读接口和其他接口一样
 | 接口 | 版本 | 行为 |
 | --- | --- | --- |
 | `GET /admin/requests?consumer_id=&trace_id=&since=&client=&limit=&cursor=` | v1.0 | 请求列表，按 started_at DESC、id DESC 的 keyset 分页 |
-| `GET /admin/requests/{id}` | v1.0 | 请求详情、全部 attempts、子请求 |
+| `GET /admin/requests/{id}` | v1.0 | 0.1.0 返回请求详情与全部 attempts；子调用随知识库接入 |
 | `GET /admin/capabilities` | v1.0 | 当前生效的上游与能力配置，不含密钥 |
 | `GET /admin/traces/{trace_id}` | v1.1 | 一个 trace 下的全部请求与子请求，汇总调用次数、token、成本、耗时；评测按题读取 |
 | `POST /admin/plans`、`PUT /admin/plans/{id}` | v1.2 | 创建、修改套餐；修改时同事务写 `entitlement.v1`（v1.4 起） |
@@ -987,51 +989,18 @@ v1.0 只有门锁令牌，面板用到的三个只读接口和其他接口一样
 
 现有包职责由 [README 包地图](../README.md#包地图) 维护。以下是各版本完整目标，尚未引入的包随对应能力新增。
 
-```text
-gateway/
-  cmd/gateway/              # 对外入口
-  cmd/worker/               # relay、settler、rollup、清扫、对账
-  cmd/fakeupstream/         # Chat、Responses 两种协议的假上游，含假搜索 API
-  internal/config/
-  internal/pg/              # *gorm.DB 连接池；pgtest 子包在测试里起真实 PG 并执行迁移
-  internal/identity/        # IdentityResolver 三种实现
-  internal/entitlement/     # 权益读取、两级缓存、版本比较
-  internal/admission/       # Lua 脚本与调用
-  internal/pricing/         # 预留额估算、实际金额计算
-  internal/protocol/ir/     # Request、Event、collector
-  internal/protocol/chat/   # Chat Completions 编解码
-  internal/protocol/responses/
-  internal/route/           # 能力名 → 候选列表
-  internal/proxy/           # 尝试循环、首包判断、回退、SSE 转发
-  internal/mcpserver/       # 工具注册、过滤、守卫
-  internal/tools/kb/        # gRPC 客户端
-  internal/tools/httptool/  # 请求模板、参数转义
-  internal/ledger/          # requests、attempts、结束事务
-  internal/outbox/          # 写入与 relay
-  internal/settle/          # settler
-  internal/rollup/
-  internal/admin/           # /admin 接口
-  internal/ui/              # 嵌入面板构建产物（dist/），挂 /ui，未知路径返回 index.html
-  internal/delegation/      # 委托令牌的签发与校验
-  web/                      # 控制面板源码：React + TypeScript + Vite
-    src/api/                #   接口调用与类型
-    src/pages/              #   各页面
-  proto/knowledge/v1/
-  migrations/               # gw schema（goose，纯 SQL）
-  kb/                       # Python（uv）
-    kb/server.py            #   gRPC 服务端、拦截器（服务令牌、委托令牌）
-    kb/ingest/              #   任务领取、解析、切块、embedding、版本切换
-    kb/search/              #   两路召回、RRF、重排、装载、grep
-    kb/gateway.py           #   回调网关 /v1 的客户端
-    migrations/             #   kb schema
-  eval/                     # 语料准备、题集、检索评测、端到端评测、报告
-  deploy/docker-compose.yml # pg（pgvector）、migrate（一次性）、redis、kafka（KRaft 单节点）、gw-a、gw-b、worker、fakeupstream、kb
-  deploy/Dockerfile         # 网关镜像：Node 构建面板 → Go 编译 → distroless
-  deploy/migrate.Dockerfile # goose + 两个迁移目录
-  demo/                     # pi 的 models.json / mcp.json、压测脚本、故障注入脚本
-  mise.toml                 # 工具版本与常用任务
-  .github/workflows/        # CI
-```
+后续新增目录按能力版本引入：
+
+| 版本 | 新增目录与职责 |
+| --- | --- |
+| 0.2.0 | `internal/protocol/`（IR 与协议编解码）、`cmd/fakeupstream/`（协议回放） |
+| 0.4.0 | `proto/knowledge/v1/`、`internal/tools/kb/`、`kb/` 与 `kb/migrations/`（知识库服务与迁移） |
+| 1.0.0 | `internal/mcpserver/`（MCP 工具注册、过滤与守卫） |
+| v1.1 | `eval/`（检索评测） |
+| v1.2 | `internal/entitlement/`、`internal/delegation/`、`internal/pricing/`、`internal/tools/httptool/`（权益、委托、价格与 HTTP 工具） |
+| v1.3 | `internal/admission/`（分布式准入） |
+| v1.4 | `cmd/worker/`、`internal/outbox/`、`internal/settle/`、`internal/rollup/`（异步结算与汇总） |
+| v1.5 | `demo/`（端到端评测与压测脚本） |
 
 规模估计（不含测试）：
 
