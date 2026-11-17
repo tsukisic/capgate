@@ -45,8 +45,8 @@ func TestChatRoutes(t *testing.T) {
 		body   string
 		status int
 	}{
-		{`{"model":"public-model","tools":[{"name":"read"}],"custom_field":true}`, 200},
-		{`{"model":"missing"}`, 404},
+		{`{"model":"public-model","messages":[{"role":"user","content":"hello"}],"tools":[{"type":"function","function":{"name":"read"}}],"custom_field":true}`, 200},
+		{`{"model":"missing","messages":[{"role":"user","content":"hello"}]}`, 404},
 		{`{"model":"public-model","stream":"yes"}`, 400},
 		{`{`, 400},
 	} {
@@ -107,8 +107,19 @@ func TestStreamUsageInjection(t *testing.T) {
 	r := New(log, func(context.Context) error { return nil })
 	RegisterChat(r.Group("/v1"), log, route.New(cfg), proxy.New(), nil)
 	w := httptest.NewRecorder()
-	r.ServeHTTP(w, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"chat","stream":true,"stream_options":{"include_usage":false,"custom":"keep"}}`)))
+	r.ServeHTTP(w, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"chat","messages":[{"role":"user","content":"hello"}],"stream":true,"stream_options":{"include_usage":false,"custom":"keep"}}`)))
 	if !strings.Contains(w.Body.String(), "prompt_tokens") || !strings.Contains(w.Body.String(), "[DONE]") {
 		t.Fatal(w.Body.String())
+	}
+}
+
+func TestChatParseErrorLocation(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	router := New(log, func(context.Context) error { return nil })
+	RegisterChat(router.Group("/v1"), log, route.New(config.Config{}), proxy.New(), nil)
+	writer := httptest.NewRecorder()
+	router.ServeHTTP(writer, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"m","messages":[{"role":"user","content":[{"type":"unknown"}]}]}`)))
+	if writer.Code != 400 || !strings.Contains(writer.Body.String(), "messages[0]: content: [0].type") {
+		t.Fatalf("%d %s", writer.Code, writer.Body.String())
 	}
 }

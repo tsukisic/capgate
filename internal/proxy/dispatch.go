@@ -1,8 +1,8 @@
 package proxy
 
 import (
-	"encoding/json"
 	"net/http"
+	"time"
 
 	"github.com/tsukisic/gateway/internal/call"
 	"github.com/tsukisic/gateway/internal/protocol"
@@ -12,43 +12,49 @@ import (
 	"github.com/tsukisic/gateway/internal/route"
 )
 
+// Request holds the validated entrance request, unchanged between candidates.
+type Request struct {
+	Protocol protocol.Protocol
+	Raw      []byte
+	IR       ir.Request
+	Custom   map[string]bool
+}
+
 // Dispatch selects the protocol path for one candidate.
-func (p *Proxy) Dispatch(w http.ResponseWriter, r *http.Request, c call.Call, candidate route.Candidate, raw []byte, request ir.Request, custom map[string]bool) call.Outcome {
-	if c.Protocol == candidate.Upstream.Protocol {
-		return p.Forward(w, r, c, candidate, raw)
-	}
-	request.Model = candidate.Model
-	request.Stream = true
-	var body []byte
-	var err error
-	var source EventReader
-	if candidate.Upstream.Protocol == protocol.ProtocolResponses {
-		body, err = responses.Build(request)
-		source = responses.EventReader{}
-	} else {
-		body, err = chat.Build(request)
-		source = chat.EventReader{}
-	}
+func (p *Proxy) Dispatch(w http.ResponseWriter, r *http.Request, c call.Call, candidate route.Candidate, request Request) call.Outcome {
+	body, source, err := request.bodyFor(candidate)
 	var output ClientOutput
 	if c.Protocol == protocol.ProtocolChat {
 		output = chat.NewOutput(w, c.Stream, c.ID, c.Capability, c.StartedAt.Unix())
 	} else {
-		output = responses.NewOutput(w, c.Stream, c.ID, c.Capability, c.StartedAt.Unix(), custom)
+		output = responses.NewOutput(w, c.Stream, c.ID, c.Capability, c.StartedAt.Unix(), request.Custom)
 	}
 	if err != nil {
 		output.WriteError(400, "invalid_request", err.Error())
-		return call.Outcome{Status: call.StatusUpstreamError}
+		return call.Outcome{Status: call.StatusRejected, EndedAt: time.Now()}
+	}
+	if request.Protocol == candidate.Upstream.Protocol {
+		return p.Forward(w, r, c, candidate, body)
 	}
 	return p.ForwardCross(r, candidate, body, source, output)
 }
 
-// ResponsesBody preserves unknown fields while enforcing stateless storage.
-func ResponsesBody(data []byte, model string) ([]byte, error) {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(data, &fields); err != nil {
-		return nil, err
+func (request Request) bodyFor(candidate route.Candidate) ([]byte, EventReader, error) {
+	if request.Protocol == candidate.Upstream.Protocol {
+		if request.Protocol == protocol.ProtocolChat {
+			body, err := chat.Rewrite(request.Raw, candidate.Model)
+			return body, nil, err
+		}
+		body, err := responses.Rewrite(request.Raw, candidate.Model)
+		return body, nil, err
 	}
-	fields["model"], _ = json.Marshal(model)
-	fields["store"] = json.RawMessage("false")
-	return json.Marshal(fields)
+	irRequest := request.IR
+	irRequest.Model = candidate.Model
+	irRequest.Stream = true
+	if candidate.Upstream.Protocol == protocol.ProtocolResponses {
+		body, err := responses.Build(irRequest)
+		return body, responses.EventReader{}, err
+	}
+	body, err := chat.Build(irRequest)
+	return body, chat.EventReader{}, err
 }

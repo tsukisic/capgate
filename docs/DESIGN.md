@@ -136,7 +136,7 @@ worker 收到 SIGTERM 后停止拉取，处理完当前批次并提交 offset �
 
 ### 4.0 同协议透传 [Chat 0.1.0，Responses 0.2.0]
 
-入口解析能力名与 stream，路由返回一个候选，替换 model 后保留其余 JSON 字段。实现见 [代理层](../internal/proxy/proxy.go) 与 [入口](../internal/server/chat.go)。SSE 按行读取、空行结束一帧并 Flush，Chat 以 `[DONE]` 标记正常结束，Responses 以 response.completed 或 response.incomplete 标记正常结束；EOF 提前出现记为 broken_stream。上游响应状态与正文转发给客户端。
+两个入口在路由前无条件解析和校验一次，错误 message 带字段位置。入口协议、原始字节、IR 与 custom 表组成请求值；Dispatch 按候选独立构造上游正文，请求值在候选之间保持不变。实现见 [代理层](../internal/proxy/proxy.go) 与 [入口](../internal/server/chat.go)。SSE 按行读取、空行结束一帧并 Flush，Chat 以 `[DONE]` 标记正常结束，Responses 以 response.completed 或 response.incomplete 标记正常结束；EOF 提前出现记为 broken_stream。上游响应状态与正文转发给客户端。
 
 HTTP Client 整体超时为零；Transport 等响应头上限 60 秒；流读取有独立的 120 秒空闲计时器，收到一行后重置，超时取消上游 context。SSE 单行上限 8 MiB，超过上限（含 scanner 缓冲超限）记为 sse_line_too_large；一帧内各 data 行累计上限 8 MiB，上游一直不发空行分隔时内存有界，超过记为 sse_frame_too_large；流空闲到期记为 upstream_idle_timeout，其余读错误或缺少协议终止帧的 EOF 记为 broken_stream。入口请求体上限 32 MiB，超过上限返回 413，其他正文读取失败返回 400。客户端 context 取消会关闭上游请求，最终状态为 client_canceled；代理返回前关闭响应体并停止计时器。
 
@@ -191,7 +191,11 @@ Responses 入口 [0.2.0] 的请求映射见 [请求解析器](../internal/protoc
 
 Responses 上游请求构建见 [Build](../internal/protocol/responses/build.go)，流式与整包解码见 [Decoder](../internal/protocol/responses/decode.go)。system 文本按消息顺序合并为 instructions；文本、图片、函数调用与函数结果按原顺序写入 input；工具结果中的文本与图片放在同一个 function_call_output 的内容数组中，纯文本结果用字符串。assistant 历史 reasoning Part 丢弃，避免发送缺少上游签发 id 或加密内容的 reasoning item。MaxTokens 写入 max_output_tokens，推理强度写入 reasoning.effort，store 固定 false。
 
+同协议代理通过协议观察接口读取帧、正常结束状态和上游错误状态。Chat 观察者识别 [DONE]，Responses 观察者识别 completed/incomplete；复制循环统一处理接口结果。
+
 Responses 工具参数按 output_index 归位，reasoning_summary_text 与 reasoning_text 的 delta 映射到 ReasoningDelta；其余 item/part 生命周期和 done 事件作为冗余状态忽略。completed 与 incomplete 才结束正常读取；缺少终止事件的 EOF 记为断流。终止 response 的 usage 用于计量；max_output_tokens、content_filter 分别对应 length、content_filter，正常含函数调用对应 tool_calls。failed 与 error 转为 EventError。
+
+custom_tool_call 在流式 input.done 与整包 output 中统一转换为工具调用；input 封装为单字符串参数对象，正常结束原因对应 tool_calls。
 
 Command Code 的 deepseek/deepseek-v4-flash 接受任意名称 custom 工具：echo（text 格式）实测返回 custom_tool_call，input 为 hello。因此 Responses 同协议保留 custom 工具原始请求；跨协议沿用 custom 与 function 的映射。
 
@@ -498,6 +502,9 @@ service Knowledge {
 修改标签只更新 `kb.documents.tags`，不重新计算 embedding。
 
 ## 7. 数据模型
+
+构造候选上游正文失败时返回 400，Outcome 带结束时间并映射为 rejected。账本保存请求终态与耗时，attempt 列表为空。请求层映射由 Outcome.RequestStatus 负责，Attempt.Terminal 维护传输结果词汇。
+
 
 一个 PostgreSQL 实例，`gw` schema 归网关和 worker 写。迁移用纯 SQL，执行方式和改表规则见第 7.2 节。
 

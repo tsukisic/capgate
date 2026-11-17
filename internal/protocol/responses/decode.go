@@ -13,6 +13,7 @@ type decodedItem struct {
 	Type      string        `json:"type"`
 	CallID    string        `json:"call_id"`
 	Name      string        `json:"name"`
+	Input     string        `json:"input"`
 	Arguments string        `json:"arguments"`
 	Content   []outputText  `json:"content"`
 	Summary   []summaryText `json:"summary"`
@@ -29,6 +30,7 @@ type decodedResponse struct {
 type decodedEvent struct {
 	Type     string          `json:"type"`
 	Index    int             `json:"output_index"`
+	Input    string          `json:"input"`
 	Delta    string          `json:"delta"`
 	Item     decodedItem     `json:"item"`
 	Response decodedResponse `json:"response"`
@@ -36,7 +38,7 @@ type decodedEvent struct {
 }
 
 type Decoder struct {
-	Done  bool
+	done  bool
 	tools bool
 }
 
@@ -57,7 +59,7 @@ func (d *Decoder) finish(r decodedResponse, emit func(ir.Event)) {
 		}
 	}
 	emit(ir.Event{Kind: ir.EventStop, Stop: stop})
-	d.Done = true
+	d.done = true
 }
 
 func (d *Decoder) DecodeChunk(data []byte, emit func(ir.Event)) error {
@@ -77,6 +79,9 @@ func (d *Decoder) DecodeChunk(data []byte, emit func(ir.Event)) error {
 		emit(ir.Event{Kind: ir.EventTextDelta, Text: e.Delta})
 	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
 		emit(ir.Event{Kind: ir.EventReasoningDelta, Text: e.Delta})
+	case "response.custom_tool_call_input.done":
+		args, _ := json.Marshal(customArguments{Input: e.Input})
+		emit(ir.Event{Kind: ir.EventToolArgsDelta, Index: e.Index, Text: string(args)})
 	case "response.function_call_arguments.delta":
 		emit(ir.Event{Kind: ir.EventToolArgsDelta, Index: e.Index, Text: e.Delta})
 	case "response.completed", "response.incomplete":
@@ -110,7 +115,11 @@ func (d *Decoder) DecodeResponse(data []byte, emit func(ir.Event)) error {
 			for _, p := range item.Summary {
 				emit(ir.Event{Kind: ir.EventReasoningDelta, Text: p.Text})
 			}
-		case "function_call":
+		case "function_call", "custom_tool_call":
+			if item.Type == "custom_tool_call" {
+				args, _ := json.Marshal(customArguments{Input: item.Input})
+				item.Arguments = string(args)
+			}
 			d.tools = true
 			emit(ir.Event{Kind: ir.EventToolCallStart, Index: i, CallID: item.CallID, Name: item.Name})
 			emit(ir.Event{Kind: ir.EventToolArgsDelta, Index: i, Text: item.Arguments})
@@ -150,7 +159,7 @@ func (EventReader) Read(lines *sse.LineReader, consume func(ir.Event) error) err
 		if deliveryErr != nil {
 			return deliveryErr
 		}
-		if d.Done {
+		if d.done {
 			return nil
 		}
 	}

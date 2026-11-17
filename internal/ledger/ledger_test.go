@@ -2,6 +2,9 @@ package ledger
 
 import (
 	"context"
+	"encoding/json"
+	"github.com/tsukisic/gateway/internal/protocol"
+	"github.com/tsukisic/gateway/internal/protocol/ir"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -104,5 +107,41 @@ func TestRoleFrameTiming(t *testing.T) {
 	ledger.db.Raw("SELECT a.first_byte_ms, r.first_output_ms FROM gw.requests r JOIN gw.attempts a ON a.request_id=r.id WHERE r.id=?", invocation.ID).Scan(&timing)
 	if timing.FirstByteMs == nil || timing.FirstOutputMs != nil {
 		t.Fatalf("stored timings: %+v", timing)
+	}
+}
+
+func TestBuildRejectionPersistence(t *testing.T) {
+	db := pgtest.Open(t)
+	ledger := New(db)
+	invocation := call.Call{ID: "build-rejected", Protocol: protocol.ProtocolChat, Capability: "test", StartedAt: time.Now()}
+	if err := ledger.Start(context.Background(), invocation, identity.Principal{ProjectID: "default", ConsumerID: "me"}, "test", ""); err != nil {
+		t.Fatal(err)
+	}
+	// Exercise construction failure at the typed request boundary with an invalid schema.
+	request := proxy.Request{Protocol: protocol.ProtocolChat, IR: ir.Request{Tools: []ir.Tool{{Name: "bad", Parameters: json.RawMessage(`{`)}}}}
+	candidate := route.Candidate{Upstream: config.Upstream{Protocol: protocol.ProtocolResponses}, Model: "m"}
+	writer := httptest.NewRecorder()
+	outcome := proxy.New().Dispatch(writer, httptest.NewRequest("POST", "/", nil), invocation, candidate, request)
+	if writer.Code != 400 || outcome.Status != call.StatusRejected || len(outcome.Attempts) != 0 || outcome.EndedAt.Before(invocation.StartedAt) {
+		t.Fatalf("%d %+v", writer.Code, outcome)
+	}
+	if err := ledger.Finish(invocation, outcome); err != nil {
+		t.Fatal(err)
+	}
+	var row struct {
+		Status     string
+		DurationMs int64
+		FinishedAt *time.Time
+	}
+	if err := db.Raw("select status,duration_ms,finished_at from gw.requests where id=?", invocation.ID).Scan(&row).Error; err != nil {
+		t.Fatal(err)
+	}
+	if row.Status != "rejected" || row.DurationMs < 0 || row.FinishedAt == nil {
+		t.Fatalf("%+v", row)
+	}
+	var count int64
+	db.Table("gw.attempts").Where("request_id = ?", invocation.ID).Count(&count)
+	if count != 0 {
+		t.Fatalf("attempts %d", count)
 	}
 }

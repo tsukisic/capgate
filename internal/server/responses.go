@@ -45,11 +45,6 @@ func RegisterResponses(r *gin.RouterGroup, log *slog.Logger, routes *route.Route
 			return
 		}
 		invocation := call.Call{ID: RequestID(c.Request.Context()), Protocol: protocol.ProtocolResponses, Capability: request.IR.Model, Stream: request.IR.Stream, StartedAt: time.Now()}
-		body, err := proxy.ResponsesBody(data, candidates[0].Model)
-		if err != nil {
-			responses.WriteError(c.Writer, 400, "invalid_request", err.Error())
-			return
-		}
 		if accounting != nil {
 			if err := accounting.Start(c.Request.Context(), invocation, identity.From(c), c.GetHeader("X-Client"), c.GetHeader("X-Trace-Id")); err != nil {
 				log.Error("ledger start", "error", err)
@@ -57,7 +52,7 @@ func RegisterResponses(r *gin.RouterGroup, log *slog.Logger, routes *route.Route
 				return
 			}
 		}
-		outcome := forwarder.Dispatch(c.Writer, c.Request, invocation, candidates[0], body, request.IR, request.Custom)
+		outcome := forwarder.Dispatch(c.Writer, c.Request, invocation, candidates[0], proxy.Request{Protocol: protocol.ProtocolResponses, Raw: data, IR: request.IR, Custom: request.Custom})
 		if accounting != nil {
 			if err := accounting.Finish(invocation, outcome); err != nil {
 				log.Error("ledger finish", "request_id", invocation.ID, "error", err)

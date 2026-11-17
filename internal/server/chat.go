@@ -2,7 +2,7 @@ package server
 
 import (
 	"context"
-	"encoding/json"
+
 	"errors"
 	"io"
 	"log/slog"
@@ -14,7 +14,7 @@ import (
 	"github.com/tsukisic/gateway/internal/identity"
 	"github.com/tsukisic/gateway/internal/ledger"
 	"github.com/tsukisic/gateway/internal/protocol/chat"
-	"github.com/tsukisic/gateway/internal/protocol/ir"
+
 	"github.com/tsukisic/gateway/internal/proxy"
 	"github.com/tsukisic/gateway/internal/route"
 
@@ -33,33 +33,27 @@ func RegisterChat(r *gin.RouterGroup, log *slog.Logger, routes *route.Router, fo
 		c.JSON(200, gin.H{"object": "list", "data": models})
 	})
 	r.POST("/chat/completions", func(c *gin.Context) {
-		request, code := parseChatRequest(c.Writer, c.Request.Body)
-		if code != "" {
-			status := http.StatusBadRequest
-			if code == "request_too_large" {
-				status = http.StatusRequestEntityTooLarge
+		body, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, MaxRequestBytes))
+		if err != nil {
+			status := 400
+			code := "invalid_request"
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				status = 413
+				code = "request_too_large"
 			}
-			proxy.WriteError(c.Writer, status, code)
+			chat.WriteError(c.Writer, status, code, err.Error())
+			return
+		}
+		request, err := chat.Parse(body)
+		if err != nil {
+			chat.WriteError(c.Writer, 400, "invalid_request", err.Error())
 			return
 		}
 		candidates := routes.Candidates(request.Model)
 		if len(candidates) == 0 {
 			proxy.WriteError(c.Writer, 404, "model_not_found")
 			return
-		}
-		body, code := request.bodyFor(candidates[0].Model)
-		if code != "" {
-			proxy.WriteError(c.Writer, http.StatusBadRequest, code)
-			return
-		}
-		var parsed ir.Request
-		if candidates[0].Upstream.Protocol != protocol.ProtocolChat {
-			var err error
-			parsed, err = chat.Parse(body)
-			if err != nil {
-				proxy.WriteError(c.Writer, 400, "invalid_request")
-				return
-			}
 		}
 		invocation := call.Call{Protocol: protocol.ProtocolChat, ID: RequestID(c.Request.Context()), Capability: request.Model, Stream: request.Stream, StartedAt: time.Now()}
 		if accounting != nil {
@@ -69,69 +63,13 @@ func RegisterChat(r *gin.RouterGroup, log *slog.Logger, routes *route.Router, fo
 				return
 			}
 		}
-		outcome := forwarder.Dispatch(c.Writer, c.Request, invocation, candidates[0], body, parsed, nil)
+		outcome := forwarder.Dispatch(c.Writer, c.Request, invocation, candidates[0], proxy.Request{Protocol: protocol.ProtocolChat, Raw: body, IR: request})
 		if accounting != nil {
 			if err := accounting.Finish(invocation, outcome); err != nil {
 				log.Error("ledger finish", "request_id", invocation.ID, "error", err)
 			}
 		}
-		terminal := call.RequestUpstreamFailed
-		if len(outcome.Attempts) > 0 {
-			terminal, _, _ = outcome.Attempts[len(outcome.Attempts)-1].Terminal()
-		}
+		terminal := outcome.RequestStatus()
 		log.InfoContext(context.WithoutCancel(c.Request.Context()), "call", "request_id", invocation.ID, "capability", request.Model, "status", terminal)
 	})
-}
-
-// chatRequest keeps protocol fields intact while exposing the routing inputs.
-type chatRequest struct {
-	Model  string
-	Stream bool
-	fields map[string]json.RawMessage
-}
-
-func parseChatRequest(w http.ResponseWriter, reader io.ReadCloser) (chatRequest, string) {
-	var request chatRequest
-	body, err := io.ReadAll(http.MaxBytesReader(w, reader, MaxRequestBytes))
-	if err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			return request, "request_too_large"
-		}
-		return request, "invalid_request"
-	}
-	if json.Unmarshal(body, &request.fields) != nil || request.fields == nil {
-		return request, "invalid_request"
-	}
-	if json.Unmarshal(request.fields["model"], &request.Model) != nil || request.Model == "" {
-		return request, "invalid_model"
-	}
-	if raw, ok := request.fields["stream"]; ok {
-		if json.Unmarshal(raw, &request.Stream) != nil {
-			return request, "invalid_stream"
-		}
-	}
-	return request, ""
-}
-
-func (request chatRequest) bodyFor(model string) ([]byte, string) {
-	request.fields["model"], _ = json.Marshal(model)
-	if request.Stream {
-		options := map[string]json.RawMessage{}
-		if raw, ok := request.fields["stream_options"]; ok && string(raw) != "null" {
-			if json.Unmarshal(raw, &options) != nil {
-				return nil, "invalid_stream_options"
-			}
-		}
-		if options == nil {
-			options = make(map[string]json.RawMessage)
-		}
-		options["include_usage"] = json.RawMessage("true")
-		request.fields["stream_options"], _ = json.Marshal(options)
-	}
-	body, err := json.Marshal(request.fields)
-	if err != nil {
-		return nil, "invalid_request"
-	}
-	return body, ""
 }

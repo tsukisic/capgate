@@ -35,7 +35,7 @@ func TestClientCancellationPersists(t *testing.T) {
 	defer srv.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, "POST", srv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"chat","stream":true}`))
+	req, _ := http.NewRequestWithContext(ctx, "POST", srv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"chat","messages":[{"role":"user","content":"hello"}],"stream":true}`))
 	req.Header.Set("X-Client", "cancel-test")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {

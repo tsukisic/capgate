@@ -9,6 +9,12 @@ import (
 )
 
 func Parse(data []byte) (ir.Request, error) {
+	var options struct {
+		StreamOptions map[string]json.RawMessage `json:"stream_options"`
+	}
+	if err := json.Unmarshal(data, &options); err != nil {
+		return ir.Request{}, fmt.Errorf("request.stream_options: %w", err)
+	}
 	var wire request
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return ir.Request{}, fmt.Errorf("request: %w", err)
