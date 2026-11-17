@@ -47,10 +47,22 @@ type imageURL struct {
 	URL string `json:"url"`
 }
 
+// contentPart reads any array-form content part; build writes textPart or imagePart.
 type contentPart struct {
 	Type     string    `json:"type"`
-	Text     string    `json:"text,omitempty"`
-	ImageURL *imageURL `json:"image_url,omitempty"`
+	Text     string    `json:"text"`
+	ImageURL *imageURL `json:"image_url"`
+}
+
+// textPart always writes text, because Chat requires the field even when it is empty.
+type textPart struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type imagePart struct {
+	Type     string   `json:"type"`
+	ImageURL imageURL `json:"image_url"`
 }
 
 type streamOptions struct {

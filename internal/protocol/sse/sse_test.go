@@ -25,6 +25,19 @@ func TestFrames(t *testing.T) {
 	}
 }
 
+func TestFrameLimit(t *testing.T) {
+	line := "data: " + strings.Repeat("x", 1024*1024) + "\n"
+	exact := strings.Repeat(line, sse.MaxFrameBytes/(1024*1024)) + "\n"
+	frame, err := sse.NewReader(strings.NewReader(exact)).Next()
+	if err != nil || len(frame.Data) != sse.MaxFrameBytes+sse.MaxFrameBytes/(1024*1024)-1 {
+		t.Fatalf("boundary: %d %v", len(frame.Data), err)
+	}
+	over := strings.Repeat(line, sse.MaxFrameBytes/(1024*1024)+1)
+	if _, err = sse.NewReader(strings.NewReader(over)).Next(); !errors.Is(err, sse.ErrFrameTooLarge) {
+		t.Fatalf("expected frame limit, got %v", err)
+	}
+}
+
 func TestLineLimit(t *testing.T) {
 	for _, ending := range []string{"\n", "\r\n"} {
 		for _, extra := range []int{0, 1} {

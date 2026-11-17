@@ -95,6 +95,21 @@ func TestOversizedSSELine(t *testing.T) {
 	}
 }
 
+func TestOversizedSSEFrame(t *testing.T) {
+	t.Setenv("TEST_UPSTREAM_KEY", "test-key")
+	line := "data: " + strings.Repeat("x", 1024*1024) + "\n"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for range sse.MaxFrameBytes/(1024*1024) + 1 {
+			_, _ = io.WriteString(w, line)
+		}
+	}))
+	defer upstream.Close()
+	out := New().Forward(httptest.NewRecorder(), httptest.NewRequest("POST", "/", nil), call.Call{Stream: true}, route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY"}}, []byte(`{}`))
+	if out.Status != call.StatusSSEFrameTooLarge {
+		t.Fatalf("got %s", out.Status)
+	}
+}
+
 func TestRequestDeadlineReason(t *testing.T) {
 	t.Setenv("TEST_UPSTREAM_KEY", "fake")
 	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))

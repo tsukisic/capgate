@@ -134,7 +134,10 @@ func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelFu
 		if len(line) > sse.MaxLineBytes {
 			return call.StatusSSELineTooLarge
 		}
-		frame, complete := framer.AddLine(rawLine)
+		frame, complete, err := framer.AddLine(rawLine)
+		if err != nil {
+			return call.StatusSSEFrameTooLarge
+		}
 		done := complete && bytes.Equal(frame.Data, []byte("[DONE]"))
 		if complete && !done {
 			_ = observer.decoder.DecodeChunk(frame.Data, observer.emit)

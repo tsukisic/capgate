@@ -273,13 +273,13 @@ func buildMessage(m ir.Message) (message, error) {
 }
 
 func buildContent(parts []ir.Part) (json.RawMessage, error) {
-	var content []contentPart
+	var content []any
 	for i, p := range parts {
 		switch p.Kind {
 		case ir.PartText, ir.PartToolResult:
-			content = append(content, contentPart{Type: "text", Text: p.Text})
+			content = append(content, textPart{Type: "text", Text: p.Text})
 		case ir.PartImage:
-			content = append(content, contentPart{Type: "image_url", ImageURL: &imageURL{URL: p.URL}})
+			content = append(content, imagePart{Type: "image_url", ImageURL: imageURL{URL: p.URL}})
 		case ir.PartReasoning, ir.PartToolCall: // These parts have dedicated message fields.
 		default:
 			return nil, fmt.Errorf("parts[%d].kind: unsupported value %q", i, p.Kind)
@@ -288,8 +288,8 @@ func buildContent(parts []ir.Part) (json.RawMessage, error) {
 	if len(content) == 0 {
 		return json.RawMessage("null"), nil
 	}
-	if len(content) == 1 && content[0].Type == "text" {
-		return json.Marshal(content[0].Text)
+	if only, ok := content[0].(textPart); ok && len(content) == 1 {
+		return json.Marshal(only.Text)
 	}
 	return json.Marshal(content)
 }

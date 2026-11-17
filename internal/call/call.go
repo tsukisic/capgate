@@ -60,6 +60,8 @@ const (
 	StatusClientWriteError Status = "client_write_error"
 	// StatusSSELineTooLarge means an upstream SSE line exceeded the configured limit.
 	StatusSSELineTooLarge Status = "sse_line_too_large"
+	// StatusSSEFrameTooLarge means the data lines of one upstream SSE frame together exceeded the configured limit.
+	StatusSSEFrameTooLarge Status = "sse_frame_too_large"
 	// StatusUpstreamIdleTimeout means the stream idle timer canceled the upstream request.
 	StatusUpstreamIdleTimeout Status = "upstream_idle_timeout"
 	// StatusRequestTimeout means the overall request deadline expired.

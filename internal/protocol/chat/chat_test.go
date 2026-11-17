@@ -213,6 +213,21 @@ func TestDeveloperRole(t *testing.T) {
 	}
 }
 
+func TestEmptyTextPartKeepsTextField(t *testing.T) {
+	request, err := chat.Parse([]byte(`{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":""},{"type":"image_url","image_url":{"url":"https://example.org/a.png"}}]}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := chat.Build(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `"content":[{"type":"text","text":""},{"type":"image_url","image_url":{"url":"https://example.org/a.png"}}]`
+	if !bytes.Contains(body, []byte(want)) {
+		t.Fatalf("content: %s", body)
+	}
+}
+
 func TestStopReasons(t *testing.T) {
 	for _, reason := range []ir.StopReason{ir.StopReasonStop, ir.StopReasonLength, ir.StopReasonToolCalls, ir.StopReasonContentFilter, "future_stop"} {
 		var decoder chat.Decoder
