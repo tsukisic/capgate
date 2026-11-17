@@ -140,9 +140,9 @@ worker 收到 SIGTERM 后停止拉取，处理完当前批次并提交 offset �
 
 HTTP Client 整体超时为零；Transport 等响应头上限 60 秒；流读取有独立的 120 秒空闲计时器，收到一行后重置，超时取消上游 context。SSE 单行上限 8 MiB，超过上限（含 scanner 缓冲超限）记为 sse_line_too_large；一帧内各 data 行累计上限 8 MiB，上游一直不发空行分隔时内存有界，超过记为 sse_frame_too_large；流空闲到期记为 upstream_idle_timeout，其余读错误或缺少协议终止帧的 EOF 记为 broken_stream。入口请求体上限 32 MiB，超过上限返回 413，其他正文读取失败返回 400。客户端 context 取消会关闭上游请求，最终状态为 client_canceled；代理返回前关闭响应体并停止计时器。
 
-[call 契约](../internal/call/call.go) 定义 Call、Attempt、Outcome 与内部传输原因 Status，持久化终态由 Attempt.Terminal 统一映射。Outcome 返回终态、可选 usage、可选首包观察时间、结束时间与 attempts；每次 attempt 包含上游、模型、协议、起止时间、HTTP 状态和用量。Attempt.FirstByteAt 由代理首次读到上游响应正文字节时设置，写入 attempts.first_byte_ms。Attempt.FirstOutputAt 与 Outcome.FirstOutputAt 由 Chat 旁路解码器首次产出 EventTextDelta、EventReasoningDelta 或 EventToolCallStart 时设置，写入 requests.first_output_ms。角色帧、空内容与纯 usage 帧到达时，首字节可已有值，首个有效内容时间保持为空。非流式响应在完整正文解码时观察首个有效内容。Attempt.Terminal 使用 FirstOutputAt 判定部分输出失败。usage 缺失保持 nil，流式使用上游提供的 usage 帧；网关对 stream:true 设置 stream_options.include_usage:true，保留其他 stream_options 字段，因为兼容上游依赖此选项才在流末报告 usage；usage 帧原样透传。报告用量时 usage_status=reported，否则 unknown。handler 在 Forward 前创建请求记录，返回后用独立于客户端取消的 context 持久化 Outcome，代理层保持与账本解耦。身份与记账由入口组装。
+[call 契约](../internal/call/call.go) 定义 Call、Attempt、Outcome 与内部传输原因 Status，持久化终态由 Attempt.Terminal 统一映射。Outcome 返回终态、可选 usage、可选首包观察时间、结束时间与 attempts；每次 attempt 包含上游、模型、协议、起止时间、HTTP 状态和用量。Attempt.FirstByteAt 由代理首次读到上游响应正文字节时设置，写入 attempts.first_byte_ms。Attempt.FirstOutputAt 与 Outcome.FirstOutputAt 由对应上游协议的旁路解码器首次产出 EventTextDelta、EventReasoningDelta 或 EventToolCallStart 时设置，写入 requests.first_output_ms。角色帧、空内容与纯 usage 帧到达时，首字节可已有值，首个有效内容时间保持为空。同协议非流式响应在完整正文解码时观察首个有效内容；跨协议请求统一读取上游流，通过 IR 收集后输出客户端整包。Attempt.Terminal 使用 FirstOutputAt 判定部分输出失败。usage 缺失保持 nil，流式使用上游提供的 usage 帧；网关对 Chat 上游的 stream:true 设置 stream_options.include_usage:true，保留其他 stream_options 字段，因为兼容上游依赖此选项才在流末报告 usage；usage 帧原样透传。报告用量时 usage_status=reported，否则 unknown。handler 在 Forward 前创建请求记录，返回后用独立于客户端取消的 context 持久化 Outcome，代理层保持与账本解耦。身份与记账由入口组装。
 
-### 4.1 IR
+### 4.1 IR [0.2.0]
 
 客户端协议和上游协议各写一对编解码器，两两之间不直接转换：
 
@@ -160,7 +160,9 @@ Chat 的 `max_tokens` 与 `max_completion_tokens` 都映射到 MaxTokens，同�
 
 只有一种协议拥有的字段（如 Chat 的 stop、seed、response_format、frequency_penalty、n）留在原始请求：同协议路径透传这些字段，跨协议路径经 IR 构建时丢弃。Chat 解码与转换读取第一个 choice；同协议透传保留上游返回的全部 choice。
 
-Message.Role 使用 RoleSystem、RoleUser、RoleAssistant、RoleTool；Chat 的 developer 角色归一到 RoleSystem。Part.Kind 使用 PartText、PartImage、PartToolCall、PartToolResult、PartReasoning；工具选择模式使用 ToolChoiceAuto、ToolChoiceNone、ToolChoiceRequired、ToolChoiceFunction。Event.Kind 使用 EventStart、EventTextDelta、EventReasoningDelta、EventToolCallStart、EventToolArgsDelta、EventStop、EventUsage、EventError。Event.Stop 与 Result.Stop 使用 StopReason，预定义 StopReasonStop、StopReasonLength、StopReasonToolCalls、StopReasonContentFilter；Chat 解码保留未知结束原因，Responses 编码器按默认分支映射。Usage 保存输入、输出和总 token；Result 保存内容 Parts、结束原因及可选 Usage，usage 缺失保持 nil。Collector 把 Event 流累积成 Result：工具调用的 Index 各自定位 Part 和参数缓冲区，交错参数互不串位；文本和推理的连续增量归并到对应 Part。响应编码器由调用者提供响应 ID、模型名与创建时间；Stop 输出结束原因，Close 在尾部 usage 之后写 DONE。DecodeChunk 解码流式分片，DecodeResponse 解码非流式整包；SSE 流读取使用 [共用帧读取器](../internal/protocol/sse/sse.go)。该包统一维护行长度上限、原始行扫描和 event/data 分帧，Chat 与后续 Responses 解码器复用它。同协议代理逐行转发原始字节，使用同一个 Framer 观察完整帧。流必须有完整 DONE 帧，提前 EOF 返回断流错误。
+角色、内容、事件、结束原因与用量字段由 [IR 契约](../internal/protocol/ir/ir.go) 维护；[Collector](../internal/protocol/ir/ir.go) 按工具调用 Index 独立累积参数，文本和推理的连续增量归并到对应 Part，usage 缺失保持 nil。响应 ID、模型名与创建时间由调用者提供。流式与整包解码分别供流式转发和非流式收集使用；客户端编码器在尾部 usage 到齐后输出协议终止标记。
+
+[SSE 帧读取器](../internal/protocol/sse/sse.go) 统一维护行长度上限、原始行扫描与 event/data 分帧，两个协议解码器共用。同协议代理逐行转发原始字节，同时观察完整帧与协议终止状态。
 
 管线里所有和协议无关的规则都写在 IR 上：
 
@@ -216,7 +218,7 @@ Command Code 的 deepseek/deepseek-v4-flash 接受任意名称 custom 工具：e
 
 对照：higress `plugins/wasm-go/extensions/ai-proxy/provider/claude_to_openai.go` 为每对协议写一个直接转换器，N 种协议需要 N² 个；IR 方案需要 2N 个编解码器。
 
-### 4.3 回退规则
+### 4.3 回退规则 [0.3.0；分布式租约 v1.3]
 
 - 上游别名对应有序的候选列表，每个候选声明自己的协议（`chat | responses`）。
 - 首个有效内容之前出现连接失败、响应头超时、429、5xx 或流提前结束：这次尝试记为 `retryable_error`，释放上游租约，换下一个候选。400/401/403/404 记为 `fatal_error`，直接返回。
@@ -503,8 +505,9 @@ service Knowledge {
 
 ## 7. 数据模型
 
-构造候选上游正文失败时返回 400，Outcome 带结束时间并映射为 rejected。账本保存请求终态与耗时，attempt 列表为空。请求层映射由 Outcome.RequestStatus 负责，Attempt.Terminal 维护传输结果词汇。
+构造候选上游正文失败时返回 400，Outcome 带结束时间并映射为 rejected。账本保存请求终态与耗时，attempt 列表为空。请求层映射由 [Outcome.RequestStatus](../internal/call/call.go) 负责，Attempt.Terminal 维护传输结果词汇。入口解析或路由失败在创建账本前返回。
 
+requests.protocol_in 记录客户端入口协议，attempts.protocol_out 记录该次尝试的上游协议；同协议路径二者相同，跨协议路径二者不同。字段由 [账本写入](../internal/ledger/ledger.go) 维护，面板通过 [请求详情接口](../internal/admin/admin.go) 读取。
 
 一个 PostgreSQL 实例，`gw` schema 归网关和 worker 写。迁移用纯 SQL，执行方式和改表规则见第 7.2 节。
 
@@ -911,7 +914,7 @@ Go 客户端用 `github.com/twmb/franz-go`，默认开启幂等 producer。
 | `POST /v1/embeddings` | 非流式，同样经过准入、回退和记账 |
 | `POST /v1/rerank` | 请求体 `{model, query, documents, top_n}`，转发到上游的 rerank 接口 |
 
-0.1.0 Chat 入口错误码见 [入口实现](../internal/server/chat.go)，代理错误见 [代理实现](../internal/proxy/proxy.go)；身份校验失败返回空正文 401。后续准入错误使用 OpenAI 错误格式，`error.code` 取值：`consumer_concurrency`、`tpm_exceeded`、`upstream_capacity`、`insufficient_balance`、`forbidden`、`invalid_delegation`、`unsupported_feature`、`admission_unavailable`。每个响应带 `X-Request-Id`。
+Chat 入口错误码见 [Chat 入口](../internal/server/chat.go)，0.2.0 Responses 入口的 invalid_request 与 unsupported_feature 见 [Responses 入口](../internal/server/responses.go)；代理错误见 [代理实现](../internal/proxy/proxy.go)；身份校验失败返回空正文 401。后续准入错误使用 OpenAI 错误格式，`error.code` 取值：`consumer_concurrency`、`tpm_exceeded`、`upstream_capacity`、`insufficient_balance`、`forbidden`、`invalid_delegation`、`admission_unavailable`。每个响应带 `X-Request-Id`。
 
 ### 10.2 `/mcp`
 
@@ -984,13 +987,12 @@ v1.0 只有门锁令牌，面板用到的三个只读接口和其他接口一样
 
 ## 12. 目录结构
 
-现有包职责由 [README 包地图](../README.md#包地图) 维护。以下是各版本完整目标，尚未引入的包随对应能力新增。
+现有包职责（含 0.2.0 的协议 IR、两套编解码与 SSE）由 [README 包地图](../README.md#包地图) 维护。
 
 后续新增目录按能力版本引入：
 
 | 版本 | 新增目录与职责 |
 | --- | --- |
-| 0.2.0 | `internal/protocol/`（IR 与协议编解码；Go 测试内回放真实录制的流） |
 | 0.4.0 | `proto/knowledge/v1/`、`internal/tools/kb/`、`kb/` 与 `kb/migrations/`（知识库服务与迁移） |
 | 1.0.0 | `internal/mcpserver/`（MCP 工具注册、过滤与守卫） |
 | v1.1 | `eval/`（检索评测） |
