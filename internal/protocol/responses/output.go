@@ -33,6 +33,8 @@ type Output struct {
 	custom    map[string]bool
 	encoder   *Encoder
 	collector ir.Collector
+	// committed is true once response bytes or headers have been sent to the client.
+	committed bool
 }
 
 func NewOutput(w http.ResponseWriter, stream bool, requestID, model string, created int64, custom map[string]bool) *Output {
@@ -44,7 +46,10 @@ func (o *Output) Consume(ev ir.Event) error {
 		o.collector.Add(ev)
 		return nil
 	}
-	o.writer.Header().Set("Content-Type", "text/event-stream")
+	if !o.committed {
+		o.writer.Header().Set("Content-Type", "text/event-stream")
+		o.committed = true
+	}
 	if err := o.encoder.Encode(ev); err != nil {
 		return err
 	}
@@ -67,10 +72,19 @@ func (o *Output) Close() error {
 		return err
 	}
 	o.writer.Header().Set("Content-Type", "application/json")
+	o.committed = true
 	_, err = o.writer.Write(data)
 	return err
 }
 
 func (o *Output) WriteError(status int, code, message string) {
+	o.committed = true
 	WriteError(o.writer, status, code, message)
+}
+
+func (o *Output) Fail(code, message string) {
+	if o.committed {
+		return
+	}
+	o.WriteError(http.StatusBadGateway, code, message)
 }

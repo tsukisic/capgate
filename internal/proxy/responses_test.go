@@ -94,3 +94,31 @@ func TestCrossUpstreamErrorMessage(t *testing.T) {
 		})
 	}
 }
+
+func TestCrossFailureBeforeClientOutput(t *testing.T) {
+	t.Setenv("TEST_UPSTREAM_KEY", "test-key")
+	text := `data: {"choices":[{"index":0,"delta":{"content":"partial"},"finish_reason":null}]}` + "\n\n"
+	for _, tc := range []struct {
+		name   string
+		stream bool
+		body   string
+		want   int
+	}{
+		{"non-stream truncated", false, text, http.StatusBadGateway},
+		{"stream empty", true, "", http.StatusBadGateway},
+		{"stream partial", true, text, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, tc.body) }))
+			defer upstream.Close()
+			writer := httptest.NewRecorder()
+			out := New().ForwardCross(httptest.NewRequest("POST", "/", nil), route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY"}}, nil, chat.EventReader{}, responses.NewOutput(writer, tc.stream, "test", "m", 1, nil))
+			if out.Status != call.StatusBrokenStream || writer.Code != tc.want {
+				t.Fatalf("%s HTTP %d %s", out.Status, writer.Code, writer.Body.String())
+			}
+			if tc.want == http.StatusBadGateway && !strings.Contains(writer.Body.String(), `"code":"upstream_error"`) {
+				t.Fatalf("error body: %s", writer.Body.String())
+			}
+		})
+	}
+}

@@ -24,6 +24,9 @@ type ClientOutput interface {
 	Consume(ir.Event) error
 	Close() error
 	WriteError(int, string, string)
+	// Fail reports a failed upstream read. Before any client bytes are written it sends an error response;
+	// after streaming has started the client keeps the partial stream (0.3.0 adds error frames).
+	Fail(code, message string)
 }
 
 type deliveryError struct{ error }
@@ -49,24 +52,32 @@ func (p *Proxy) ForwardCross(r *http.Request, candidate route.Candidate, body []
 		}
 		if err := source.Read(lines, consume); err != nil {
 			var failedWrite deliveryError
-			switch {
-			case errors.As(err, &failedWrite):
+			if errors.As(err, &failedWrite) {
 				return call.StatusClientWriteError
-			case errors.Is(err, bufio.ErrTooLong):
-				return call.StatusSSELineTooLarge
-			case errors.Is(err, sse.ErrFrameTooLarge):
-				return call.StatusSSEFrameTooLarge
-			case idle.expired():
-				return call.StatusUpstreamIdleTimeout
-			default:
-				return call.StatusBrokenStream
 			}
+			status := readFailure(err, idle)
+			output.Fail("upstream_error", string(status))
+			return status
 		}
 		if err := output.Close(); err != nil {
 			return call.StatusClientWriteError
 		}
 		return call.StatusSucceeded
 	})
+}
+
+// readFailure names why reading the upstream event stream stopped early.
+func readFailure(err error, idle *idleTimer) call.Status {
+	switch {
+	case errors.Is(err, bufio.ErrTooLong):
+		return call.StatusSSELineTooLarge
+	case errors.Is(err, sse.ErrFrameTooLarge):
+		return call.StatusSSEFrameTooLarge
+	case idle.expired():
+		return call.StatusUpstreamIdleTimeout
+	default:
+		return call.StatusBrokenStream
+	}
 }
 
 const maxErrorBodyBytes = 64 * 1024
