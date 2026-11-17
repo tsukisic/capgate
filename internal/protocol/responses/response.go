@@ -165,6 +165,9 @@ type outputItem struct {
 	name        string
 	text        strings.Builder
 	closed      bool
+	// incomplete marks a custom tool call whose arguments did not form a complete {"input": ...} object,
+	// as when the upstream stops at its output-token limit mid-call.
+	incomplete  bool
 	customInput string
 }
 
@@ -172,6 +175,9 @@ func (it *outputItem) wire() outputWire {
 	status := responseInProgress
 	if it.closed {
 		status = responseCompleted
+	}
+	if it.incomplete {
+		status = responseIncomplete
 	}
 	base := itemBase{ID: it.id, Type: it.kind, Status: status}
 	switch it.kind {
@@ -206,16 +212,18 @@ func (it *outputItem) location() contentLocation {
 	return loc
 }
 
-func (it *outputItem) finish() error {
+// finish closes the item. A custom call whose arguments are not a complete JSON object
+// becomes an incomplete item with empty input, so the response still reaches the client.
+func (it *outputItem) finish() {
 	if it.kind == itemCustom {
 		var args customArguments
 		if err := json.Unmarshal([]byte(it.text.String()), &args); err != nil {
-			return fmt.Errorf("custom tool %s arguments: %w", it.name, err)
+			it.incomplete = true
+		} else {
+			it.customInput = args.Input
 		}
-		it.customInput = args.Input
 	}
 	it.closed = true
-	return nil
 }
 
 type Encoder struct {
@@ -311,10 +319,7 @@ func (e *Encoder) close(it *outputItem) {
 	if it == nil || it.closed {
 		return
 	}
-	if err := it.finish(); err != nil {
-		e.err = err
-		return
-	}
+	it.finish()
 	loc := it.location()
 	switch it.kind {
 	case itemMessage:
@@ -411,9 +416,7 @@ func EncodeResult(result ir.Result, requestID, model string, created int64, cust
 		default:
 			return nil, fmt.Errorf("result.parts[%d].kind: unsupported %q", i, p.Kind)
 		}
-		if err := it.finish(); err != nil {
-			return nil, err
-		}
+		it.finish()
 		output = append(output, it.wire())
 	}
 	status, details := terminalStatus(result.Stop)

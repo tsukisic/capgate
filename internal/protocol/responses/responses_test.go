@@ -203,3 +203,48 @@ func TestInputErrorLocations(t *testing.T) {
 		t.Fatalf("%+v %v", r, err)
 	}
 }
+
+func TestTruncatedCustomToolKeepsIncompleteResponse(t *testing.T) {
+	events := []ir.Event{
+		{Kind: ir.EventToolCallStart, Index: 0, Name: "patch", CallID: "call"},
+		{Kind: ir.EventToolArgsDelta, Index: 0, Text: `{"input":"partial`},
+		{Kind: ir.EventStop, Stop: ir.StopReasonLength},
+	}
+	var output bytes.Buffer
+	encoder := responses.NewEncoder(&output, "cut", "m", 1, map[string]bool{"patch": true})
+	var collector ir.Collector
+	for _, ev := range events {
+		collector.Add(ev)
+		if err := encoder.Encode(ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := encoder.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output.String(), "event: response.incomplete") || !strings.Contains(output.String(), `"type":"custom_tool_call","status":"incomplete"`) {
+		t.Fatal(output.String())
+	}
+	result, err := collector.Result()
+	if err != nil {
+		t.Fatal(err)
+	}
+	whole, err := responses.EncodeResult(result, "cut", "m", 1, map[string]bool{"patch": true})
+	if err != nil || !strings.Contains(string(whole), `"status":"incomplete"`) || !strings.Contains(string(whole), `"reason":"max_output_tokens"`) {
+		t.Fatalf("%s %v", whole, err)
+	}
+}
+
+func TestImageOnlyToolOutputKeepsCallID(t *testing.T) {
+	r, err := responses.Parse([]byte(`{"model":"m","input":[{"type":"function_call","call_id":"c","name":"shot","arguments":"{}"},{"type":"function_call_output","call_id":"c","output":[{"type":"input_image","image_url":"https://example.org/a.png"}]}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := chat.Build(r.IR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(body, []byte(`"role":"tool","content":[{"type":"text","text":""},{"type":"image_url","image_url":{"url":"https://example.org/a.png"}}],"tool_call_id":"c"`)) {
+		t.Fatalf("%s", body)
+	}
+}

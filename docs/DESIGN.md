@@ -192,8 +192,8 @@ Responses 入口 [0.2.0] 的请求映射见 [请求解析器](../internal/protoc
 请求字段与历史规则：
 
 - instructions 作为 system 消息；字符串 input 作为 user 消息。message 的 developer/system 归一到 system，input_text/output_text 和 input_image 映射到文本及图片 Part。
-- 连续 function_call/custom_tool_call 归入同一 assistant 消息；call_id 对应 tool_call_id。custom 历史 input 封装为单字符串参数 input，工具结果转换为 tool 消息。
-- function 工具保留名称、描述、schema 和 strict；custom 工具转换为单 input 字符串参数的 function，原描述及 format 加入工具描述，调用编码回 custom_tool_call。
+- 连续 function_call/custom_tool_call 归入同一 assistant 消息；call_id 对应 tool_call_id。custom 历史 input 封装为单字符串参数 input，工具结果转换为 tool 消息；只含图片的工具结果补一个空文本结果，以携带 tool_call_id。
+- function 工具保留名称、描述、schema 和 strict；custom 工具转换为单 input 字符串参数的 function，原描述及 format 加入工具描述，调用编码回 custom_tool_call。参数到齐后不是完整的 `{"input": ...}` 对象（例如上游在输出上限处截断）时，该 custom_tool_call 以 incomplete 状态和空 input 输出，响应状态仍由结束原因决定。
 - model、stream、max_output_tokens、temperature、top_p、parallel_tool_calls、tool_choice、reasoning.effort 映射到 IR。只有 Responses 拥有的 store、include、prompt_cache_key、client_metadata 和其他未知顶层字段丢弃。
 - previous_response_id 和内置工具（web_search、file_search 等），以及未知工具、item、content 类型返回 400 unsupported_feature。请求字段类型错误返回 400。
 - reasoning input item 丢弃。Codex 回传的可读 summary 在真实多轮工具任务中丢弃后正常完成，保持无状态历史规则。

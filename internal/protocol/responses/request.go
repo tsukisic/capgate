@@ -141,14 +141,17 @@ func parseInput(raw json.RawMessage) ([]ir.Message, error) {
 			if err != nil {
 				return nil, fmt.Errorf("input[%d].output: %w", i, err)
 			}
-			if len(parts) == 0 {
-				parts = []ir.Part{{Kind: ir.PartText}}
-			}
+			hasResult := false
 			for j := range parts {
 				if parts[j].Kind == ir.PartText {
 					parts[j].Kind = ir.PartToolResult
 					parts[j].CallID = it.CallID
+					hasResult = true
 				}
+			}
+			// The call identity travels on a tool-result part, so image-only output gets an empty one.
+			if !hasResult {
+				parts = append([]ir.Part{{Kind: ir.PartToolResult, CallID: it.CallID}}, parts...)
 			}
 			messages = append(messages, ir.Message{Role: ir.RoleTool, Parts: parts})
 			consecutiveCalls = false
