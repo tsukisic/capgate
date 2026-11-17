@@ -14,6 +14,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/tsukisic/gateway/internal/config"
 	"github.com/tsukisic/gateway/internal/ledger"
+	"github.com/tsukisic/gateway/internal/protocol"
 	"github.com/tsukisic/gateway/internal/server"
 	"gorm.io/gorm"
 )
@@ -27,11 +28,11 @@ type RequestDetail struct {
 	Attempts []ledger.Attempt `json:"attempts"`
 }
 type Upstream struct {
-	ID             string `json:"id"`
-	BaseURL        string `json:"base_url"`
-	Protocol       string `json:"protocol"`
-	APIKeyEnv      string `json:"api_key_env"`
-	MaxConcurrency int    `json:"max_concurrency"`
+	ID             string            `json:"id"`
+	BaseURL        string            `json:"base_url"`
+	Protocol       protocol.Protocol `json:"protocol"`
+	APIKeyEnv      string            `json:"api_key_env"`
+	MaxConcurrency int               `json:"max_concurrency"`
 }
 type Candidate struct {
 	Upstream string `json:"upstream"`

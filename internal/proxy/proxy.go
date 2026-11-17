@@ -42,54 +42,50 @@ func New() *Proxy {
 // Forward owns the upstream connection until the response has completed.
 // The caller can persist Outcome after Forward returns, even after cancellation.
 func (p *Proxy) Forward(w http.ResponseWriter, r *http.Request, c call.Call, candidate route.Candidate, body []byte) (out call.Outcome) {
-	a := call.Attempt{
-		Upstream:  candidate.Upstream.ID,
-		Model:     candidate.Model,
-		Protocol:  candidate.Upstream.Protocol,
-		StartedAt: time.Now(),
-		Status:    call.StatusUpstreamError,
-	}
-	defer func() {
-		if errors.Is(context.Cause(r.Context()), call.ErrShutdown) {
-			a.Status = call.StatusBrokenStream
-		} else if errors.Is(r.Context().Err(), context.DeadlineExceeded) {
-			a.Status = call.StatusRequestTimeout
-		} else if r.Context().Err() != nil {
-			a.Status = call.StatusClientCanceled
+	return p.forward(r, candidate, body, func(status int, code, message string) { WriteError(w, status, code) }, func(resp *http.Response, reader io.Reader, cancel context.CancelFunc, a *call.Attempt) call.Status {
+		w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
+		w.WriteHeader(resp.StatusCode)
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 || !c.Stream {
+			return copyBody(w, reader, resp.StatusCode, a)
 		}
-		a.EndedAt = time.Now()
-		out = call.Outcome{
-			Status:        a.Status,
-			Usage:         a.Usage,
-			FirstOutputAt: a.FirstOutputAt,
-			EndedAt:       a.EndedAt,
-			Attempts:      []call.Attempt{a},
-		}
-	}()
+		return copyStream(w, reader, cancel, a)
+	})
+}
+
+// forward owns the shared attempt and upstream HTTP lifecycle for every protocol path.
+func (p *Proxy) forward(r *http.Request, candidate route.Candidate, body []byte, writeError func(int, string, string), deliver func(*http.Response, io.Reader, context.CancelFunc, *call.Attempt) call.Status) (out call.Outcome) {
+	a := call.Attempt{Upstream: candidate.Upstream.ID, Model: candidate.Model, Protocol: candidate.Upstream.Protocol, StartedAt: time.Now(), Status: call.StatusUpstreamError}
+	defer func() { out = finishAttempt(r.Context(), a) }()
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	req, status := newUpstreamRequest(ctx, candidate, body)
 	if status != "" {
 		a.Status = status
-		WriteError(w, http.StatusBadGateway, string(status))
+		writeError(502, string(status), string(status))
 		return
 	}
 	resp, err := p.client.Do(req)
 	if err != nil {
-		WriteError(w, 502, string(call.StatusUpstreamError))
+		writeError(502, "upstream_error", "upstream connection failed")
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
 	a.HTTPStatus = resp.StatusCode
-	w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
-	w.WriteHeader(resp.StatusCode)
 	reader := &firstByteReader{Reader: resp.Body, attempt: &a}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 || !c.Stream {
-		a.Status = copyBody(w, reader, resp.StatusCode, &a)
-	} else {
-		a.Status = copyStream(w, reader, cancel, &a)
-	}
+	a.Status = deliver(resp, reader, cancel, &a)
 	return
+}
+
+func finishAttempt(ctx context.Context, a call.Attempt) call.Outcome {
+	if errors.Is(context.Cause(ctx), call.ErrShutdown) {
+		a.Status = call.StatusBrokenStream
+	} else if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		a.Status = call.StatusRequestTimeout
+	} else if ctx.Err() != nil {
+		a.Status = call.StatusClientCanceled
+	}
+	a.EndedAt = time.Now()
+	return call.Outcome{Status: a.Status, Usage: a.Usage, FirstOutputAt: a.FirstOutputAt, EndedAt: a.EndedAt, Attempts: []call.Attempt{a}}
 }
 
 func newUpstreamRequest(ctx context.Context, candidate route.Candidate, body []byte) (*http.Request, call.Status) {
@@ -122,18 +118,17 @@ func copyBody(w http.ResponseWriter, reader io.Reader, status int, a *call.Attem
 func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelFunc, a *call.Attempt) call.Status {
 	idle := newIdleTimer(cancel)
 	defer idle.stop()
-	scanner := bufio.NewScanner(reader)
-	scanner.Buffer(make([]byte, 64*1024), sse.MaxLineBytes+3)
-	scanner.Split(sse.ScanLine)
+	lines := sse.NewLineReader(reader, idle.reset)
 	observer := newObserver(a)
 	var framer sse.Framer
-	for scanner.Scan() {
-		idle.reset()
-		rawLine := scanner.Bytes()
-		line := bytes.TrimSuffix(bytes.TrimSuffix(rawLine, []byte("\n")), []byte("\r"))
-		if len(line) > sse.MaxLineBytes {
-			return call.StatusSSELineTooLarge
+	var readErr error
+	for {
+		rawLine, err := lines.Next()
+		if err != nil {
+			readErr = err
+			break
 		}
+		line := bytes.TrimSuffix(bytes.TrimSuffix(rawLine, []byte("\n")), []byte("\r"))
 		frame, complete, err := framer.AddLine(rawLine)
 		if err != nil {
 			return call.StatusSSEFrameTooLarge
@@ -154,7 +149,7 @@ func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelFu
 			}
 		}
 	}
-	if errors.Is(scanner.Err(), bufio.ErrTooLong) {
+	if errors.Is(readErr, bufio.ErrTooLong) {
 		return call.StatusSSELineTooLarge
 	}
 	if idle.expired() {

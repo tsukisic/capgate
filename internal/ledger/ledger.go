@@ -10,6 +10,8 @@ import (
 
 	"github.com/tsukisic/gateway/internal/call"
 	"github.com/tsukisic/gateway/internal/identity"
+
+	"github.com/tsukisic/gateway/internal/protocol"
 )
 
 const WriteTimeout = 5 * time.Second
@@ -18,6 +20,9 @@ type Ledger struct{ db *gorm.DB }
 
 func New(db *gorm.DB) *Ledger { return &Ledger{db: db} }
 func (l *Ledger) Start(ctx context.Context, c call.Call, p identity.Principal, client, trace string) error {
+	if c.Protocol == "" {
+		c.Protocol = protocol.ProtocolChat
+	}
 	return l.db.WithContext(ctx).Exec(`
   INSERT INTO gw.requests (
    id, project_id, consumer_id, caller_id,
@@ -26,11 +31,11 @@ func (l *Ledger) Start(ctx context.Context, c call.Call, p identity.Principal, c
   ) VALUES (
    ?, ?, ?, ?,
    ?, ?, 'chat', ?,
-   'chat', ?, ?, 'unknown', ?
+   ?, ?, ?, 'unknown', ?
   )`,
 		c.ID, p.ProjectID, p.ConsumerID, p.ConsumerID,
 		client, trace, c.Capability,
-		c.Stream, call.RequestRunning, c.StartedAt,
+		c.Protocol, c.Stream, call.RequestRunning, c.StartedAt,
 	).Error
 }
 func milliseconds(start time.Time, end *time.Time) any {

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/tsukisic/gateway/internal/call"
+	"github.com/tsukisic/gateway/internal/protocol"
 	"gorm.io/gorm"
 )
 
@@ -15,7 +16,7 @@ type Request struct {
 	Client        *string            `json:"client"`
 	TraceID       *string            `json:"trace_id"`
 	Capability    string             `json:"capability"`
-	ProtocolIn    *string            `json:"protocol_in"`
+	ProtocolIn    *protocol.Protocol `json:"protocol_in"`
 	Stream        bool               `json:"stream"`
 	Status        call.RequestStatus `json:"status"`
 	InputTokens   *int64             `json:"input_tokens"`
@@ -30,7 +31,7 @@ type Attempt struct {
 	Seq           int                 `json:"seq"`
 	UpstreamID    string              `json:"upstream_id"`
 	UpstreamModel *string             `json:"upstream_model"`
-	ProtocolOut   *string             `json:"protocol_out"`
+	ProtocolOut   *protocol.Protocol  `json:"protocol_out"`
 	Outcome       call.AttemptOutcome `json:"outcome"`
 	HTTPStatus    *int                `json:"http_status"`
 	Error         *string             `json:"error"`

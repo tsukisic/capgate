@@ -71,7 +71,10 @@ type Tool struct {
 	Strict      *bool
 }
 
+type ReasoningEffort string
+
 type Request struct {
+	ReasoningEffort   ReasoningEffort
 	Model             string
 	Messages          []Message
 	Tools             []Tool
@@ -202,4 +205,13 @@ func (c *Collector) Result() (Result, error) {
 		c.result.Parts[position].Args = json.RawMessage(args)
 	}
 	return c.result, c.err
+}
+
+// ValidateToolArguments checks the shared object-shaped function argument contract.
+func ValidateToolArguments(args json.RawMessage) error {
+	var object map[string]json.RawMessage
+	if json.Unmarshal(args, &object) != nil || object == nil {
+		return fmt.Errorf("expected JSON object")
+	}
+	return nil
 }

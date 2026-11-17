@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/spf13/viper"
+
+	"github.com/tsukisic/gateway/internal/protocol"
 )
 
 type Config struct {
@@ -90,11 +92,11 @@ func (c Config) validate() error {
 }
 
 type Upstream struct {
-	ID             string `mapstructure:"id"`
-	BaseURL        string `mapstructure:"base_url"`
-	Protocol       string `mapstructure:"protocol"`
-	APIKeyEnv      string `mapstructure:"api_key_env"`
-	MaxConcurrency int    `mapstructure:"max_concurrency"`
+	ID             string            `mapstructure:"id"`
+	BaseURL        string            `mapstructure:"base_url"`
+	Protocol       protocol.Protocol `mapstructure:"protocol"`
+	APIKeyEnv      string            `mapstructure:"api_key_env"`
+	MaxConcurrency int               `mapstructure:"max_concurrency"`
 }
 type Candidate struct {
 	Upstream string `mapstructure:"upstream"`
@@ -120,8 +122,8 @@ func (c Config) validateRoutes() error {
 		if upstreams[u.ID] {
 			return fmt.Errorf("%s.id: duplicate %q", field, u.ID)
 		}
-		if u.Protocol != "chat" {
-			return fmt.Errorf("%s.protocol: must be %q", field, "chat")
+		if u.Protocol != protocol.ProtocolChat {
+			return fmt.Errorf("%s.protocol: must be %q", field, protocol.ProtocolChat)
 		}
 		if u.APIKeyEnv == "" {
 			return fmt.Errorf("%s.api_key_env: required", field)
@@ -141,7 +143,7 @@ func (c Config) validateRoutes() error {
 			return fmt.Errorf("%s.name: duplicate %q", field, cap.Name)
 		}
 		if cap.Kind != "chat" {
-			return fmt.Errorf("%s.kind: must be %q", field, "chat")
+			return fmt.Errorf("%s.kind: must be %q", field, protocol.ProtocolChat)
 		}
 		if len(cap.Candidates) != 1 {
 			return fmt.Errorf("%s.candidates: exactly one candidate in 0.1.0", field)

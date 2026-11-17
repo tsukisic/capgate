@@ -59,25 +59,52 @@ func (f *Framer) AddLine(raw []byte) (Frame, bool, error) {
 	return Frame{}, false, nil
 }
 
-type Reader struct {
+// LineReader preserves original delimiters and enforces the shared line bound.
+type LineReader struct {
 	scanner *bufio.Scanner
-	framer  Framer
+	onLine  func()
 }
 
-func NewReader(r io.Reader) *Reader {
+func NewLineReader(r io.Reader, onLine func()) *LineReader {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 64*1024), MaxLineBytes+3)
 	scanner.Split(ScanLine)
-	return &Reader{scanner: scanner}
+	return &LineReader{scanner: scanner, onLine: onLine}
 }
+
+func (r *LineReader) Next() ([]byte, error) {
+	if !r.scanner.Scan() {
+		if err := r.scanner.Err(); err != nil {
+			return nil, err
+		}
+		return nil, io.EOF
+	}
+	if r.onLine != nil {
+		r.onLine()
+	}
+	raw := r.scanner.Bytes()
+	line := bytes.TrimSuffix(bytes.TrimSuffix(raw, []byte("\n")), []byte("\r"))
+	if len(line) > MaxLineBytes {
+		return nil, fmt.Errorf("SSE line: %w", bufio.ErrTooLong)
+	}
+	return raw, nil
+}
+
+type Reader struct {
+	lines  *LineReader
+	framer Framer
+}
+
+func NewReader(r io.Reader) *Reader { return NewReaderFromLines(NewLineReader(r, nil)) }
+
+func NewReaderFromLines(lines *LineReader) *Reader { return &Reader{lines: lines} }
 
 // Next returns io.EOF when no complete data frame remains.
 func (r *Reader) Next() (Frame, error) {
-	for r.scanner.Scan() {
-		raw := r.scanner.Bytes()
-		line := bytes.TrimSuffix(bytes.TrimSuffix(raw, []byte("\n")), []byte("\r"))
-		if len(line) > MaxLineBytes {
-			return Frame{}, fmt.Errorf("SSE line: %w", bufio.ErrTooLong)
+	for {
+		raw, err := r.lines.Next()
+		if err != nil {
+			return Frame{}, err
 		}
 		frame, complete, err := r.framer.AddLine(raw)
 		if err != nil {
@@ -87,10 +114,6 @@ func (r *Reader) Next() (Frame, error) {
 			return frame, nil
 		}
 	}
-	if err := r.scanner.Err(); err != nil {
-		return Frame{}, err
-	}
-	return Frame{}, io.EOF
 }
 
 // ScanLine retains delimiters so CRLF and LF forwarding preserves upstream bytes.

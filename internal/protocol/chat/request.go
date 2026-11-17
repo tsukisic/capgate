@@ -20,6 +20,7 @@ func Parse(data []byte) (ir.Request, error) {
 		return ir.Request{}, fmt.Errorf("messages: required")
 	}
 	r := ir.Request{
+		ReasoningEffort:   wire.ReasoningEffort,
 		Model:             wire.Model,
 		Stream:            wire.Stream,
 		MaxTokens:         wire.MaxTokens,
@@ -190,8 +191,7 @@ func parseToolCalls(calls []toolCall) ([]ir.Part, error) {
 		if args == "" {
 			args = "{}"
 		}
-		var object map[string]json.RawMessage
-		if json.Unmarshal([]byte(args), &object) != nil || object == nil {
+		if ir.ValidateToolArguments(json.RawMessage(args)) != nil {
 			return nil, fmt.Errorf("tool_calls[%d].function.arguments: expected JSON object", i)
 		}
 		parts = append(parts, ir.Part{Kind: ir.PartToolCall, CallID: t.ID, Name: t.Function.Name, Args: json.RawMessage(args)})
@@ -205,6 +205,7 @@ func Build(r ir.Request) ([]byte, error) {
 		return nil, fmt.Errorf("tool_choice: %w", err)
 	}
 	w := request{
+		ReasoningEffort:   r.ReasoningEffort,
 		Model:             r.Model,
 		Stream:            r.Stream,
 		MaxTokens:         r.MaxTokens,

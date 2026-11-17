@@ -4,11 +4,14 @@ package call
 import (
 	"errors"
 	"time"
+
+	"github.com/tsukisic/gateway/internal/protocol"
 )
 
 var ErrShutdown = errors.New("gateway shutdown")
 
 type Call struct {
+	Protocol   protocol.Protocol
 	ID         string
 	Capability string
 	Stream     bool
@@ -24,7 +27,7 @@ type Usage struct {
 type Attempt struct {
 	Upstream  string
 	Model     string
-	Protocol  string
+	Protocol  protocol.Protocol
 	StartedAt time.Time
 	EndedAt   time.Time
 	// FirstByteAt observes the first upstream response body byte.
