@@ -22,7 +22,7 @@ v1.0 的每个部分都是真实实现，接真实上游、存真实文档，pi 
 | gRPC（网关 → 知识库） | 真实实现 |
 | MCP（`/mcp` + 5 个工具） | 真实实现，pi 真实调用 |
 | 控制面板 | 真实实现 |
-| fakeupstream | 唯一的替身：一个假的模型供应商，只在测试回退和断流时使用 |
+| 协议与故障测试 | Go 测试内回放真实录制的流并注入故障；整体验收使用真实上游 |
 
 v1.0 简化的是用户和权限这一层：系统里只有一个默认用户，所以不做权限，检索范围就是全部文档；知识库回调网关时只带父请求 id，不签令牌。检索链路里只少了重排，v1.1 加上。
 
@@ -42,7 +42,7 @@ v1.0 简化的是用户和权限这一层：系统里只有一个默认用户，
 | 项 | 内容 |
 | --- | --- |
 | 入口 | `/v1/chat/completions`、`/v1/responses`、`/v1/models`、`/v1/embeddings` |
-| 上游 | 两个真实上游覆盖两种协议：一个第三方 OpenAI 兼容平台（Chat Completions，例如 SiliconFlow），DeepSeek 官方（Responses）。另有 fakeupstream 用于故障测试 |
+| 上游 | 两个真实上游覆盖两种协议：一个第三方 OpenAI 兼容平台（Chat Completions，例如 SiliconFlow），DeepSeek 官方（Responses）。Go 测试内回放真实录制的流并注入故障，整体验收使用真实上游 |
 | 协议 | 入口 2 种 × 上游 2 种，四种组合都可用，流式与非流式都可用 |
 | 可靠性 | 按候选顺序回退；首个有效内容之前出错就换上游，之后出错写错误帧；客户端断开时取消上游请求；每个上游一个进程内并发上限 |
 | 记录 | 每次调用写入 `requests` 和 `attempts`（PG），日志带 `request_id` |
@@ -75,12 +75,12 @@ pi / Codex ──/v1、/mcp──▶ gateway（Go）──▶ DeepSeek（Respons
                               PostgreSQL（pgvector）：gw schema 归网关，kb schema 归知识库
 ```
 
-`docker-compose.yml` 里常驻的只有 `postgres`、`gateway`、`kb` 三个服务；一次性的 `migrate` 在它们启动前执行迁移后退出；测试时再加 `fakeupstream`。控制面板打包在 `gateway` 镜像里，Node 只在构建镜像时使用。MVP 不需要 Redis，也不需要 Kafka。
+`docker-compose.yml` 里常驻的只有 `postgres`、`gateway`、`kb` 三个服务；一次性的 `migrate` 在它们启动前执行迁移后退出；协议与故障测试在 Go 测试内回放真实录制的流，整体验收使用真实上游。控制面板打包在 `gateway` 镜像里，Node 只在构建镜像时使用。MVP 不需要 Redis，也不需要 Kafka。
 
 ### 2.4 验收
 
 1. pi 用 `openai-completions` 模式、Codex 用 Responses 协议，经网关分别调用两个真实上游，完成带工具调用的多轮任务；四种协议组合的表驱动测试全部通过。
-2. fakeupstream 的每种故障都得到正确结果：首包前出故障时自动换上游；首包后断流时客户端收到错误帧；在 pi 里按 Esc 后上游连接关闭。
+2. Go 测试内回放真实录制的流并注入故障：首包前出故障时自动换上游；首包后断流时客户端收到错误帧。整体验收使用真实上游，在 pi 里按 Esc 后上游连接关闭。
 3. 在面板上传自己的笔记，入库完成后，pi 经 `/mcp` 回答笔记里的问题并给出 `kb://` 引用。用同一路径上传一份损坏的文件，任务失败，检索仍然返回旧版本。
 4. pi 用 `save_knowledge` 记下一条结论，之后开新会话能搜到它。
 5. 面板里能看到上面每一次调用的记录，包括知识库入库和检索时发起的 embedding 子调用。
@@ -102,8 +102,8 @@ v1.0 分五个里程碑交付。第一个里程碑一次搭好地基，之后每
 | 里程碑 | 交付 | 面板 | 新增依赖 |
 | --- | --- | --- | --- |
 | 0.1.0 地基与透传 | `docker compose up` 起 PG、执行迁移、起网关；pi 用 Chat 协议经网关调用第三方平台，流式输出和按 Esc 取消都正常；每次调用写入 `requests`、`attempts`；门锁令牌、默认身份与归属列就位；SIGTERM 时在途对话输出完再退出；CI 跑 Go 与前端检查 | 请求记录、能力 | Go、Gin、viper、GORM、PostgreSQL（pgvector）、goose、testcontainers、Docker Compose、React + TypeScript + Vite、GitHub Actions |
-| 0.2.0 协议互转 | 协议 IR；Responses 入口 ↔ Chat 上游、Chat 入口 ↔ Responses 上游（DeepSeek），四种组合流式与非流式都可用；Codex 接入；fakeupstream 回放录制数据 | 请求详情显示入口协议与上游协议 | 无（golden 测试） |
-| 0.3.0 回退与可靠性 | 首个有效内容之前出错换上游；之后出错写错误帧；错误分为可重试与不可重试；每个上游的进程内并发上限；fakeupstream 的故障场景 | 请求详情显示多次尝试 | 无 |
+| 0.2.0 协议互转 | 协议 IR；Responses 入口 ↔ Chat 上游、Chat 入口 ↔ Responses 上游（DeepSeek），四种组合流式与非流式都可用；Codex 接入；Go 测试内回放真实录制的流；整体验收使用真实上游 | 请求详情显示入口协议与上游协议 | 无（golden 测试） |
+| 0.3.0 回退与可靠性 | 首个有效内容之前出错换上游；之后出错写错误帧；错误分为可重试与不可重试；每个上游的进程内并发上限；Go 测试内的录制流与故障场景；整体验收使用真实上游 | 请求详情显示多次尝试 | 无 |
 | 0.4.0 知识库入库 | Python 知识库服务；网关 → 知识库的 gRPC；`/v1/embeddings`；异步入库与版本原子切换；入库的 embedding 子调用出现在请求记录里 | 文档页 | Python（uv）、gRPC + buf、psycopg 与 pgvector 客户端、jieba、pypdf |
 | 1.0.0 检索与 MCP | 混合检索与装载；`/mcp` 与五个工具；第 2.4 节全部验收通过 | 无新页面 | MCP go-sdk |
 

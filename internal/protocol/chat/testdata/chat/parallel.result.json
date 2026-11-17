@@ -1,0 +1,30 @@
+{
+  "Parts": [
+    {
+      "Kind": "reasoning",
+      "Text": "The user wants me to call lookup twice in parallel for Tokyo and Paris. Do not answer in text. So I should just make the two calls."
+    },
+    {
+      "Kind": "tool_call",
+      "CallID": "call_00_9rjq7lfjxbdqnfp8wytfvddg",
+      "Name": "lookup",
+      "Args": {
+        "city": "Tokyo"
+      }
+    },
+    {
+      "Kind": "tool_call",
+      "CallID": "call_01_qdxnmfevlfbl9awfv7hj08s3",
+      "Name": "lookup",
+      "Args": {
+        "city": "Paris"
+      }
+    }
+  ],
+  "Stop": "tool_calls",
+  "Usage": {
+    "InputTokens": 314,
+    "OutputTokens": 95,
+    "TotalTokens": 409
+  }
+}

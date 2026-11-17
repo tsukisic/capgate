@@ -22,11 +22,12 @@ type Usage struct {
 }
 
 type Attempt struct {
-	Upstream    string
-	Model       string
-	Protocol    string
-	StartedAt   time.Time
-	EndedAt     time.Time
+	Upstream  string
+	Model     string
+	Protocol  string
+	StartedAt time.Time
+	EndedAt   time.Time
+	// FirstByteAt observes the first decoded text, reasoning or tool-call start.
 	FirstByteAt *time.Time
 	HTTPStatus  int
 	Status      Status

@@ -1,0 +1,18 @@
+{
+  "Parts": [
+    {
+      "Kind": "reasoning",
+      "Text": "We need answer. Need think briefly then answer. 17*23 = 391. Need maybe concise. Ensure no issue. final."
+    },
+    {
+      "Kind": "text",
+      "Text": "391"
+    }
+  ],
+  "Stop": "stop",
+  "Usage": {
+    "InputTokens": 44,
+    "OutputTokens": 30,
+    "TotalTokens": 74
+  }
+}

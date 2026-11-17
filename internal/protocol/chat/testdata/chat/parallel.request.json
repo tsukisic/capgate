@@ -1,0 +1,40 @@
+{
+  "model": "deepseek/deepseek-v4-flash",
+  "stream": true,
+  "stream_options": {
+    "include_usage": true
+  },
+  "max_tokens": 2048,
+  "temperature": 0.2,
+  "top_p": 0.9,
+  "messages": [
+    {
+      "role": "user",
+      "content": "Call lookup twice in parallel, once for Tokyo and once for Paris. Do not answer in text."
+    }
+  ],
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "lookup",
+        "description": "Return the temperature for a city",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "city": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "city"
+          ],
+          "additionalProperties": false
+        },
+        "strict": true
+      }
+    }
+  ],
+  "tool_choice": "required",
+  "parallel_tool_calls": true
+}

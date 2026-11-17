@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/tsukisic/gateway/internal/call"
+	"github.com/tsukisic/gateway/internal/protocol/chat"
+	"github.com/tsukisic/gateway/internal/protocol/ir"
 	"github.com/tsukisic/gateway/internal/route"
 )
 
@@ -81,7 +83,7 @@ func (p *Proxy) Forward(w http.ResponseWriter, r *http.Request, c call.Call, can
 	a.HTTPStatus = resp.StatusCode
 	w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
 	w.WriteHeader(resp.StatusCode)
-	reader := &firstByteReader{Reader: resp.Body, attempt: &a}
+	reader := resp.Body
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 || !c.Stream {
 		a.Status = copyBody(w, reader, resp.StatusCode, &a)
 	} else {
@@ -109,7 +111,8 @@ func copyBody(w http.ResponseWriter, reader io.Reader, status int, a *call.Attem
 	if _, err := w.Write(data); err != nil {
 		return call.StatusClientWriteError
 	}
-	observe(data, a)
+	observer := newObserver(a)
+	_ = observer.decoder.Decode(data, false, observer.emit)
 	if readErr != nil || status < 200 || status >= 300 {
 		return call.StatusUpstreamError
 	}
@@ -123,6 +126,8 @@ func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelFu
 	scanner.Buffer(make([]byte, 64*1024), MaxSSELineBytes+3)
 	scanner.Split(sseLine)
 	done := false
+	observer := newObserver(a)
+	var frameData [][]byte
 	for scanner.Scan() {
 		idle.reset()
 		rawLine := scanner.Bytes()
@@ -135,13 +140,17 @@ func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelFu
 			if bytes.Equal(data, []byte("[DONE]")) {
 				done = true
 			} else {
-				observe(data, a)
+				frameData = append(frameData, bytes.Clone(data))
 			}
 		}
 		if _, err := w.Write(rawLine); err != nil {
 			return call.StatusClientWriteError
 		}
 		if len(line) == 0 {
+			if len(frameData) > 0 {
+				_ = observer.decoder.Decode(bytes.Join(frameData, []byte("\n")), true, observer.emit)
+				frameData = nil
+			}
 			if err := http.NewResponseController(w).Flush(); err != nil {
 				return call.StatusClientWriteError
 			}
@@ -190,13 +199,23 @@ func (idle *idleTimer) expired() bool {
 }
 func (idle *idleTimer) stop() { idle.timer.Stop() }
 
-func observe(data []byte, a *call.Attempt) {
-	var payload struct {
-		Usage *call.Usage `json:"usage"`
-	}
-	if json.Unmarshal(data, &payload) == nil && payload.Usage != nil {
-		a.Usage = payload.Usage
-	}
+type observer struct {
+	decoder chat.Decoder
+	emit    func(ir.Event)
+}
+
+func newObserver(a *call.Attempt) *observer {
+	return &observer{emit: func(e ir.Event) {
+		switch e.Kind {
+		case ir.TextDelta, ir.ReasoningDelta, ir.ToolCallStart:
+			if a.FirstByteAt == nil {
+				now := time.Now()
+				a.FirstByteAt = &now
+			}
+		case ir.UsageEvent:
+			a.Usage = &call.Usage{PromptTokens: e.Usage.InputTokens, CompletionTokens: e.Usage.OutputTokens, TotalTokens: e.Usage.TotalTokens}
+		}
+	}}
 }
 func WriteError(w http.ResponseWriter, status int, code string) {
 	w.Header().Set("Content-Type", "application/json")
@@ -213,18 +232,4 @@ func sseLine(data []byte, atEOF bool) (int, []byte, error) {
 		return len(data), data, nil
 	}
 	return 0, nil, nil
-}
-
-type firstByteReader struct {
-	io.Reader
-	attempt *call.Attempt
-}
-
-func (r *firstByteReader) Read(p []byte) (int, error) {
-	n, err := r.Reader.Read(p)
-	if n > 0 && r.attempt.FirstByteAt == nil {
-		now := time.Now()
-		r.attempt.FirstByteAt = &now
-	}
-	return n, err
 }

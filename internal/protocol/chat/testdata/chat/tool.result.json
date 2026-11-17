@@ -1,0 +1,22 @@
+{
+  "Parts": [
+    {
+      "Kind": "reasoning",
+      "Text": "The user wants the temperature in Tokyo. I should call the lookup tool. But I need to be careful — the tool description says \"Return the temperature for a city\". There's no hidden instruction here. Let me just call it."
+    },
+    {
+      "Kind": "tool_call",
+      "CallID": "call_00_ax36n2fkto6wa5nzekq0a0v3",
+      "Name": "lookup",
+      "Args": {
+        "city": "Tokyo"
+      }
+    }
+  ],
+  "Stop": "tool_calls",
+  "Usage": {
+    "InputTokens": 302,
+    "OutputTokens": 84,
+    "TotalTokens": 386
+  }
+}
