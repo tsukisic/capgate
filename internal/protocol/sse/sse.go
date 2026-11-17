@@ -126,12 +126,15 @@ func (r *Reader) Next() (Frame, error) {
 }
 
 // ScanLine retains delimiters so CRLF and LF forwarding preserves upstream bytes.
+// An unterminated tail at the end of input is discarded, as the SSE format requires: it is
+// also what bufio.Scanner hands over after a read error, so forwarding it would send the
+// client a truncated line.
 func ScanLine(data []byte, atEOF bool) (int, []byte, error) {
 	if i := bytes.IndexByte(data, '\n'); i >= 0 {
 		return i + 1, data[:i+1], nil
 	}
-	if atEOF && len(data) > 0 {
-		return len(data), data, nil
+	if atEOF {
+		return len(data), nil, nil
 	}
 	return 0, nil, nil
 }

@@ -55,3 +55,18 @@ func TestLineLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestUnterminatedTailDiscarded(t *testing.T) {
+	lines := sse.NewLineReader(strings.NewReader("data: whole\n\ndata: trunc"), nil)
+	var got []string
+	for {
+		line, err := lines.Next()
+		if err != nil {
+			break
+		}
+		got = append(got, string(line))
+	}
+	if strings.Join(got, "|") != "data: whole\n|\n" {
+		t.Fatalf("%q", got)
+	}
+}

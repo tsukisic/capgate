@@ -88,8 +88,9 @@ func TestStreamFailureDelivery(t *testing.T) {
 					candidate := fallbackCandidate(up.URL, upstream)
 					p := New()
 					p.idleTimeout = 50 * time.Millisecond
-					if fault == "deadline" {
-						p.idleTimeout = time.Second
+					if fault == "deadline" || fault == "line" || fault == "frame" {
+						// Long enough that reading a multi-megabyte line under -race cannot look idle.
+						p.idleTimeout = 5 * time.Second
 					}
 					out := p.DispatchCandidates(w, httptest.NewRequest("POST", "/", nil).WithContext(ctx), c, []route.Candidate{candidate, candidate}, fallbackRequest(t, entry, true))
 					if len(out.Attempts) != 1 {
