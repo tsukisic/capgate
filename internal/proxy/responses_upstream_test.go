@@ -54,7 +54,7 @@ func TestResponsesFailuresAndAccounting(t *testing.T) {
 				t.Fatalf("status %d", w.Code)
 			}
 			direct := httptest.NewRecorder()
-			passthrough := New().Forward(direct, r, call.Call{Stream: true}, candidate, nil)
+			passthrough := New().Forward(direct, r, call.Call{Stream: true}, candidate, nil, nil)
 			if tc.want == call.StatusSucceeded && passthrough.Status != tc.want {
 				t.Fatalf("passthrough %+v", passthrough)
 			}

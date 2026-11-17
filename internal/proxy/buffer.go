@@ -5,9 +5,7 @@ import (
 	"errors"
 	"net/http"
 
-	"github.com/tsukisic/gateway/internal/protocol"
 	"github.com/tsukisic/gateway/internal/protocol/ir"
-	"github.com/tsukisic/gateway/internal/protocol/sse"
 )
 
 type deliveryPhase uint8
@@ -21,15 +19,11 @@ const (
 // it forwards writes and flushes directly; a failed candidate can only be discarded
 // during the pending phase.
 type bufferedResponse struct {
-	target       http.ResponseWriter
-	header       http.Header
-	status       int
-	body         bytes.Buffer
-	failure      protocol.StreamFailureWriter
-	failureCode  protocol.StreamErrorCode
-	observeFrame func(sse.Frame)
-	message      string
-	phase        deliveryPhase
+	target http.ResponseWriter
+	header http.Header
+	status int
+	body   bytes.Buffer
+	phase  deliveryPhase
 }
 
 func newBufferedResponse(w http.ResponseWriter) *bufferedResponse {

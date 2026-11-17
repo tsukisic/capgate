@@ -3,9 +3,9 @@ package chat
 import (
 	"encoding/json"
 	"fmt"
-	"github.com/tsukisic/gateway/internal/protocol"
 	"net/http"
 
+	"github.com/tsukisic/gateway/internal/protocol"
 	"github.com/tsukisic/gateway/internal/protocol/ir"
 )
 
@@ -92,6 +92,7 @@ func (o *FailureWriter) WriteFailure(code protocol.StreamErrorCode, message stri
 	if err != nil {
 		return fmt.Errorf("chat error frame: %w", err)
 	}
+	// End a possibly unfinished upstream frame; extra blank lines are harmless in SSE.
 	if _, err := fmt.Fprintf(o.writer, "\n\ndata: %s\n\n", data); err != nil {
 		return fmt.Errorf("chat error frame: %w", err)
 	}

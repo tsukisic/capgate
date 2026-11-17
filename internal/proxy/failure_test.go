@@ -104,7 +104,14 @@ func TestStreamFailureDelivery(t *testing.T) {
 					if out.RequestStatus() != call.RequestBrokenAfterOutput || out.Usage != nil {
 						t.Fatalf("accounting %+v", out)
 					}
+					if fault == "error" && !strings.Contains(out.ErrorMessage, "fixture failure") {
+						t.Fatalf("missing upstream message in outcome: %+v", out)
+					}
 					body := w.Body.String()
+					if fault == "shutdown" && !strings.Contains(body, `"code":"gateway_shutdown"`) {
+						t.Fatal("missing shutdown error code")
+					}
+
 					if entry == protocol.ProtocolChat && (strings.Contains(body, "[DONE]") || !strings.Contains(body, `"type":"gateway_error"`)) {
 						t.Fatal(body)
 					}

@@ -3,11 +3,11 @@ package responses
 import (
 	"encoding/json"
 	"fmt"
-	"github.com/tsukisic/gateway/internal/protocol"
-	"github.com/tsukisic/gateway/internal/protocol/sse"
 	"net/http"
 
+	"github.com/tsukisic/gateway/internal/protocol"
 	"github.com/tsukisic/gateway/internal/protocol/ir"
+	"github.com/tsukisic/gateway/internal/protocol/sse"
 )
 
 type errorDetail struct {
@@ -95,6 +95,7 @@ func NewFailureWriter(w http.ResponseWriter, requestID, model string, created in
 }
 
 func (o *FailureWriter) WriteFailure(code protocol.StreamErrorCode, message string) error {
+	// End a possibly unfinished upstream frame; extra blank lines are harmless in SSE.
 	if _, err := o.writer.Write([]byte("\n\n")); err != nil {
 		return fmt.Errorf("responses error separator: %w", err)
 	}
