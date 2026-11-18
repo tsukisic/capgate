@@ -20,6 +20,8 @@ capabilities:
     candidates:
       - upstream: commandcode
         model: deepseek/deepseek-v4-flash
+      - upstream: commandcode-responses
+        model: deepseek/deepseek-v4-flash
 
   - name: responses-default
     kind: chat

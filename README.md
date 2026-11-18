@@ -40,7 +40,7 @@ mise run check
 
 前端开发在 `web/` 执行 `npm ci && npm run dev`，开发服务器将 JSON 请求代理到 `:8080`。`npm run typecheck && npm run build` 检查并生成嵌入产物，随后重新编译 Go。只有占位文件时 Go 仍可编译，`/ui` 返回 503 并提示构建命令。
 
-配置示例中的 `chat-default` 与 `responses-default` 分别指向 Command Code 的 Chat 与 Responses 上游，均使用 DeepSeek Flash；启动前将 `COMMANDCODE_API_KEY` 注入环境。`GET /v1/models` 列出能力名；`POST /v1/chat/completions` 接受该名称并替换成上游模型，保留其余 JSON 字段。两个入口均可调用这两个能力，流式与非流式均支持；同协议透传，跨协议经 IR 转换。`max_concurrency` 在 0.3.0 引入执行限制。
+配置示例中的 `chat-default` 与 `responses-default` 分别指向 Command Code 的 Chat 与 Responses 上游，均使用 DeepSeek Flash；启动前将 `COMMANDCODE_API_KEY` 注入环境。`GET /v1/models` 列出能力名；`POST /v1/chat/completions` 接受该名称并替换成上游模型，保留其余 JSON 字段。两个入口均可调用这两个能力，流式与非流式均支持；同协议透传，跨协议经 IR 转换。能力按候选顺序最多尝试三次；首个有效内容前暂存响应，连接失败、429、5xx 或断流等故障自动回退，400 等请求错误直接返回。`max_concurrency` 在 0.3.0 引入执行限制。
 
 ```bash
 curl -N localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
@@ -62,7 +62,7 @@ curl -N localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 | `internal/protocol/sse` | 共用 SSE 帧读取、event/data 组装、原始行扫描与单行上限 |
 | `internal/protocol/chat/testdata/chat` | 五组真实请求体、SSE 录制与 Result golden；测试用进程内 HTTP 回放 |
 | `internal/protocol/responses/testdata` | 五组 Responses 上游真实请求、SSE 与 Result golden |
-| `internal/proxy` | 共用 attempt 生命周期、同协议透传与基于 EventReader/ClientOutput 的跨协议路径、取消与用量观察 |
+| `internal/proxy` | 候选回退、首个有效内容前缓冲、共用 attempt 生命周期、同协议透传与基于 EventReader/ClientOutput 的跨协议路径、取消与用量观察 |
 | `internal/identity` | 默认身份与共享令牌中间件 |
 | `internal/admin` | 只读请求列表、详情与能力配置 JSON 接口 |
 | `internal/ledger` | 请求与尝试持久化、过期 running 清扫 |

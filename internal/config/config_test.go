@@ -41,7 +41,7 @@ func TestRouteValidationFields(t *testing.T) {
 	}{
 		{"protocol", func(c *Config) { c.Upstreams[0].Protocol = "invalid" }, `upstreams[0].protocol: must be chat or responses`},
 		{"duplicate upstream", func(c *Config) { c.Upstreams = append(c.Upstreams, c.Upstreams[0]) }, `upstreams[1].id: duplicate "up"`},
-		{"candidate count", func(c *Config) { c.Capabilities[0].Candidates = nil }, `capabilities[0].candidates: exactly one candidate in 0.1.0`},
+		{"candidate count", func(c *Config) { c.Capabilities[0].Candidates = nil }, `capabilities[0].candidates: at least one candidate required`},
 		{"unknown upstream", func(c *Config) { c.Capabilities[0].Candidates[0].Upstream = "missing" }, `capabilities[0].candidates[0].upstream: unknown upstream "missing"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

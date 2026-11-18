@@ -50,7 +50,7 @@ func TestResponsesFailuresAndAccounting(t *testing.T) {
 			if tc.name == "completed" && out.FirstOutputAt == nil {
 				t.Fatal("missing first content time")
 			}
-			if !tc.usage && w.Code != 502 {
+			if !tc.usage && w.Body.Len() != 0 {
 				t.Fatalf("status %d", w.Code)
 			}
 			direct := httptest.NewRecorder()

@@ -166,7 +166,7 @@ Chat 的 `max_tokens` 与 `max_completion_tokens` 都映射到 MaxTokens，同�
 
 管线里所有和协议无关的规则都写在 IR 上：
 
-- **首个有效内容**：第一个 `EventTextDelta`、`EventReasoningDelta` 或 `EventToolCallStart` 事件。0.3.0 起在此之前的事件缓存在网关里，之前出错可以换上游。
+- **首个有效内容**：第一个 `EventTextDelta`、`EventReasoningDelta` 或 `EventToolCallStart` 事件。两条路径共用字节暂存：跨协议事件直接交给客户端编码器，编码后的响应头与字节保留在网关；确认首个有效内容后先提交暂存，再实时输出。首个有效内容之前失败可换候选。同协议路径暂存响应头和原始行，非流式路径读取完整正文后再提交。
 - **计量**：只读 `EventUsage` 事件。
 - **断流**：0.3.0 起首个有效内容之后解码器报错，编码器按客户端协议写错误帧。
 
@@ -214,17 +214,19 @@ Command Code 的 deepseek/deepseek-v4-flash 接受任意名称 custom 工具：e
 
 [Codex 请求录制](../testdata/responses/) 包含初始请求及两轮 function_call/function_call_output/reasoning 历史；请求文本中的本地路径和称呼已匿名化，prompt_cache_key 使用固定占位值。录制中的 function 工具映射，namespace 工具拒绝，gw profile 关闭应用、MCP、多代理和搜索后只发送本地函数工具。profile 配置见 [README](../README.md#codex-接入)。
 
-上游非 2xx 在客户端正文输出前转换为 Responses error 对象，沿用 HTTP 状态码；最多读取 64 KiB 错误正文，提取 error.message，缺失时使用 HTTP 状态文本。上游 2xx 后读取失败（断流、空闲超时、行或帧超限）且客户端尚未收到任何字节时，返回 502 `upstream_error`，message 为失败原因；流式输出已开始时客户端保留已收到的部分，错误帧随 0.3.0 加入。解析错误通过 ErrUnsupportedFeature 分类，400 message 保留字段位置。网关保存请求与尝试元数据，响应内容由客户端携带历史。
+候选耗尽或停止回退后，同协议非 2xx 沿用上游状态码与原始正文；跨协议非 2xx 由候选循环按客户端协议格式返回，沿用上游状态码，code 为 upstream_error，message 保留上游 error.message；最多读取 64 KiB 错误正文，提取 error.message，缺失时使用 HTTP 状态文本。上游 2xx 后读取失败（断流、空闲超时、行或帧超限）且客户端尚未收到任何字节时，返回 502 `upstream_error`，message 为失败原因；流式输出已开始时客户端保留已收到的部分，错误帧随 0.3.0 加入。解析错误通过 ErrUnsupportedFeature 分类，400 message 保留字段位置。网关保存请求与尝试元数据，响应内容由客户端携带历史。
 
 对照：higress `plugins/wasm-go/extensions/ai-proxy/provider/claude_to_openai.go` 为每对协议写一个直接转换器，N 种协议需要 N² 个；IR 方案需要 2N 个编解码器。
 
 ### 4.3 回退规则 [0.3.0；分布式租约 v1.3]
 
 - 上游别名对应有序的候选列表，每个候选声明自己的协议（`chat | responses`）。
-- 首个有效内容之前出现连接失败、响应头超时、429、5xx 或流提前结束：这次尝试记为 `retryable_error`，释放上游租约，换下一个候选。400/401/403/404 记为 `fatal_error`，直接返回。
-- 首个有效内容之后断流：写错误帧并关闭，记为 `broken_after_output`，usage 记为 `unknown`。
+- 首个有效内容之前出现连接失败、响应头超时、429、5xx、流提前结束、空闲超时或行/帧超限：这次尝试记为 `retryable_error`，关闭本次连接，换下一个候选。400/401/403/404 记为 `fatal_error`，直接返回。
+- 缺失上游密钥等候选配置错误记为 `retryable_error`，继续下一个候选。整体 deadline 到期、客户端取消和停机停止遍历；除客户端自己断开外，客户端仍会收到最后一次尝试的错误。
+- 首个有效内容之后失败停止回退，记为 `broken_after_output`，并按客户端协议写错误帧。
+- 每次尝试前占用该上游的进程内并发槽；容量满时跳过该候选。
 - 客户端断开：请求 `context` 取消，上游请求随之取消，记为 `client_canceled`，租约立即释放。释放用 `context.WithoutCancel` 派生的 context。
-- 一个请求最多尝试 3 次，总时长受整体 deadline 约束。
+- 一个请求按配置顺序最多尝试 3 次，总时长受整体 deadline 约束；每次独立选择协议路径和构造正文。最后一次尝试决定请求终态与最终错误，最终成功尝试的首个有效内容时间相对请求开始写入 requests.first_output_ms。
 
 ## 5. 身份与权益 [默认身份 v1.0，完整 v1.2]
 
@@ -302,7 +304,7 @@ v1.0 里网关和知识库在同一个内网、只有一个用户：知识库回
 
 ### 6.1 模型 [v1.0；rerank v1.1；HTTP 工具 v1.2]
 
-0.2.0 的配置以 [config.example.yaml](../config.example.yaml) 为准：Chat 能力支持两种上游协议、每项一个候选，启动校验引用与 URL；密钥按 api_key_env 从进程环境读取。max_concurrency 的进程内限制在 0.3.0 引入。以下展示后续完整能力配置：
+0.3.0 的配置以 [config.example.yaml](../config.example.yaml) 为准：Chat 能力支持两种上游协议、每项至少一个有序候选，启动校验引用与 URL；密钥按 api_key_env 从进程环境读取。max_concurrency 的进程内限制在 0.3.0 引入。以下展示后续完整能力配置：
 
 ```yaml
 upstreams:
@@ -517,7 +519,7 @@ requests.protocol_in 记录客户端入口协议，attempts.protocol_out 记录�
 
 请求与尝试表见 [请求迁移](../migrations/00002_requests.sql)。0.1.0 引入全部列；parent_request_id 为可空的知识库子调用归属预留（0.4.0）；caller_id 从 0.1.0 起必填，当前写默认用户，v1.2 委托调用支持与计费归属不同的调用者，reserved_amount、cost 为 v1.3 结算预留，分别默认零和空。trace_id 从 X-Trace-Id 读取。consumer_id/trace_id 与 started_at 索引支持过滤，started_at 与 id 支持稳定分页，running 部分索引支持清扫。
 
-requests.status 使用 running | ok | rejected | upstream_failed | broken_after_output | client_canceled | abandoned；attempts.outcome 使用 ok | retryable_error | fatal_error | timeout | broken_after_output | canceled。RequestStatus 与 AttemptOutcome 在 call 包定义类型化常量，供账本与查询复用；代理内部细分原因由 call.Attempt.Terminal 唯一映射，原因码写 attempts.error。整体请求 deadline 到期使用 request_timeout，流中空闲超时使用 upstream_idle_timeout；输出前均映射 upstream_failed/timeout，输出后均映射 broken_after_output。首个有效内容时间（FirstOutputAt）存在即视为已输出，成功 HTTP 响应在此后中断记 broken_after_output；客户端取消记 client_canceled/canceled。0.1.0 每次代理调用先插入 running，返回后在同一事务插入 attempts 并更新请求，结束写入使用独立五秒 context，写入失败记录 request_id。清扫仅更新过期 running，后续正常结束可补齐终态与用量。
+requests.status 使用 running | ok | rejected | upstream_failed | broken_after_output | client_canceled | abandoned；attempts.outcome 使用 ok | retryable_error | fatal_error | timeout | broken_after_output | canceled。RequestStatus 与 AttemptOutcome 在 call 包定义类型化常量，供账本与查询复用；代理内部细分原因由 call.Attempt.Terminal 唯一映射，原因码写 attempts.error。整体请求 deadline 到期使用 request_timeout，流中空闲超时使用 upstream_idle_timeout；输出前整体请求 deadline 映射 upstream_failed/timeout，空闲超时映射 upstream_failed/retryable_error；输出后均映射 broken_after_output。首个有效内容时间（FirstOutputAt）存在即视为已输出，成功 HTTP 响应在此后中断记 broken_after_output；客户端取消记 client_canceled/canceled。0.1.0 每次代理调用先插入 running，返回后在同一事务插入 attempts 并更新请求，结束写入使用独立五秒 context，写入失败记录 request_id。清扫仅更新过期 running，后续正常结束可补齐终态与用量。
 
 以下为后续版本的数据模型：
 

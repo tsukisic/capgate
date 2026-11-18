@@ -40,6 +40,8 @@ type Attempt struct {
 }
 
 type Outcome struct {
+	// ErrorMessage preserves upstream errors or request construction details for final delivery.
+	ErrorMessage  string
 	Status        Status
 	Usage         *Usage
 	FirstOutputAt *time.Time
@@ -112,16 +114,13 @@ func (a Attempt) Terminal() (status RequestStatus, outcome AttemptOutcome, detai
 	if a.FirstOutputAt != nil && (a.HTTPStatus == 0 || a.HTTPStatus >= 200 && a.HTTPStatus < 300) {
 		return RequestBrokenAfterOutput, AttemptBrokenAfterOutput, string(a.Status)
 	}
-	switch a.Status {
-	case StatusUpstreamIdleTimeout, StatusRequestTimeout:
+	if a.Retryable() {
+		return RequestUpstreamFailed, AttemptRetryableError, string(a.Status)
+	}
+	if a.Status == StatusRequestTimeout {
 		return RequestUpstreamFailed, AttemptTimeout, string(a.Status)
-	case StatusUpstreamKeyMissing:
-		return RequestUpstreamFailed, AttemptFatalError, string(a.Status)
 	}
-	if a.HTTPStatus >= 400 && a.HTTPStatus < 500 && a.HTTPStatus != 429 {
-		return RequestUpstreamFailed, AttemptFatalError, string(a.Status)
-	}
-	return RequestUpstreamFailed, AttemptRetryableError, string(a.Status)
+	return RequestUpstreamFailed, AttemptFatalError, string(a.Status)
 }
 
 // RequestStatus maps rejection before an attempt and the last transport attempt.
@@ -134,4 +133,19 @@ func (o Outcome) RequestStatus() RequestStatus {
 		return status
 	}
 	return RequestUpstreamFailed
+}
+
+// Retryable is the shared classification for candidate switching and persistence.
+func (a Attempt) Retryable() bool {
+	if a.FirstOutputAt != nil {
+		return false
+	}
+	switch a.Status {
+	case StatusSucceeded, StatusRejected, StatusClientCanceled, StatusClientWriteError, StatusRequestTimeout:
+		return false
+	}
+	if a.HTTPStatus != 0 && (a.HTTPStatus < 200 || a.HTTPStatus >= 300) {
+		return a.HTTPStatus == 429 || a.HTTPStatus >= 500
+	}
+	return true
 }

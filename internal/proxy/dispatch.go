@@ -1,6 +1,8 @@
 package proxy
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"time"
 
@@ -20,6 +22,99 @@ type Request struct {
 	Custom   map[string]bool
 }
 
+const MaxAttempts = 3
+
+// DispatchCandidates owns ordering, attempt limits and the client commit boundary.
+func (p *Proxy) DispatchCandidates(w http.ResponseWriter, r *http.Request, c call.Call, candidates []route.Candidate, request Request) call.Outcome {
+	var attempts []call.Attempt
+	var out call.Outcome
+	var delivery *bufferedResponse
+	var last route.Candidate
+	for _, candidate := range candidates[:min(len(candidates), MaxAttempts)] {
+		if r.Context().Err() != nil {
+			break
+		}
+		delivery = newBufferedResponse(w)
+		last = candidate
+		out = p.Dispatch(delivery, r, c, candidate, request)
+		attempts = append(attempts, out.Attempts...)
+		if !continueCandidates(out, delivery.phase == deliveryCommitted) {
+			break
+		}
+	}
+	if delivery != nil && !clientGone(r.Context()) {
+		if err := finishDelivery(w, delivery, c, request, last, out); err != nil {
+			out.Status = call.StatusClientWriteError
+			if len(attempts) > 0 {
+				attempts[len(attempts)-1].Status = call.StatusClientWriteError
+			}
+		}
+	}
+	out.Attempts = attempts
+	return out
+}
+
+// clientGone reports that the client itself canceled the request. A request deadline or
+// gateway shutdown also cancels the context, but the client can still receive the final error.
+func clientGone(ctx context.Context) bool {
+	if !errors.Is(ctx.Err(), context.Canceled) {
+		return false
+	}
+	return !errors.Is(context.Cause(ctx), call.ErrShutdown)
+}
+
+// continueCandidates applies the attempt classification before discarding private output.
+func continueCandidates(out call.Outcome, committed bool) bool {
+	if committed {
+		return false
+	}
+	if out.Status == call.StatusSucceeded {
+		return false
+	}
+	if len(out.Attempts) == 0 {
+		return false
+	}
+	// Retryable owns HTTP, content, cancellation, deadline and configuration rules.
+	return out.Attempts[len(out.Attempts)-1].Retryable()
+}
+
+// finishDelivery is the sole client error boundary. Failed private output is discarded.
+func finishDelivery(w http.ResponseWriter, delivery *bufferedResponse, c call.Call, request Request, candidate route.Candidate, out call.Outcome) error {
+	if delivery.phase == deliveryCommitted {
+		return nil
+	}
+	if out.Status == call.StatusSucceeded {
+		return delivery.commit()
+	}
+	status, code := http.StatusBadGateway, "upstream_error"
+	if len(out.Attempts) > 0 {
+		attempt := out.Attempts[len(out.Attempts)-1]
+		upstreamRejected := attempt.HTTPStatus >= 300
+		// Same protocol: the private output already holds the upstream error body verbatim.
+		if upstreamRejected && request.Protocol == candidate.Upstream.Protocol {
+			return delivery.commit()
+		}
+		// Cross protocol: keep the upstream status code with its error message in the client format.
+		if upstreamRejected {
+			status = attempt.HTTPStatus
+		}
+	}
+	message := out.ErrorMessage
+	if message == "" {
+		message = string(out.Status)
+	}
+	if out.Status == call.StatusRejected {
+		status, code = http.StatusBadRequest, "invalid_request"
+	}
+	response := newBufferedResponse(w)
+	if c.Protocol == protocol.ProtocolChat {
+		chat.WriteError(response, status, code, message)
+	} else {
+		responses.WriteError(response, status, code, message)
+	}
+	return response.commit()
+}
+
 // Dispatch selects the protocol path for one candidate.
 func (p *Proxy) Dispatch(w http.ResponseWriter, r *http.Request, c call.Call, candidate route.Candidate, request Request) call.Outcome {
 	body, source, err := request.bodyFor(candidate)
@@ -30,11 +125,13 @@ func (p *Proxy) Dispatch(w http.ResponseWriter, r *http.Request, c call.Call, ca
 		output = responses.NewOutput(w, c.Stream, c.ID, c.Capability, c.StartedAt.Unix(), request.Custom)
 	}
 	if err != nil {
-		output.WriteError(400, "invalid_request", err.Error())
-		return call.Outcome{Status: call.StatusRejected, EndedAt: time.Now()}
+		return call.Outcome{Status: call.StatusRejected, ErrorMessage: err.Error(), EndedAt: time.Now()}
 	}
 	if request.Protocol == candidate.Upstream.Protocol {
 		return p.Forward(w, r, c, candidate, body)
+	}
+	if delivery, ok := w.(*bufferedResponse); ok {
+		output = candidateOutput{ClientOutput: output, delivery: delivery, stream: c.Stream}
 	}
 	return p.ForwardCross(r, candidate, body, source, output)
 }

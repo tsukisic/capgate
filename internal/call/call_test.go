@@ -18,9 +18,9 @@ func TestTerminal(t *testing.T) {
 		{Attempt{Status: StatusBrokenStream, FirstOutputAt: &now, HTTPStatus: 200}, "broken_after_output", "broken_after_output"},
 		{Attempt{Status: StatusRequestTimeout}, "upstream_failed", "timeout"},
 		{Attempt{Status: StatusRequestTimeout, FirstOutputAt: &now, HTTPStatus: 200}, "broken_after_output", "broken_after_output"},
-		{Attempt{Status: StatusUpstreamIdleTimeout}, "upstream_failed", "timeout"},
+		{Attempt{Status: StatusUpstreamIdleTimeout}, "upstream_failed", "retryable_error"},
 		{Attempt{Status: StatusUpstreamError, HTTPStatus: 401, FirstOutputAt: &now}, "upstream_failed", "fatal_error"},
-		{Attempt{Status: StatusUpstreamKeyMissing}, "upstream_failed", "fatal_error"},
+		{Attempt{Status: StatusUpstreamKeyMissing}, "upstream_failed", "retryable_error"},
 		{Attempt{Status: StatusUpstreamError, HTTPStatus: 503}, "upstream_failed", "retryable_error"},
 	} {
 		s, r, _ := tc.a.Terminal()

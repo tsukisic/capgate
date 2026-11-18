@@ -33,7 +33,7 @@ type Output struct {
 	custom    map[string]bool
 	encoder   *Encoder
 	collector ir.Collector
-	// committed is true once response bytes or headers have been sent to the client.
+	// committed is true once encoding has started; the proxy owns client delivery.
 	committed bool
 }
 
@@ -75,16 +75,4 @@ func (o *Output) Close() error {
 	o.committed = true
 	_, err = o.writer.Write(data)
 	return err
-}
-
-func (o *Output) WriteError(status int, code, message string) {
-	o.committed = true
-	WriteError(o.writer, status, code, message)
-}
-
-func (o *Output) Fail(code, message string) {
-	if o.committed {
-		return
-	}
-	o.WriteError(http.StatusBadGateway, code, message)
 }
