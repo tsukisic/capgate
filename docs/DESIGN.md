@@ -59,14 +59,16 @@ Agent 循环与编排、项目之上的组织层级与细粒度 RBAC、真实支
 
 1. 发现和执行查同一份权益：`/v1/models` 和 `tools/list` 列出的就是这个 Principal 的套餐里有的能力，`tools/call` 和模型调用按同一份权益放行。
 2. 每个通过准入的请求在 PG 里有且只有一行 `requests`，最终恰好产生一条扣费流水（`wallet_entries.request_id` 唯一）。
-3. 任一时刻，一个消费者在途请求数不超过套餐的并发上限，一个上游账户的在途尝试数不超过它的 `max_concurrency`。
+3. 0.3.0 单进程内，每个上游 ID 的在途尝试数受其 `max_concurrency` 限制。v1.3 的共享租约将限制扩展到所有网关实例，并加入套餐级消费者并发上限。
 4. 钱包余额 = 充值合计 − 扣费合计，可以随时用一条 SQL 校验。
 5. 透支有上界：只在实际用量超过预留量时发生，单次超出量受 `max_tokens` 约束。
 6. 知识库只返回调用方读授权内的内容；知识库代用户发起的子调用只能使用委托令牌列出的能力，费用记到令牌的 `sub` 名下。
 
 ### 2.3 一次请求的生命周期
 
-下图是 v1.4 之后的完整形态。v1.0 只有第 1 步的默认身份、第 3–5 步（结束事务只更新 `requests`），没有 Redis 和 Kafka。
+下图是 v1.4 之后的完整形态。v1.0 只有第 1 步的默认身份、第 3–5 步（结束事务只更新 `requests`），Redis 从 v1.3 引入，Kafka 从 v1.4 引入。
+
+0.3.0 在路由成功后插入一行 `running` 请求。候选循环在进程内获取并释放上游槽，保留按顺序发起的尝试及最终结果。请求结束时，在同一事务内插入全部尝试并更新请求终态。
 
 ```text
 gw 实例                                 Redis                    PostgreSQL               Kafka / worker
@@ -126,9 +128,9 @@ HTTP 生命周期由 [server.Lifecycle](../internal/server/lifecycle.go) 持有�
 1. 标记为排空中，`/readyz` 改为返回 503，等待负载均衡摘除（默认 5s）。
 2. 调用 `http.Server.Shutdown`：停止接受新连接，等待在途请求结束。流式请求的 handler 返回前连接都算活跃，所以 Shutdown 会等它们输出完。
 3. 超过排空上限（默认 120s）后取消剩余请求的 `context`，已输出的请求按断流记为 `broken_after_output`，尚未输出的记为 `upstream_failed`。
-4. 0.1.0 等待 handler 完成独立限时记账后关闭 PG；清扫任务随停机取消并等待退出。v1.3 起请求退出时还释放租约，关闭 Kafka 消费者并提交 offset，最后关闭 Redis。
+4. 0.1.0 等待 handler 完成独立限时记账后关闭 PG；清扫任务随停机取消并等待退出。0.3.0 的上游槽由候选循环随尝试退出释放。v1.3 由 Redis 租约接替；v1.4 的 worker 停机另需关闭 Kafka 消费者并提交 offset。
 
-0.1.0 生命周期配置见 [配置示例](../config.example.yaml)：lifecycle.max_request_duration 默认 30m（正值，最大 24h），同时限定请求 context 与清扫年龄；sweep_interval 默认 1m（正值，最大 1h）；readiness_wait 默认 5s（0..1m）；drain_timeout 默认 120s（正值，最大 1h）。Compose stop_grace_period 为 135s，大于默认就绪等待与排空上限之和；自定义配置时同步增加容器宽限。
+[配置示例](../config.example.yaml) 维护生命周期默认值，[配置校验](../internal/config/) 维护允许范围。请求时限同时限定请求 context 与清扫年龄。Compose 的停机宽限覆盖就绪等待和排空时限；自定义这两个时限时同步调整 [Compose](../deploy/docker-compose.yml) 的宽限。
 
 worker 收到 SIGTERM 后停止拉取，处理完当前批次并提交 offset 再退出。
 
@@ -136,11 +138,11 @@ worker 收到 SIGTERM 后停止拉取，处理完当前批次并提交 offset �
 
 ### 4.0 同协议透传 [Chat 0.1.0，Responses 0.2.0]
 
-两个入口在路由前无条件解析和校验一次，错误 message 带字段位置。入口协议、原始字节、IR 与 custom 表组成请求值；Dispatch 按候选独立构造上游正文，请求值在候选之间保持不变。实现见 [代理层](../internal/proxy/proxy.go) 与 [入口](../internal/server/chat.go)。SSE 按行读取、空行结束一帧并 Flush，Chat 以 `[DONE]` 标记正常结束，Responses 以 response.completed 或 response.incomplete 标记正常结束；EOF 提前出现记为 broken_stream。上游响应状态与正文转发给客户端。
+两个入口在路由前无条件解析和校验一次，错误 message 带字段位置。入口协议、原始字节、IR 与 custom 表组成请求值；Dispatch 按候选独立构造上游正文，请求值在候选之间保持不变。实现见 [候选调度](../internal/proxy/dispatch.go)、[同协议代理](../internal/proxy/proxy.go) 与 [入口](../internal/server/chat.go)。SSE 按行读取、空行结束一帧并 Flush，Chat 以 `[DONE]` 标记正常结束，Responses 以 response.completed 或 response.incomplete 标记正常结束；EOF 提前出现记为 broken_stream。选定的同协议响应保留上游状态与正文；流式有效内容边界和失败交付见 §4.3。
 
 HTTP Client 整体超时为零；Transport 等响应头上限 60 秒；流读取有独立的 120 秒空闲计时器，收到一行后重置，超时取消上游 context。SSE 单行上限 8 MiB，超过上限（含 scanner 缓冲超限）记为 sse_line_too_large；一帧内各 data 行累计上限 8 MiB，上游一直不发空行分隔时内存有界，超过记为 sse_frame_too_large；流空闲到期记为 upstream_idle_timeout，其余读错误或缺少协议终止帧的 EOF 记为 broken_stream。流在读错误或 EOF 处留下的未以换行结束的尾部按 SSE 规则丢弃，不转发给客户端。入口请求体上限 32 MiB，超过上限返回 413，其他正文读取失败返回 400。客户端 context 取消会关闭上游请求，最终状态为 client_canceled；代理返回前关闭响应体并停止计时器。
 
-[call 契约](../internal/call/call.go) 定义 Call、Attempt、Outcome 与内部传输原因 Status，持久化终态由 Attempt.Terminal 统一映射。Outcome 返回终态、可选 usage、可选首包观察时间、结束时间与 attempts；每次 attempt 包含上游、模型、协议、起止时间、HTTP 状态和用量。Attempt.FirstByteAt 由代理首次读到上游响应正文字节时设置，写入 attempts.first_byte_ms。Attempt.FirstOutputAt 与 Outcome.FirstOutputAt 由对应上游协议的旁路解码器首次产出 EventTextDelta、EventReasoningDelta 或 EventToolCallStart 时设置，写入 requests.first_output_ms。角色帧、空内容与纯 usage 帧到达时，首字节可已有值，首个有效内容时间保持为空。同协议非流式响应在完整正文解码时观察首个有效内容；跨协议请求统一读取上游流，通过 IR 收集后输出客户端整包。Attempt.Terminal 使用 FirstOutputAt 判定部分输出失败。usage 缺失保持 nil，流式使用上游提供的 usage 帧；网关对 Chat 上游的 stream:true 设置 stream_options.include_usage:true，保留其他 stream_options 字段，因为兼容上游依赖此选项才在流末报告 usage；usage 帧原样透传。报告用量时 usage_status=reported，否则 unknown。handler 在 Forward 前创建请求记录，返回后用独立于客户端取消的 context 持久化 Outcome，代理层保持与账本解耦。身份与记账由入口组装。
+[call 契约](../internal/call/call.go) 定义 Call、Attempt、Outcome 与内部传输原因 Status，持久化终态由 Attempt.Terminal 统一映射。Outcome 返回终态、可选 usage、可选首包观察时间、结束时间与 attempts；每次 attempt 包含上游、模型、协议、起止时间、HTTP 状态和用量。Attempt.FirstByteAt 由代理首次读到上游响应正文字节时设置，写入 attempts.first_byte_ms。Attempt.FirstOutputAt 与 Outcome.FirstOutputAt 由对应上游协议的旁路解码器首次产出 EventTextDelta、EventReasoningDelta 或 EventToolCallStart 时设置，写入 requests.first_output_ms。角色帧、空内容与纯 usage 帧到达时，首字节可已有值，首个有效内容时间保持为空。同协议非流式响应在完整正文解码时观察首个有效内容；跨协议请求统一读取上游流，通过 IR 收集后输出客户端整包。Attempt.Terminal 使用 FirstOutputAt 判定部分输出失败。usage 缺失保持 nil，流式使用上游提供的 usage 帧；网关对 Chat 上游的 stream:true 设置 stream_options.include_usage:true，保留其他 stream_options 字段，因为兼容上游依赖此选项才在流末报告 usage；usage 帧原样透传。报告用量时 usage_status=reported，否则 unknown。handler 在 DispatchCandidates 前创建请求记录，返回后用独立于客户端取消的 context 持久化 Outcome，代理层保持与账本解耦。身份与记账由入口组装。
 
 ### 4.1 IR [0.2.0]
 
@@ -187,7 +189,7 @@ Chat 的 `max_tokens` 与 `max_completion_tokens` 都映射到 MaxTokens，同�
 
 Responses 入口 [0.2.0] 的请求映射见 [请求解析器](../internal/protocol/responses/request.go)，事件状态机及整包响应见 [编码器](../internal/protocol/responses/response.go)，跨协议读取与写出见 [代理](../internal/proxy/cross.go)。请求由类型化线格式直接构造 IR；工具参数的 JSON 对象校验由 IR 维护。事件及 output item 使用具名结构，文本用 Builder 累积，流式与非流式共用结束原因映射；非流式由 Result 直接构造响应。
 
-跨协议统一请求流式上游，由共用 Dispatch 按候选协议选择请求构建与 EventReader，按入口协议选择 ClientOutput。handler 提供请求与调用信息，客户端输出对象持有 custom 工具表、流式编码器和非流式 Collector。代理在独立 consume 边界交付事件；流式逐帧 Flush，非流式汇总后输出。attempt 开始、HTTP 请求与收尾由同协议和跨协议路径共用，SSE LineReader 统一读取原始行、检查长度并触发空闲计时器重置。首字节、首个有效内容、usage、取消、行与帧上限和空闲时限沿用 §4.0 的语义。0.3.0 在读取与 consume 之间加入缓存和候选回退，以及输出后的错误帧。协议名由 [Protocol](../internal/protocol/protocol.go) 的类型化常量贯穿配置、调用、attempt 与账本读写。
+跨协议统一请求流式上游，由候选调度按上游协议选择请求构建与 EventReader，按入口协议选择 ClientOutput。handler 提供请求与调用信息，客户端输出对象持有 custom 工具表、流式编码器和非流式 Collector。代理在独立 consume 边界交付事件；流式逐帧 Flush，非流式汇总后输出。attempt 开始、HTTP 请求与收尾由同协议和跨协议路径共用，SSE LineReader 统一读取原始行、检查长度并触发空闲计时器重置。首字节、首个有效内容、usage、取消、行与帧上限和空闲时限沿用 §4.0 的语义。0.3.0 在客户端交付边界统一应用 [暂存与提交](../internal/proxy/buffer.go)，候选回退和输出后错误帧见 §4.3。协议名由 [Protocol](../internal/protocol/protocol.go) 的类型化常量贯穿配置、调用、attempt 与账本读写。
 
 四种组合共用候选分派：Chat → Chat、Responses → Responses 保留原始协议字节；Chat → Responses、Responses → Chat 经 IR 转换。Responses 同协议也先执行 Parse 校验，保持两类上游一致的功能边界。其他供应商通过上游配置加入。
 
@@ -220,13 +222,12 @@ Command Code 的 deepseek/deepseek-v4-flash 接受任意名称 custom 工具：e
 
 ### 4.3 回退规则 [0.3.0；分布式租约 v1.3]
 
-- 上游别名对应有序的候选列表，每个候选声明自己的协议（`chat | responses`）。
-- 首个有效内容之前出现连接失败、响应头超时、429、5xx、流提前结束、空闲超时或行/帧超限：这次尝试记为 `retryable_error`，关闭本次连接，换下一个候选。400/401/403/404 记为 `fatal_error`，直接返回。
-- 缺失上游密钥等候选配置错误记为 `retryable_error`，继续下一个候选。整体 deadline 到期、客户端取消和停机停止遍历；除客户端自己断开外，客户端仍会收到最后一次尝试的错误。
-- 首个有效内容之后失败停止回退，记为 `broken_after_output`，并按客户端协议写错误帧。usage 未报告时记为 unknown，已报告的 usage 保留。
-- 每次尝试前以非阻塞方式占用该上游的进程内并发槽；容量满时跳过该候选。跳过时未发出上游请求，因此不写 attempts，也不计入三次尝试上限。槽持有到尝试结束（含流式输出结束），成功、失败、客户端断开与停机取消均释放，每个槽只释放一次。全部候选因容量满跳过时，按客户端协议返回 429 `upstream_capacity`，请求记为 rejected，attempts 为空；存在实际尝试时返回最后一次尝试的结果。
-- 客户端断开：请求 `context` 取消，上游请求随之取消，记为 `client_canceled`，租约立即释放。释放用 `context.WithoutCancel` 派生的 context。
-- 一个请求按配置顺序最多尝试 3 次，总时长受整体 deadline 约束；每次独立选择协议路径和构造正文。最后一次尝试决定请求终态与最终错误，最终成功尝试的首个有效内容时间相对请求开始写入 requests.first_output_ms。
+- 能力声明有序候选，每个候选引用一个上游并指定模型；被引用的上游声明协议（`chat | responses`）。[候选调度](../internal/proxy/dispatch.go) 按顺序为每次尝试构造正文和选择协议路径，最多发起三次尝试，共用请求的整体时限。
+- [暂存与提交](../internal/proxy/buffer.go) 在候选之间隔离响应头和正文。流式在首个有效内容处提交；非流式在整包就绪后交付。同协议的角色帧、空内容和纯 usage 帧可在首个有效内容前暂存；成功结束时，即使只有元数据也交付响应。
+- [尝试分类](../internal/call/call.go) 统一驱动回退和记账。首个有效内容前的连接失败、响应头超时、429、5xx、提前 EOF、空闲超时、行或帧超限、缺失上游密钥记为 `retryable_error`，候选循环继续。400/401/403/404 等不可重试的上游 HTTP 错误记为 `fatal_error`，直接交付该错误。整体 deadline、客户端取消和停机结束候选遍历。
+- 首个有效内容后停止回退。中断记为 `broken_after_output`，已提交的流按 §4.1 写客户端协议的错误帧。已报告的 usage 保留，缺失时记 `unknown`。客户端断开会取消上游请求，账本记录 `client_canceled` 与 `canceled`。
+- [进程内槽](../internal/proxy/limits.go) 在每次尝试前按上游 ID 非阻塞获取，尝试结束时释放。容量满时跳过该候选，跳过项无 attempt，也不计入三次上限。全部候选因容量满跳过时，按客户端协议返回 429 `upstream_capacity`，请求记 `rejected`，attempts 为空。有实际尝试时，候选耗尽后交付最后一次尝试的结果。v1.3 以 Redis 共享租约接替进程内槽。
+- 请求的首个有效内容耗时以请求开始为基准，取最终尝试的观察时间。
 
 ## 5. 身份与权益 [默认身份 v1.0，完整 v1.2]
 
@@ -304,47 +305,9 @@ v1.0 里网关和知识库在同一个内网、只有一个用户：知识库回
 
 ### 6.1 模型 [v1.0；rerank v1.1；HTTP 工具 v1.2]
 
-0.3.0 的配置以 [config.example.yaml](../config.example.yaml) 为准：Chat 能力支持两种上游协议、每项至少一个有序候选，启动校验引用与 URL；密钥按 api_key_env 从进程环境读取。max_concurrency 由每个上游独立的进程内信号量执行限制；v1.3 起由共享 Redis 租约接替。以下展示后续完整能力配置：
+0.3.0 的上游、候选顺序和并发配置以 [配置示例](../config.example.yaml) 为准。每项 Chat 能力至少有一个候选，启动校验引用与 URL；密钥通过 `api_key_env` 指向进程环境变量。候选并发行为见 §4.3。
 
-```yaml
-upstreams:
-  - id: commandcode-responses  # 同一平台的 Responses 上游
-    base_url: https://api.commandcode.ai/provider/v1
-    protocol: responses
-    api_key_env: COMMANDCODE_API_KEY
-    max_concurrency: 20        # 账户级并发上限；v1.0 为进程内信号量，v1.3 起所有网关实例共享
-  - id: commandcode            # 同一平台的 Chat Completions 上游
-    base_url: https://api.commandcode.ai/provider/v1
-    protocol: chat
-    api_key_env: COMMANDCODE_API_KEY
-    max_concurrency: 10
-capabilities:
-  - name: chat-default
-    kind: chat
-    price: { input_per_mtok: 2000000, output_per_mtok: 8000000 }   # 微单位，1 元 = 1,000,000；v1.2 起用于计算成本
-    candidates:
-      - { upstream: commandcode-responses, model: deepseek/deepseek-v4-flash }
-      - { upstream: commandcode, model: <第三方平台上的模型名> }
-  - name: embed-default
-    kind: embedding
-    price: { input_per_mtok: 500000 }
-    candidates:
-      - { upstream: commandcode, model: BAAI/bge-m3 }
-  - name: rerank-default
-    kind: rerank
-    price: { per_call: 1000 }
-    candidates:
-      - { upstream: commandcode, model: BAAI/bge-reranker-v2-m3 }
-  - name: web_search
-    kind: tool
-    price: { per_call: 5000 }
-    http:
-      method: GET
-      url: https://search.example.com/v1/search
-      query: { q: "{{.query}}", n: "{{.top_k}}" }
-      api_key_env: SEARCH_API_KEY
-    schema: { type: object, properties: { query: { type: string }, top_k: { type: integer } }, required: [query] }
-```
+后续配置在同一个能力模型上扩展：0.4.0 加入 embedding，v1.1 加入 rerank，v1.2 加入带请求模板和输入 schema 的 HTTP 工具与以微单位计价的价格，v1.3 将余额和上游并发纳入共享准入。
 
 金额统一用 int64 的微单位，避免浮点误差。请求结束时按当时的价格算出 `cost`，写进用量事件，价格变动不影响已发生的请求。
 
@@ -497,17 +460,19 @@ service Knowledge {
 
 | 版本 | 页面 |
 | --- | --- |
-| v1.0 | 请求记录：列表与详情（每次尝试、协议、首包耗时、token）；能力：查看当前配置的上游与能力（以上 0.1.0）。文档：上传（含标签）、列表、标签编辑、入库任务状态、删除（0.4.0） |
+| v1.0 | 0.1.0 提供请求列表、详情和能力页；0.3.0 请求详情按顺序展示多次尝试。文档：上传（含标签）、列表、标签编辑、入库任务状态、删除（0.4.0） |
 | v1.1 | trace 视图：一次 Agent 任务下的全部模型调用、工具调用和子调用 |
 | v1.2 | 项目、用户、API Key；文档授权（按路径前缀或标签授予读写）；能力与上游配置改为在页面编辑，保存后热加载 |
 | v1.3 | 钱包与充值；用量 |
 | v1.4 | 对账与死信 |
 
+0.3.0 的 [请求详情页](../web/src/pages/RequestDetail.tsx) 按接口返回的顺序呈现全部尝试，单独显示入口协议和每次尝试的上游协议。
+
 修改标签只更新 `kb.documents.tags`，不重新计算 embedding。
 
 ## 7. 数据模型
 
-构造候选上游正文失败时返回 400，Outcome 带结束时间并映射为 rejected。账本保存请求终态与耗时，attempt 列表为空。请求层映射由 [Outcome.RequestStatus](../internal/call/call.go) 负责，Attempt.Terminal 维护传输结果词汇。入口解析或路由失败在创建账本前返回。
+构造候选上游正文失败时返回 400，请求终态为 `rejected`；账本仍保留先前实际尝试。全部候选因容量满被跳过时返回 429，attempt 列表为空。请求层映射由 [Outcome.RequestStatus](../internal/call/call.go) 负责，Attempt.Terminal 维护传输结果词汇。入口解析或路由失败在创建账本前返回。
 
 requests.protocol_in 记录客户端入口协议，attempts.protocol_out 记录该次尝试的上游协议；同协议路径二者相同，跨协议路径二者不同。字段由 [账本写入](../internal/ledger/ledger.go) 维护，面板通过 [请求详情接口](../internal/admin/admin.go) 读取。
 
@@ -519,7 +484,7 @@ requests.protocol_in 记录客户端入口协议，attempts.protocol_out 记录�
 
 请求与尝试表见 [请求迁移](../migrations/00002_requests.sql)。0.1.0 引入全部列；parent_request_id 为可空的知识库子调用归属预留（0.4.0）；caller_id 从 0.1.0 起必填，当前写默认用户，v1.2 委托调用支持与计费归属不同的调用者，reserved_amount、cost 为 v1.3 结算预留，分别默认零和空。trace_id 从 X-Trace-Id 读取。consumer_id/trace_id 与 started_at 索引支持过滤，started_at 与 id 支持稳定分页，running 部分索引支持清扫。
 
-requests.status 使用 running | ok | rejected | upstream_failed | broken_after_output | client_canceled | abandoned；attempts.outcome 使用 ok | retryable_error | fatal_error | timeout | broken_after_output | canceled。RequestStatus 与 AttemptOutcome 在 call 包定义类型化常量，供账本与查询复用；代理内部细分原因由 call.Attempt.Terminal 唯一映射，原因码写 attempts.error。整体请求 deadline 到期使用 request_timeout，流中空闲超时使用 upstream_idle_timeout；输出前整体请求 deadline 映射 upstream_failed/timeout，空闲超时映射 upstream_failed/retryable_error；输出后均映射 broken_after_output。首个有效内容时间（FirstOutputAt）存在即视为已输出，成功 HTTP 响应在此后中断记 broken_after_output；客户端取消记 client_canceled/canceled。0.1.0 每次代理调用先插入 running，返回后在同一事务插入 attempts 并更新请求，结束写入使用独立五秒 context，写入失败记录 request_id。清扫仅更新过期 running，后续正常结束可补齐终态与用量。
+requests.status 使用 running | ok | rejected | upstream_failed | broken_after_output | client_canceled | abandoned；attempts.outcome 使用 ok | retryable_error | fatal_error | timeout | broken_after_output | canceled。RequestStatus 与 AttemptOutcome 在 call 包定义类型化常量，供账本与查询复用；代理内部细分原因由 call.Attempt.Terminal 唯一映射，原因码写 attempts.error。整体请求 deadline 到期使用 request_timeout，流中空闲超时使用 upstream_idle_timeout；输出前整体请求 deadline 映射 upstream_failed/timeout，空闲超时映射 upstream_failed/retryable_error；输出后均映射 broken_after_output。首个有效内容时间（FirstOutputAt）存在即视为已输出，成功 HTTP 响应在此后中断记 broken_after_output；客户端取消记 client_canceled/canceled。路由成功的请求先插入 running，返回后在同一事务插入 attempts 并更新请求，结束写入使用独立五秒 context，写入失败记录 request_id。清扫仅更新过期 running，后续正常结束可补齐终态与用量。
 
 以下为后续版本的数据模型：
 
@@ -604,7 +569,7 @@ CREATE TABLE gw.processed_events (
 
 账本只记元数据、token 数和金额，不存提示词、回答和工具参数。
 
-写入时机：
+v1.4 完整结算流程的写入时机：
 
 - 通过准入后插入 `requests(running)`。
 - 每次尝试结束插入一行 `attempts`。
@@ -916,7 +881,7 @@ Go 客户端用 `github.com/twmb/franz-go`，默认开启幂等 producer。
 | `POST /v1/embeddings` | 非流式，同样经过准入、回退和记账 |
 | `POST /v1/rerank` | 请求体 `{model, query, documents, top_n}`，转发到上游的 rerank 接口 |
 
-Chat 入口错误码见 [Chat 入口](../internal/server/chat.go)，0.2.0 Responses 入口的 invalid_request 与 unsupported_feature 见 [Responses 入口](../internal/server/responses.go)；代理错误见 [代理实现](../internal/proxy/proxy.go)；身份校验失败返回空正文 401。上游候选全部因容量满跳过时返回 429，`error.code=upstream_capacity`，错误体按客户端协议生成。后续准入错误使用 OpenAI 错误格式，`error.code` 取值：`consumer_concurrency`、`tpm_exceeded`、`upstream_capacity`、`insufficient_balance`、`forbidden`、`invalid_delegation`、`admission_unavailable`。每个响应带 `X-Request-Id`。
+Chat 入口错误码见 [Chat 入口](../internal/server/chat.go)，0.2.0 Responses 入口的 invalid_request 与 unsupported_feature 见 [Responses 入口](../internal/server/responses.go)；候选耗尽、容量与跨协议错误见 [交付实现](../internal/proxy/dispatch.go)；身份校验失败返回空正文 401。上游候选全部因容量满跳过时返回 429，`error.code=upstream_capacity`，错误体按客户端协议生成。后续准入错误使用 OpenAI 错误格式，`error.code` 取值：`consumer_concurrency`、`tpm_exceeded`、`insufficient_balance`、`forbidden`、`invalid_delegation`、`admission_unavailable`。每个响应带 `X-Request-Id`。
 
 流中错误码由 [StreamErrorCode](../internal/protocol/failure.go) 定义：`upstream_stream_broken` 表示缺少终止帧或行/帧超限；`upstream_timeout` 表示空闲超时或整体 deadline；`upstream_error` 表示上游错误事件；`gateway_shutdown` 表示停机取消。message 带内部原因（如 broken_stream、upstream_idle_timeout、request_timeout、sse_line_too_large、sse_frame_too_large）或上游错误 message。
 
@@ -975,7 +940,7 @@ v1.0 只有门锁令牌，面板用到的三个只读接口和其他接口一样
 | 工具版本 | mise（`mise.toml`） | Go、Node、goose、golangci-lint 固定版本，本地与 CI 一致 |
 | CI | GitHub Actions | 按改动范围分别跑 Go 检查（vet、golangci-lint、`go test -race`）和前端检查（类型检查、构建），另检查迁移文件只追加；0.4.0 加入知识库时再加 Python 检查 |
 | 日志 / 指标 | `log/slog`（JSON）、`prometheus/client_golang` | 每行日志带 `request_id`、`consumer_id`、`upstream`、`attempt` |
-| 测试 | `testcontainers-go`（PG、Redis、Kafka）+ Go 测试内录制流回放 | 用真实依赖跑集成测试 |
+| 测试 | `testcontainers-go` 启动真实 PostgreSQL，Go 测试内回放录制流并注入故障 | 0.3.0 回退、错误帧和并发故障场景见 [代理测试](../internal/proxy/)；整体验收使用真实上游。Redis 与 Kafka 集成测试随对应版本引入 |
 
 上游 HTTP 调用用标准库 `net/http`，不引入供应商 SDK。
 
@@ -991,7 +956,7 @@ v1.0 只有门锁令牌，面板用到的三个只读接口和其他接口一样
 
 ## 12. 目录结构
 
-现有包职责（含 0.2.0 的协议 IR、两套编解码与 SSE）由 [README 包地图](../README.md#包地图) 维护。
+现有包职责（含协议 IR、两套编解码、SSE、候选调度、暂存交付与并发槽）由 [README 包地图](../README.md#包地图) 维护。
 
 后续新增目录按能力版本引入：
 
