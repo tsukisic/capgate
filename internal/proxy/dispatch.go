@@ -11,6 +11,7 @@ import (
 	"github.com/tsukisic/gateway/internal/protocol/chat"
 	"github.com/tsukisic/gateway/internal/protocol/ir"
 	"github.com/tsukisic/gateway/internal/protocol/responses"
+	"github.com/tsukisic/gateway/internal/protocol/sse"
 	"github.com/tsukisic/gateway/internal/route"
 )
 
@@ -22,12 +23,17 @@ type Request struct {
 	Custom   map[string]bool
 }
 
+type candidateResult struct {
+	call.Outcome
+	failure protocol.StreamFailureWriter
+}
+
 const MaxAttempts = 3
 
 // DispatchCandidates owns ordering, attempt limits and the client commit boundary.
 func (p *Proxy) DispatchCandidates(w http.ResponseWriter, r *http.Request, c call.Call, candidates []route.Candidate, request Request) call.Outcome {
 	var attempts []call.Attempt
-	var out call.Outcome
+	var result candidateResult
 	var delivery *bufferedResponse
 	var last route.Candidate
 	for _, candidate := range candidates[:min(len(candidates), MaxAttempts)] {
@@ -36,22 +42,23 @@ func (p *Proxy) DispatchCandidates(w http.ResponseWriter, r *http.Request, c cal
 		}
 		delivery = newBufferedResponse(w)
 		last = candidate
-		out = p.Dispatch(delivery, r, c, candidate, request)
-		attempts = append(attempts, out.Attempts...)
-		if !continueCandidates(out, delivery.phase == deliveryCommitted) {
+		result = p.Dispatch(delivery, r, c, candidate, request)
+		attempts = append(attempts, result.Attempts...)
+		if !continueCandidates(result.Outcome, delivery.phase == deliveryCommitted) {
 			break
 		}
 	}
 	if delivery != nil && !clientGone(r.Context()) {
-		if err := finishDelivery(w, delivery, c, request, last, out); err != nil {
-			out.Status = call.StatusClientWriteError
+		shutdown := errors.Is(context.Cause(r.Context()), call.ErrShutdown)
+		if err := finishDelivery(w, delivery, c, request, last, result, shutdown); err != nil {
+			result.Status = call.StatusClientWriteError
 			if len(attempts) > 0 {
 				attempts[len(attempts)-1].Status = call.StatusClientWriteError
 			}
 		}
 	}
-	out.Attempts = attempts
-	return out
+	result.Attempts = attempts
+	return result.Outcome
 }
 
 // clientGone reports that the client itself canceled the request. A request deadline or
@@ -79,8 +86,12 @@ func continueCandidates(out call.Outcome, committed bool) bool {
 }
 
 // finishDelivery is the sole client error boundary. Failed private output is discarded.
-func finishDelivery(w http.ResponseWriter, delivery *bufferedResponse, c call.Call, request Request, candidate route.Candidate, out call.Outcome) error {
+func finishDelivery(w http.ResponseWriter, delivery *bufferedResponse, c call.Call, request Request, candidate route.Candidate, result candidateResult, shutdown bool) error {
+	out := result.Outcome
 	if delivery.phase == deliveryCommitted {
+		if c.Stream && out.Status != call.StatusSucceeded && out.Status != call.StatusClientWriteError && result.failure != nil {
+			return result.failure.WriteFailure(streamFailureCode(out, shutdown), streamFailureMessage(out, shutdown))
+		}
 		return nil
 	}
 	if out.Status == call.StatusSucceeded {
@@ -116,24 +127,36 @@ func finishDelivery(w http.ResponseWriter, delivery *bufferedResponse, c call.Ca
 }
 
 // Dispatch selects the protocol path for one candidate.
-func (p *Proxy) Dispatch(w http.ResponseWriter, r *http.Request, c call.Call, candidate route.Candidate, request Request) call.Outcome {
+func (p *Proxy) Dispatch(delivery *bufferedResponse, r *http.Request, c call.Call, candidate route.Candidate, request Request) candidateResult {
 	body, source, err := request.bodyFor(candidate)
-	var output ClientOutput
-	if c.Protocol == protocol.ProtocolChat {
-		output = chat.NewOutput(w, c.Stream, c.ID, c.Capability, c.StartedAt.Unix())
-	} else {
-		output = responses.NewOutput(w, c.Stream, c.ID, c.Capability, c.StartedAt.Unix(), request.Custom)
-	}
 	if err != nil {
-		return call.Outcome{Status: call.StatusRejected, ErrorMessage: err.Error(), EndedAt: time.Now()}
+		return candidateResult{Outcome: call.Outcome{Status: call.StatusRejected, ErrorMessage: err.Error(), EndedAt: time.Now()}}
 	}
 	if request.Protocol == candidate.Upstream.Protocol {
-		return p.Forward(w, r, c, candidate, body)
+		var failure protocol.StreamFailureWriter
+		var observeFrame func(sse.Frame)
+		if c.Protocol == protocol.ProtocolChat {
+			failure = chat.NewFailureWriter(delivery)
+		} else {
+			responseFailure := responses.NewFailureWriter(delivery, c.ID, c.Capability, c.StartedAt.Unix())
+			failure = responseFailure
+			observeFrame = responseFailure.ObserveFrame
+		}
+		out := p.Forward(delivery, r, c, candidate, body, observeFrame)
+		return candidateResult{Outcome: out, failure: failure}
 	}
-	if delivery, ok := w.(*bufferedResponse); ok {
-		output = candidateOutput{ClientOutput: output, delivery: delivery, stream: c.Stream}
+	var output interface {
+		ClientOutput
+		protocol.StreamFailureWriter
 	}
-	return p.ForwardCross(r, candidate, body, source, output)
+	if c.Protocol == protocol.ProtocolChat {
+		output = chat.NewOutput(delivery, c.Stream, c.ID, c.Capability, c.StartedAt.Unix())
+	} else {
+		output = responses.NewOutput(delivery, c.Stream, c.ID, c.Capability, c.StartedAt.Unix(), request.Custom)
+	}
+	clientOutput := candidateOutput{ClientOutput: output, delivery: delivery, stream: c.Stream}
+	out := p.ForwardCross(r, candidate, body, source, clientOutput)
+	return candidateResult{Outcome: out, failure: output}
 }
 
 func (request Request) bodyFor(candidate route.Candidate) ([]byte, EventReader, error) {
@@ -154,4 +177,28 @@ func (request Request) bodyFor(candidate route.Candidate) ([]byte, EventReader, 
 	}
 	body, err := chat.Build(irRequest)
 	return body, chat.EventReader{}, err
+}
+
+func streamFailureCode(out call.Outcome, shutdown bool) protocol.StreamErrorCode {
+	if shutdown {
+		return protocol.StreamErrorShutdown
+	}
+	switch out.Status {
+	case call.StatusUpstreamIdleTimeout, call.StatusRequestTimeout:
+		return protocol.StreamErrorTimeout
+	case call.StatusUpstreamError:
+		return protocol.StreamErrorUpstream
+	default:
+		return protocol.StreamErrorBroken
+	}
+}
+
+func streamFailureMessage(out call.Outcome, shutdown bool) string {
+	if shutdown {
+		return "gateway_shutdown"
+	}
+	if out.ErrorMessage != "" {
+		return out.ErrorMessage
+	}
+	return string(out.Status)
 }

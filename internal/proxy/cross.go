@@ -30,17 +30,23 @@ type deliveryError struct{ error }
 // ForwardCross connects an upstream event reader to a client output through IR.
 func (p *Proxy) ForwardCross(r *http.Request, candidate route.Candidate, body []byte, source EventReader, output ClientOutput) call.Outcome {
 	var message string
+	var upstreamFailed bool
 	out := p.forward(r, candidate, body, func(resp *http.Response, reader io.Reader, cancel context.CancelFunc, a *call.Attempt) call.Status {
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			message = upstreamErrorMessage(reader, resp.StatusCode)
 			return call.StatusUpstreamError
 		}
-		idle := newIdleTimer(cancel)
+		idle := newIdleTimer(cancel, p.idleTimeout)
 		defer idle.stop()
 		lines := sse.NewLineReader(reader, idle.reset)
 		observer := newObserver(a)
 		consume := func(ev ir.Event) error {
 			observer.emit(ev)
+			if ev.Kind == ir.EventError {
+				upstreamFailed = true
+				message = ev.Text
+				return nil
+			}
 			if err := output.Consume(ev); err != nil {
 				return deliveryError{err}
 			}
@@ -50,6 +56,9 @@ func (p *Proxy) ForwardCross(r *http.Request, candidate route.Candidate, body []
 			var failedWrite deliveryError
 			if errors.As(err, &failedWrite) {
 				return call.StatusClientWriteError
+			}
+			if upstreamFailed {
+				return call.StatusUpstreamError
 			}
 			status := readFailure(err, idle)
 			return status

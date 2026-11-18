@@ -59,6 +59,15 @@ func (f *Framer) AddLine(raw []byte) (Frame, bool, error) {
 	return Frame{}, false, nil
 }
 
+// Pending returns the data lines received since the last blank line, for a stream that
+// ended before the frame's delimiter. The framer state is unchanged.
+func (f *Framer) Pending() (Frame, bool) {
+	if len(f.data) == 0 {
+		return Frame{}, false
+	}
+	return Frame{Event: f.event, Data: bytes.Join(f.data, []byte("\n"))}, true
+}
+
 // LineReader preserves original delimiters and enforces the shared line bound.
 type LineReader struct {
 	scanner *bufio.Scanner
@@ -117,12 +126,15 @@ func (r *Reader) Next() (Frame, error) {
 }
 
 // ScanLine retains delimiters so CRLF and LF forwarding preserves upstream bytes.
+// An unterminated tail at the end of input is discarded, as the SSE format requires: it is
+// also what bufio.Scanner hands over after a read error, so forwarding it would send the
+// client a truncated line.
 func ScanLine(data []byte, atEOF bool) (int, []byte, error) {
 	if i := bytes.IndexByte(data, '\n'); i >= 0 {
 		return i + 1, data[:i+1], nil
 	}
-	if atEOF && len(data) > 0 {
-		return len(data), data, nil
+	if atEOF {
+		return len(data), nil, nil
 	}
 	return 0, nil, nil
 }

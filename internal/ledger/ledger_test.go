@@ -95,7 +95,7 @@ func TestRoleFrameTiming(t *testing.T) {
 		t.Fatal(err)
 	}
 	candidate := route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_TIMING_KEY"}}
-	outcome := proxy.New().Forward(httptest.NewRecorder(), httptest.NewRequest("POST", "/", nil), invocation, candidate, []byte(`{}`))
+	outcome := proxy.New().Forward(httptest.NewRecorder(), httptest.NewRequest("POST", "/", nil), invocation, candidate, []byte(`{}`), nil)
 	if outcome.Status != call.StatusSucceeded || outcome.FirstOutputAt != nil || outcome.Attempts[0].FirstByteAt == nil {
 		t.Fatalf("observation: %+v %+v", outcome, outcome.Attempts[0])
 	}

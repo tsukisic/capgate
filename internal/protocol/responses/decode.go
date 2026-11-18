@@ -148,6 +148,8 @@ func (EventReader) Read(lines *sse.LineReader, consume func(ir.Event) error) err
 				return
 			}
 			if e.Kind == ir.EventError {
+				// Deliver the error event so the proxy can record the upstream message.
+				_ = consume(e)
 				deliveryErr = fmt.Errorf("responses stream: %s", e.Text)
 				return
 			}

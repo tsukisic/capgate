@@ -38,7 +38,7 @@ func TestForward(t *testing.T) {
 			}))
 			defer upstream.Close()
 			w := httptest.NewRecorder()
-			outcome := New().Forward(w, httptest.NewRequest("POST", "/", nil), call.Call{Stream: stream}, route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY"}}, []byte(`{}`))
+			outcome := New().Forward(w, httptest.NewRequest("POST", "/", nil), call.Call{Stream: stream}, route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY"}}, []byte(`{}`), nil)
 			if w.Body.String() != expected || outcome.Status != call.StatusSucceeded || outcome.Usage == nil || outcome.Usage.TotalTokens != 5 || outcome.FirstOutputAt == nil {
 				t.Fatalf("status=%s usage=%v bytes=%d", outcome.Status, outcome.Usage, w.Body.Len())
 			}
@@ -61,7 +61,7 @@ func TestCancelUpstream(t *testing.T) {
 	defer cancel()
 	finished := make(chan call.Outcome, 1)
 	go func() {
-		finished <- New().Forward(httptest.NewRecorder(), httptest.NewRequest("POST", "/", nil).WithContext(ctx), call.Call{Stream: true}, route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY"}}, []byte(`{}`))
+		finished <- New().Forward(httptest.NewRecorder(), httptest.NewRequest("POST", "/", nil).WithContext(ctx), call.Call{Stream: true}, route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY"}}, []byte(`{}`), nil)
 	}()
 	select {
 	case <-started:
@@ -90,7 +90,7 @@ func TestOversizedSSELine(t *testing.T) {
 		_, _ = io.WriteString(w, "data: "+strings.Repeat("x", sse.MaxLineBytes+1024)+"\n\n")
 	}))
 	defer upstream.Close()
-	out := New().Forward(httptest.NewRecorder(), httptest.NewRequest("POST", "/", nil), call.Call{Stream: true}, route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY"}}, []byte(`{}`))
+	out := New().Forward(httptest.NewRecorder(), httptest.NewRequest("POST", "/", nil), call.Call{Stream: true}, route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY"}}, []byte(`{}`), nil)
 	if out.Status != call.StatusSSELineTooLarge {
 		t.Fatalf("got %s", out.Status)
 	}
@@ -105,7 +105,7 @@ func TestOversizedSSEFrame(t *testing.T) {
 		}
 	}))
 	defer upstream.Close()
-	out := New().Forward(httptest.NewRecorder(), httptest.NewRequest("POST", "/", nil), call.Call{Stream: true}, route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY"}}, []byte(`{}`))
+	out := New().Forward(httptest.NewRecorder(), httptest.NewRequest("POST", "/", nil), call.Call{Stream: true}, route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY"}}, []byte(`{}`), nil)
 	if out.Status != call.StatusSSEFrameTooLarge {
 		t.Fatalf("got %s", out.Status)
 	}
@@ -115,7 +115,7 @@ func TestRequestDeadlineReason(t *testing.T) {
 	t.Setenv("TEST_UPSTREAM_KEY", "fake")
 	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer cancel()
-	out := New().Forward(httptest.NewRecorder(), httptest.NewRequest("POST", "/", nil).WithContext(ctx), call.Call{}, route.Candidate{Upstream: config.Upstream{BaseURL: "http://127.0.0.1:1", APIKeyEnv: "TEST_UPSTREAM_KEY"}}, []byte(`{}`))
+	out := New().Forward(httptest.NewRecorder(), httptest.NewRequest("POST", "/", nil).WithContext(ctx), call.Call{}, route.Candidate{Upstream: config.Upstream{BaseURL: "http://127.0.0.1:1", APIKeyEnv: "TEST_UPSTREAM_KEY"}}, []byte(`{}`), nil)
 	status, result, detail := out.Attempts[0].Terminal()
 	if out.Status != call.StatusRequestTimeout || status != call.RequestUpstreamFailed || result != call.AttemptTimeout || detail != "request_timeout" {
 		t.Fatalf("deadline: %+v, %s/%s/%s", out, status, result, detail)
@@ -141,7 +141,7 @@ func TestRecordedResponses(t *testing.T) {
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(raw) }))
 			defer upstream.Close()
 			w := httptest.NewRecorder()
-			out := New().Forward(w, httptest.NewRequest("POST", "/", nil), call.Call{Stream: true}, route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY"}}, []byte(`{}`))
+			out := New().Forward(w, httptest.NewRequest("POST", "/", nil), call.Call{Stream: true}, route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY"}}, []byte(`{}`), nil)
 			if !bytes.Equal(w.Body.Bytes(), raw) || out.Status != call.StatusSucceeded || out.FirstOutputAt == nil || out.Usage == nil || out.Usage.PromptTokens != golden.Usage.InputTokens || out.Usage.CompletionTokens != golden.Usage.OutputTokens || out.Usage.TotalTokens != golden.Usage.TotalTokens {
 				t.Fatalf("observation: %+v", out)
 			}
@@ -165,7 +165,7 @@ func TestFirstContentBoundary(t *testing.T) {
 				_, _ = io.WriteString(w, "data: "+tc.frame+"\r\n\r\ndata: [DONE]\r\n\r\n")
 			}))
 			defer upstream.Close()
-			out := New().Forward(httptest.NewRecorder(), httptest.NewRequest("POST", "/", nil), call.Call{Stream: true}, route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY"}}, []byte(`{}`))
+			out := New().Forward(httptest.NewRecorder(), httptest.NewRequest("POST", "/", nil), call.Call{Stream: true}, route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY"}}, []byte(`{}`), nil)
 			if out.Attempts[0].FirstByteAt == nil {
 				t.Fatal("missing upstream first byte")
 			}
@@ -184,7 +184,7 @@ func TestUndecodableFrameStillForwarded(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, body) }))
 	defer upstream.Close()
 	writer := httptest.NewRecorder()
-	out := New().Forward(writer, httptest.NewRequest("POST", "/", nil), call.Call{Stream: true}, route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY", Protocol: protocol.ProtocolChat}}, []byte(`{}`))
+	out := New().Forward(writer, httptest.NewRequest("POST", "/", nil), call.Call{Stream: true}, route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY", Protocol: protocol.ProtocolChat}}, []byte(`{}`), nil)
 	if out.Status != call.StatusSucceeded || writer.Body.String() != body || out.Usage == nil || out.Usage.TotalTokens != 7 {
 		t.Fatalf("%s usage=%+v body=%q", out.Status, out.Usage, writer.Body.String())
 	}

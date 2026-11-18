@@ -2,8 +2,10 @@ package chat
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 
+	"github.com/tsukisic/gateway/internal/protocol"
 	"github.com/tsukisic/gateway/internal/protocol/ir"
 )
 
@@ -74,4 +76,25 @@ func (o *Output) Close() error {
 	o.committed = true
 	_, err = o.writer.Write(data)
 	return err
+}
+
+// WriteFailure appends a terminal error without a successful DONE marker.
+func (o *Output) WriteFailure(code protocol.StreamErrorCode, message string) error {
+	return NewFailureWriter(o.writer).WriteFailure(code, message)
+}
+
+type FailureWriter struct{ writer http.ResponseWriter }
+
+func NewFailureWriter(w http.ResponseWriter) *FailureWriter { return &FailureWriter{writer: w} }
+
+func (o *FailureWriter) WriteFailure(code protocol.StreamErrorCode, message string) error {
+	data, err := json.Marshal(errorResponse{Error: errorDetail{Message: message, Type: "gateway_error", Code: string(code)}})
+	if err != nil {
+		return fmt.Errorf("chat error frame: %w", err)
+	}
+	// End a possibly unfinished upstream frame; extra blank lines are harmless in SSE.
+	if _, err := fmt.Fprintf(o.writer, "\n\ndata: %s\n\n", data); err != nil {
+		return fmt.Errorf("chat error frame: %w", err)
+	}
+	return http.NewResponseController(o.writer).Flush()
 }

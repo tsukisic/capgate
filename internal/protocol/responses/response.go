@@ -21,6 +21,7 @@ const (
 type responseStatus string
 
 const (
+	responseFailed     responseStatus = "failed"
 	responseInProgress responseStatus = "in_progress"
 	responseCompleted  responseStatus = "completed"
 	responseIncomplete responseStatus = "incomplete"

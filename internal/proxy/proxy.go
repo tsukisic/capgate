@@ -28,12 +28,15 @@ const (
 	StreamIdleTimeout     = 120 * time.Second
 )
 
-type Proxy struct{ client *http.Client }
+type Proxy struct {
+	client      *http.Client
+	idleTimeout time.Duration
+}
 
 func New() *Proxy {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.ResponseHeaderTimeout = ResponseHeaderTimeout
-	return &Proxy{client: &http.Client{
+	return &Proxy{idleTimeout: StreamIdleTimeout, client: &http.Client{
 		Transport: transport,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse
@@ -43,15 +46,20 @@ func New() *Proxy {
 
 // Forward owns the upstream connection until the response has completed.
 // The caller can persist Outcome after Forward returns, even after cancellation.
-func (p *Proxy) Forward(w http.ResponseWriter, r *http.Request, c call.Call, candidate route.Candidate, body []byte) (out call.Outcome) {
-	return p.forward(r, candidate, body, func(resp *http.Response, reader io.Reader, cancel context.CancelFunc, a *call.Attempt) call.Status {
+func (p *Proxy) Forward(w http.ResponseWriter, r *http.Request, c call.Call, candidate route.Candidate, body []byte, observeFrame func(sse.Frame)) call.Outcome {
+	var message string
+	out := p.forward(r, candidate, body, func(resp *http.Response, reader io.Reader, cancel context.CancelFunc, a *call.Attempt) call.Status {
 		w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
 		w.WriteHeader(resp.StatusCode)
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 || !c.Stream {
 			return copyBody(w, reader, resp.StatusCode, a)
 		}
-		return copyStream(w, reader, cancel, a)
+		status, failureMessage := copyStream(w, reader, cancel, a, p.idleTimeout, observeFrame)
+		message = failureMessage
+		return status
 	})
+	out.ErrorMessage = message
+	return out
 }
 
 // forward owns the shared attempt and upstream HTTP lifecycle for every protocol path.
@@ -129,8 +137,8 @@ func copyBody(w http.ResponseWriter, reader io.Reader, status int, a *call.Attem
 	return call.StatusSucceeded
 }
 
-func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelFunc, a *call.Attempt) call.Status {
-	idle := newIdleTimer(cancel)
+func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelFunc, a *call.Attempt, timeout time.Duration, observeFrame func(sse.Frame)) (status call.Status, message string) {
+	idle := newIdleTimer(cancel, timeout)
 	defer idle.stop()
 	lines := sse.NewLineReader(reader, idle.reset)
 	observer := newObserver(a)
@@ -145,51 +153,65 @@ func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelFu
 		line := bytes.TrimSuffix(bytes.TrimSuffix(rawLine, []byte("\n")), []byte("\r"))
 		frame, complete, err := framer.AddLine(rawLine)
 		if err != nil {
-			return call.StatusSSEFrameTooLarge
+			return call.StatusSSEFrameTooLarge, message
 		}
 		if complete {
 			// Observation never interrupts forwarding: a frame the observer cannot decode is still sent to the client.
-			_ = observer.decoder.Observe(frame, observer.emit)
+			_ = observer.decoder.Observe(frame, func(ev ir.Event) {
+				observer.emit(ev)
+				if ev.Kind == ir.EventError {
+					message = ev.Text
+				}
+			})
+			if observeFrame != nil {
+				observeFrame(frame)
+			}
 		}
 		if a.FirstOutputAt != nil {
 			if err := commitResponse(w); err != nil {
-				return call.StatusClientWriteError
+				return call.StatusClientWriteError, message
 			}
 		}
 		if _, err := w.Write(rawLine); err != nil {
-			return call.StatusClientWriteError
+			return call.StatusClientWriteError, message
 		}
 		if len(line) == 0 {
 			if err := http.NewResponseController(w).Flush(); err != nil {
-				return call.StatusClientWriteError
+				return call.StatusClientWriteError, message
 			}
 			if observer.decoder.Failed() {
-				return call.StatusUpstreamError
+				return call.StatusUpstreamError, message
 			}
 			if observer.decoder.Completed() {
-				return call.StatusSucceeded
+				return call.StatusSucceeded, message
 			}
 		}
 	}
+	// A later error frame completes any unfinished frame for the client, so the frame tracker
+	// must count it before numbering that error frame.
+	if pending, ok := framer.Pending(); ok && observeFrame != nil {
+		observeFrame(pending)
+	}
 	if errors.Is(readErr, bufio.ErrTooLong) {
-		return call.StatusSSELineTooLarge
+		return call.StatusSSELineTooLarge, message
 	}
 	if idle.expired() {
-		return call.StatusUpstreamIdleTimeout
+		return call.StatusUpstreamIdleTimeout, message
 	}
-	return call.StatusBrokenStream
+	return call.StatusBrokenStream, message
 }
 
 // idleTimer serializes expiry and reset so a late reset cannot revive a timed-out stream.
 type idleTimer struct {
 	mu       sync.Mutex
 	timer    *time.Timer
+	timeout  time.Duration
 	timedOut bool
 }
 
-func newIdleTimer(cancel context.CancelFunc) *idleTimer {
-	idle := &idleTimer{}
-	idle.timer = time.AfterFunc(StreamIdleTimeout, func() {
+func newIdleTimer(cancel context.CancelFunc, timeout time.Duration) *idleTimer {
+	idle := &idleTimer{timeout: timeout}
+	idle.timer = time.AfterFunc(timeout, func() {
 		idle.mu.Lock()
 		defer idle.mu.Unlock()
 		idle.timedOut = true
@@ -201,7 +223,7 @@ func (idle *idleTimer) reset() {
 	idle.mu.Lock()
 	defer idle.mu.Unlock()
 	if !idle.timedOut {
-		idle.timer.Reset(StreamIdleTimeout)
+		idle.timer.Reset(idle.timeout)
 	}
 }
 func (idle *idleTimer) expired() bool {

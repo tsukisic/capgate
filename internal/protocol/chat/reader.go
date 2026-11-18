@@ -30,6 +30,8 @@ func (EventReader) Read(lines *sse.LineReader, consume func(ir.Event) error) err
 		var upstreamErr error
 		err = decoder.DecodeChunk(frame.Data, func(ev ir.Event) {
 			if ev.Kind == ir.EventError {
+				// Deliver the error event so the proxy can record the upstream message.
+				_ = consume(ev)
 				upstreamErr = fmt.Errorf("chat stream: %s", ev.Text)
 				return
 			}
