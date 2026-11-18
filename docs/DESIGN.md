@@ -224,7 +224,7 @@ Command Code 的 deepseek/deepseek-v4-flash 接受任意名称 custom 工具：e
 - 首个有效内容之前出现连接失败、响应头超时、429、5xx、流提前结束、空闲超时或行/帧超限：这次尝试记为 `retryable_error`，关闭本次连接，换下一个候选。400/401/403/404 记为 `fatal_error`，直接返回。
 - 缺失上游密钥等候选配置错误记为 `retryable_error`，继续下一个候选。整体 deadline 到期、客户端取消和停机停止遍历；除客户端自己断开外，客户端仍会收到最后一次尝试的错误。
 - 首个有效内容之后失败停止回退，记为 `broken_after_output`，并按客户端协议写错误帧。usage 未报告时记为 unknown，已报告的 usage 保留。
-- 每次尝试前占用该上游的进程内并发槽；容量满时跳过该候选。
+- 每次尝试前以非阻塞方式占用该上游的进程内并发槽；容量满时跳过该候选。跳过时未发出上游请求，因此不写 attempts，也不计入三次尝试上限。槽持有到尝试结束（含流式输出结束），成功、失败、客户端断开与停机取消均释放，每个槽只释放一次。全部候选因容量满跳过时，按客户端协议返回 429 `upstream_capacity`，请求记为 rejected，attempts 为空；存在实际尝试时返回最后一次尝试的结果。
 - 客户端断开：请求 `context` 取消，上游请求随之取消，记为 `client_canceled`，租约立即释放。释放用 `context.WithoutCancel` 派生的 context。
 - 一个请求按配置顺序最多尝试 3 次，总时长受整体 deadline 约束；每次独立选择协议路径和构造正文。最后一次尝试决定请求终态与最终错误，最终成功尝试的首个有效内容时间相对请求开始写入 requests.first_output_ms。
 
@@ -304,7 +304,7 @@ v1.0 里网关和知识库在同一个内网、只有一个用户：知识库回
 
 ### 6.1 模型 [v1.0；rerank v1.1；HTTP 工具 v1.2]
 
-0.3.0 的配置以 [config.example.yaml](../config.example.yaml) 为准：Chat 能力支持两种上游协议、每项至少一个有序候选，启动校验引用与 URL；密钥按 api_key_env 从进程环境读取。max_concurrency 的进程内限制在 0.3.0 引入。以下展示后续完整能力配置：
+0.3.0 的配置以 [config.example.yaml](../config.example.yaml) 为准：Chat 能力支持两种上游协议、每项至少一个有序候选，启动校验引用与 URL；密钥按 api_key_env 从进程环境读取。max_concurrency 由每个上游独立的进程内信号量执行限制；v1.3 起由共享 Redis 租约接替。以下展示后续完整能力配置：
 
 ```yaml
 upstreams:
@@ -916,7 +916,7 @@ Go 客户端用 `github.com/twmb/franz-go`，默认开启幂等 producer。
 | `POST /v1/embeddings` | 非流式，同样经过准入、回退和记账 |
 | `POST /v1/rerank` | 请求体 `{model, query, documents, top_n}`，转发到上游的 rerank 接口 |
 
-Chat 入口错误码见 [Chat 入口](../internal/server/chat.go)，0.2.0 Responses 入口的 invalid_request 与 unsupported_feature 见 [Responses 入口](../internal/server/responses.go)；代理错误见 [代理实现](../internal/proxy/proxy.go)；身份校验失败返回空正文 401。后续准入错误使用 OpenAI 错误格式，`error.code` 取值：`consumer_concurrency`、`tpm_exceeded`、`upstream_capacity`、`insufficient_balance`、`forbidden`、`invalid_delegation`、`admission_unavailable`。每个响应带 `X-Request-Id`。
+Chat 入口错误码见 [Chat 入口](../internal/server/chat.go)，0.2.0 Responses 入口的 invalid_request 与 unsupported_feature 见 [Responses 入口](../internal/server/responses.go)；代理错误见 [代理实现](../internal/proxy/proxy.go)；身份校验失败返回空正文 401。上游候选全部因容量满跳过时返回 429，`error.code=upstream_capacity`，错误体按客户端协议生成。后续准入错误使用 OpenAI 错误格式，`error.code` 取值：`consumer_concurrency`、`tpm_exceeded`、`upstream_capacity`、`insufficient_balance`、`forbidden`、`invalid_delegation`、`admission_unavailable`。每个响应带 `X-Request-Id`。
 
 流中错误码由 [StreamErrorCode](../internal/protocol/failure.go) 定义：`upstream_stream_broken` 表示缺少终止帧或行/帧超限；`upstream_timeout` 表示空闲超时或整体 deadline；`upstream_error` 表示上游错误事件；`gateway_shutdown` 表示停机取消。message 带内部原因（如 broken_stream、upstream_idle_timeout、request_timeout、sse_line_too_large、sse_frame_too_large）或上游错误 message。
 

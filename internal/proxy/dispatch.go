@@ -25,10 +25,15 @@ type Request struct {
 
 type candidateResult struct {
 	call.Outcome
-	failure protocol.StreamFailureWriter
+	failure   protocol.StreamFailureWriter
+	errorCode gatewayErrorCode
 }
 
 const MaxAttempts = 3
+
+type gatewayErrorCode string
+
+const gatewayErrorUpstreamCapacity gatewayErrorCode = "upstream_capacity"
 
 // DispatchCandidates owns ordering, attempt limits and the client commit boundary.
 func (p *Proxy) DispatchCandidates(w http.ResponseWriter, r *http.Request, c call.Call, candidates []route.Candidate, request Request) call.Outcome {
@@ -36,17 +41,37 @@ func (p *Proxy) DispatchCandidates(w http.ResponseWriter, r *http.Request, c cal
 	var result candidateResult
 	var delivery *bufferedResponse
 	var last route.Candidate
-	for _, candidate := range candidates[:min(len(candidates), MaxAttempts)] {
+	for _, candidate := range candidates {
+		if len(attempts) >= MaxAttempts {
+			break
+		}
 		if r.Context().Err() != nil {
 			break
 		}
+		var release func()
+		if p.leases != nil {
+			var acquired bool
+			release, acquired = p.leases.TryAcquire(candidate.Upstream.ID)
+			if !acquired {
+				continue
+			}
+		}
 		delivery = newBufferedResponse(w)
 		last = candidate
-		result = p.Dispatch(delivery, r, c, candidate, request)
+		result = func() candidateResult {
+			if release != nil {
+				defer release()
+			}
+			return p.Dispatch(delivery, r, c, candidate, request)
+		}()
 		attempts = append(attempts, result.Attempts...)
 		if !continueCandidates(result.Outcome, delivery.phase == deliveryCommitted) {
 			break
 		}
+	}
+	if delivery == nil && r.Context().Err() == nil {
+		delivery = newBufferedResponse(w)
+		result = candidateResult{Outcome: call.Outcome{Status: call.StatusRejected, ErrorMessage: string(gatewayErrorUpstreamCapacity), EndedAt: time.Now()}, errorCode: gatewayErrorUpstreamCapacity}
 	}
 	if delivery != nil && !clientGone(r.Context()) {
 		shutdown := errors.Is(context.Cause(r.Context()), call.ErrShutdown)
@@ -116,6 +141,9 @@ func finishDelivery(w http.ResponseWriter, delivery *bufferedResponse, c call.Ca
 	}
 	if out.Status == call.StatusRejected {
 		status, code = http.StatusBadRequest, "invalid_request"
+		if result.errorCode == gatewayErrorUpstreamCapacity {
+			status, code = http.StatusTooManyRequests, string(gatewayErrorUpstreamCapacity)
+		}
 	}
 	response := newBufferedResponse(w)
 	if c.Protocol == protocol.ProtocolChat {
