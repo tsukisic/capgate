@@ -59,7 +59,7 @@ Agent 循环与编排、项目之上的组织层级与细粒度 RBAC、真实支
 
 1. 发现和执行查同一份权益：`/v1/models` 和 `tools/list` 列出的就是这个 Principal 的套餐里有的能力，`tools/call` 和模型调用按同一份权益放行。
 2. 每个通过准入的请求在 PG 里有且只有一行 `requests`，最终恰好产生一条扣费流水（`wallet_entries.request_id` 唯一）。
-3. 0.3.0 单进程内，每个上游 ID 的在途尝试数受其 `max_concurrency` 限制。v1.3 的共享租约将限制扩展到所有网关实例，并加入套餐级消费者并发上限。
+3. 任一时刻，一个消费者在途请求数不超过套餐的并发上限 [v1.3]，一个上游账户的在途尝试数不超过它的 `max_concurrency`。0.3.0 在单个网关进程内按上游 ID 执行上游限制；v1.3 起由共享租约覆盖所有网关实例。
 4. 钱包余额 = 充值合计 − 扣费合计，可以随时用一条 SQL 校验。
 5. 透支有上界：只在实际用量超过预留量时发生，单次超出量受 `max_tokens` 约束。
 6. 知识库只返回调用方读授权内的内容；知识库代用户发起的子调用只能使用委托令牌列出的能力，费用记到令牌的 `sub` 名下。
@@ -307,7 +307,36 @@ v1.0 里网关和知识库在同一个内网、只有一个用户：知识库回
 
 0.3.0 的上游、候选顺序和并发配置以 [配置示例](../config.example.yaml) 为准。每项 Chat 能力至少有一个候选，启动校验引用与 URL；密钥通过 `api_key_env` 指向进程环境变量。候选并发行为见 §4.3。
 
-后续配置在同一个能力模型上扩展：0.4.0 加入 embedding，v1.1 加入 rerank，v1.2 加入带请求模板和输入 schema 的 HTTP 工具与以微单位计价的价格，v1.3 将余额和上游并发纳入共享准入。
+后续版本在同一个能力模型上扩展，新增的配置形状如下（上游与候选写法同配置示例）：
+
+```yaml
+capabilities:
+  - name: chat-default
+    kind: chat
+    price: { input_per_mtok: 2000000, output_per_mtok: 8000000 }   # 微单位，1 元 = 1,000,000；v1.2 起用于计算成本
+    candidates: [...]
+  - name: embed-default        # 0.4.0
+    kind: embedding
+    price: { input_per_mtok: 500000 }
+    candidates:
+      - { upstream: commandcode, model: BAAI/bge-m3 }
+  - name: rerank-default       # v1.1
+    kind: rerank
+    price: { per_call: 1000 }
+    candidates:
+      - { upstream: commandcode, model: BAAI/bge-reranker-v2-m3 }
+  - name: web_search           # v1.2
+    kind: tool
+    price: { per_call: 5000 }
+    http:
+      method: GET
+      url: https://search.example.com/v1/search
+      query: { q: "{{.query}}", n: "{{.top_k}}" }
+      api_key_env: SEARCH_API_KEY
+    schema: { type: object, properties: { query: { type: string }, top_k: { type: integer } }, required: [query] }
+```
+
+v1.3 起上游的 `max_concurrency` 由所有网关实例共享的租约执行，余额纳入同一次准入。
 
 金额统一用 int64 的微单位，避免浮点误差。请求结束时按当时的价格算出 `cost`，写进用量事件，价格变动不影响已发生的请求。
 
