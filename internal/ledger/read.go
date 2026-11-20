@@ -3,12 +3,16 @@ package ledger
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"time"
 
 	"github.com/tsukisic/gateway/internal/call"
 	"github.com/tsukisic/gateway/internal/protocol"
 	"gorm.io/gorm"
 )
+
+// ErrNotFound indicates that the requested ledger entry does not exist.
+var ErrNotFound = errors.New("ledger request not found")
 
 type Request struct {
 	ID            string             `json:"id"`
@@ -48,7 +52,7 @@ type Filter struct {
 }
 
 func (l *Ledger) Requests(ctx context.Context, f Filter) ([]Request, error) {
-	q := l.db.WithContext(ctx).Table("gw.requests")
+	q := l.db.WithContext(ctx).Model(&requestRow{})
 	for column, value := range map[string]string{"consumer_id": f.ConsumerID, "trace_id": f.TraceID, "client": f.Client} {
 		if value != "" {
 			q = q.Where(column+" = ?", value)
@@ -72,10 +76,13 @@ func (l *Ledger) Request(ctx context.Context, id string) (Request, []Attempt, er
 	// A snapshot keeps terminal request metadata and attempts consistent with Finish's transaction.
 	attempts := []Attempt{}
 	err := l.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Table("gw.requests").Where("id = ?", id).Take(&row).Error; err != nil {
+		if err := tx.Model(&requestRow{}).Where("id = ?", id).Take(&row).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrNotFound
+			}
 			return err
 		}
-		return tx.Table("gw.attempts").Where("request_id = ?", id).Order("seq").Find(&attempts).Error
+		return tx.Model(&attemptRow{}).Where("request_id = ?", id).Order("seq").Find(&attempts).Error
 	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	row.timestampsUTC()
 	for i := range attempts {

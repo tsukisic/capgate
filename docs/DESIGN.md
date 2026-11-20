@@ -977,9 +977,9 @@ v1.0 只有门锁令牌，面板用到的三个只读接口和其他接口一样
 
 | 写法 | 用在哪里 |
 | --- | --- |
-| gorm 模型 API | 管理类增删改查（套餐、消费者、Key）；权益加载（消费者 + 套餐 + Key）；插入 `requests`、`attempts`；请求列表与详情 |
-| gorm 事务 + 模型 API | 请求结束（更新 `requests` 终态 + 插入 outbox）；权益变更（更新套餐或消费者、`version + 1` + 插入 outbox）；充值（插入流水 + `gorm.Expr("balance + ?")` 更新钱包）；relay 取行用 `clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}` |
-| 事务内 `tx.Raw` / `tx.Exec` 原生 SQL | settler 的 CTE（插入流水 + 按插入结果扣余额）；rollup 的 `ON CONFLICT DO UPDATE` 累加；清扫的 `UPDATE ... RETURNING` 批量标记；对账聚合查询 |
+| gorm 模型 API | 管理类增删改查（套餐、消费者、Key）；权益加载（消费者 + 套餐 + Key）；插入 `requests`；请求列表与详情（详情使用只读快照事务） |
+| gorm 事务 + 模型 API | 请求结束（批量插入 `attempts` + 更新 `requests` 终态，v1.4 起同时插入 outbox）；权益变更（更新套餐或消费者、`version + 1` + 插入 outbox）；充值（插入流水 + `gorm.Expr("balance + ?")` 更新钱包）；relay 取行用 `clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}` |
+| `Raw` / `Exec` 原生 SQL | [清扫](../internal/ledger/queries.go)批量标记（v1.4 起在事务内使用 `UPDATE ... RETURNING`）；settler 的 CTE（插入流水 + 按插入结果扣余额）；rollup 的 `ON CONFLICT DO UPDATE` 累加；对账聚合查询 |
 
 原生 SQL 集中放在对应包的 `queries.go` 里，以常量加注释的形式出现，集成测试覆盖每一条。表结构只由迁移文件定义（第 7.2 节），不用 `AutoMigrate`。
 

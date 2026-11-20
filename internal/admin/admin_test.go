@@ -106,7 +106,9 @@ func TestReadAPI(t *testing.T) {
 			t.Fatal(string(raw))
 		}
 	}
-	get("requests/missing", "door", 404)
+	if raw := get("requests/missing", "door", 404); string(raw) != `{"error":"request not found"}` {
+		t.Fatalf("unexpected 404 body: %s", raw)
+	}
 	var detail RequestDetail
 	decode(t, get("requests/c", "door", 200), &detail)
 	if len(detail.Attempts) != 2 || detail.Attempts[0].HTTPStatus == nil || *detail.Attempts[0].HTTPStatus != 200 || detail.Request.Status != call.RequestOK || *detail.Request.InputTokens != 3 {

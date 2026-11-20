@@ -10,7 +10,6 @@ import (
 
 	"github.com/tsukisic/gateway/internal/call"
 	"github.com/tsukisic/gateway/internal/identity"
-
 	"github.com/tsukisic/gateway/internal/protocol"
 )
 
@@ -23,75 +22,84 @@ func (l *Ledger) Start(ctx context.Context, c call.Call, p identity.Principal, c
 	if c.Protocol == "" {
 		c.Protocol = protocol.ProtocolChat
 	}
-	return l.db.WithContext(ctx).Exec(`
-  INSERT INTO gw.requests (
-   id, project_id, consumer_id, caller_id,
-   client, trace_id, kind, capability,
-   protocol_in, stream, status, usage_status, started_at
-  ) VALUES (
-   ?, ?, ?, ?,
-   ?, ?, 'chat', ?,
-   ?, ?, ?, 'unknown', ?
-  )`,
-		c.ID, p.ProjectID, p.ConsumerID, p.ConsumerID,
-		client, trace, c.Capability,
-		c.Protocol, c.Stream, call.RequestRunning, c.StartedAt,
-	).Error
-}
-func milliseconds(start time.Time, end *time.Time) any {
-	if end == nil {
-		return nil
+	row := requestRow{
+		Request: Request{
+			ID:          c.ID,
+			ConsumerID:  p.ConsumerID,
+			Client:      &client,
+			TraceID:     &trace,
+			Capability:  c.Capability,
+			ProtocolIn:  &c.Protocol,
+			Stream:      c.Stream,
+			Status:      call.RequestRunning,
+			UsageStatus: new("unknown"),
+			StartedAt:   c.StartedAt,
+		},
+		ProjectID: p.ProjectID,
+		CallerID:  p.ConsumerID,
+		Kind:      "chat",
 	}
-	return end.Sub(start).Milliseconds()
+	return l.db.WithContext(ctx).Create(&row).Error
 }
+
 func (l *Ledger) Finish(c call.Call, out call.Outcome) error {
 	ctx, cancel := context.WithTimeout(context.Background(), WriteTimeout)
 	defer cancel()
 	return l.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		status := out.RequestStatus()
+		attempts := make([]attemptRow, len(out.Attempts))
 		for i, a := range out.Attempts {
 			_, result, detail := a.Terminal()
-			if err := tx.Exec(`
-    INSERT INTO gw.attempts (
-     request_id, seq, upstream_id, upstream_model,
-     protocol_out, outcome, http_status, error,
-     first_byte_ms, duration_ms, started_at
-    ) VALUES (
-     ?, ?, ?, ?,
-     ?, ?, ?, ?,
-     ?, ?, ?
-    )`,
-				c.ID, i+1, a.Upstream, a.Model,
-				a.Protocol, result, a.HTTPStatus, detail,
-				milliseconds(a.StartedAt, a.FirstByteAt), a.EndedAt.Sub(a.StartedAt).Milliseconds(), a.StartedAt,
-			).Error; err != nil {
+			attempts[i] = attemptRow{
+				RequestID: c.ID,
+				Attempt: Attempt{
+					Seq:           i + 1,
+					UpstreamID:    a.Upstream,
+					UpstreamModel: new(a.Model),
+					ProtocolOut:   new(a.Protocol),
+					Outcome:       result,
+					HTTPStatus:    new(a.HTTPStatus),
+					Error:         &detail,
+					FirstByteMs:   milliseconds(a.StartedAt, a.FirstByteAt),
+					DurationMs:    new(a.EndedAt.Sub(a.StartedAt).Milliseconds()),
+					StartedAt:     a.StartedAt,
+				},
+			}
+		}
+		if len(attempts) > 0 {
+			if err := tx.Create(&attempts).Error; err != nil {
 				return err
 			}
 		}
-		var input, output any
-		usage := "unknown"
+
+		usageStatus := "unknown"
+		terminal := requestRow{Request: Request{
+			Status:        out.RequestStatus(),
+			UsageStatus:   &usageStatus,
+			FirstOutputMs: milliseconds(c.StartedAt, out.FirstOutputAt),
+			DurationMs:    new(out.EndedAt.Sub(c.StartedAt).Milliseconds()),
+			FinishedAt:    &out.EndedAt,
+		}}
 		if out.Usage != nil {
-			input = out.Usage.PromptTokens
-			output = out.Usage.CompletionTokens
-			usage = "reported"
+			terminal.InputTokens = &out.Usage.PromptTokens
+			terminal.OutputTokens = &out.Usage.CompletionTokens
+			usageStatus = "reported"
 		}
-		return tx.Exec(`
-   UPDATE gw.requests SET
-    status = ?, input_tokens = ?, output_tokens = ?, usage_status = ?,
-    first_output_ms = ?, duration_ms = ?, finished_at = ?
-   WHERE id = ?`,
-			status, input, output, usage,
-			milliseconds(c.StartedAt, out.FirstOutputAt), out.EndedAt.Sub(c.StartedAt).Milliseconds(), out.EndedAt,
-			c.ID,
-		).Error
+		// Select the terminal columns so Updates also writes NULL and zero values.
+		return tx.Model(&requestRow{}).Where("id = ?", c.ID).
+			Select("status", "input_tokens", "output_tokens", "usage_status", "first_output_ms", "duration_ms", "finished_at").
+			Updates(&terminal).Error
 	})
 }
+
+func milliseconds(start time.Time, end *time.Time) *int64 {
+	if end == nil {
+		return nil
+	}
+	return new(end.Sub(start).Milliseconds())
+}
+
 func (l *Ledger) Sweep(ctx context.Context, cutoff time.Time) error {
-	return l.db.WithContext(ctx).Exec(`
-  UPDATE gw.requests SET
-   status = ?, finished_at = now(),
-   duration_ms = EXTRACT(EPOCH FROM (now()-started_at))*1000
-  WHERE status = ? AND started_at < ?`,
+	return l.db.WithContext(ctx).Exec(sweepSQL,
 		call.RequestAbandoned, call.RequestRunning, cutoff,
 	).Error
 }
