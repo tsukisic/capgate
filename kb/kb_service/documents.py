@@ -9,7 +9,7 @@ from knowledge.v1 import knowledge_pb2 as pb
 from knowledge.v1 import knowledge_pb2_grpc
 from psycopg.rows import dict_row
 
-from .blobs import UploadTooLarge, save_blob
+from .blobs import UploadTooLarge, blob_lock_key, publish_blob, stage_blob
 from .config import Settings
 from .parsers import ParseError, source_type
 
@@ -94,9 +94,58 @@ class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(error))
 
         try:
-            digest, filename = await save_blob(
-                self.settings.storage_dir, upload_bytes(request_iterator, context)
-            )
+            async with (
+                stage_blob(
+                    self.settings.storage_dir, upload_bytes(request_iterator, context)
+                ) as (digest, temp_name),
+                self.database(context) as db,
+            ):
+                filename = digest.hex()
+                title = PurePosixPath(metadata.path).stem
+                version_id = str(uuid4())
+                job_id = str(uuid4())
+                await db.execute(
+                    "SELECT pg_advisory_xact_lock(%s)", (blob_lock_key(digest),)
+                )
+                publish_blob(self.settings.storage_dir, temp_name, filename)
+                # The upsert holds the document row lock until the version and job
+                # commit. Read MAX(seq) in a new statement after acquiring the lock.
+                document = await db.execute(
+                    """
+                    INSERT INTO kb.documents (id, project_id, path, title, tags, created_by)
+                    VALUES (%s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (project_id, path) DO UPDATE
+                    SET deleted_at = NULL, tags = EXCLUDED.tags
+                    RETURNING id
+                    """,
+                    (str(uuid4()), PROJECT, metadata.path, title, tags, consumer_id),
+                )
+                (document_id,) = await document.fetchone()
+                await db.execute(
+                    """
+                    INSERT INTO kb.document_versions
+                        (id, document_id, seq, content_sha256, blob_path,
+                         source_type, embedding_model, status, created_by)
+                    SELECT %s, %s, COALESCE(MAX(seq), 0) + 1, %s, %s, %s, '', 'pending', %s
+                    FROM kb.document_versions WHERE document_id = %s
+                    """,
+                    (
+                        version_id,
+                        document_id,
+                        digest,
+                        filename,
+                        kind,
+                        consumer_id,
+                        document_id,
+                    ),
+                )
+                await db.execute(
+                    """
+                    INSERT INTO kb.ingest_jobs (id, version_id, state, parent_request_id)
+                    VALUES (%s, %s, 'pending', %s)
+                    """,
+                    (job_id, version_id, parent_id),
+                )
         except UploadTooLarge:
             await context.abort(
                 grpc.StatusCode.RESOURCE_EXHAUSTED, "upload exceeds 10 MiB"
@@ -104,49 +153,6 @@ class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
         except OSError as error:
             logger.warning("could not store upload (%s)", type(error).__name__)
             await context.abort(grpc.StatusCode.INTERNAL, "could not store upload")
-
-        title = PurePosixPath(metadata.path).stem
-        version_id = str(uuid4())
-        job_id = str(uuid4())
-        async with self.database(context) as db:
-            # The upsert holds the document row lock until the version and job
-            # commit. Read MAX(seq) in a new statement after acquiring the lock.
-            document = await db.execute(
-                """
-                INSERT INTO kb.documents (id, project_id, path, title, tags, created_by)
-                VALUES (%s, %s, %s, %s, %s, %s)
-                ON CONFLICT (project_id, path) DO UPDATE
-                SET deleted_at = NULL, tags = EXCLUDED.tags
-                RETURNING id
-                """,
-                (str(uuid4()), PROJECT, metadata.path, title, tags, consumer_id),
-            )
-            (document_id,) = await document.fetchone()
-            await db.execute(
-                """
-                INSERT INTO kb.document_versions
-                    (id, document_id, seq, content_sha256, blob_path,
-                     source_type, embedding_model, status, created_by)
-                SELECT %s, %s, COALESCE(MAX(seq), 0) + 1, %s, %s, %s, '', 'pending', %s
-                FROM kb.document_versions WHERE document_id = %s
-                """,
-                (
-                    version_id,
-                    document_id,
-                    digest,
-                    filename,
-                    kind,
-                    consumer_id,
-                    document_id,
-                ),
-            )
-            await db.execute(
-                """
-                INSERT INTO kb.ingest_jobs (id, version_id, state, parent_request_id)
-                VALUES (%s, %s, 'pending', %s)
-                """,
-                (job_id, version_id, parent_id),
-            )
         return pb.CreateDocumentResponse(job_id=job_id)
 
     async def GetJob(self, request, context):
