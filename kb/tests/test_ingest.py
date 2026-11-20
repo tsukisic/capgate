@@ -248,11 +248,14 @@ async def test_failed_embedding_preserves_active_version(
 @pytest.mark.parametrize(
     ("limit", "content", "expected_error"),
     [
-        ("output", "新" * 400, "parser output exceeds byte limit"),
+        pytest.param(
+            "output", "新" * 400, "parser output exceeds byte limit", id="output"
+        ),
         pytest.param(
             "memory",
             "one\n\n" * 120_000,
             "parser memory limit exceeded",
+            id="memory",
             marks=pytest.mark.skipif(
                 sys.platform != "linux", reason="requires Linux RLIMIT_AS"
             ),
