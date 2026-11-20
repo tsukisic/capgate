@@ -365,37 +365,25 @@ v1.3 起上游的 `max_concurrency` 由所有网关实例共享的租约执行�
 
 ### 6.3 知识库服务：边界与通信 [v1.0]
 
-知识库是独立的 Python 服务（Python 3.12 + uv、`grpcio` 异步服务端、`psycopg` 3、`pgvector`、`jieba`），独占 PG 里的 `kb` schema，网关不读写这个 schema。两个服务之间有两个方向的调用：
+知识库是独立的 Python 服务，使用 `grpc.aio` 接收网关调用，使用 `psycopg` 访问自己的 `kb` schema。两个服务使用独立的连接串，Compose 中连接同一个 ParadeDB 实例。调用有两个方向。
 
 | 方向 | 协议 | 用途 | 认证 |
 | --- | --- | --- | --- |
-| 网关 → 知识库 | gRPC，只监听内网 | 检索、精确匹配、读取、列目录、上传、查任务 | metadata `authorization` 带内部服务令牌，由服务端拦截器校验；`x-delegation` 带委托令牌（第 5.3 节） |
+| 网关 → 知识库 | gRPC，只监听内网 | 检索、精确匹配、读取、列目录、上传、查任务、删除、更新标签 | metadata `authorization` 带 `Bearer <内部服务令牌>`，由服务端拦截器校验；`x-delegation` 带委托令牌（第 5.3 节） |
 | 知识库 → 网关 | HTTP `/v1`，和外部客户端相同 | embedding、rerank | `svc:kb` 的 API Key + `X-On-Behalf-Of` 委托令牌（v1.0 为内部服务令牌 + `X-Parent-Request-Id`，见第 5.3 节） |
 
 知识库回调网关走公开的 `/v1` 接口，对网关来说它就是一个普通的消费者。所以知识库的每次子调用都自动经过准入、账本和结算，网关里不需要为它另写一条内部计费路径。
 
-网关调用知识库选 gRPC，是为了三件事：
+网关通过 gRPC 共享契约，并将请求的时限和取消信号传给知识库。
 
 - **一份契约两种语言**：`buf generate` 从同一个 `.proto` 生成 Go 客户端和 Python 服务端代码。
 - **端到端 deadline**：Go 侧的 `context` deadline 通过 `grpc-timeout` 头传到 Python；知识库用 `context.time_remaining()` 算出回调网关时的 HTTP 超时。整条链路共用一个截止时间。
 - **端到端取消**：Go 侧 `context` 被取消时，gRPC 发出 RST_STREAM，`grpc.aio` 取消对应的服务端协程；协程里正在进行的 httpx 回调随之取消，网关检测到连接断开，再取消上游请求。用户在 pi 里按 Esc，embedding 和 rerank 也会停下。
 - 附带一点：文件上传用 client-streaming，首帧放元数据，后续帧放文件字节。
 
-```proto
-syntax = "proto3";
-package knowledge.v1;
+[Knowledge gRPC 契约](../proto/knowledge/v1/knowledge.proto) 定义请求、响应与上传帧。上传元数据携带父请求 ID，入库 worker 回调网关时用它设置 `X-Parent-Request-Id`。
 
-// 每次调用的 metadata：authorization（内部服务令牌）、x-delegation（委托令牌）
-
-service Knowledge {
-  rpc Search(SearchRequest) returns (SearchResponse);   // query、scope、top_k → 装载好的片段列表
-  rpc Grep(GrepRequest) returns (GrepResponse);         // pattern、scope → 命中行
-  rpc Read(ReadRequest) returns (ReadResponse);         // uri、from_chunk、max_chars → 连续正文
-  rpc List(ListRequest) returns (ListResponse);         // prefix → 子目录与文档
-  rpc CreateDocument(stream CreateDocumentPart) returns (CreateDocumentResponse);  // 返回 job_id
-  rpc GetJob(GetJobRequest) returns (Job);
-}
-```
+知识库的 gRPC Health Check 使用同一内部服务令牌，能够访问已迁移的知识库时返回 `SERVING`。服务地址和配置见 [README](../README.md#运行)。
 
 网关为检索类调用设置 deadline（默认 15s）。工具 handler 的 `context` 何时会因客户端断开而取消，取决于 MCP 协议版本，见第 6.2 节。
 
@@ -445,7 +433,7 @@ service Knowledge {
 3. **解析**：Markdown 和 HTML 按标题层级解析；PDF 用 `pypdf` 抽取文本，再按字号和编号规律识别标题。
 4. **切块**：按标题层级切，每块不超过约 500 token，相邻块重叠约 50 token；表格和代码块不拆开；每块记录 `heading_path`（例如 `Redis > 内存告警 > 处理步骤`）。
 5. **embedding**：送去计算向量的文本是“文档标题 + 标题路径 + 正文”，让孤立的片段也带上所在位置的语义。每批 64 块，经网关 `/v1/embeddings`，带入库令牌。
-6. **关键词索引**：用 `jieba` 对正文分词，词之间用空格连接，再以 `to_tsvector('simple', ...)` 写入 `tsv` 列。PG 自带的全文检索不支持中文分词，在 Python 侧分好词后交给 `simple` 配置，不需要安装数据库扩展。
+6. **关键词索引**：写入块正文时，ParadeDB 的 `pg_search` 用 jieba 分词更新 BM25 索引。
 7. **切换版本**：在一个事务里把版本标为 `ready`、把 `documents.active_version_id` 指向它、把任务标为 `done`。失败时任务标为 `failed`（最多重试 3 次，指数退避），`active_version_id` 保持旧版本，旧版本继续服务。旧版本的块由清理任务延后删除。
 
 入库是“交给一个 worker 去执行”的任务：需要租约、重试、只执行一次，所以用知识库自己库里的任务表。网关侧的用量和权益是“已经发生的事实”，需要被多个订阅方消费，所以走 Kafka。两者各用各的机制。
@@ -460,7 +448,7 @@ service Knowledge {
 2. **查询向量**：经网关调用 `embed-default`，带委托令牌。
 3. **两路召回**，都只看生效版本、都按范围过滤：
    - 向量召回 top 50：HNSW 索引，余弦距离。
-   - 关键词召回 top 50：查询同样用 `jieba` 分词，`plainto_tsquery('simple', ...)` 匹配，`ts_rank_cd` 排序。
+   - 关键词召回 top 50：`pg_search` 按索引的 jieba 分词器处理查询，按 BM25 得分排序。
 4. **融合**：RRF（k = 60），取前 30。
 5. **重排**（v1.1；v1.0 直接取 RRF 前 `top_k`）：经网关调用 `rerank-default`，取前 `top_k`。重排失败或超时时退回 RRF 顺序，`structuredContent` 里标记 `reranked: false`。
 6. **装载**：
@@ -606,80 +594,19 @@ v1.4 完整结算流程的写入时机：
 
 ### 7.1 `kb` schema
 
-```sql
-CREATE TABLE kb.documents (
-  id                 text PRIMARY KEY,
-  project_id         text NOT NULL,             -- v1.0 恒为 'default'
-  path               text NOT NULL,             -- 'runbooks/redis/high-memory.md'，对外 URI 为 kb://runbooks/redis/high-memory.md
-  title              text,
-  tags               text[] NOT NULL DEFAULT '{}',
-  active_version_id  text,                      -- 检索只看这一版
-  created_by         text NOT NULL,             -- consumer_id
-  created_at         timestamptz NOT NULL DEFAULT now(),
-  deleted_at         timestamptz,               -- 删除后不再被检索，块由清理任务延后删除
-  UNIQUE (project_id, path)
-);
-CREATE INDEX ON kb.documents (project_id, path text_pattern_ops);   -- 支持 LIKE 'prefix/%'
-CREATE INDEX ON kb.documents USING gin (tags);
+[知识库初始化迁移](../kb/migrations/00001_init.sql) 定义文档、版本、文本块、入库任务和索引。
 
-CREATE TABLE kb.document_versions (
-  id                 text PRIMARY KEY,
-  document_id        text NOT NULL REFERENCES kb.documents(id),
-  seq                int NOT NULL,
-  content_sha256     bytea NOT NULL,
-  blob_path          text NOT NULL,             -- 原文件在存储卷上的位置
-  embedding_model    text NOT NULL,
-  status             text NOT NULL,             -- pending | indexing | ready | failed
-  error              text,
-  created_by         text NOT NULL,             -- 上传者的 consumer_id
-  created_at         timestamptz NOT NULL DEFAULT now(),
-  ready_at           timestamptz,
-  UNIQUE (document_id, seq)
-);
-
-CREATE TABLE kb.chunks (
-  id                 bigserial PRIMARY KEY,
-  version_id         text NOT NULL REFERENCES kb.document_versions(id),
-  ord                int NOT NULL,
-  heading_path       text,
-  text               text NOT NULL,
-  embedding          vector(1024) NOT NULL,     -- 维度随 embed-default 确定（bge-m3 为 1024）
-  tsv                tsvector NOT NULL          -- jieba 分词后用 'simple' 配置生成
-);
-CREATE INDEX ON kb.chunks (version_id, ord);
-CREATE INDEX ON kb.chunks USING hnsw (embedding vector_cosine_ops);
-CREATE INDEX ON kb.chunks USING gin (tsv);
-CREATE INDEX ON kb.chunks USING gin (text gin_trgm_ops);
-
-CREATE TABLE kb.ingest_jobs (
-  id                 text PRIMARY KEY,
-  version_id         text NOT NULL UNIQUE REFERENCES kb.document_versions(id),
-  state              text NOT NULL,             -- pending | running | done | failed
-  tries              int NOT NULL DEFAULT 0,
-  lease_until        timestamptz,
-  next_run_at        timestamptz NOT NULL DEFAULT now(),
-  parent_request_id  text NOT NULL,             -- 上传请求的 id，回调网关时作为子调用的归属
-  delegation         text,                      -- 入库令牌（v1.2 起）
-  last_error         text,
-  created_at         timestamptz NOT NULL DEFAULT now()
-);
-```
-
-任务状态只看 `ingest_jobs.state` 这一个来源。
+- `documents` 以项目与路径标识文档。检索只看 `active_version_id` 指向的版本，并排除已软删除的文档。
+- `document_versions` 记录原文件位置、内容摘要和计算向量所用的模型。每个文档按版本序号递增。
+- `chunks` 按 `ord` 记录块序号。`heading_path` 保留标题路径，可空的 `page_start`、`page_end` 保留 PDF 页码。正文使用 jieba 分词的 BM25 索引和 `pg_trgm` 的 GIN 索引。向量使用余弦距离的 HNSW 索引，维度随 `embed-default` 模型确定（bge-m3 为 1024）。
+- `ingest_jobs.state` 是任务状态的唯一来源。任务以 `parent_request_id` 关联上传请求，回调产生的子请求也使用这个关联。
 
 ### 7.2 迁移与表结构演进 [v1.0]
 
-网关迁移入口见 [Compose](../deploy/docker-compose.yml)、[迁移镜像](../deploy/migrate.Dockerfile) 与 [mise 任务](../mise.toml)。0.1.0 执行 `migrations/`；`kb/migrations/` 随 0.4.0 知识库服务引入。
-
-0.1.0 的网关迁移与版本表见上述入口。0.4.0 起两个 schema 各有一个迁移目录，都由 goose 执行纯 SQL，各用一张版本表：
-
-| schema | 迁移目录 | 版本表 |
-| --- | --- | --- |
-| `gw` | `migrations/` | `public.goose_version_gw` |
-| `kb` | `kb/migrations/` | `public.goose_version_kb` |
+[Compose](../deploy/docker-compose.yml) 的一次性迁移容器与本地 `mise run db:migrate` 共用 [迁移脚本](../deploy/migrate.sh)。脚本依次执行网关和知识库的 SQL 迁移，各自使用独立的连接串和版本表。知识库迁移在 ParadeDB 上启用 `pg_search`、`vector` 和 `pg_trgm`。
 
 - **文件**：按递增编号命名，例如 `00001_init.sql`，文件里用 `-- +goose Up` 标出要执行的语句。只写 Up；撤销一次改动也写成一个新的迁移。
-- **执行入口**：compose 里的 `migrate` 是一个一次性容器，0.1.0 镜像包含 goose 与 `migrations/`，执行网关迁移后退出，`gateway` 等它成功。0.4.0 加入 `kb/migrations/` 并依次执行两套迁移，`gateway` 和 `kb` 用 `depends_on: condition: service_completed_successfully` 等它完成。服务进程启动时不执行迁移，所以 v1.3 两个网关实例同时启动时，不会争着改表。本地开发用 `mise run db:migrate` 执行同样的 goose 命令；集成测试在 testcontainers 起的 PG 上执行同样的文件。
+- **执行入口**：`gateway` 与 `kb` 等两套迁移成功后才启动，服务进程启动时只使用已迁移的表。集成测试在临时 ParadeDB 实例上执行对应的迁移。
 - **事务**：goose 把每个迁移文件放在一个事务里执行，失败时整个文件回滚。需要 `CREATE INDEX CONCURRENTLY` 的迁移单独成一个文件，并在开头标 `-- +goose NO TRANSACTION`。
 - **基础数据**：默认项目 `default`、默认用户 `me` 和服务身份 `svc:kb` 由迁移插入，任何环境里都存在。开发和演示用的数据由单独的种子脚本写入。
 
@@ -953,20 +880,20 @@ v1.0 只有门锁令牌，面板用到的三个只读接口和其他接口一样
 | 用途 | 选型 | 说明 |
 | --- | --- | --- |
 | HTTP | `github.com/gin-gonic/gin` | SSE 用 `c.Writer` 加 `Flush` 手写 |
-| PG | `gorm.io/gorm` + `gorm.io/driver/postgres`（底层 pgx） | 模型 API 与原生 SQL 混用，规则见下方 |
+| PG | ParadeDB（PG 17，`pg_search`、`vector`、`pg_trgm`）；网关用 GORM（底层 pgx） | 网关的数据访问规则见下方 |
 | 迁移 | `github.com/pressly/goose/v3` + 纯 SQL | 两个 schema 各一个目录、各一张版本表，见第 7.2 节 |
 | Redis | `github.com/redis/go-redis/v9` | Lua 脚本用 `redis.NewScript`，EVALSHA 失败时自动回退 EVAL |
 | Kafka | `github.com/twmb/franz-go` | 幂等 producer；consumer group 手动提交 offset |
 | MCP | `github.com/modelcontextprotocol/go-sdk` v1.8.0 | 无状态模式 + JSON 响应，见第 6.2 节 |
 | gRPC | `google.golang.org/grpc`、Python `grpcio`，`buf` 生成两种语言的代码 | 网关 → 知识库，见第 6.3 节 |
 | 委托令牌 | `github.com/golang-jwt/jwt/v5`（EdDSA）、Python `PyJWT` | 网关签发，知识库验证 |
-| 知识库 | Python 3.12 + uv、`grpcio`、`psycopg` 3、`pgvector`、`jieba`、`pypdf`、`httpx` | 不用 ORM，SQL 直写 |
+| 知识库 | Python 3.12 + uv、`grpcio`、`psycopg` 3、`pgvector`、`pypdf`、`httpx` | 不用 ORM，SQL 直写 |
 | 配置 | `github.com/spf13/viper` | v1.0–v1.1 能力配置在 YAML；v1.2 起移入 PG、在面板编辑；上游密钥始终只从环境变量读 |
 | 控制面板 | React + TypeScript + Vite；Node 由 mise 固定版本，npm + `package-lock.json` | 构建产物经 `go:embed` 打进网关二进制，见第 6.7 节 |
-| 工具版本 | mise（`mise.toml`） | Go、Node、goose、golangci-lint 固定版本，本地与 CI 一致 |
-| CI | GitHub Actions | 按改动范围分别跑 Go 检查（vet、golangci-lint、`go test -race`）和前端检查（类型检查、构建），另检查迁移文件只追加；0.4.0 加入知识库时再加 Python 检查 |
+| 工具版本 | mise（`mise.toml`） | Go、Node、goose、golangci-lint、Python、uv、buf 与 Go 代码生成器固定版本，本地与 CI 一致 |
+| CI | GitHub Actions | 按改动范围运行 Go、前端、Python 知识库、Protobuf 生成一致性和迁移只追加检查，统一汇总到 CI acceptance |
 | 日志 / 指标 | `log/slog`（JSON）、`prometheus/client_golang` | 每行日志带 `request_id`、`consumer_id`、`upstream`、`attempt` |
-| 测试 | `testcontainers-go` 启动真实 PostgreSQL，Go 测试内回放录制流并注入故障 | 0.3.0 回退、错误帧和并发故障场景见 [代理测试](../internal/proxy/)；整体验收使用真实上游。Redis 与 Kafka 集成测试随对应版本引入 |
+| 测试 | `testcontainers-go` 启动真实 PostgreSQL，Go 测试内回放录制流并注入故障 | 0.3.0 回退、错误帧和并发故障场景见 [代理测试](../internal/proxy/)；整体验收使用真实上游。知识库用 pytest 测试 gRPC 与真实 ParadeDB。Redis 与 Kafka 集成测试随对应版本引入 |
 
 上游 HTTP 调用用标准库 `net/http`，不引入供应商 SDK。
 
@@ -982,13 +909,13 @@ v1.0 只有门锁令牌，面板用到的三个只读接口和其他接口一样
 
 ## 12. 目录结构
 
-现有包职责（含协议 IR、两套编解码、SSE、候选调度、暂存交付与并发槽）由 [README 包地图](../README.md#包地图) 维护。
+现有包职责由 [README 包地图](../README.md#包地图) 维护。
 
 后续新增目录按能力版本引入：
 
 | 版本 | 新增目录与职责 |
 | --- | --- |
-| 0.4.0 | `proto/knowledge/v1/`、`internal/tools/kb/`、`kb/` 与 `kb/migrations/`（知识库服务与迁移） |
+| 0.4.0 | `internal/tools/kb/`（网关对知识库服务的调用） |
 | 1.0.0 | `internal/mcpserver/`（MCP 工具注册、过滤与守卫） |
 | v1.1 | `eval/`（检索评测） |
 | v1.2 | `internal/entitlement/`、`internal/delegation/`、`internal/pricing/`、`internal/tools/httptool/`（权益、委托、价格与 HTTP 工具） |
@@ -1111,5 +1038,4 @@ v1.0 的验收见 MVP.md 第 2.4 节。
 - 预留额估算的系数（字节数 / 3）用真实请求校准。
 - outbox 已发布行的清理方式：定时 `DELETE` 还是按天分区后整区删除。
 - v1.5 世界模型的规模、文档类型配比与题型配比。
-- 关键词召回的排序：`ts_rank_cd` 与 BM25 有差距，评测显示关键词一路拖后腿时，再评估 ParadeDB `pg_search`。
 - embedding 维度写死在 `kb.chunks.embedding vector(1024)`。换成维度不同的模型需要一次迁移，届时再定是加一列新维度的向量，还是按模型分表。

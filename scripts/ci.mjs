@@ -23,12 +23,28 @@ const MIGRATION_PATHS = [
   /^kb\/migrations\//,
 ];
 
+const KB_PATHS = [
+  /^kb\//,
+  /^proto\//,
+  /^deploy\/(?:kb\.Dockerfile(?:\.dockerignore)?|docker-compose\.yml|migrate\.(?:Dockerfile|sh))$/,
+  /^\.dockerignore$/,
+];
+
+const PROTO_PATHS = [
+  /^proto\//,
+  /^internal\/gen\//,
+  /^kb\/generated\//,
+  /^kb\/(?:pyproject\.toml|uv\.lock)$/,
+];
+
 export function scope(paths) {
   const matches = rules => paths.some(path => rules.some(rule => rule.test(path)));
   const infrastructure = matches(INFRA_PATHS);
   return {
     go: infrastructure || matches(GO_PATHS),
     web: infrastructure || paths.some(path => path.startsWith("web/")),
+    kb: infrastructure || matches(KB_PATHS),
+    proto: infrastructure || matches(PROTO_PATHS),
     migrations: infrastructure || matches(MIGRATION_PATHS),
     secrets: true,
   };
@@ -51,8 +67,10 @@ export function checkMigrations(base, head, cwd) {
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const [command, base, head] = process.argv.slice(2);
   if (command === 'scope') {
-    const paths = execFileSync('git', ['diff', '--name-only', '-z', base, head], { encoding: 'utf8' }).split('\0').filter(Boolean);
-    for (const [key, value] of Object.entries(scope(paths))) console.log(`${key}=${value}`);
+    const paths = execFileSync('git', ['diff', '--no-renames', '--name-only', '-z', base, head], { encoding: 'utf8' }).split('\0').filter(Boolean);
+    const required = scope(paths);
+    for (const [key, value] of Object.entries(required)) console.log(`${key}=${value}`);
+    console.log(`required=${JSON.stringify(required)}`);
   } else if (command === 'migrations') {
     checkMigrations(base, head);
   } else if (command === 'acceptance') {

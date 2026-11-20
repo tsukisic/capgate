@@ -3,11 +3,35 @@ go = "1.27.1"
 node = "24.21.0"
 "go:github.com/pressly/goose/v3/cmd/goose" = "3.26.0"
 golangci-lint = "2.15.0"
+python = "3.12.15"
+uv = "0.12.23"
+buf = "1.75.0"
+"go:google.golang.org/protobuf/cmd/protoc-gen-go" = "1.36.12"
+"go:google.golang.org/grpc/cmd/protoc-gen-go-grpc" = "1.6.0"
 
 [tasks.check]
-description = "检查 Go、CI 规则与竞态"
-run = ["go vet ./...", "golangci-lint run", "go test -race ./...", "node --test scripts/ci.test.mjs"]
+description = "检查 Go、知识库、契约与 CI 规则"
+depends = ["go:check", "kb:check", "proto:check", "ci:check"]
+
+[tasks."go:check"]
+run = ["go vet ./...", "golangci-lint run", "go test -race ./..."]
+
+[tasks."kb:check"]
+run = ["uv run --project kb --locked ruff check kb", "uv run --project kb --locked pytest kb"]
+
+[tasks."proto:generate"]
+run = "buf generate proto --template proto/buf.gen.yaml"
+
+[tasks."proto:check"]
+run = [
+    "buf lint proto",
+    "buf format proto --diff --exit-code",
+    "sh proto/check.sh",
+]
+
+[tasks."ci:check"]
+run = "node --test scripts/ci.test.mjs"
 
 [tasks."db:migrate"]
-description = "执行 gw SQL 迁移；连接来自 GW_DATABASE_URL"
-run = 'goose -dir migrations -table public.goose_version_gw postgres "${GW_DATABASE_URL:?set GW_DATABASE_URL}" up'
+description = "执行 gw 与 kb SQL 迁移"
+run = "sh deploy/migrate.sh"

@@ -19,10 +19,11 @@ docker compose -f deploy/docker-compose.yml up --build
 open http://localhost:8080/ui
 curl -i localhost:8080/healthz
 curl -i localhost:8080/readyz
+docker compose -f deploy/docker-compose.yml exec kb python -m kb_service.healthcheck
 docker compose -f deploy/docker-compose.yml exec postgres psql -U gw -d gw -c 'table gw.projects'
 ```
 
-Compose 等 PostgreSQL 健康、一次性迁移成功后启动网关。数据库保存在 `pgdata` 卷中。容器内使用镜像附带的 `config.example.yaml`，运行配置可挂载到 `/app/config.yaml`；`deploy/.env` 可选，供运行时环境变量使用。开发库用户名和密码均为 `gw`，数据库端口只绑定本机。
+Compose 等 ParadeDB（PG 17）健康，依次执行 `gw` 与 `kb` 迁移，再启动网关和知识库。数据库保存在 `pgdata` 卷中，知识库原文件存储目录挂载 `kbdata` 卷。知识库 gRPC 端口只在 Compose 网络内监听。容器内使用镜像附带的 `config.example.yaml`，运行配置可挂载到 `/app/config.yaml`；`deploy/.env` 可选，供运行时环境变量使用。开发库用户名和密码均为 `gw`，数据库端口只绑定本机。
 
 本地开发：
 
@@ -31,12 +32,23 @@ mise install
 cp config.example.yaml config.yaml
 docker compose -f deploy/docker-compose.yml up -d postgres
 export GW_DATABASE_URL='postgres://gw:gw@127.0.0.1:5432/gw?sslmode=disable'
+export KB_DATABASE_URL="$GW_DATABASE_URL"
 mise run db:migrate
 go run ./cmd/gateway
-mise run check
 ```
 
 `GW_LISTEN`、`GW_DATABASE_URL`、`GW_AUTH_STATIC_TOKEN` 覆盖 YAML 对应字段，空环境变量也参与覆盖。启动校验失败会退出并报告字段名。`auth.static_token` 保护 `/v1/*` 与 `/admin/*`，使用 `Authorization: Bearer <token>`；留空时放行并归属 default/me。`X-Client` 与 `X-Trace-Id` 写入请求记录。`/healthz` 检查进程存活，`/readyz` 在两秒内检查 PostgreSQL。响应头 `X-Request-Id` 与请求 context、JSON 请求日志共享新生成的 ID。
+
+本地知识库进程使用 `KB_DATABASE_URL`、`KB_SERVICE_TOKEN`、`KB_STORAGE_DIR` 和 `KB_GATEWAY_URL`。`KB_LISTEN` 默认是 `127.0.0.1:50051`。gRPC 请求（含健康检查）在 metadata 中发送 `authorization: Bearer <令牌>`。Compose 提供本地开发令牌，部署时用环境变量 `KB_SERVICE_TOKEN` 注入自己的令牌。
+
+```bash
+export KB_SERVICE_TOKEN=local-kb-development
+export KB_STORAGE_DIR=./kbdata
+export KB_GATEWAY_URL=http://127.0.0.1:8080
+PYTHONPATH=kb:kb/generated mise exec -- uv run --project kb --locked python -m kb_service
+```
+
+`mise run proto:generate` 更新 Go 和 Python 绑定。`mise run check` 使用 Docker 跑 Go 和知识库的真实数据库集成测试，同时检查 lint、契约生成一致性与 CI 规则。
 
 前端开发在 `web/` 执行 `npm ci && npm run dev`，开发服务器将 JSON 请求代理到 `:8080`。`npm run typecheck && npm run build` 检查并生成嵌入产物，随后重新编译 Go。只有占位文件时 Go 仍可编译，`/ui` 返回 503 并提示构建命令。
 
@@ -79,8 +91,13 @@ curl -N localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 | `internal/ui` | 嵌入静态资源、SPA 深层路径回落与 /ui 挂载 |
 | `internal/server` | Gin 路由与认证中间件、/v1 入口流程、请求日志与健康检查 |
 | `web` | 控制面板请求列表、详情、能力页与令牌认证，Vite 开发与构建 |
+| `proto/knowledge/v1` | 网关与知识库的 gRPC 契约 |
+| `internal/gen/knowledge/v1` | 生成的 Go Protobuf 类型和 gRPC 客户端绑定 |
+| `kb/kb_service` | Python gRPC 服务、令牌校验与就绪探测 |
+| `kb/generated/knowledge/v1` | 生成的 Python Protobuf 类型和 gRPC 服务绑定 |
+| `kb/migrations` | 知识库 schema、扩展与检索索引 |
 | `migrations` | 网关纯 SQL 迁移与基础数据 |
-| `deploy` | 网关和迁移镜像、Compose 编排 |
+| `deploy` | 网关、知识库和迁移镜像、Compose 编排 |
 | `scripts` | CI 范围、迁移只追加、汇总判定及行为测试 |
 
 后续业务包与版本范围见 [目标目录](docs/DESIGN.md#12-目录结构) 与 [里程碑](docs/MVP.md#26-v10-的里程碑)。

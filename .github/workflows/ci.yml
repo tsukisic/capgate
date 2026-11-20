@@ -12,8 +12,11 @@ jobs:
     outputs:
       go: ${{ steps.scope.outputs.go }}
       web: ${{ steps.scope.outputs.web }}
+      kb: ${{ steps.scope.outputs.kb }}
+      proto: ${{ steps.scope.outputs.proto }}
       migrations: ${{ steps.scope.outputs.migrations }}
       secrets: ${{ steps.scope.outputs.secrets }}
+      required: ${{ steps.scope.outputs.required }}
     steps:
       - uses: actions/checkout@v4.2.2
         with:
@@ -36,7 +39,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4.2.2
       - uses: jdx/mise-action@v2.4.0
-      - run: mise run check
+      - run: mise run go:check
+  kb:
+    name: Python knowledge base
+    needs: scope
+    if: needs.scope.outputs.kb == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - uses: jdx/mise-action@v2.4.0
+      - run: mise run kb:check
+  proto:
+    name: Protobuf generation
+    needs: scope
+    if: needs.scope.outputs.proto == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - uses: jdx/mise-action@v2.4.0
+      - run: mise run proto:check
   web:
     name: Frontend checks
     needs: scope
@@ -95,7 +116,7 @@ jobs:
   acceptance:
     name: CI acceptance
     if: always()
-    needs: [scope, go, web, migrations, secrets]
+    needs: [scope, go, web, kb, proto, migrations, secrets]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4.2.2
@@ -103,6 +124,6 @@ jobs:
         with:
           node-version: '24.21.0'
       - env:
-          SCOPE: '{"web":${{ needs.scope.outputs.web || ''true'' }},"go":${{ needs.scope.outputs.go || ''true'' }},"migrations":${{ needs.scope.outputs.migrations || ''true'' }},"secrets":true}'
+          SCOPE: ${{ needs.scope.outputs.required || '{}' }}
           NEEDS: ${{ toJSON(needs) }}
         run: node scripts/ci.mjs acceptance

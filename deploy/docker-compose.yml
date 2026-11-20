@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: pgvector/pgvector:0.8.1-pg17
+    image: paradedb/paradedb:v0.26.0-pg17
     environment:
       POSTGRES_USER: gw
       POSTGRES_PASSWORD: gw
@@ -10,7 +10,7 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U gw -d gw"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U gw -d gw"]
       interval: 2s
       timeout: 3s
       retries: 30
@@ -19,10 +19,33 @@ services:
       context: ..
       dockerfile: deploy/migrate.Dockerfile
     environment:
-      GOOSE_DBSTRING: postgres://gw:gw@postgres:5432/gw?sslmode=disable
+      GW_DATABASE_URL: postgres://gw:gw@postgres:5432/gw?sslmode=disable
+      KB_DATABASE_URL: postgres://gw:gw@postgres:5432/gw?sslmode=disable
     depends_on:
       postgres:
         condition: service_healthy
+  kb:
+    build:
+      context: ..
+      dockerfile: deploy/kb.Dockerfile
+    environment:
+      KB_DATABASE_URL: postgres://gw:gw@postgres:5432/gw?sslmode=disable
+      KB_SERVICE_TOKEN: ${KB_SERVICE_TOKEN:-local-kb-development}
+      KB_STORAGE_DIR: /data
+      KB_GATEWAY_URL: http://gateway:8080
+      KB_LISTEN: 0.0.0.0:50051
+    volumes:
+      - kbdata:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-m", "kb_service.healthcheck"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
   gateway:
     stop_grace_period: 135s
     build:
@@ -45,3 +68,4 @@ services:
         condition: service_completed_successfully
 volumes:
   pgdata:
+  kbdata:
