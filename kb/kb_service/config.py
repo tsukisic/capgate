@@ -18,6 +18,17 @@ def parser_memory_limit_bytes() -> int:
     return limit
 
 
+def parse_timeout_seconds() -> int:
+    name = "KB_PARSE_TIMEOUT_SECONDS"
+    try:
+        seconds = int(os.getenv(name, "120"))
+    except ValueError as error:
+        raise ValueError(f"invalid {name}") from error
+    if seconds <= 0:
+        raise ValueError(f"invalid {name}")
+    return seconds
+
+
 def required_env(name: str) -> str:
     value = os.getenv(name, "")
     if not value.strip():

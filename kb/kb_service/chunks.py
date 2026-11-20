@@ -120,8 +120,19 @@ def split_document(document: ParsedDocument) -> list[Chunk]:
             level = int(token.tag[1:])
             while headings and headings[-1][0] >= level:
                 headings.pop()
-            headings.append((level, tokens[index + 1].content))
+            headings.append((level, heading_text(tokens[index + 1])))
         elif token.type in ATOMIC_BLOCKS:
             blocks.append((offsets[first_line], offsets[after_last_line]))
     append_section(len(markdown))
     return chunks
+
+
+def heading_text(inline) -> str:
+    # Keep the words of a heading and drop inline markup such as **bold**,
+    # which PDF conversion emits for styled headings.
+    parts = [
+        child.content
+        for child in inline.children or ()
+        if child.type in ("text", "code_inline")
+    ]
+    return "".join(parts).strip() or inline.content

@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .blobs import MAX_UPLOAD_BYTES
-from .config import parser_memory_limit_bytes
+from .config import parse_timeout_seconds, parser_memory_limit_bytes
 
 
 class ParseError(Exception):
@@ -106,7 +106,9 @@ EXTENSIONS = {
     ".htm": "html",
     ".pdf": "pdf",
 }
-PARSE_TIMEOUT = 30
+# A 600-page born-digital book takes about 20 seconds; the limit leaves room
+# for larger files within the upload size cap.
+PARSE_TIMEOUT = parse_timeout_seconds()
 
 
 def source_type(path: str, filename: str, content_type: str) -> str:
