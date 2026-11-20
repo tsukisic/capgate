@@ -12,7 +12,7 @@ v1.0 面向单人自部署：pi、Codex 等客户端把 base URL 指向网关即
 
 ## 运行
 
-安装 Docker Compose v2.24.0 或更新版本后，在仓库根目录执行：
+安装 Docker Compose v2.24.0 或更新版本。使用示例配置入库时，先在宿主机的 `18080` 端口提供 OpenAI 兼容的 `BAAI/bge-m3` embedding 服务，或挂载配置以指向可访问的 1024 维 BGE-M3 服务。在仓库根目录执行以下命令。
 
 ```bash
 docker compose -f deploy/docker-compose.yml up --build
@@ -23,7 +23,7 @@ docker compose -f deploy/docker-compose.yml exec kb python -m kb_service.healthc
 docker compose -f deploy/docker-compose.yml exec postgres psql -U gw -d gw -c 'table gw.projects'
 ```
 
-Compose 等 ParadeDB（PG 17）健康，依次执行 `gw` 与 `kb` 迁移，再启动网关和知识库。数据库保存在 `pgdata` 卷中，知识库原文件存储目录挂载 `kbdata` 卷。网关经 Compose 网络连接 `kb:50051`，知识库 gRPC 端口只在该网络内监听。网关管理调用与知识库回调使用同一个内部服务令牌。打开面板的「文档」可上传文件、查看入库任务并预览切块。容器内使用镜像附带的 `config.example.yaml`，运行配置可挂载到 `/app/config.yaml`；`deploy/.env` 可选，供运行时环境变量使用。开发库用户名和密码均为 `gw`，数据库端口只绑定本机。
+Compose 等 ParadeDB（PG 17）健康，依次执行 `gw` 与 `kb` 迁移，再启动网关和知识库。数据库保存在 `pgdata` 卷中，知识库原文件存储目录挂载 `kbdata` 卷。网关经 Compose 网络连接 `kb:50051`，知识库 gRPC 端口只在该网络内监听。网关管理调用与知识库回调使用同一个内部服务令牌。网关与知识库就绪后，打开面板的「文档」上传 Markdown、纯文本、HTML 或带文字层的 PDF。任务进入 `done` 后，可以预览生效版本的切块、标题路径与可用页码。容器内使用镜像附带的 `config.example.yaml`，运行配置可挂载到 `/app/config.yaml`；`deploy/.env` 可选，供运行时环境变量使用。开发库用户名和密码均为 `gw`，数据库端口只绑定本机。
 
 ### 从 0.3.0 升级到 0.4.0
 
@@ -66,7 +66,6 @@ mise install
 cp config.example.yaml config.yaml
 docker compose -f deploy/docker-compose.yml up -d postgres migrate
 export GW_DATABASE_URL='postgres://gw:gw@127.0.0.1:5432/gw?sslmode=disable'
-export KB_DATABASE_URL="$GW_DATABASE_URL"
 export GW_KB_SERVICE_TOKEN=local-kb-development
 mise exec -- go run ./cmd/gateway
 ```
@@ -95,7 +94,7 @@ PYTHONPATH=kb:kb/generated mise exec -- uv run --project kb --locked python -m k
 
 `embed-default` 经非流式 `POST /v1/embeddings` 调用 1024 维的 `BAAI/bge-m3`。示例的 `base_url` 面向 Compose：网关容器经 `host.docker.internal` 访问宿主机端口（Compose 为网关声明了 `host-gateway` 映射，Linux 上同样可用）；直接在宿主机运行网关时改为 `127.0.0.1`。示例的 embedding 上游未设 `api_key_env`，网关不发送 `Authorization`；服务开启鉴权时为该上游设置 `api_key_env` 并注入对应环境变量。`GET /v1/models` 列出能力名，调用入口按能力种类校验模型。
 
-启用知识库回调时，将 `auth.kb_service_token_env` 设为保存内部服务令牌的环境变量名，例如 `GW_KB_SERVICE_TOKEN`。网关启动时读取令牌。启用门锁后，服务令牌必须是有别于门锁和开发默认值的非空值。知识库回调时用该令牌做 Bearer 认证，并传入 `X-Parent-Request-Id`。请求详情可查看归属、调用方、尝试结果及子请求，父子请求 ID 均可点击跳转。
+启用知识库回调时，将 `auth.kb_service_token_env` 设为保存内部服务令牌的环境变量名，例如 `GW_KB_SERVICE_TOKEN`。网关启动时读取令牌。启用门锁后，服务令牌必须是有别于门锁和开发默认值的非空值。门锁令牌供外部客户端与面板使用，内部服务令牌供 gRPC 和知识库回调使用。知识库回调时用该令牌做 Bearer 认证，并传入 `X-Parent-Request-Id`。请求详情可查看归属、调用方、尝试结果及子请求，父子请求 ID 均可点击跳转。
 
 代理按候选顺序最多尝试三次。首个有效内容前暂存响应，连接失败、429、5xx 或提前断流等故障触发回退，400 等上游请求错误直接返回。流式有效内容提交后发生断流时，代理按客户端协议发送错误帧。每个上游 ID 的 `max_concurrency` 限制进程内在途尝试数。容量满时跳过该候选，全部候选因容量满跳过时返回 429 `upstream_capacity`。
 
@@ -112,7 +111,7 @@ curl -N localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 | `internal/config` | YAML、环境变量覆盖、类型解析与边界校验 |
 | `internal/call` | 调用、尝试与结构化 Outcome 契约 |
 | `internal/route` | 能力名到候选列表的静态路由 |
-| `internal/protocol` | 配置、调用与账本共用的协议名，以及 /v1 共用的 JSON 错误写出 |
+| `internal/protocol` | Chat、Responses、embedding 协议名与 /v1 共用的 JSON 错误写出 |
 | `internal/protocol/ir` | 两种协议共享的请求、内容、事件、用量与按 Index 累积的 Collector |
 | `internal/protocol/chat` | Chat 请求 parse/build、SSE decode/encode、流式与非流式客户端输出 |
 | `internal/protocol/responses` | Responses 请求 parse/build、上游事件与整包解码、客户端输出状态机 |
@@ -121,9 +120,9 @@ curl -N localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 | `internal/protocol/responses/testdata` | 五组 Responses 上游真实请求、SSE 与 Result golden |
 | `internal/proxy` | `dispatch.go` 组织候选与最终交付，`buffer.go` 暂存输出直至提交，`proxy.go` 与 `cross.go` 负责共用尝试生命周期、同协议透传和 IR 跨协议转换 |
 | `internal/upstreamslots` | 按上游 ID 获取和释放进程内并发槽 |
-| `internal/identity` | 默认身份解析与 Principal 的 context 存取 |
+| `internal/identity` | 默认用户与内部服务身份解析、Principal 的 context 存取 |
 | `internal/requestid` | 请求 ID 的 context 存取 |
-| `internal/admin` | 只读请求列表、详情与能力配置 JSON 接口 |
+| `internal/admin` | 请求列表、含子请求的详情与能力配置只读 JSON 接口 |
 | `internal/ledger` | 请求与尝试持久化、过期 running 清扫 |
 | `internal/pg` | 单个 GORM 连接池 |
 | `internal/pg/pgtest` | 测试启动真实 PostgreSQL 并执行迁移 |
@@ -133,7 +132,7 @@ curl -N localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 | `web` | 控制面板请求列表、详情、能力页、文档页与令牌认证，Vite 开发与构建 |
 | `proto/knowledge/v1` | 网关与知识库的 gRPC 契约 |
 | `internal/gen/knowledge/v1` | 生成的 Go Protobuf 类型和 gRPC 客户端绑定 |
-| `kb/kb_service` | Python gRPC 服务、异步入库 worker、Markdown 解析切块和版本切换 |
+| `kb/kb_service` | Python gRPC 服务、异步解析切块与 embedding、版本发布和延后清理 |
 | `kb/generated/knowledge/v1` | 生成的 Python Protobuf 类型和 gRPC 服务绑定 |
 | `kb/migrations` | 知识库 schema、扩展与检索索引 |
 | `migrations` | 网关纯 SQL 迁移与基础数据 |
