@@ -206,7 +206,7 @@ func TestMCPKnowledge(t *testing.T) {
 		t.Fatalf("tools/list ledger lookup: %v", err)
 	}
 
-	assertCall := func(name, args string, want call.RequestStatus, text string, structured ...string) string {
+	assertCall := func(name, args string, want call.RequestStatus, text string, structured ...string) (string, string) {
 		t.Helper()
 		w := post(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"`+name+`","arguments":`+args+`}}`, "Bearer door", http.StatusOK)
 		var response struct {
@@ -241,7 +241,11 @@ func TestMCPKnowledge(t *testing.T) {
 			row.Client == nil || *row.Client != "mcp-test" || row.TraceID == nil || *row.TraceID != "mcp-trace" {
 			t.Fatalf("unexpected tool request: %+v, attempts=%+v, error=%v", row, attempts, err)
 		}
-		return id
+		var resultText string
+		if len(response.Result.Content) == 1 {
+			resultText = response.Result.Content[0].Text
+		}
+		return id, resultText
 	}
 	const uri = `kb://` + testKBPath
 	readArgs := `{"uri":"` + uri + `#chunk-3","max_chars":64,"version_seq":2}`
@@ -261,7 +265,7 @@ func TestMCPKnowledge(t *testing.T) {
 			"searchable once indexing completes", []string{`"job_id":"` + testKBJob + `"`}},
 	}
 	for _, tc := range cases {
-		id := assertCall(tc.name, tc.args, call.RequestOK, tc.text, tc.structured...)
+		id, _ := assertCall(tc.name, tc.args, call.RequestOK, tc.text, tc.structured...)
 		if tc.name == "save_knowledge" && (<-fake.uploads).ParentRequestId != id {
 			t.Fatal("save metadata did not carry the tool request ID")
 		}
@@ -273,7 +277,10 @@ func TestMCPKnowledge(t *testing.T) {
 	assertCall("save_knowledge", markdownArgs(5<<20), call.RequestOK, "searchable once indexing completes")
 	<-fake.uploads
 	assertCall("save_knowledge", markdownArgs(kb.MaxUploadBytes+1), call.RequestRejected, "10 MiB")
-	assertCall("search_knowledge", `{"query":"busy"}`, call.RequestRejected, "retry the search")
+	_, busyText := assertCall("search_knowledge", `{"query":"busy"}`, call.RequestRejected, "retry the search")
+	if busyText != "query embedding busy; retry the search" {
+		t.Fatalf("unexpected busy search error: %q", busyText)
+	}
 	assertCall("unknown", `{}`, call.RequestRejected, "")
 	assertCall("search_knowledge", `{"query":"empty"}`, call.RequestOK, "No matching passages", `"results":[]`)
 	assertCall("read_document", strings.Replace(readArgs, `"max_chars"`, `"from_chunk":0,"max_chars"`, 1),
