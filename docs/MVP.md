@@ -24,7 +24,7 @@ v1.0 的每个部分都是真实实现，接真实上游、存真实文档，pi 
 | 控制面板 | 真实实现 |
 | 协议与故障测试 | Go 测试内回放真实录制的流并注入故障；整体验收使用真实上游 |
 
-v1.0 简化的是用户和权限这一层：系统里只有一个默认用户，所以不做权限，检索范围就是全部文档；知识库回调网关时只带父请求 id，不签令牌。检索链路里只少了重排，v1.1 加上。
+v1.0 简化的是用户和权限这一层：系统里只有一个默认用户，所以不做权限，检索范围就是全部文档；知识库用内部服务令牌回调网关，并通过父请求 ID 继承归属。v1.2 引入按用户授权的委托令牌。检索链路里只少了重排，v1.1 加上。
 
 ### 2.1 使用形态
 
@@ -51,7 +51,7 @@ v1.0 简化的是用户和权限这一层：系统里只有一个默认用户，
 
 | 项 | 内容 |
 | --- | --- |
-| 写入 | 三种方式：控制面板上传、HTTP 接口上传、Agent 用 `save_knowledge` 写入。支持 Markdown、纯文本、HTML、PDF；每份文档有路径和标签 |
+| 写入 | 三种方式：控制面板上传、HTTP 接口上传、Agent 用 `save_knowledge` 写入。支持 Markdown、纯文本、HTML、带文字层的 PDF。每份文档有路径和标签 |
 | 入库 | 异步任务，依次完成：解析、按标题层级切块、经网关计算 embedding、jieba 分词建关键词索引、版本原子切换。入库失败时旧版本继续服务 |
 | 检索 | 向量与关键词两路召回、RRF 融合、邻块扩展与合并、长度预算；可按路径前缀和标签过滤 |
 | 工具 | `search_knowledge`、`grep_knowledge`、`read_document`、`list_knowledge`、`save_knowledge`，经 `/mcp` 暴露（无状态 Streamable HTTP） |
@@ -60,22 +60,26 @@ v1.0 简化的是用户和权限这一层：系统里只有一个默认用户，
 
 React + TypeScript 单页应用，构建产物打进网关二进制；页面只调用网关的 JSON 接口（DESIGN.md 第 6.7 节）。
 
-- 请求记录（0.1.0）：列表，以及每次调用的详情（每次尝试、协议、首包耗时、token）。
+- 请求记录（0.1.0）：列表与详情，展示协议、首包耗时和 token。0.3.0 增加多次尝试展示，0.4.0 增加父子请求跳转。
 - 能力（0.1.0）：查看当前配置的上游和能力。能力配置写在 YAML 里，改完重启生效。
-- 文档（0.4.0）：上传、列表、编辑标签、查看入库状态、删除。
+- 文档（0.4.0）：展开目录、批量上传、编辑标签、查看生效版本和最新任务、预览切块、软删除。
 
 ### 2.3 组件与依赖
 
 ```text
-pi / Codex ──/v1、/mcp──▶ gateway（Go）──▶ Command Code（Chat、Responses 两个上游条目）
-浏览器 ─────/ui────────▶    │  ▲
-                            │  └── /v1/embeddings 回调 ── kb（Python）
-                            └───── gRPC ──────────────▶   │
-                                                          ▼
-                              PostgreSQL（pgvector）：gw schema 归网关，kb schema 归知识库
+pi / Codex ── /v1、/mcp（1.0.0）──▶ gateway
+浏览器 ────── /ui、JSON API ───────▶ gateway
+
+gateway（Go） ──┬──▶ Command Code（Chat、Responses）
+                ├──▶ BGE-M3（embedding）
+                └──▶ kb（Python），经内网 gRPC
+kb ── /v1/embeddings 回调 ──▶ gateway
+
+ParadeDB ──┬── gw schema 归网关
+           └── kb schema 归知识库
 ```
 
-`docker-compose.yml` 里常驻的只有 `postgres`、`gateway`、`kb` 三个服务；一次性的 `migrate` 在它们启动前执行迁移后退出；协议与故障测试在 Go 测试内回放真实录制的流，整体验收使用真实上游。控制面板打包在 `gateway` 镜像里，Node 只在构建镜像时使用。MVP 不需要 Redis，也不需要 Kafka。
+Compose 的常驻服务为 `postgres`、`gateway` 和 `kb`。`postgres` 健康后，一次性的 `migrate` 依次执行 `gw` 与 `kb` 的迁移，成功退出后启动网关与知识库。控制面板打包在网关镜像里，Node 只在构建镜像时使用。协议与故障测试在 Go 测试内回放真实录制的流，整体验收使用真实上游。MVP 不需要 Redis，也不需要 Kafka。参见 [Compose 配置](../deploy/docker-compose.yml)。
 
 ### 2.4 验收
 
@@ -104,7 +108,7 @@ v1.0 分五个里程碑交付。第一个里程碑一次搭好地基，之后每
 | 0.1.0 地基与透传 | `docker compose up` 起 PG、执行迁移、起网关；pi 用 Chat 协议经网关调用第三方平台，流式输出和按 Esc 取消都正常；每次调用写入 `requests`、`attempts`；门锁令牌、默认身份与归属列就位；SIGTERM 时在途对话输出完再退出；CI 跑 Go 与前端检查 | 请求记录、能力 | Go、Gin、viper、GORM、PostgreSQL（pgvector）、goose、testcontainers、Docker Compose、React + TypeScript + Vite、GitHub Actions |
 | 0.2.0 协议互转 | 协议 IR；Responses 入口 ↔ Chat 上游、Chat 入口 ↔ Responses 上游（Command Code），四种组合流式与非流式都可用；Codex 接入；Go 测试内回放真实录制的流；整体验收使用真实上游 | 请求详情显示入口协议与上游协议 | 无（golden 测试） |
 | 0.3.0 回退与可靠性 | 候选按配置顺序最多尝试三次；首个有效内容前遇可重试故障时回退；流式有效内容提交后失败时按客户端协议写错误帧；每个上游 ID 的进程内并发上限，满载候选跳过，全部满载返回 429；Go 测试内的录制流与故障场景；整体验收使用真实上游 | 请求详情显示多次尝试 | 无 |
-| 0.4.0 知识库入库 | Python 知识库服务；网关 → 知识库的 gRPC；`/v1/embeddings`；异步入库与版本原子切换；入库的 embedding 子调用出现在请求记录里 | 文档页 | Python（uv）、gRPC + buf、psycopg 与 pgvector 客户端、ParadeDB（PG 17 + pg_search）、pymupdf4llm、markdownify |
+| 0.4.0 知识库入库 | Compose 部署知识库，网关经 gRPC 提交任务；支持 Markdown、纯文本、HTML 与带文字层的 PDF；异步解析、切块、经 `/v1/embeddings` 生成向量、写入 BM25 索引、原子切换生效版本与延后清理 | 文档页（目录、上传、任务、切块预览、标签、删除），请求详情显示入库的 embedding 子调用 | Python + uv、gRPC + buf、psycopg、httpx、ParadeDB（PG 17，pg_search、pgvector、pg_trgm）、markdown-it-py、pymupdf4llm / PyMuPDF、Beautiful Soup、markdownify |
 | 1.0.0 检索与 MCP | 混合检索与装载；`/mcp` 与五个工具；第 2.4 节全部验收通过 | 无新页面 | MCP go-sdk |
 
 Milestone 以版本号命名，该里程碑最后一个 PR 提升 `VERSION`，合并后打 `v<版本>` tag。v1.1 起每个版本一个里程碑：1.1.0 到 1.5.0。
@@ -119,8 +123,8 @@ Milestone 以版本号命名，该里程碑最后一个 PR 提升 `VERSION`，�
 | --- | --- | --- |
 | Principal 解析中间件 | `DefaultResolver`：校验可选的 static token，然后返回 `{project: default, consumer: me}` | 换成 `api_key` 或 `jwt` 实现，下游代码不变 |
 | 归属列 | `requests`、`kb.documents` 等表从第一版起就有 `project_id` 和 `consumer_id`（或 `created_by`），文档路径按 `(project_id, path)` 保证唯一 | 不需要改表 |
-| 查询过滤与授权 | 查询使用默认项目。`Search` 预留 `scope` 和 `tags`，`Grep` 预留 `scope`。`List` 按 `prefix` 和 `tags` 过滤，`Read` 按 URI 和块分页参数读取 | v1.2 通过 gRPC metadata 传入委托令牌，将授权的项目、前缀和标签应用到各查询，并与请求自带的过滤条件取交集 |
-| 子调用归属 | 知识库回调网关时带 `X-Parent-Request-Id`，网关在内网里信任这个头，按父请求的归属记账 | 换成签名的委托令牌，放在同一个位置 |
+| 查询过滤与授权 | 查询使用默认项目。`Search` 按 `scope` 和 `tags` 过滤，`Grep` 按 `scope` 过滤，见 [检索与装载](DESIGN.md#66-检索与装载-v10重排-v11)。`List` 按 `prefix` 和 `tags` 过滤，`Read` 按 URI 和块分页参数读取 | v1.2 通过 gRPC metadata 传入委托令牌，将授权的项目、前缀和标签应用到各查询，并与请求自带的过滤条件取交集 |
+| 子调用归属 | 知识库回调时携带内部服务令牌与 `X-Parent-Request-Id`，网关认证 `svc:kb` 后按父请求归属记账 | v1.2 用服务 API Key 与签名的委托令牌 |
 | 调用结果 | 代理层返回结构化的 `Outcome`（状态、用量、首包时间），而不只是往响应里写字节 | 账本、计费、结算都读 `Outcome`，代理层不改 |
 | 上游候选 | 静态路由返回有序候选；代理逐个尝试，使用进程内上游槽 | v1.3 为同一候选循环接入跨实例共享租约 |
 | 面板与接口 | 面板是 JSON 接口的一个调用方，和 pi、脚本使用同一套接口 | 每个版本只加接口和页面，已有接口与页面保持不变 |
@@ -136,7 +140,7 @@ Milestone 以版本号命名，该里程碑最后一个 PR 提升 `VERSION`，�
 
 | 版本 | 一句话 | 新增依赖 |
 | --- | --- | --- |
-| **v1.0 MVP** | 一个人能用：协议中转 + 知识库 + 面板；分五个里程碑（第 2.6 节） | Go、PostgreSQL（pgvector）、React + TypeScript、Python |
+| **v1.0 MVP** | 一个人能用：协议中转 + 知识库 + 面板；分五个里程碑（第 2.6 节） | Go、ParadeDB、React + TypeScript、Python |
 | v1.1 检索质量 | 知道检索链路每一步值不值 | 无（rerank 是一个新的上游能力） |
 | v1.2 项目与用户 | 一个产品方管理多个用户、配置权限 | 无（JWT 签名库） |
 | v1.3 多实例与准入 | 两个网关实例共享并发与额度 | Redis、Prometheus |

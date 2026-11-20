@@ -9,6 +9,7 @@ from psycopg import IsolationLevel, sql
 
 from .blobs import UPLOAD_PREFIX, blob_lock_key, stored_blobs
 from .config import Settings
+from .overlaps import recover_legacy_overlaps
 
 logger = logging.getLogger(__name__)
 BATCH_SIZE = 100
@@ -140,4 +141,10 @@ async def run_cleanup(settings: Settings) -> None:
             await clean_once(settings)
         except (psycopg.Error, OSError) as error:
             logger.warning("knowledge cleanup pass failed (%s)", type(error).__name__)
+        try:
+            await recover_legacy_overlaps(settings)
+        except psycopg.Error as error:
+            logger.warning(
+                "chunk overlap recovery pass failed (%s)", type(error).__name__
+            )
         await asyncio.sleep(settings.cleanup_interval_seconds)

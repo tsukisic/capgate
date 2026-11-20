@@ -119,8 +119,9 @@ class Jobs:
 
             await db.cursor().executemany(
                 """
-                INSERT INTO kb.chunks (version_id, ord, heading_path, text, page_start, page_end, embedding)
-                VALUES (%s, %s, %s, %s, %s, %s, %s::vector)
+                INSERT INTO kb.chunks
+                    (version_id, ord, heading_path, text, page_start, page_end, embedding, overlap_chars)
+                VALUES (%s, %s, %s, %s, %s, %s, %s::vector, %s)
                 """,
                 [
                     (
@@ -131,6 +132,7 @@ class Jobs:
                         chunk.page_start,
                         chunk.page_end,
                         vector,
+                        chunk.overlap_chars,
                     )
                     for chunk, vector in zip(chunks, vectors, strict=True)
                 ],

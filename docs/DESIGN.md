@@ -274,9 +274,9 @@ type IdentityResolver interface {
 | 击穿 | 一个套餐被修改后，用这个套餐的大量并发请求同时发现缓存失效，同时回源 | 进程内用 `singleflight` 按 `consumer_id` 合并回源，同一时刻每个实例只有一个请求查 PG |
 | 雪崩 | 同一时间写入的大量缓存同时到期 | TTL 加 ±10% 随机抖动 |
 
-### 5.3 代理调用：委托令牌 [v1.2]
+### 5.3 代理调用 [内部服务令牌 0.4.0，委托令牌 v1.2]
 
-0.4.0 起，知识库通过 `Authorization: Bearer <内部服务令牌>` 和 `X-Parent-Request-Id` 回调网关的 `/v1`。网关用 [配置](../config.example.yaml) 指定的环境变量读取令牌，识别调用方 `svc:kb`。服务身份必须提供一个存在的父请求 ID，已结束的父请求也可以归属子调用。MCP 的 `search_knowledge` 和 `save_knowledge` 将已持久化的工具请求 ID 传给知识库。前者在同步检索中使用它，后者将它与入库任务一起持久化，供后台 worker 回调。网关继承父请求的 `project_id`、`consumer_id`，写入 `parent_request_id` 与 `caller_id`。缺少父请求头、父请求不存在或普通调用者携带该头时返回 400。v1.2 为多个用户引入下面的委托令牌。
+0.4.0 起，知识库通过 `Authorization: Bearer <内部服务令牌>` 和 `X-Parent-Request-Id` 回调网关的 `/v1`。网关用 [配置](../config.example.yaml) 指定的环境变量读取令牌，识别调用方 `svc:kb`。服务身份必须提供一个存在的父请求 ID，已结束的父请求也可以归属子调用。MCP 的 `search_knowledge` 和 `save_knowledge` 将已持久化的工具请求 ID 传给知识库。前者在同步检索中使用它，后者将它与入库任务一起持久化，供后台 worker 回调。网关继承父请求的 `project_id`、`consumer_id`，写入 `parent_request_id` 与 `caller_id`。缺少父请求头、父请求不存在或普通调用者携带该头时返回 400 `invalid_parent_request`。归属校验见 [服务身份中间件](../internal/server/attribution.go)。v1.2 为多个用户引入下面的委托令牌。
 
 门锁启用时，网关启动校验要求内部服务令牌与门锁及开发默认值均不同。开发默认值定义为 [DevelopmentKBServiceToken](../internal/config/config.go)，[Compose](../deploy/docker-compose.yml) 在未设置 `KB_SERVICE_TOKEN` 时回退到同一个值，配置测试校验两处一致。Compose 用 `KB_SERVICE_TOKEN` 向两端配置同一个自选令牌。
 
@@ -309,9 +309,9 @@ type IdentityResolver interface {
 
 ### 6.1 模型 [v1.0；rerank v1.1；HTTP 工具 v1.2]
 
-上游、候选顺序和并发配置以 [配置示例](../config.example.yaml) 为准。每项能力至少有一个候选。启动时校验引用、URL 和候选的协议种类。Chat 能力使用 Chat 或 Responses 上游，embedding 能力使用 embedding 上游。密钥通过 `api_key_env` 指向进程环境变量；不设 `api_key_env` 的上游（如未开启鉴权的自建服务）不发送 `Authorization`，设了但变量为空时该候选记为缺少密钥。候选并发行为见 §4.3。
+上游、候选顺序和并发配置以 [配置示例](../config.example.yaml) 为准。每项能力至少有一个候选。启动时校验引用、URL 和候选的协议种类。Chat 能力使用 Chat 或 Responses 上游，embedding 能力使用 embedding 上游。声明 `api_key_env` 时，网关从指定环境变量读取密钥，变量为空会使该候选失败。自建服务可用无鉴权配置。候选并发行为见 §4.3。
 
-Embedding 与 rerank 部署在自建 GPU 机器上的 OpenAI 兼容服务中，作为网关上游配置。0.4.0 的 `embed-default` 使用 `BAAI/bge-m3`（1024 维），示例为该上游配置一个并发槽。BGE 服务单次接收最多 256 条输入、请求体最多 2 MiB，满载返回 429 与 `Retry-After`。检索与入库争用并发槽的退避随 1.0.0 引入。
+`embed-default` 通过 OpenAI 兼容接口访问自建 BGE-M3 服务。网关根据上游配置连接服务，容器和本地进程的访问地址见 [运行说明](../README.md#运行)。0.4.0 的入库 worker 对 429 退避，见 §6.5。检索与入库共享上游并发槽从 v1.0 起，rerank 能力从 v1.1 起。
 
 后续版本在同一个能力模型上扩展，新增的配置形状如下（上游与候选写法同配置示例）：
 
@@ -356,18 +356,16 @@ pi 1.5.2 和 Codex CLI 0.171.0 使用独立配置及 Bearer 认证连接 go-sdk 
 | pi 1.5.2 | `2025-11-25` | `application/json, text/event-stream` |
 | Codex CLI 0.171.0 | `2025-06-18` | `text/event-stream, application/json` |
 
-### 6.3 知识库服务：边界与通信 [v1.0]
+### 6.3 知识库服务：边界与通信 [入库 0.4.0，检索 v1.0]
 
-知识库是独立的 Python 服务，使用 `grpc.aio` 接收网关调用，使用 `psycopg` 访问自己的 `kb` schema。两个服务使用独立的连接串，Compose 中连接同一个 ParadeDB 实例。调用有两个方向。
+知识库是独立的 Python 服务，使用 `grpc.aio` 接收网关调用，使用 `psycopg` 访问自己的 `kb` schema。两个服务使用独立的连接串，Compose 中连接同一个 ParadeDB 实例。
 
-| 方向 | 协议 | 用途 | 认证 |
-| --- | --- | --- | --- |
-| 网关 → 知识库 | gRPC，只监听内网 | 检索、精确匹配、读取、列目录、上传、查任务、删除、更新标签 | metadata `authorization` 带 `Bearer <内部服务令牌>`，由服务端拦截器校验；`x-delegation` 带委托令牌（第 5.3 节） |
-| 知识库 → 网关 | HTTP `/v1`，和外部客户端相同 | embedding、rerank | `svc:kb` 的 API Key + `X-On-Behalf-Of` 委托令牌（v1.0 为内部服务令牌 + `X-Parent-Request-Id`，见第 5.3 节） |
+| 方向 | 0.4.0 | 后续版本 |
+| --- | --- | --- |
+| 网关 → 知识库 | 内网 gRPC 提交文档、查任务、列目录、读生效版本、更新标签和软删除。服务端拦截器校验 metadata 中的 Bearer 内部服务令牌 | v1.0 接入检索和精确匹配，v1.2 增加 `x-delegation` 委托令牌 |
+| 知识库 → 网关 | 经公开的 `/v1/embeddings` 回调，携带 Bearer 内部服务令牌与 `X-Parent-Request-Id`，复用候选回退、并发槽与账本 | v1.1 增加 rerank，v1.2 改用服务 API Key 与 `X-On-Behalf-Of` 委托令牌 |
 
-知识库回调网关走公开的 `/v1` 接口，对网关来说它就是一个普通的消费者。所以知识库的每次子调用都自动经过准入、账本和结算，网关里不需要为它另写一条内部计费路径。
-
-[Knowledge gRPC 契约](../proto/knowledge/v1/knowledge.proto) 生成 Go 与 Python 绑定。上传首帧携带文档路径、类型线索、标签与父请求 ID，后续帧传原文件字节。知识库将文件与任务持久化后返回 `job_id`。此后的入库由后台 worker 执行，回调使用该任务的父请求 ID 和独立的 HTTP 超时。
+网关与知识库共用一份契约生成 Go 和 Python 绑定。上传走客户端流，首帧传元数据，随后传文件字节。知识库将文件与任务持久化后返回 `job_id`，worker 使用该任务的父请求 ID 和独立的 HTTP 超时回调网关。健康检查使用同一内部服务令牌，知识库能查询已迁移的文档表时返回 `SERVING`。参见 [gRPC 契约](../proto/knowledge/v1/knowledge.proto)、[服务端拦截器与健康检查](../kb/kb_service/server.py)及 [运行配置](../README.md#运行)。
 
 | 消息 | 字段与语义 |
 | --- | --- |
@@ -380,11 +378,7 @@ pi 1.5.2 和 Codex CLI 0.171.0 使用独立配置及 Bearer 认证连接 go-sdk 
 
 Search 和 Grep 的 RPC `uri` 均为无片段的文档 URI。网关用零基 `hit_chunk` 拼出模型引用 `kb://<path>#chunk-N`。引用按读取时的生效版本解析；Search、Grep、Read 都返回所读的 `version_seq`，续读时带上它，文档在两次读取之间发布了新版本时，调用方得到明确错误并从头读取，而不会把两个版本的块拼在一起。
 
-检索类调用沿用网关传入的 gRPC 时限。知识库使用 `context.time_remaining()` 计算同步回调的 HTTP 超时。网关取消检索时，gRPC 取消知识库协程，HTTP 连接关闭后网关取消在途上游调用。
-
-知识库的 gRPC Health Check 使用同一内部服务令牌，能够访问已迁移的知识库时返回 `SERVING`。服务地址和配置见 [README](../README.md#运行)。
-
-网关为检索类调用设置 deadline（默认 15s）。工具 handler 的 `context` 何时会因客户端断开而取消，取决于 MCP 协议版本，见第 6.2 节。
+v1.0 网关为检索类调用设置 15 秒时限。知识库把 `context.time_remaining()` 换算为单调时钟上的截止时间，统一约束 HTTP 回调、退避和数据库查询。网关取消检索时，gRPC 取消知识库协程，HTTP 连接关闭后网关取消在途上游调用。工具 handler 的取消行为取决于 MCP 协议版本，见第 6.2 节。
 
 ### 6.4 工具设计 [v1.0]
 
@@ -516,9 +510,9 @@ runbooks/redis/high-memory.md  （high-memory，redis，5 块）
 
 工具及其 embedding 子调用各自入账，在请求详情里按父子关系展示。rerank 子调用和按次计价分别随 v1.1 和 v1.2 引入。
 
-### 6.5 入库 [v1.0]
+### 6.5 入库 [0.4.0；MCP 写入 v1.0；写授权 v1.2]
 
-网关记录上传请求，把上传者和父请求 ID 一并发送给知识库。v1.2 起，网关要求上传路径落在写授权内，并签发 24 小时入库令牌。知识库落盘并提交入库任务后，HTTP 上传返回 202 与 `job_id`，MCP 工具结果立即返回相同的 `job_id`。
+面板与 HTTP 上传共用网关文档接口。网关在接收文档时记录请求，把上传者和父请求 ID 一并发送给知识库。v1.2 起，网关要求上传路径落在写授权内，并签发 24 小时入库令牌。知识库落盘并提交入库任务后，HTTP 上传返回 202 与 `job_id`，MCP 工具结果立即返回相同的 `job_id`。
 
 ```text
 控制面板 ── POST /api/kb/documents ──▶ 网关：记录 requests(kind=ingest)
@@ -528,46 +522,42 @@ Agent ── MCP save_knowledge ─────────▶ 网关：记录 r
 入库 worker（知识库进程内）：领取任务 → 解析 → 切块 → 批量 embedding（回调网关）→ 发布版本
 ```
 
-1. **上传与版本分配**。原文件以流计算 SHA-256，临时文件同步后原子改名，以摘要作为存储卷内的文件名。文档、版本和任务使用 UUIDv4。上传事务持有文档行锁，在同一路径下串行递增版本序号，并同时建立 `pending` 版本与任务。重新上传软删路径时恢复原文档并分配新版本。文件和上传入口见 [原文件存储](../kb/kb_service/blobs.py) 与 [文档 RPC](../kb/kb_service/documents.py)。
-2. **领取与重试**。进程内有两个 worker，通过 `FOR UPDATE SKIP LOCKED` 领取任务。租期两分钟，每 30 秒续期。每次领取增加尝试次数，续期和写入要求次数匹配且租约有效。失去租约的任务由其他 worker 重新领取，可重试故障最多尝试三次，重试间隔从一秒起按指数增长。任务执行可重复，发布权由有效租约约束。见 [任务状态](../kb/kb_service/jobs.py) 与 [worker](../kb/kb_service/worker.py)。
-3. **去重**。新版本的 SHA-256 与解析类型都与当前生效版本相同时（同样的字节换一种解析器会得到不同正文，需要重新处理），任务直接 `done`，版本记为 `skipped`，读取继续使用现有版本和向量。并发任务可能同时开始计算，发布时会在文档行锁下再次比较摘要与解析类型。
-4. **解析**。按文件类型选择 [解析器](../kb/kb_service/parsers.py)，输出统一文档格式。正文为 Markdown，PDF 另带按正文排序、互不重叠的半开字符区间及原文件页码。UTF-8 Markdown 和纯文本保留原文。HTML 剥离脚本、样式等不可见节点，再转换为 Markdown。PDF 用 pymupdf4llm 的规则模式逐页生成 Markdown，跳过没有可提取文字的页。此类页计入版本的扫描页数，`List` 返回生效版本的计数，`GetJob` 返回该任务对应版本的计数。全扫描文档以“扫描件需要 OCR，当前不支持”失败。解析和切块在同一个独立子进程中执行，沿用上传大小上限，Linux 用 [解析内存设置](../kb/kb_service/config.py) 限制子进程的地址空间。硬超时默认 120 秒（`KB_PARSE_TIMEOUT_SECONDS`；约 600 页的文字层书籍实测约 20 秒），超时后杀死并回收进程。标题路径取标题的纯文本，去掉粗体等行内标记。子进程回传切好的块与版本扫描页数，主进程限制回传字节数。超时、异常退出、解析错误或回传超限均使任务失败。
-5. **切块**。按顶层 Markdown 标题建立层级路径，同一标题段内约 500 个近似 token 一块，普通文本相邻块重叠至多约 50 个。汉字、假名、韩文、标点与其他独立符号逐字计数，其余词字符每连续至多 12 字符计一个，空白跳过。表格与代码块按原文整块保留，超长块可以超过切块目标。按源区间推导页码，详见 [切块](../kb/kb_service/chunks.py)。
-6. **向量与索引**。向量输入由文档标题、标题路径和块正文组成。每批至多 64 块且 JSON 请求不超过 2 MiB。单块超出请求限制时任务失败。回调网关使用内部服务令牌和上传的父请求 ID。429 每批最多就地重试两次，等待按 `Retry-After`，缺省按指数退避。需等待超过 30 秒或就地次数耗尽时交给任务重试，仍保留等待提示，提示最多计一天。响应须提供 1024 维向量与实际模型名，版本用该模型名与查询向量保持一致。写块时 ParadeDB 使用 jieba 维护 BM25 索引。见 [embedding 回调](../kb/kb_service/embeddings.py)。
-7. **发布**。写入块、版本标为 `ready`、切换生效指针与任务标为 `done` 在同一事务完成。文档记录发布序号 `published_seq`：版本序号高于它时才更新指针并推进该序号，按重复跳过的版本同样推进它。因此旧任务晚完成也只能供后续清理，最新一次上传的内容始终可见。终止失败时任务和版本同一事务标为 `failed`，查询继续读此前的生效版本。软删由文档状态控制可见性，发布在文档行锁下更新版本和指针。软删文档在保留期内可以通过重新上传恢复，版本切换与软删后的数据回收由定时任务执行。
+1. **上传与版本分配**。原文件以 SHA-256 寻址，临时文件写完后原子改名。上传事务通过文档行锁串行分配同一路径的新版本，并同时建立 `pending` 版本与任务。重新上传软删路径时恢复原文档并分配新版本。参见 [原文件存储](../kb/kb_service/blobs.py) 与 [文档 RPC](../kb/kb_service/documents.py)。
+2. **领取与重试**。worker 通过租约领取任务，领取次数标识每次尝试。续期、失败和发布都要求次数匹配且租约有效。失去租约的任务可以重新领取，可重试故障在预算内退避。任务执行可以重复，发布权由有效租约约束。参见 [任务状态](../kb/kb_service/jobs.py) 与 [worker](../kb/kb_service/worker.py)。
+3. **去重**。新版本的摘要与解析类型都与当前生效版本相同时，任务记为 `done`、新版本记为 `skipped`，继续读取原有版本和向量。并发任务可能同时开始计算，发布时在文档行锁下再次比较。
+4. **解析**。Markdown 和纯文本保留 UTF-8 原文。HTML 清除脚本、样式等不可见节点，再转为 Markdown。PDF 用规则模式提取文字层，以正文中的字符区间关联原文件页码。无可提取文字的页计入扫描页数，全扫描文档入库失败。gRPC 的 `List` 返回生效版本的扫描页数，`GetJob` 返回任务对应版本的计数。解析、结构分析和切块在同一子进程中执行。主进程限制回传字节数，超限时任务失败；超时后杀死并回收子进程。Linux 另限制子进程地址空间。参见 [解析器](../kb/kb_service/parsers.py) 与 [运行配置](../README.md#运行)。
+5. **切块**。按 Markdown 标题建立层级路径，在同一标题段按近似 token 度量切分，普通文本相邻块保留重叠。表格与代码块整体保留，可以超过切块目标。PDF 块由正文区间映射到页码。参见 [切块](../kb/kb_service/chunks.py)。
+6. **向量与索引**。向量输入由文档标题、标题路径和块正文组成。worker 分批回调网关，遇到 429 按 `Retry-After` 或指数退避重试，超过批次等待或重试预算后交还任务调度。各批必须使用同一模型，向量须符合数据库列维度。写块时 ParadeDB 使用 jieba 维护 BM25 索引。参见 [embedding 回调](../kb/kb_service/embeddings.py) 与 [知识库初始化迁移](../kb/migrations/00001_init.sql)。
+7. **发布**。写入块、将版本标为 `ready` 与将任务标为 `done` 在同一事务完成。发布序号是成功处理（含去重跳过）的最高序号。新版本成功时，只有序号高于当前发布序号才切换生效指针，且切换也在该事务内完成。终止失败时任务和版本在同一事务中标为 `failed`，旧的生效版本继续可读。参见 [发布事务](../kb/kb_service/jobs.py)。
 
-单实例知识库在开始接收上传前回收存储目录里遗留的暂存文件。原文件的摘要命名将它们与暂存文件区分开。
+单实例知识库在开始接收上传前回收存储目录里遗留的暂存文件。
 
-**延后清理**。知识库进程启动时执行首轮清理，之后按配置的间隔继续。清理分批提交，失败会记录日志，后续轮次继续处理。
+软删除立即隐藏文档，旧版本与软删文档的块和文件引用延后回收。清理与发布、恢复上传使用同一文档行锁，锁定后复查生效指针与任务状态。可见文档的生效版本和仍在入库的版本保留。曾可能生效的旧版本以当前生效版本的发布时间作为退出生效的保守界限。清理在同一事务中删除过期块、释放文件引用，并清除被回收的软删文档生效指针。文档、版本和任务记录继续用于追溯，原路径重传仍递增版本序号。
 
-- 清理保留可见文档的生效版本，以及任何状态为 `pending` 或 `indexing`、或有待执行或运行中任务的版本。软删文档的全部版本至少保留到软删时间加保留期。可见文档的非生效版本从创建或完成发布的较晚时间起保留，曾可能生效的版本还保留至当前生效版本的发布时间加保留期。现有版本记录保存发布时间，因此用当前生效版本的发布时间作为旧版本退出生效的保守界限。
-- 清理与发布、恢复上传串行使用同一文档行锁。清理跳过已锁定的文档，锁定后重新检查指针和任务状态，再在同一事务内删除过期版本的块并清空其 `blob_path`。过期软删文档的指针若指向本批被清理的版本，也在该事务内清除。文档、版本和任务记录保留用于追溯，原路径重传仍分配递增版本序号。清除指针后，同内容重新上传会重新入库。
-- 原文件以 SHA-256 命名。上传在收完临时文件后取得按摘要派生的 PostgreSQL 事务级 advisory lock，持锁改名并提交版本与任务。清理取得同一把锁后，用新的数据库快照确认所有版本都已释放该文件引用，再删除文件。共享同一摘要的版本只在最后一个引用释放后回收原文件。数据库提交与文件删除之间发生故障时，下轮从存储卷重新发现孤立文件。见 [清理任务](../kb/kb_service/cleanup.py)。
+上传和清理使用同一把按原文件摘要派生的事务级 advisory lock。清理持锁时以新的数据库快照检查引用，最后一个引用释放后才删除共享文件。数据库提交后遗留的孤立文件由后续轮次回收。参见 [清理任务](../kb/kb_service/cleanup.py) 与 [原文件存储](../kb/kb_service/blobs.py)。
 
-入库是交给 worker 执行的任务，需要租约、重试和单一发布者，所以用知识库自己库里的任务表。网关侧的用量和权益是已经发生的事实，需要被多个订阅方消费，v1.4 起走 Kafka。两者各用各的机制。
+入库任务需要租约、重试和单一发布者，由知识库任务表协调。网关侧的用量和权益变更供多个订阅方消费，v1.4 起走 Kafka。
 
-检索时查询向量必须由版本记录的同一模型计算。更换 embedding 模型等于对所有文档创建新版本。
+检索时查询向量必须由版本记录的同一模型计算。更换 embedding 模型需要为文档创建新版本。
 
-`Read` 用 `kb://<path>` 读取生效版本的连续块，到达字符预算或响应大小预算时返回下一块序号。第一块整体返回，以便读完超出字符预算的表格和代码块。`List` 展示前缀下的直接子目录和文档，分别报告生效版本与最新任务，便于显示更新中的状态。参见 [文档 RPC](../kb/kb_service/documents.py)。
+`Read` 按 `kb://<path>` 分页读取生效版本的连续块，达到预算后返回下一块序号，首块完整交付。目录 `List` 返回直接子项，分别报告生效版本与最新任务，以便页面同时展示可读内容和更新状态。参见 [文档 RPC](../kb/kb_service/documents.py)。
 
 ### 6.6 检索与装载 [v1.0；重排 v1.1]
 
-`Search` 的处理流程：
+0.4.0 提供向量与关键词索引，检索与精确匹配从 v1.0 起接入。
+
+`Search` 的处理流程见 [检索实现](../kb/kb_service/retrieval.py)。
 
 1. **范围**。Search 和 Grep 在召回前应用 `scope`，省略时使用整个可读范围。以 `/` 结尾时按字面目录前缀匹配，例如 `runbooks/redis/` 包含子目录中的文档。其他值按完整相对路径精确匹配。目录前缀与路径中的 `%`、`_` 都是普通字符。Search 的 `tags` 与 List 一致，空列表放行所有标签，非空列表命中任一标签即可（`tags && ...`）。路径与标签同时满足才纳入候选。可读范围在 v1.0 为整个项目，v1.2 起由令牌里的 `rp`、`rt` 限定。
-2. **查询向量**。经网关调用 `embed-default`，v1.0 使用服务令牌与 `X-Parent-Request-Id`，见第 6.3 节。
-3. **两路召回**，都只看生效版本、都按范围过滤：
-   - 向量召回 top 50：HNSW 索引，余弦距离。
-   - 关键词召回 top 50：`pg_search` 按索引的 jieba 分词器处理查询，按 BM25 得分排序。
-4. **融合**：RRF（k = 60），取前 30。
-5. **重排**（v1.1；v1.0 直接取 RRF 前 `top_k`）：经网关调用 `rerank-default`，取前 `top_k`。重排失败或超时时退回 RRF 顺序，`structuredContent` 里标记 `reranked: false`。
-6. **装载**：
-   - 邻块扩展：命中块的前后各一块，只要它们属于同一个标题段落就并入。
-   - 合并去重：同一文档里相邻或重叠的块合成一段。
-   - 装载总长度上限为 6000 字符（可配）。优先保留命中块正文，超出预算时从低分段落开始舍弃。超长命中块截短时设置 `truncated`。
-   - 每段保留覆盖范围，以及用于引用的 `hit_chunk`，见第 6.3 节。
+2. **查询向量**。经网关调用 `embed-default`，使用服务令牌与 `X-Parent-Request-Id`。HTTP 429 沿用 [入库的等待规则](../kb/kb_service/embeddings.py)，最多重试两次。重试耗尽返回可重试的 `RESOURCE_EXHAUSTED`，整体时限耗尽返回 `DEADLINE_EXCEEDED`，客户端取消时结束等待或在途调用。
+3. **两路召回**。获取查询向量后开启只读 `REPEATABLE READ` 事务。关键词召回、向量召回和装载共用同一快照，发布切换时一次检索只看到其中一个生效版本。
+   - **关键词**。按 `pdb.jieba` 分词，保留含字母或数字的词。词数组为空时跳过。使用绑定的词数组做全词匹配，限定项目、未软删文档、生效版本、路径和标签后取 BM25 前 50。
+   - **向量**。在同样的范围内，额外限定版本的 `embedding_model` 等于查询回调返回的实际模型名，按余弦距离取前 50。规划器可选择范围内精确排序或 HNSW 迭代扫描。HNSW 召回可能少于 50，赋名次前按实际距离重排，并以块 ID 打破距离并列。
+4. **融合**。按块 ID 合并两路排名，用 RRF（k = 60）计分，并列时按块 ID 排序，取前 30。v1.0 从中取前 `top_k`，默认 8、上限 20，`reranked` 为 `false`。
+5. **重排**（v1.1）。经网关调用 `rerank-default`，取前 `top_k`。失败或超时时沿用 RRF 顺序，`reranked` 为 `false`。
+6. **装载**。按分数先分配命中块正文，再加入同版本、同标题路径的前后各一块。相邻块合并为一段，共享的源文本保留一次。每段引用得分最高的命中块，并保留覆盖范围。总字符预算由 [`KB_SEARCH_MAX_CHARS`](../kb/kb_service/config.py) 控制，默认 6000。预算不足时舍弃低分命中，最高分命中自身超出总预算时截短并设置 `truncated`。
 
-`Grep` 用 `text ~* pattern` 匹配，字面模式先转义模式字符，配合 `pg_trgm` 的 GIN 索引加速。先按范围筛块，再返回命中行。`Read` 按 `ord` 顺序读取连续的块。
+`Grep` 按路径读取可见版本，按块序拼接每块新增的正文。字面模式对重建的正文先做大小写不敏感的整篇预筛，通过后再逐行匹配。正则模式直接对原文行执行 PostgreSQL 正则，锚点对应原文行边界。两个模式均为每行保留首次匹配，引用指向匹配起点所在块。重建时按版本 ID 取块，整篇预筛覆盖跨块的字面匹配。SQL 绑定模式参数，事务内的 `statement_timeout` 取剩余时限以内的值。非法表达式映射为 `INVALID_ARGUMENT`，超时映射为 `DEADLINE_EXCEEDED`。按路径、行序返回前 50 条。超长行返回最多 1000 个字符，片段包含首个命中。正则命中本身超过 1000 字符时返回该命中的前 1000 字符。`Read` 按 `ord` 顺序读取连续的块。
 
 ### 6.7 控制面板 [v1.0 起逐版扩展]
 
@@ -584,7 +574,7 @@ Agent ── MCP save_knowledge ─────────▶ 网关：记录 r
 
 | 版本 | 页面 |
 | --- | --- |
-| v1.0 | 0.1.0 提供请求列表、详情和能力页；0.3.0 请求详情按顺序展示多次尝试。0.4.0 文档页提供目录树、批量上传、标签编辑、任务状态、删除与切块预览 |
+| v1.0 | 0.1.0 提供请求列表、详情和能力页；0.3.0 请求详情按顺序展示多次尝试。0.4.0 请求详情提供父子请求跳转，文档页提供目录树、批量上传、标签编辑、任务状态、删除与切块预览 |
 | v1.1 | trace 视图：一次 Agent 任务下的全部模型调用、工具调用和子调用 |
 | v1.2 | 项目、用户、API Key；文档授权（按路径前缀或标签授予读写）；能力与上游配置改为在页面编辑，保存后热加载 |
 | v1.3 | 钱包与充值；用量 |
@@ -592,7 +582,7 @@ Agent ── MCP save_knowledge ─────────▶ 网关：记录 r
 
 0.3.0 的 [请求详情页](../web/src/pages/RequestDetail.tsx) 按接口返回的顺序呈现全部尝试，单独显示入口协议和每次尝试的上游协议。MCP 工具详情显示工具名和终态，通过已有的父子请求链接查看知识库代发的 embedding 调用。
 
-[文档页](../web/src/pages/Documents.tsx) 展开目录时加载直接子项。文件选择器和拖放共用上传表单，每个文件提交一次，完整路径可用于给既有文档上传新版本。页面轮询本次上传的任务，并刷新含待处理文档的目录。表格分别展示生效版本与最新任务。切块预览逐页读取生效正文，显示标题路径和可用页码。修改标签只更新 `kb.documents.tags`，与向量计算独立。
+文档页展开目录时加载直接子项。文件选择和拖放均逐个提交文件，完整路径用于给既有文档上传新版本。页面轮询任务，分别展示生效版本与最新任务。切块预览读取生效正文，展示标题路径与可用页码。标签更新与向量计算独立。参见 [文档页](../web/src/pages/Documents.tsx)和 [文档行及预览](../web/src/pages/DocumentRow.tsx)。
 
 ## 7. 数据模型
 
@@ -606,7 +596,7 @@ requests.protocol_in 记录客户端入口协议，attempts.protocol_out 记录�
 
 基础表 `projects`、`consumers` 与默认行定义见 [初始化迁移](../migrations/00001_init.sql)。`plan_id` 在 v1.0 为可空文本；v1.2 创建 `plans` 后追加迁移建立外键与必填约束。
 
-请求与尝试表见 [请求迁移](../migrations/00002_requests.sql)。0.1.0 引入全部列；parent_request_id 为可空的知识库子调用归属预留（0.4.0）；caller_id 从 0.1.0 起必填，当前写默认用户，v1.2 委托调用支持与计费归属不同的调用者，reserved_amount、cost 为 v1.3 结算预留，分别默认零和空。trace_id 从 X-Trace-Id 读取。consumer_id/trace_id 与 started_at 索引支持过滤，started_at 与 id 支持稳定分页，running 部分索引支持清扫。
+请求与尝试表见 [请求迁移](../migrations/00002_requests.sql)。0.4.0 的上传账本以 `kind=ingest` 记录任务提交结果。知识库的 embedding 子请求通过 `parent_request_id` 关联上传请求，`caller_id` 写 `svc:kb`，项目与消费者继承父请求。普通请求的 `caller_id` 取消费者 ID。按父请求读取直接子请求使用 [父请求索引](../migrations/00003_requests_parent_index.sql)。`reserved_amount`、`cost` 为 v1.3 结算预留，分别默认零和空。trace_id 从 X-Trace-Id 读取。consumer_id/trace_id 与 started_at 索引支持过滤，started_at 与 id 支持稳定分页，running 部分索引支持清扫。
 
 requests.status 使用 running | ok | rejected | upstream_failed | broken_after_output | client_canceled | abandoned；attempts.outcome 使用 ok | retryable_error | fatal_error | timeout | broken_after_output | canceled。RequestStatus 与 AttemptOutcome 在 call 包定义类型化常量，供账本与查询复用；有尝试时由 call.Attempt.Terminal 映射传输结果，原因码写 attempts.error。首次尝试前结束时，客户端取消记 client_canceled，请求时限到期或停机取消记 upstream_failed，账本更新请求终态和耗时。整体请求 deadline 到期使用 request_timeout，流中空闲超时使用 upstream_idle_timeout；输出前整体请求 deadline 映射 upstream_failed/timeout，空闲超时映射 upstream_failed/retryable_error；输出后均映射 broken_after_output。首个有效内容时间（FirstOutputAt）存在即视为已输出，成功 HTTP 响应在此后中断记 broken_after_output；客户端取消记 client_canceled/canceled。路由成功的请求先插入 running，返回后在同一事务插入 attempts 并更新请求，结束写入使用独立五秒 context，写入失败记录 request_id。清扫仅更新过期 running，后续正常结束可补齐终态与用量。
 
@@ -702,18 +692,20 @@ v1.4 完整结算流程的写入时机：
 
 清扫任务（worker）：开始时间早于“最长请求时长 + 租约 TTL”的 `running` 行，在一个事务里标为 `abandoned`、`cost` 取预留额、插入用量事件。崩溃实例留下的预留因此也会被结算，Redis 里的挂起项随之删除。
 
-### 7.1 `kb` schema
+### 7.1 `kb` schema [0.4.0]
 
-[知识库初始化迁移](../kb/migrations/00001_init.sql) 定义文档、版本、文本块、入库任务和索引。
+表结构以 [初始化迁移](../kb/migrations/00001_init.sql)、[入库迁移](../kb/migrations/00002_ingest_source_type.sql)与 [PDF 扫描页数迁移](../kb/migrations/00003_scanned_page_count.sql)为准。
 
 - `documents` 以项目与路径标识文档。检索只看 `active_version_id` 指向的版本，并排除已软删除的文档。
-- `document_versions` 记录原文件位置、内容摘要和计算向量所用的模型。每个文档按版本序号递增。
-- `chunks` 按 `ord` 记录块序号。`heading_path` 保留标题路径，可空的 `page_start`、`page_end` 保留 PDF 页码。正文使用 jieba 分词的 BM25 索引和 `pg_trgm` 的 GIN 索引。向量使用余弦距离的 HNSW 索引，维度随 `embed-default` 模型确定（bge-m3 为 1024）。
-- `ingest_jobs.state` 是任务状态的唯一来源。任务以 `parent_request_id` 关联上传请求，回调产生的子请求也使用这个关联。领取次数同时标识当前尝试，`source_type` 保留版本的解析器选择。参见 [入库迁移](../kb/migrations/00002_ingest_source_type.sql)。
+- `document_versions` 记录原文件位置、内容摘要、解析类型和向量模型。PDF 版本另记录扫描页数。每个文档按版本序号递增，发布序号保护生效指针。
+- `chunks` 按 `ord` 记录块序号。`heading_path` 保留标题路径，可空的 `page_start`、`page_end` 保留 PDF 页码。[块重叠长度](../kb/migrations/00004_chunk_overlap.sql) 记录每块开头与前一块共享的字符数，用于合并正文与还原原文行。正文使用 jieba 分词的 BM25 索引，向量使用余弦距离的 HNSW 索引。向量列固定为 1024 维，与 BGE-M3 一致。更换为不同维度的模型需要追加迁移。
+- 0.4 旧服务写入的块重叠长度为 NULL。知识库后台维护在服务启动后的首轮及随后每个清理间隔检查生效版本中的旧块。它逐个锁定文档，核对保留原件的 SHA-256，用隔离解析器重新切块，并逐块比对序号、标题路径、正文、页码及已有的重叠长度。全部一致才在同一事务填充该版本的空值。该文档的发布、软删除和清理等修改等待文档锁。并发恢复在拿锁后重读数据，跳过已填充的版本。原件缺失、解析失败或块不一致时，该版本保留原值，记录失败并在下一轮维护重试。回滚期间旧服务新增的块走同一恢复流程。
+- Search 装载到缺少重叠长度的块，或 Grep 读取到含此类块的版本时，返回 `UNAVAILABLE`。查询使用同一个只读快照，维护提交后发起的查询可读取新写入的长度。Read 仍可读取原始块。
+- `ingest_jobs.state` 是任务状态的唯一来源。任务以 `parent_request_id` 关联上传请求，回调产生的子请求也使用这个关联。领取次数同时标识当前尝试。
 
 ### 7.2 迁移与表结构演进 [v1.0]
 
-[Compose](../deploy/docker-compose.yml) 的一次性迁移容器与本地 `mise run db:migrate` 共用 [迁移脚本](../deploy/migrate.sh)。脚本依次执行网关和知识库的 SQL 迁移，各自使用独立的连接串和版本表。知识库迁移在 ParadeDB 上启用 `pg_search`、`vector` 和 `pg_trgm`。
+[Compose](../deploy/docker-compose.yml) 的一次性迁移容器与本地 `mise run db:migrate` 共用 [迁移脚本](../deploy/migrate.sh)。脚本依次执行网关和知识库的 SQL 迁移，各自使用独立的连接串和版本表。扩展与索引由 [知识库迁移](../kb/migrations/00001_init.sql)定义。
 
 0.3.0 的 pgvector 卷由旧镜像打开并导出。0.4.0 从 ParadeDB 初始化的新卷起步，获得扩展与该镜像对应的排序规则。逻辑恢复保留网关数据与迁移版本表，迁移接着执行剩余网关变更和知识库变更。操作步骤见 [0.3.0 升级指南](../README.md#从-030-升级到-040)。
 
@@ -943,7 +935,7 @@ Go 客户端用 `github.com/twmb/franz-go`，默认开启幂等 producer。
 | `GET /v1/models` | 0.1.0 返回配置中的能力名；v1.2 起按套餐过滤 |
 | `POST /v1/chat/completions` | Chat Completions 入口，`stream: true/false` |
 | `POST /v1/responses` | [0.2.0] Responses 入口，`stream: true/false` |
-| `POST /v1/embeddings` | [0.4.0] 非流式。按候选替换 `model`，其余请求字段与成功响应透传。账本记录 `kind=embedding`，输入用量取上游 `usage.prompt_tokens` |
+| [`POST /v1/embeddings`](../internal/server/embeddings.go) | [0.4.0] 非流式，复用候选回退与并发槽。按候选替换 `model`，其余请求字段与成功响应透传。账本记录 `kind=embedding`，有 `usage.prompt_tokens` 时记录输入用量，缺失时用量记为 `unknown` |
 | `POST /v1/rerank` | 请求体 `{model, query, documents, top_n}`，转发到上游的 rerank 接口 |
 
 [共用入口流程](../internal/server/v1.go) 定义正文读取、路由和账本错误码。Chat 和 Responses 入口接收 `kind: chat`，embeddings 入口接收 `kind: embedding`。能力种类不匹配时返回 400 `capability_kind_mismatch`，消息包含实际和所需种类。服务调用的归属校验见 §5.3。[Chat 入口](../internal/server/chat.go) 与 [Responses 入口](../internal/server/responses.go) 分别定义解析错误码。入口与[候选交付](../internal/proxy/dispatch.go) 使用同一种 [JSON 错误体](../internal/protocol/error.go)。身份校验失败返回空正文 401。上游候选全部因容量满跳过时返回 429，`error.code=upstream_capacity`，使用共用 JSON 错误体。首次尝试前，请求时限到期返回 504（upstream_timeout），停机取消返回 503（gateway_shutdown），两者均使用共用 JSON 错误体。客户端自行断开时跳过响应写入。后续准入错误使用 OpenAI 错误格式，`error.code` 取值：`consumer_concurrency`、`tpm_exceeded`、`insufficient_balance`、`forbidden`、`invalid_delegation`、`admission_unavailable`。每个响应带 `X-Request-Id`，请求 ID 也存入 [request context](../internal/requestid/requestid.go)。
@@ -954,22 +946,13 @@ Go 客户端用 `github.com/twmb/franz-go`，默认开启幂等 producer。
 
 `POST /mcp` 接收 MCP Streamable HTTP 的 JSON-RPC 请求。使用与文档管理接口相同的门锁认证，认证失败返回 401。每个响应带 `X-Request-Id`，单个 `tools/call` 用该 ID 查账本。传输、客户端兼容性和工具契约见 §6.2、§6.4。
 
-### 10.3 知识库管理
+### 10.3 知识库管理 [0.4.0；读写授权 v1.2]
 
-0.4.0 的文档管理接口与 `/admin` 使用同一门锁认证。多用户的读写授权与上传者校验从 v1.2 起生效。
+文档管理接口与 `/admin` 使用同一门锁认证。文档路径在上传时用原始相对路径，在 URL 中逐段百分号编码并保留目录分隔符。列表展示直接子目录与文档，并分别报告生效版本和最新任务。切块预览分页读取生效正文，随块返回标题路径和可用的 PDF 页码，缺少生效版本时返回 404。
 
-| 接口 | 权限（v1.2 起） | 行为 |
-| --- | --- | --- |
-| `GET /api/kb/documents` | 读授权内 | `prefix` 指定目录，根目录为空。可重复传 `tag`，匹配其中任一标签。返回 `directories` 和 `documents`，含直接子目录、文档元数据、生效版本与最新任务状态 |
-| `POST /api/kb/documents` | `path` 在写授权内 | `multipart/form-data`，传一个 `path`、一个 `file`（上限 10 MiB）及零个或多个 `tags` 字段，每个字段一个标签。返回 202 与 `{"job_id":"…"}` |
-| `GET /api/kb/jobs/{id}` | 上传者本人 | 返回 `job_id`、`state`、`version_seq` 和 `error` |
-| `GET /api/kb/documents/{path}` | 读授权内 | 经 Read 分页读取生效版本的切块。可传无符号 `from_chunk`，默认从 0 开始。返回 `chunks`（含 `uri`、`heading_path`、`text`、可空的 `page_start`、`page_end`）和可空的 `next_chunk` |
-| `PATCH /api/kb/documents/{path}` | 同上传 | 用 `{"tags":[…]}` 替换全部标签，空数组清空。返回 204 |
-| `DELETE /api/kb/documents/{path}` | 同上传 | 标记删除，返回 204 |
+上传将单个文件及其路径和标签提交为异步任务。网关先持久化 `kind=ingest` 的父请求，再向知识库传入其 ID 和当前消费者。任务提交成功时返回 202 与任务 ID，父请求记为 `ok`。解析、切块与发布结果由任务状态记录。标签更新替换全部标签，删除隐藏文档并交由延后清理回收数据。知识库不可用时返回 503，达到 RPC 时限时返回 504。接口形状见 [HTTP handler](../internal/server/kb.go)、[前端 API 类型](../web/src/api/index.ts)与 [gRPC 客户端](../internal/tools/kb/client.go)。
 
-URL 中每段文档路径分别做百分号编码，目录分隔符保留为 `/`，例如 `notes/hello%20world.md`。上传表单的 `path` 传原始相对路径。缺少生效版本时，预览返回 404。
-
-网关先持久化 `kind=ingest` 的父请求，再向 CreateDocument 传入其 ID 和当前消费者。父请求在提交成功时标为 `ok`，后续解析、切块与发布结果以任务状态为准。网关给各 gRPC 调用设置 15 秒时限。知识库不可用时返回 503，到达调用时限时返回 504。实现见 [HTTP handler](../internal/server/kb.go) 与 [gRPC 客户端](../internal/tools/kb/client.go)。
+v1.2 起，目录列表和切块预览受读授权限制，上传、标签更新和删除要求路径落在写授权内，任务状态由上传者本人查询。
 
 ### 10.4 `/admin` [只读接口 v1.0，管理接口 v1.2 起]
 
@@ -990,7 +973,7 @@ v1.0 只有门锁令牌，面板用到的三个只读接口和其他接口一样
 | `GET /admin/reconcile` | v1.4 | 返回余额与流水合计不一致的钱包、已结束但未扣费的请求数、outbox 积压数、死信数 |
 | `POST /admin/dlq/{topic}/replay` | v1.4 | 把死信重新投回原 topic |
 
-只读接口实现见 [internal/admin](../internal/admin/admin.go)，响应类型与账本读模型显式定义。管理响应时间统一序列化为 UTC。列表默认 50 条、最多 100 条，since 接受 RFC3339 时间并包含边界；next_cursor 为空表示末页，非空游标用于相同过滤条件的下一页。非法查询参数返回 400 与 field。详情在一致快照中按 seq 读取全部 attempts，并按 started_at、id 升序读取直接子请求。请求记录包含 project_id、consumer_id、caller_id、parent_request_id 和 kind。缺失请求返回 404。能力响应白名单包含 api_key_env 变量名，密钥值始终由环境变量留在服务端。认证与 /v1 共用 identity 中间件。面板遇到 401 清除本地令牌并回到输入界面。
+只读接口实现见 [internal/admin](../internal/admin/admin.go)，响应类型与账本读模型显式定义。管理响应时间统一序列化为 UTC。列表默认 50 条、最多 100 条，since 接受 RFC3339 时间并包含边界；next_cursor 为空表示末页，非空游标用于相同过滤条件的下一页。非法查询参数返回 400 与 field。详情在一致快照中按 seq 读取全部 attempts，并按 started_at、id 升序读取直接子请求。父子请求通过详情页的链接双向跳转。归属关系见 §7，读模型见 [账本查询](../internal/ledger/read.go)。缺失请求返回 404。能力响应白名单包含 api_key_env 变量名，密钥值始终由环境变量留在服务端。认证与 /v1 共用 identity 中间件。面板遇到 401 清除本地令牌并回到输入界面。
 
 接口集成测试将真实 PG 的 HTTP 响应与 web/src/api/fixtures 中的 JSON 对象表达式对比；夹具以 TypeScript 模块保存，使用 satisfies 检查页面共用类型及状态字面量联合类型。修改序列化字段会触发 Go 夹具差异；同步夹具后 TypeScript 检查类型兼容性。
 
@@ -999,15 +982,15 @@ v1.0 只有门锁令牌，面板用到的三个只读接口和其他接口一样
 | 用途 | 选型 | 说明 |
 | --- | --- | --- |
 | HTTP | `github.com/gin-gonic/gin` | SSE 用 `c.Writer` 加 `Flush` 手写 |
-| PG | ParadeDB（PG 17，`pg_search`、`vector`、`pg_trgm`）；网关用 GORM（底层 pgx） | 网关的数据访问规则见下方 |
+| PG | ParadeDB（PG 17，`pg_search`、`vector`、`pg_trgm`），网关用 GORM（底层 pgx） | `pg_search` 使用 AGPL-3.0，部署使用上游镜像。镜像版本见 [Compose](../deploy/docker-compose.yml) |
 | 迁移 | `github.com/pressly/goose/v3` + 纯 SQL | 两个 schema 各一个目录、各一张版本表，见第 7.2 节 |
 | Redis | `github.com/redis/go-redis/v9` | Lua 脚本用 `redis.NewScript`，EVALSHA 失败时自动回退 EVAL |
 | Kafka | `github.com/twmb/franz-go` | 幂等 producer；consumer group 手动提交 offset |
 | MCP | [`github.com/modelcontextprotocol/go-sdk` v1.8.0](../go.mod) | 无状态 Streamable HTTP 与 JSON 响应，见 §6.2 |
 | gRPC | `google.golang.org/grpc`、Python `grpcio`，`buf` 生成两种语言的代码 | 网关 → 知识库，见第 6.3 节 |
 | 委托令牌 | `github.com/golang-jwt/jwt/v5`（EdDSA）、Python `PyJWT` | 网关签发，知识库验证 |
-| 知识库 | Python 3.12 + uv、`grpcio`、`psycopg` 3、`pgvector`、`httpx` | 不用 ORM，SQL 直写 |
-| 文档解析 | HTML 用 `markdownify` 与 `beautifulsoup4`（MIT），PDF 用 `pymupdf4llm` 与 `PyMuPDF`（AGPL-3.0 或 Artifex 商业许可证） | 锁定版本见 [Python 依赖](../kb/pyproject.toml)。PDF 使用规则提取 |
+| 知识库 | Python + uv、`psycopg`、`httpx` | 用 SQL 访问 ParadeDB，向量写入 `vector` 列。运行时与依赖版本见 [Python 依赖](../kb/pyproject.toml)与 [锁文件](../kb/uv.lock) |
+| 文档解析 | HTML 用 `markdownify` 与 `beautifulsoup4`（MIT），PDF 用 `pymupdf4llm` 与 `PyMuPDF`（AGPL-3.0 或 Artifex 商业许可证） | 锁定版本见 [Python 依赖](../kb/pyproject.toml)。Markdown 切块用 `markdown-it-py`，PDF 使用规则提取 |
 | 配置 | `github.com/spf13/viper` | v1.0–v1.1 能力配置在 YAML；v1.2 起移入 PG、在面板编辑；上游密钥始终只从环境变量读 |
 | 控制面板 | React + TypeScript + Vite；Node 由 mise 固定版本，npm + `package-lock.json` | 构建产物经 `go:embed` 打进网关二进制，见第 6.7 节 |
 | 工具版本 | mise（`mise.toml`） | Go、Node、goose、golangci-lint、Python、uv、buf 与 Go 代码生成器固定版本，本地与 CI 一致 |
@@ -1156,4 +1139,4 @@ v1.0 的验收见 MVP.md 第 2.4 节。
 - 预留额估算的系数（字节数 / 3）用真实请求校准。
 - outbox 已发布行的清理方式：定时 `DELETE` 还是按天分区后整区删除。
 - v1.5 世界模型的规模、文档类型配比与题型配比。
-- embedding 维度写死在 `kb.chunks.embedding vector(1024)`。换成维度不同的模型需要一次迁移，届时再定是加一列新维度的向量，还是按模型分表。
+- 支持不同维度的 embedding 模型时，确定向量迁移采用新增列还是按模型分表。

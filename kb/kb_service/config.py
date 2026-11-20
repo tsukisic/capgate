@@ -5,6 +5,7 @@ from pathlib import Path
 
 DEFAULT_CLEANUP_RETENTION_SECONDS = 7 * 24 * 60 * 60
 DEFAULT_CLEANUP_INTERVAL_SECONDS = 60 * 60
+DEFAULT_SEARCH_MAX_CHARS = 6000
 
 
 def parser_memory_limit_bytes() -> int:
@@ -66,6 +67,7 @@ class Settings:
     listen: str
     cleanup_retention_seconds: int = DEFAULT_CLEANUP_RETENTION_SECONDS
     cleanup_interval_seconds: int = DEFAULT_CLEANUP_INTERVAL_SECONDS
+    search_max_chars: int = DEFAULT_SEARCH_MAX_CHARS
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -80,5 +82,8 @@ class Settings:
             ),
             cleanup_interval_seconds=positive_integer(
                 "KB_CLEANUP_INTERVAL_SECONDS", DEFAULT_CLEANUP_INTERVAL_SECONDS
+            ),
+            search_max_chars=positive_integer(
+                "KB_SEARCH_MAX_CHARS", DEFAULT_SEARCH_MAX_CHARS, 200_000
             ),
         )
