@@ -16,7 +16,6 @@ import (
 	"github.com/tsukisic/gateway/internal/ledger"
 	"github.com/tsukisic/gateway/internal/protocol"
 	"github.com/tsukisic/gateway/internal/server"
-	"gorm.io/gorm"
 )
 
 type RequestList struct {
@@ -142,7 +141,7 @@ func (h *handler) listRequests(c *gin.Context) {
 }
 func (h *handler) getRequest(c *gin.Context) {
 	row, attempts, err := h.ledger.Request(c.Request.Context(), c.Param("id"))
-	if errors.Is(err, gorm.ErrRecordNotFound) {
+	if errors.Is(err, ledger.ErrNotFound) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "request not found"})
 		return
 	}
