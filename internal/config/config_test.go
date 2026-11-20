@@ -6,21 +6,36 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestLoad(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "config.yaml")
-	if err := os.WriteFile(file, []byte("listen: ':8080'\ndatabase:\n  url: postgres://file:5432/db\nauth:\n  static_token: ''\n"), 0600); err != nil {
+	if err := os.WriteFile(file, []byte("listen: ':8080'\ndatabase:\n  url: postgres://file:5432/db\nauth:\n  static_token: file-token\nlifecycle:\n  max_request_duration: 20m\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("GW_LISTEN", ":9090")
 	t.Setenv("GW_DATABASE_URL", "postgres://env:5432/db")
 	t.Setenv("GW_AUTH_STATIC_TOKEN", "local-test-token")
+	t.Setenv("GW_LIFECYCLE_MAX_REQUEST_DURATION", "1s")
+	t.Setenv("GW_LIFECYCLE_DRAIN_TIMEOUT", "1s")
 	cfg, err := Load(file)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Database.URL != "postgres://env:5432/db" || cfg.Auth.StaticToken != "local-test-token" {
+	if cfg.Listen != ":9090" || cfg.Database.URL != "postgres://env:5432/db" || cfg.Auth.StaticToken != "local-test-token" {
 		t.Fatalf("environment override missing")
+	}
+	if cfg.Lifecycle.MaxRequestDuration != 20*time.Minute || cfg.Lifecycle.DrainTimeout != 120*time.Second {
+		t.Fatalf("lifecycle values: %+v", cfg.Lifecycle)
+	}
+	t.Setenv("GW_AUTH_STATIC_TOKEN", "")
+	cfg, err = Load(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Auth.StaticToken != "" {
+		t.Fatal("empty GW_AUTH_STATIC_TOKEN did not override the file")
 	}
 	for _, tc := range []struct{ key, value, field string }{{"GW_DATABASE_URL", "", "database.url"}, {"GW_LISTEN", "bad", "listen"}} {
 		t.Run(tc.field, func(t *testing.T) {
