@@ -168,7 +168,10 @@ type SearchResult struct {
 	ChunkStart uint32 `protobuf:"varint,4,opt,name=chunk_start,json=chunkStart,proto3" json:"chunk_start,omitempty"`
 	ChunkEnd   uint32 `protobuf:"varint,5,opt,name=chunk_end,json=chunkEnd,proto3" json:"chunk_end,omitempty"`
 	// True if the cited hit's text was shortened to fit the passage budget.
-	Truncated     bool `protobuf:"varint,6,opt,name=truncated,proto3" json:"truncated,omitempty"`
+	Truncated bool `protobuf:"varint,6,opt,name=truncated,proto3" json:"truncated,omitempty"`
+	// Document version the passage was read from. Pass it to Read to continue
+	// in the same version.
+	VersionSeq    uint32 `protobuf:"varint,7,opt,name=version_seq,json=versionSeq,proto3" json:"version_seq,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -243,6 +246,13 @@ func (x *SearchResult) GetTruncated() bool {
 		return x.Truncated
 	}
 	return false
+}
+
+func (x *SearchResult) GetVersionSeq() uint32 {
+	if x != nil {
+		return x.VersionSeq
+	}
+	return 0
 }
 
 type SearchResponse struct {
@@ -440,7 +450,9 @@ type GrepMatch struct {
 	Uri  string `protobuf:"bytes,1,opt,name=uri,proto3" json:"uri,omitempty"`
 	Line string `protobuf:"bytes,2,opt,name=line,proto3" json:"line,omitempty"`
 	// Zero-based ordinal of the chunk containing the matching line.
-	HitChunk      uint32 `protobuf:"varint,3,opt,name=hit_chunk,json=hitChunk,proto3" json:"hit_chunk,omitempty"`
+	HitChunk uint32 `protobuf:"varint,3,opt,name=hit_chunk,json=hitChunk,proto3" json:"hit_chunk,omitempty"`
+	// Document version the line was read from.
+	VersionSeq    uint32 `protobuf:"varint,4,opt,name=version_seq,json=versionSeq,proto3" json:"version_seq,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -496,6 +508,13 @@ func (x *GrepMatch) GetHitChunk() uint32 {
 	return 0
 }
 
+func (x *GrepMatch) GetVersionSeq() uint32 {
+	if x != nil {
+		return x.VersionSeq
+	}
+	return 0
+}
+
 type GrepResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Matches       []*GrepMatch           `protobuf:"bytes,1,rep,name=matches,proto3" json:"matches,omitempty"`
@@ -541,10 +560,13 @@ func (x *GrepResponse) GetMatches() []*GrepMatch {
 }
 
 type ReadRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Uri           string                 `protobuf:"bytes,1,opt,name=uri,proto3" json:"uri,omitempty"`
-	FromChunk     *uint32                `protobuf:"varint,2,opt,name=from_chunk,json=fromChunk,proto3,oneof" json:"from_chunk,omitempty"`
-	MaxChars      *uint32                `protobuf:"varint,3,opt,name=max_chars,json=maxChars,proto3,oneof" json:"max_chars,omitempty"`
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	Uri       string                 `protobuf:"bytes,1,opt,name=uri,proto3" json:"uri,omitempty"`
+	FromChunk *uint32                `protobuf:"varint,2,opt,name=from_chunk,json=fromChunk,proto3,oneof" json:"from_chunk,omitempty"`
+	MaxChars  *uint32                `protobuf:"varint,3,opt,name=max_chars,json=maxChars,proto3,oneof" json:"max_chars,omitempty"`
+	// Continue in this version. FAILED_PRECONDITION when it is no longer the
+	// active version, so the caller restarts instead of mixing two versions.
+	VersionSeq    *uint32 `protobuf:"varint,4,opt,name=version_seq,json=versionSeq,proto3,oneof" json:"version_seq,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -600,10 +622,19 @@ func (x *ReadRequest) GetMaxChars() uint32 {
 	return 0
 }
 
+func (x *ReadRequest) GetVersionSeq() uint32 {
+	if x != nil && x.VersionSeq != nil {
+		return *x.VersionSeq
+	}
+	return 0
+}
+
 type ReadResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Chunks        []*DocumentChunk       `protobuf:"bytes,1,rep,name=chunks,proto3" json:"chunks,omitempty"`
-	NextChunk     *uint32                `protobuf:"varint,2,opt,name=next_chunk,json=nextChunk,proto3,oneof" json:"next_chunk,omitempty"`
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	Chunks    []*DocumentChunk       `protobuf:"bytes,1,rep,name=chunks,proto3" json:"chunks,omitempty"`
+	NextChunk *uint32                `protobuf:"varint,2,opt,name=next_chunk,json=nextChunk,proto3,oneof" json:"next_chunk,omitempty"`
+	// Active version the chunks were read from.
+	VersionSeq    uint32 `protobuf:"varint,3,opt,name=version_seq,json=versionSeq,proto3" json:"version_seq,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -648,6 +679,13 @@ func (x *ReadResponse) GetChunks() []*DocumentChunk {
 func (x *ReadResponse) GetNextChunk() uint32 {
 	if x != nil && x.NextChunk != nil {
 		return *x.NextChunk
+	}
+	return 0
+}
+
+func (x *ReadResponse) GetVersionSeq() uint32 {
+	if x != nil {
+		return x.VersionSeq
 	}
 	return 0
 }
@@ -1391,7 +1429,7 @@ const file_knowledge_v1_knowledge_proto_rawDesc = "" +
 	"\x05top_k\x18\x04 \x01(\rH\x01R\x04topK\x88\x01\x01\x12*\n" +
 	"\x11parent_request_id\x18\x05 \x01(\tR\x0fparentRequestIdB\b\n" +
 	"\x06_scopeB\b\n" +
-	"\x06_top_k\"\xd0\x01\n" +
+	"\x06_top_k\"\xf1\x01\n" +
 	"\fSearchResult\x121\n" +
 	"\x05chunk\x18\x01 \x01(\v2\x1b.knowledge.v1.DocumentChunkR\x05chunk\x12\x14\n" +
 	"\x05score\x18\x02 \x01(\x01R\x05score\x12\x1b\n" +
@@ -1399,7 +1437,9 @@ const file_knowledge_v1_knowledge_proto_rawDesc = "" +
 	"\vchunk_start\x18\x04 \x01(\rR\n" +
 	"chunkStart\x12\x1b\n" +
 	"\tchunk_end\x18\x05 \x01(\rR\bchunkEnd\x12\x1c\n" +
-	"\ttruncated\x18\x06 \x01(\bR\ttruncated\"b\n" +
+	"\ttruncated\x18\x06 \x01(\bR\ttruncated\x12\x1f\n" +
+	"\vversion_seq\x18\a \x01(\rR\n" +
+	"versionSeq\"b\n" +
 	"\x0eSearchResponse\x124\n" +
 	"\aresults\x18\x01 \x03(\v2\x1a.knowledge.v1.SearchResultR\aresults\x12\x1a\n" +
 	"\breranked\x18\x02 \x01(\bR\breranked\"\xb8\x01\n" +
@@ -1416,25 +1456,32 @@ const file_knowledge_v1_knowledge_proto_rawDesc = "" +
 	"\apattern\x18\x01 \x01(\tR\apattern\x12\x19\n" +
 	"\x05scope\x18\x02 \x01(\tH\x00R\x05scope\x88\x01\x01\x12\x14\n" +
 	"\x05regex\x18\x03 \x01(\bR\x05regexB\b\n" +
-	"\x06_scope\"N\n" +
+	"\x06_scope\"o\n" +
 	"\tGrepMatch\x12\x10\n" +
 	"\x03uri\x18\x01 \x01(\tR\x03uri\x12\x12\n" +
 	"\x04line\x18\x02 \x01(\tR\x04line\x12\x1b\n" +
-	"\thit_chunk\x18\x03 \x01(\rR\bhitChunk\"A\n" +
+	"\thit_chunk\x18\x03 \x01(\rR\bhitChunk\x12\x1f\n" +
+	"\vversion_seq\x18\x04 \x01(\rR\n" +
+	"versionSeq\"A\n" +
 	"\fGrepResponse\x121\n" +
-	"\amatches\x18\x01 \x03(\v2\x17.knowledge.v1.GrepMatchR\amatches\"\x82\x01\n" +
+	"\amatches\x18\x01 \x03(\v2\x17.knowledge.v1.GrepMatchR\amatches\"\xb8\x01\n" +
 	"\vReadRequest\x12\x10\n" +
 	"\x03uri\x18\x01 \x01(\tR\x03uri\x12\"\n" +
 	"\n" +
 	"from_chunk\x18\x02 \x01(\rH\x00R\tfromChunk\x88\x01\x01\x12 \n" +
-	"\tmax_chars\x18\x03 \x01(\rH\x01R\bmaxChars\x88\x01\x01B\r\n" +
+	"\tmax_chars\x18\x03 \x01(\rH\x01R\bmaxChars\x88\x01\x01\x12$\n" +
+	"\vversion_seq\x18\x04 \x01(\rH\x02R\n" +
+	"versionSeq\x88\x01\x01B\r\n" +
 	"\v_from_chunkB\f\n" +
 	"\n" +
-	"_max_chars\"v\n" +
+	"_max_charsB\x0e\n" +
+	"\f_version_seq\"\x97\x01\n" +
 	"\fReadResponse\x123\n" +
 	"\x06chunks\x18\x01 \x03(\v2\x1b.knowledge.v1.DocumentChunkR\x06chunks\x12\"\n" +
 	"\n" +
-	"next_chunk\x18\x02 \x01(\rH\x00R\tnextChunk\x88\x01\x01B\r\n" +
+	"next_chunk\x18\x02 \x01(\rH\x00R\tnextChunk\x88\x01\x01\x12\x1f\n" +
+	"\vversion_seq\x18\x03 \x01(\rR\n" +
+	"versionSeqB\r\n" +
 	"\v_next_chunk\"I\n" +
 	"\vListRequest\x12\x1b\n" +
 	"\x06prefix\x18\x01 \x01(\tH\x00R\x06prefix\x88\x01\x01\x12\x12\n" +

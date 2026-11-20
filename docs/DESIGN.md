@@ -380,11 +380,12 @@ v1.3 起上游的 `max_concurrency` 由所有网关实例共享的租约执行�
 | --- | --- |
 | `SearchRequest` | `query` 是查询正文，`scope` 与 `tags` 按第 6.6 节过滤，`top_k` 缺省为 8，显式值为 1–20。网关将已持久化的工具请求 ID 写入 `parent_request_id`，知识库查询 embedding 时将它作为 `X-Parent-Request-Id` 传回网关。 |
 | `SearchResponse` | `results` 是按排名返回的装载段落。v1.0 使用 RRF 排名，`reranked` 为 `false`。 |
-| `SearchResult` | `chunk` 复用 `DocumentChunk` 表示整段。其 `uri` 为文档的 `kb://<path>`，`heading_path` 和 `text` 分别是标题路径与段正文，`page_start`、`page_end` 是覆盖块的 PDF 页码范围（从 1 开始，含两端，无页码时省略）。`chunk_start`、`chunk_end` 是段覆盖的首尾块序号（从 0 开始，含两端）。`hit_chunk` 是段内得分最高的命中块序号，`score` 是该命中的分数。分数相同时取检索排名靠前的命中。该命中块正文因预算被截短时，`truncated` 为 `true`。 |
+| `SearchResult` | `chunk` 复用 `DocumentChunk` 表示整段。其 `uri` 为文档的 `kb://<path>`，`heading_path` 和 `text` 分别是标题路径与段正文，`page_start`、`page_end` 是覆盖块的 PDF 页码范围（从 1 开始，含两端，无页码时省略）。`chunk_start`、`chunk_end` 是段覆盖的首尾块序号（从 0 开始，含两端）。`hit_chunk` 是段内得分最高的命中块序号，`score` 是该命中的分数。分数相同时取检索排名靠前的命中。该命中块正文因预算被截短时，`truncated` 为 `true`。`version_seq` 是段落所读的文档版本序号。 |
 | `GrepRequest` | `pattern` 按字面匹配，`regex=true` 时按简单正则匹配。`scope` 与 Search 使用同一语义。匹配在知识库内完成。 |
-| `GrepResponse` / `GrepMatch` | `matches` 中每条包含文档 `uri`、命中块序号 `hit_chunk` 与命中行 `line`，最多 50 条。 |
+| `GrepResponse` / `GrepMatch` | `matches` 中每条包含文档 `uri`、命中块序号 `hit_chunk`、命中行 `line` 与所读版本 `version_seq`，最多 50 条。 |
+| `ReadRequest` / `ReadResponse` | 请求的 `uri` 无片段，`from_chunk` 为起始块序号，`max_chars` 为字符预算；可选 `version_seq` 指定续读的版本，它已不是生效版本时返回 `FAILED_PRECONDITION`。响应返回连续整块、`next_chunk` 与所读的 `version_seq`。 |
 
-Search 和 Grep 的 RPC `uri` 均为无片段的文档 URI。网关用零基 `hit_chunk` 拼出模型引用 `kb://<path>#chunk-N`。引用按读取时的生效版本解析。
+Search 和 Grep 的 RPC `uri` 均为无片段的文档 URI。网关用零基 `hit_chunk` 拼出模型引用 `kb://<path>#chunk-N`。引用按读取时的生效版本解析；Search、Grep、Read 都返回所读的 `version_seq`，续读时带上它，文档在两次读取之间发布了新版本时，调用方得到明确错误并从头读取，而不会把两个版本的块拼在一起。
 
 检索类调用沿用网关传入的 gRPC 时限。知识库使用 `context.time_remaining()` 计算同步回调的 HTTP 超时。网关取消检索时，gRPC 取消知识库协程，HTTP 连接关闭后网关取消在途上游调用。
 
@@ -405,11 +406,11 @@ Search 和 Grep 的 RPC `uri` 均为无片段的文档 URI。网关用零基 `hi
 | --- | --- | --- | --- |
 | `search_knowledge` | `query`，可选 `scope`、`tags`、`top_k`（默认 8，上限 20） | 装载后的段落及命中块引用、分数与截断状态 | 语义问题的首选入口 |
 | `grep_knowledge` | `pattern`，可选 `scope`、`regex`（默认 `false`） | 命中行及块引用，最多 50 条 | 错误码、命令名、配置项、指标名等精确标识 |
-| `read_document` | `uri`（可带 `#chunk-N`），可选 `from_chunk`、`max_chars`（默认 4000） | 从指定块开始的连续整块及 `next_chunk` | 展开命中块或继续阅读文档 |
+| `read_document` | `uri`（可带 `#chunk-N`），可选 `from_chunk`、`max_chars`（默认 4000）、`version_seq` | 从指定块开始的连续整块及 `next_chunk` | 展开命中块或继续阅读文档 |
 | `list_knowledge` | 可选 `prefix`、`tags` | 子目录和文档：路径、标题、标签、更新时间、块数 | 浏览目录，确定后续检索的 `scope` |
 | `save_knowledge` | `path`、`content`（Markdown），可选 `tags` | `job_id`；入库完成后即可被检索 | Agent 记录结论、整理笔记；同路径写入生成新版本 |
 
-`read_document` 在 MCP 层拆分 URI。显式 `from_chunk` 优先（包括 0），其次用片段里的非负十进制块序号，二者都省略时从第 0 块开始。非法片段返回工具参数错误。Read RPC 接收无片段的 `uri` 和起始块序号，路径含 `#` 时返回参数错误。Read 首块始终整块返回，即使超过 `max_chars`。Search 标记截断时，用 `read_document(uri, from_chunk=hit_chunk)` 重读命中整块。`next_chunk` 指向下一待返回的整块，读完时为 `null`。
+`read_document` 在 MCP 层拆分 URI。显式 `from_chunk` 优先（包括 0），其次用片段里的非负十进制块序号，二者都省略时从第 0 块开始。非法片段返回工具参数错误。Read RPC 接收无片段的 `uri` 和起始块序号，路径含 `#` 时返回参数错误。Read 首块始终整块返回，即使超过 `max_chars`。Search 标记截断时，用 `read_document(uri, from_chunk=hit_chunk)` 重读命中整块。`next_chunk` 指向下一待返回的整块，读完时为 `null`。续读时传入上一次返回的 `version_seq`；文档已发布新版本时工具返回错误，提示从第 0 块重新读取。
 
 以下各工具依次给出 `content` 中的文本和 `structuredContent` 中的 JSON。JSON 使用 proto 的字段名，空列表返回 `[]`，缺省的页码与版本序号返回 `null`。
 
@@ -435,7 +436,8 @@ kb://runbooks/redis/high-memory.md#chunk-3  （Redis > 内存告警）  0.016393
     "hit_chunk": 3,
     "chunk_start": 3,
     "chunk_end": 3,
-    "truncated": true
+    "truncated": true,
+    "version_seq": 2
   }],
   "reranked": false
 }
@@ -452,7 +454,8 @@ kb://runbooks/redis/high-memory.md#chunk-3  先执行 redis-cli INFO memory。
   "matches": [{
     "uri": "kb://runbooks/redis/high-memory.md",
     "hit_chunk": 3,
-    "line": "先执行 redis-cli INFO memory。"
+    "line": "先执行 redis-cli INFO memory。",
+    "version_seq": 2
   }]
 }
 ```
@@ -464,7 +467,7 @@ kb://runbooks/redis/high-memory.md#chunk-3  （Redis > 内存告警）
 先执行 redis-cli INFO memory。
 检查 used_memory 与 maxmemory。
 
-继续阅读时用 read_document("kb://runbooks/redis/high-memory.md", from_chunk=4)。
+继续阅读时用 read_document("kb://runbooks/redis/high-memory.md", from_chunk=4, version_seq=2)。
 ```
 
 ```json
@@ -476,7 +479,8 @@ kb://runbooks/redis/high-memory.md#chunk-3  （Redis > 内存告警）
     "page_start": null,
     "page_end": null
   }],
-  "next_chunk": 4
+  "next_chunk": 4,
+  "version_seq": 2
 }
 ```
 
