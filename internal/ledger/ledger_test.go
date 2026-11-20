@@ -4,9 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/tsukisic/gateway/internal/protocol"
-	"github.com/tsukisic/gateway/internal/protocol/chat"
-	"github.com/tsukisic/gateway/internal/protocol/ir"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -17,8 +14,12 @@ import (
 	"github.com/tsukisic/gateway/internal/config"
 	"github.com/tsukisic/gateway/internal/identity"
 	"github.com/tsukisic/gateway/internal/pg/pgtest"
+	"github.com/tsukisic/gateway/internal/protocol"
+	"github.com/tsukisic/gateway/internal/protocol/chat"
+	"github.com/tsukisic/gateway/internal/protocol/ir"
 	"github.com/tsukisic/gateway/internal/proxy"
 	"github.com/tsukisic/gateway/internal/route"
+	"github.com/tsukisic/gateway/internal/upstreamslots"
 )
 
 func TestPersistenceAndSweep(t *testing.T) {
@@ -26,8 +27,8 @@ func TestPersistenceAndSweep(t *testing.T) {
 	l := New(db)
 	now := time.Now()
 	p := identity.Principal{ProjectID: "default", ConsumerID: "me"}
-	c := call.Call{ID: "completed", Capability: "chat", StartedAt: now}
-	if err := l.Start(context.Background(), c, p, "pi", "trace"); err != nil {
+	c := call.Call{ID: "completed", Protocol: protocol.ProtocolChat, Capability: "chat", StartedAt: now}
+	if err := l.Start(t.Context(), c, p, "pi", "trace"); err != nil {
 		t.Fatal(err)
 	}
 	firstByte := now.Add(10 * time.Millisecond)
@@ -61,7 +62,7 @@ func TestPersistenceAndSweep(t *testing.T) {
 		if id == "old" {
 			c.StartedAt = now.Add(-time.Hour)
 		}
-		if err := l.Start(context.Background(), c, p, "", ""); err != nil {
+		if err := l.Start(t.Context(), c, p, "", ""); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -70,7 +71,7 @@ func TestPersistenceAndSweep(t *testing.T) {
 	if err := l.Finish(c, out); err != nil {
 		t.Fatal(err)
 	}
-	if err := l.Sweep(context.Background(), now.Add(-time.Minute)); err != nil {
+	if err := l.Sweep(t.Context(), now.Add(-time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	for id, want := range map[string]string{"old": "abandoned", "fresh": "running", "cancel": "client_canceled", "completed": "ok"} {
@@ -89,13 +90,14 @@ func TestRoleFrameTiming(t *testing.T) {
 	}))
 	defer upstream.Close()
 	ledger := New(pgtest.Open(t))
-	invocation := call.Call{ID: "role-only", Capability: "chat", Stream: true, StartedAt: time.Now()}
+	invocation := call.Call{ID: "role-only", Protocol: protocol.ProtocolChat, Capability: "chat", Stream: true, StartedAt: time.Now()}
 	principal := identity.Principal{ProjectID: "default", ConsumerID: "me"}
-	if err := ledger.Start(context.Background(), invocation, principal, "test", ""); err != nil {
+	if err := ledger.Start(t.Context(), invocation, principal, "test", ""); err != nil {
 		t.Fatal(err)
 	}
-	candidate := route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_TIMING_KEY"}}
-	outcome := proxy.New().Forward(httptest.NewRecorder(), httptest.NewRequest("POST", "/", nil), invocation, candidate, []byte(`{}`), nil)
+	candidate := route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_TIMING_KEY", Protocol: protocol.ProtocolChat}, Model: "m"}
+	request := proxy.Request{Protocol: protocol.ProtocolChat, Raw: []byte(`{"model":"m","stream":true}`)}
+	outcome := testProxy([]route.Candidate{candidate}).DispatchCandidates(httptest.NewRecorder(), httptest.NewRequest("POST", "/", nil), invocation, []route.Candidate{candidate}, request)
 	if outcome.Status != call.StatusSucceeded || outcome.FirstOutputAt != nil || outcome.Attempts[0].FirstByteAt == nil {
 		t.Fatalf("observation: %+v %+v", outcome, outcome.Attempts[0])
 	}
@@ -116,14 +118,14 @@ func TestBuildRejectionPersistence(t *testing.T) {
 	db := pgtest.Open(t)
 	ledger := New(db)
 	invocation := call.Call{ID: "build-rejected", Protocol: protocol.ProtocolChat, Capability: "test", StartedAt: time.Now()}
-	if err := ledger.Start(context.Background(), invocation, identity.Principal{ProjectID: "default", ConsumerID: "me"}, "test", ""); err != nil {
+	if err := ledger.Start(t.Context(), invocation, identity.Principal{ProjectID: "default", ConsumerID: "me"}, "test", ""); err != nil {
 		t.Fatal(err)
 	}
 	// Exercise construction failure at the typed request boundary with an invalid schema.
 	request := proxy.Request{Protocol: protocol.ProtocolChat, IR: ir.Request{Tools: []ir.Tool{{Name: "bad", Parameters: json.RawMessage(`{`)}}}}
 	candidate := route.Candidate{Upstream: config.Upstream{Protocol: protocol.ProtocolResponses}, Model: "m"}
 	writer := httptest.NewRecorder()
-	outcome := proxy.New().DispatchCandidates(writer, httptest.NewRequest("POST", "/", nil), invocation, []route.Candidate{candidate}, request)
+	outcome := testProxy([]route.Candidate{candidate}).DispatchCandidates(writer, httptest.NewRequest("POST", "/", nil), invocation, []route.Candidate{candidate}, request)
 	if writer.Code != 400 || outcome.Status != call.StatusRejected || len(outcome.Attempts) != 0 || outcome.EndedAt.Before(invocation.StartedAt) {
 		t.Fatalf("%d %+v", writer.Code, outcome)
 	}
@@ -184,7 +186,7 @@ func TestCancellationBeforeFirstAttemptPersistence(t *testing.T) {
 				ctx = canceledCtx
 			}
 			r := httptest.NewRequest(http.MethodPost, "/", nil).WithContext(ctx)
-			out := proxy.New().DispatchCandidates(httptest.NewRecorder(), r, invocation, candidates, request)
+			out := testProxy(candidates).DispatchCandidates(httptest.NewRecorder(), r, invocation, candidates, request)
 			if err := accounting.Finish(invocation, out); err != nil {
 				t.Fatal(err)
 			}
@@ -221,7 +223,7 @@ func TestFallbackAttemptsPersistence(t *testing.T) {
 	}))
 	defer good.Close()
 	invocation := call.Call{ID: "fallback", Protocol: protocol.ProtocolChat, StartedAt: time.Now()}
-	if err := accounting.Start(context.Background(), invocation, identity.Principal{ProjectID: "default", ConsumerID: "me"}, "test", ""); err != nil {
+	if err := accounting.Start(t.Context(), invocation, identity.Principal{ProjectID: "default", ConsumerID: "me"}, "test", ""); err != nil {
 		t.Fatal(err)
 	}
 	raw := []byte(`{"model":"cap","messages":[{"role":"user","content":"hello"}]}`)
@@ -233,7 +235,7 @@ func TestFallbackAttemptsPersistence(t *testing.T) {
 	for _, url := range []string{bad.URL, good.URL} {
 		candidates = append(candidates, route.Candidate{Model: "m", Upstream: config.Upstream{ID: "fixture", BaseURL: url, Protocol: protocol.ProtocolChat, APIKeyEnv: "TEST_FALLBACK_KEY"}})
 	}
-	out := proxy.New().DispatchCandidates(httptest.NewRecorder(), httptest.NewRequest("POST", "/", nil), invocation, candidates, proxy.Request{Protocol: protocol.ProtocolChat, Raw: raw, IR: parsed})
+	out := testProxy(candidates).DispatchCandidates(httptest.NewRecorder(), httptest.NewRequest("POST", "/", nil), invocation, candidates, proxy.Request{Protocol: protocol.ProtocolChat, Raw: raw, IR: parsed})
 	if err := accounting.Finish(invocation, out); err != nil {
 		t.Fatal(err)
 	}
@@ -252,4 +254,14 @@ func TestFallbackAttemptsPersistence(t *testing.T) {
 	if status != "ok" {
 		t.Fatal(status)
 	}
+}
+
+func testProxy(candidates []route.Candidate) *proxy.Proxy {
+	upstreams := make([]config.Upstream, 0, len(candidates))
+	for _, candidate := range candidates {
+		upstream := candidate.Upstream
+		upstream.MaxConcurrency = 1
+		upstreams = append(upstreams, upstream)
+	}
+	return proxy.New(upstreamslots.New(upstreams))
 }

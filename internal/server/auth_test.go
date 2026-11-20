@@ -1,9 +1,11 @@
-package identity
+package server
 
 import (
-	"github.com/gin-gonic/gin"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/gin-gonic/gin"
+	"github.com/tsukisic/gateway/internal/identity"
 )
 
 func TestToken(t *testing.T) {
@@ -12,9 +14,9 @@ func TestToken(t *testing.T) {
 		want          int
 	}{{"", "", 200}, {"secret", "", 401}, {"secret", "Bearer wrong", 401}, {"secret", "Bearer secret", 200}} {
 		r := gin.New()
-		r.Use(Middleware(DefaultResolver{tc.token}))
+		r.Use(Authenticate(identity.DefaultResolver{StaticToken: tc.token}))
 		r.GET("/v1/models", func(c *gin.Context) {
-			if From(c).ConsumerID != "me" {
+			if identity.FromContext(c.Request.Context()).ConsumerID != "me" {
 				t.Error("ownership")
 			}
 			c.Status(200)

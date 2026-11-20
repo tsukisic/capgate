@@ -14,24 +14,24 @@ import (
 	"github.com/tsukisic/gateway/internal/route"
 )
 
-// EventReader owns upstream protocol framing, decoding and completion semantics.
-type EventReader interface {
+// eventReader decodes upstream events and checks for the protocol completion marker.
+type eventReader interface {
 	Read(*sse.LineReader, func(ir.Event) error) error
 }
 
-// ClientOutput owns client protocol encoding and streaming/collection.
-type ClientOutput interface {
+// clientOutput writes events to the client or collects them for a complete response.
+type clientOutput interface {
 	Consume(ir.Event) error
 	Close() error
 }
 
 type deliveryError struct{ error }
 
-// ForwardCross connects an upstream event reader to a client output through IR.
-func (p *Proxy) ForwardCross(r *http.Request, candidate route.Candidate, body []byte, source EventReader, output ClientOutput) call.Outcome {
+// forwardCrossProtocol decodes upstream events into IR and encodes them in the client protocol.
+func (p *Proxy) forwardCrossProtocol(r *http.Request, candidate route.Candidate, body []byte, source eventReader, output clientOutput) call.Outcome {
 	var message string
 	var upstreamFailed bool
-	out := p.forward(r, candidate, body, func(resp *http.Response, reader io.Reader, cancel context.CancelFunc, a *call.Attempt) call.Status {
+	out := p.attemptUpstream(r, candidate, body, func(resp *http.Response, reader io.Reader, cancel context.CancelFunc, a *call.Attempt) call.Status {
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			message = upstreamErrorMessage(reader, resp.StatusCode)
 			return call.StatusUpstreamError
@@ -53,8 +53,7 @@ func (p *Proxy) ForwardCross(r *http.Request, candidate route.Candidate, body []
 			return nil
 		}
 		if err := source.Read(lines, consume); err != nil {
-			var failedWrite deliveryError
-			if errors.As(err, &failedWrite) {
+			if _, ok := errors.AsType[deliveryError](err); ok {
 				return call.StatusClientWriteError
 			}
 			if upstreamFailed {

@@ -11,11 +11,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gin-gonic/gin"
 	"github.com/tsukisic/gateway/internal/config"
 	"github.com/tsukisic/gateway/internal/ledger"
 	"github.com/tsukisic/gateway/internal/protocol"
-	"github.com/tsukisic/gateway/internal/server"
+	"github.com/tsukisic/gateway/internal/requestid"
 )
 
 type RequestList struct {
@@ -84,7 +83,7 @@ func parseCursor(value string, f *ledger.Filter) bool {
 	f.BeforeID = position.ID
 	return true
 }
-func filter(c *gin.Context) (ledger.Filter, bool) {
+func filter(w http.ResponseWriter, r *http.Request) (ledger.Filter, bool) {
 	f := ledger.Filter{Limit: 50}
 	parsers := map[string]func(string) bool{
 		"consumer_id": func(value string) bool { return parseText(value, &f.ConsumerID) },
@@ -94,40 +93,37 @@ func filter(c *gin.Context) (ledger.Filter, bool) {
 		"since":       func(value string) bool { return parseSince(value, &f) },
 		"cursor":      func(value string) bool { return parseCursor(value, &f) },
 	}
-	for field, values := range c.Request.URL.Query() {
+	for field, values := range r.URL.Query() {
 		parse, known := parsers[field]
 		if !known || len(values) != 1 || values[0] == "" || !parse(values[0]) {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid query parameter", "field": field})
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid query parameter", "field": field})
 			return f, false
 		}
 	}
 	return f, true
 }
 
-type handler struct {
+type Handler struct {
 	ledger       *ledger.Ledger
 	log          *slog.Logger
 	capabilities Capabilities
 }
 
-func Register(g *gin.RouterGroup, l *ledger.Ledger, cfg config.Config, log *slog.Logger) {
-	h := handler{ledger: l, log: log, capabilities: capabilitiesFrom(cfg)}
-	g.GET("/requests", h.listRequests)
-	g.GET("/requests/:id", h.getRequest)
-	g.GET("/capabilities", h.getCapabilities)
+func New(l *ledger.Ledger, cfg config.Config, log *slog.Logger) *Handler {
+	return &Handler{ledger: l, log: log, capabilities: capabilitiesFrom(cfg)}
 }
-func (h *handler) queryFailed(c *gin.Context, err error) {
-	h.log.Error("admin request query failed", "error", err, "request_id", server.RequestID(c.Request.Context()))
-	c.JSON(http.StatusInternalServerError, gin.H{"error": "request query failed"})
+func (h *Handler) queryFailed(w http.ResponseWriter, r *http.Request, err error) {
+	h.log.Error("admin request query failed", "error", err, "request_id", requestid.FromContext(r.Context()))
+	writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "request query failed"})
 }
-func (h *handler) listRequests(c *gin.Context) {
-	f, ok := filter(c)
+func (h *Handler) ListRequests(w http.ResponseWriter, r *http.Request) {
+	f, ok := filter(w, r)
 	if !ok {
 		return
 	}
-	rows, err := h.ledger.Requests(c.Request.Context(), f)
+	rows, err := h.ledger.Requests(r.Context(), f)
 	if err != nil {
-		h.queryFailed(c, err)
+		h.queryFailed(w, r, err)
 		return
 	}
 	result := RequestList{Items: rows}
@@ -137,21 +133,23 @@ func (h *handler) listRequests(c *gin.Context) {
 		raw, _ := json.Marshal(cursor{StartedAt: last.StartedAt, ID: last.ID})
 		result.NextCursor = base64.RawURLEncoding.EncodeToString(raw)
 	}
-	c.JSON(http.StatusOK, result)
+	writeJSON(w, http.StatusOK, result)
 }
-func (h *handler) getRequest(c *gin.Context) {
-	row, attempts, err := h.ledger.Request(c.Request.Context(), c.Param("id"))
+func (h *Handler) GetRequest(w http.ResponseWriter, r *http.Request, id string) {
+	row, attempts, err := h.ledger.Request(r.Context(), id)
 	if errors.Is(err, ledger.ErrNotFound) {
-		c.JSON(http.StatusNotFound, gin.H{"error": "request not found"})
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "request not found"})
 		return
 	}
 	if err != nil {
-		h.queryFailed(c, err)
+		h.queryFailed(w, r, err)
 		return
 	}
-	c.JSON(http.StatusOK, RequestDetail{Request: row, Attempts: attempts})
+	writeJSON(w, http.StatusOK, RequestDetail{Request: row, Attempts: attempts})
 }
-func (h *handler) getCapabilities(c *gin.Context) { c.JSON(http.StatusOK, h.capabilities) }
+func (h *Handler) GetCapabilities(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, h.capabilities)
+}
 func capabilitiesFrom(cfg config.Config) Capabilities {
 	result := Capabilities{Upstreams: []Upstream{}, Capabilities: []Capability{}}
 	for _, upstream := range cfg.Upstreams {
@@ -165,4 +163,14 @@ func capabilitiesFrom(cfg config.Config) Capabilities {
 		result.Capabilities = append(result.Capabilities, capability)
 	}
 	return result
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	data, err := json.Marshal(value)
+	if err != nil {
+		panic(err)
+	}
+	_, _ = w.Write(data)
 }

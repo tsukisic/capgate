@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"errors"
+	"maps"
 	"net/http"
 
 	"github.com/tsukisic/gateway/internal/protocol/ir"
@@ -56,9 +57,7 @@ func (w *bufferedResponse) commit() error {
 	if w.phase == deliveryCommitted {
 		return nil
 	}
-	for key, values := range w.header {
-		w.target.Header()[key] = values
-	}
+	maps.Copy(w.target.Header(), w.header)
 	status := w.status
 	if status == 0 {
 		status = http.StatusOK
@@ -84,13 +83,13 @@ func commitResponse(w http.ResponseWriter) error {
 
 // candidateOutput commits streaming output when Consume receives effective content.
 type candidateOutput struct {
-	ClientOutput
+	clientOutput
 	delivery *bufferedResponse
 	stream   bool
 }
 
 func (o candidateOutput) Consume(ev ir.Event) error {
-	if err := o.ClientOutput.Consume(ev); err != nil {
+	if err := o.clientOutput.Consume(ev); err != nil {
 		return err
 	}
 	if o.stream && (ev.Kind == ir.EventTextDelta || ev.Kind == ir.EventReasoningDelta || ev.Kind == ir.EventToolCallStart) {

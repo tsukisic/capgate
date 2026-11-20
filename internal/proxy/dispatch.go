@@ -15,7 +15,7 @@ import (
 	"github.com/tsukisic/gateway/internal/route"
 )
 
-// Request holds the validated entrance request, unchanged between candidates.
+// Request holds the validated client request, unchanged between candidates.
 type Request struct {
 	Protocol protocol.Protocol
 	Raw      []byte
@@ -29,40 +29,36 @@ type candidateResult struct {
 	errorCode gatewayErrorCode
 }
 
-const MaxAttempts = 3
+const maxAttempts = 3
 
 type gatewayErrorCode string
 
 const gatewayErrorUpstreamCapacity gatewayErrorCode = "upstream_capacity"
 
-// DispatchCandidates owns ordering, attempt limits and the client commit boundary.
+// DispatchCandidates tries candidates in order within the attempt limit.
+// Once headers and body reach the client, it stops switching candidates.
 func (p *Proxy) DispatchCandidates(w http.ResponseWriter, r *http.Request, c call.Call, candidates []route.Candidate, request Request) call.Outcome {
 	var attempts []call.Attempt
 	var result candidateResult
 	var delivery *bufferedResponse
 	var last route.Candidate
 	for _, candidate := range candidates {
-		if len(attempts) >= MaxAttempts {
+		if len(attempts) >= maxAttempts {
 			break
 		}
 		if r.Context().Err() != nil {
 			break
 		}
-		var release func()
-		if p.leases != nil {
-			var acquired bool
-			release, acquired = p.leases.TryAcquire(candidate.Upstream.ID)
-			if !acquired {
-				continue
-			}
+		// Acquire a slot before preparing an upstream attempt.
+		release, acquired := p.slots.TryAcquire(candidate.Upstream.ID)
+		if !acquired {
+			continue
 		}
 		delivery = newBufferedResponse(w)
 		last = candidate
 		result = func() candidateResult {
-			if release != nil {
-				defer release()
-			}
-			return p.Dispatch(delivery, r, c, candidate, request)
+			defer release()
+			return p.dispatchCandidate(delivery, r, c, candidate, request)
 		}()
 		attempts = append(attempts, result.Attempts...)
 		if !continueCandidates(result.Outcome, delivery.phase == deliveryCommitted) {
@@ -168,19 +164,15 @@ func finishDelivery(w http.ResponseWriter, delivery *bufferedResponse, c call.Ca
 		}
 	}
 	response := newBufferedResponse(w)
-	if c.Protocol == protocol.ProtocolChat {
-		chat.WriteError(response, status, code, message)
-	} else {
-		responses.WriteError(response, status, code, message)
-	}
+	protocol.WriteError(response, status, code, message)
 	return response.commit()
 }
 
-// Dispatch selects the protocol path for one candidate.
-func (p *Proxy) Dispatch(delivery *bufferedResponse, r *http.Request, c call.Call, candidate route.Candidate, request Request) candidateResult {
+// dispatchCandidate builds the upstream request and selects passthrough or conversion.
+func (p *Proxy) dispatchCandidate(delivery *bufferedResponse, r *http.Request, c call.Call, candidate route.Candidate, request Request) candidateResult {
 	body, source, err := request.bodyFor(candidate)
 	if err != nil {
-		return candidateResult{Outcome: call.Outcome{Status: call.StatusRejected, ErrorMessage: err.Error(), EndedAt: time.Now()}}
+		return candidateResult{Status: call.StatusRejected, ErrorMessage: err.Error(), EndedAt: time.Now()}
 	}
 	if request.Protocol == candidate.Upstream.Protocol {
 		var failure protocol.StreamFailureWriter
@@ -192,11 +184,11 @@ func (p *Proxy) Dispatch(delivery *bufferedResponse, r *http.Request, c call.Cal
 			failure = responseFailure
 			observeFrame = responseFailure.ObserveFrame
 		}
-		out := p.Forward(delivery, r, c, candidate, body, observeFrame)
+		out := p.forwardSameProtocol(delivery, r, c, candidate, body, observeFrame)
 		return candidateResult{Outcome: out, failure: failure}
 	}
 	var output interface {
-		ClientOutput
+		clientOutput
 		protocol.StreamFailureWriter
 	}
 	if c.Protocol == protocol.ProtocolChat {
@@ -204,12 +196,12 @@ func (p *Proxy) Dispatch(delivery *bufferedResponse, r *http.Request, c call.Cal
 	} else {
 		output = responses.NewOutput(delivery, c.Stream, c.ID, c.Capability, c.StartedAt.Unix(), request.Custom)
 	}
-	clientOutput := candidateOutput{ClientOutput: output, delivery: delivery, stream: c.Stream}
-	out := p.ForwardCross(r, candidate, body, source, clientOutput)
+	bufferedOutput := candidateOutput{clientOutput: output, delivery: delivery, stream: c.Stream}
+	out := p.forwardCrossProtocol(r, candidate, body, source, bufferedOutput)
 	return candidateResult{Outcome: out, failure: output}
 }
 
-func (request Request) bodyFor(candidate route.Candidate) ([]byte, EventReader, error) {
+func (request Request) bodyFor(candidate route.Candidate) ([]byte, eventReader, error) {
 	if request.Protocol == candidate.Upstream.Protocol {
 		if request.Protocol == protocol.ProtocolChat {
 			body, err := chat.Rewrite(request.Raw, candidate.Model)

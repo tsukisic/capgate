@@ -1,7 +1,11 @@
 // Package route resolves public capability names to configured candidates.
 package route
 
-import "github.com/tsukisic/gateway/internal/config"
+import (
+	"slices"
+
+	"github.com/tsukisic/gateway/internal/config"
+)
 
 type Candidate struct {
 	Upstream config.Upstream
@@ -27,6 +31,6 @@ func New(cfg config.Config) *Router {
 	return r
 }
 func (r *Router) Candidates(capability string) []Candidate {
-	return append([]Candidate(nil), r.candidates[capability]...)
+	return slices.Clone(r.candidates[capability])
 }
-func (r *Router) Names() []string { return append([]string(nil), r.names...) }
+func (r *Router) Names() []string { return slices.Clone(r.names) }

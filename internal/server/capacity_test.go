@@ -1,34 +1,36 @@
 package server
 
 import (
+	"bytes"
 	"context"
-	"io"
+	"encoding/json"
 	"log/slog"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/tsukisic/gateway/internal/config"
-	"github.com/tsukisic/gateway/internal/identity"
 	"github.com/tsukisic/gateway/internal/ledger"
 	"github.com/tsukisic/gateway/internal/pg/pgtest"
 	"github.com/tsukisic/gateway/internal/proxy"
 	"github.com/tsukisic/gateway/internal/route"
+	"github.com/tsukisic/gateway/internal/upstreamslots"
 )
 
 func TestCapacityRejectionPersists(t *testing.T) {
 	db := pgtest.Open(t)
 	cfg := config.Config{Upstreams: []config.Upstream{{ID: "up", Protocol: "chat", MaxConcurrency: 1}}, Capabilities: []config.Capability{{Name: "cap", Candidates: []config.Candidate{{Upstream: "up", Model: "m"}}}}}
-	leases := proxy.NewUpstreamLimits(cfg.Upstreams)
+	leases := upstreamslots.New(cfg.Upstreams)
 	release, ok := leases.TryAcquire("up")
 	if !ok {
 		t.Fatal("acquire")
 	}
 	defer release()
-	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	var logs bytes.Buffer
+	log := slog.New(slog.NewJSONHandler(&logs, nil))
 	router := New(log, func(context.Context) error { return nil })
-	router.Use(identity.Middleware(identity.DefaultResolver{}))
-	RegisterChat(router.Group("/v1"), log, route.New(cfg), proxy.New().WithUpstreamLeases(leases), ledger.New(db))
+
+	mountTestV1(router, NewV1(log, route.New(cfg), proxy.New(leases), ledger.New(db)))
 	for _, entry := range []string{"chat/completions", "responses"} {
 		body := `{"model":"cap","messages":[{"role":"user","content":"hello"}]}`
 		if entry == "responses" {
@@ -47,5 +49,23 @@ func TestCapacityRejectionPersists(t *testing.T) {
 		if w.Code != 429 || row.Status != "rejected" || row.Attempts != 0 {
 			t.Fatalf("%d %+v %s", w.Code, row, w.Body.String())
 		}
+		var terminalLogs int
+		for line := range bytes.Lines(logs.Bytes()) {
+			var entry struct {
+				Msg, Capability string
+				Status          json.RawMessage
+				RequestID       string `json:"request_id"`
+			}
+			if err := json.Unmarshal(line, &entry); err != nil {
+				t.Fatal(err)
+			}
+			if entry.Msg == "call" && entry.RequestID == w.Header().Get("X-Request-Id") && entry.Capability == "cap" && string(entry.Status) == `"rejected"` {
+				terminalLogs++
+			}
+		}
+		if terminalLogs != 1 {
+			t.Fatalf("%s: want one terminal call log, got %s", entry, logs.String())
+		}
+		logs.Reset()
 	}
 }

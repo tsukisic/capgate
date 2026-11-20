@@ -42,7 +42,7 @@ func TestStreamFailureDelivery(t *testing.T) {
 					pos := bytes.Index(data, []byte(marker))
 					end := bytes.Index(data[pos:], []byte("\n\n")) + pos + 2
 					prefix := data[:end]
-					ctx, cancel := context.WithCancelCause(context.Background())
+					ctx, cancel := context.WithCancelCause(t.Context())
 					defer cancel(nil)
 					if fault == "deadline" {
 						var stop context.CancelFunc
@@ -62,7 +62,7 @@ func TestStreamFailureDelivery(t *testing.T) {
 						case "line":
 							_, _ = w.Write([]byte("data: " + strings.Repeat("x", sse.MaxLineBytes+1)))
 						case "frame":
-							for i := 0; i < 20; i++ {
+							for range 20 {
 								if _, err := w.Write([]byte("data: " + strings.Repeat("x", sse.MaxLineBytes/2) + "\n")); err != nil {
 									return
 								}
@@ -86,7 +86,7 @@ func TestStreamFailureDelivery(t *testing.T) {
 					w := httptest.NewRecorder()
 					c := call.Call{Protocol: entry, Stream: true, ID: "failure", StartedAt: time.Now()}
 					candidate := fallbackCandidate(up.URL, upstream)
-					p := New()
+					p := newTestProxy()
 					p.idleTimeout = 50 * time.Millisecond
 					if fault == "deadline" || fault == "line" || fault == "frame" {
 						// Long enough that reading a multi-megabyte line under -race cannot look idle.
@@ -165,7 +165,7 @@ func TestStreamFailureDelivery(t *testing.T) {
 						}
 						return nil
 					}
-					var reader EventReader = chat.EventReader{}
+					var reader eventReader = chat.EventReader{}
 					if entry == protocol.ProtocolResponses {
 						reader = responses.EventReader{}
 					}
@@ -214,7 +214,7 @@ func TestFailuresBeforeOutputFallback(t *testing.T) {
 						}
 					}))
 					defer up.Close()
-					p := New()
+					p := newTestProxy()
 					p.idleTimeout = 30 * time.Millisecond
 					w := httptest.NewRecorder()
 					candidate := fallbackCandidate(up.URL, upstream)
@@ -243,7 +243,7 @@ func TestFailureSequenceCountsUnfinishedFrame(t *testing.T) {
 	defer up.Close()
 	writer := httptest.NewRecorder()
 	candidate := fallbackCandidate(up.URL, protocol.ProtocolResponses)
-	out := New().DispatchCandidates(writer, httptest.NewRequest("POST", "/", nil), call.Call{Protocol: protocol.ProtocolResponses, Stream: true}, []route.Candidate{candidate}, fallbackRequest(t, protocol.ProtocolResponses, true))
+	out := newTestProxy().DispatchCandidates(writer, httptest.NewRequest("POST", "/", nil), call.Call{Protocol: protocol.ProtocolResponses, Stream: true}, []route.Candidate{candidate}, fallbackRequest(t, protocol.ProtocolResponses, true))
 	if out.Status != call.StatusBrokenStream {
 		t.Fatalf("status %s", out.Status)
 	}

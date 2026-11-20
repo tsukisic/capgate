@@ -13,6 +13,8 @@ import (
 	"testing"
 
 	"github.com/tsukisic/gateway/internal/config"
+	"github.com/tsukisic/gateway/internal/ledger"
+	"github.com/tsukisic/gateway/internal/pg/pgtest"
 	"github.com/tsukisic/gateway/internal/protocol"
 	"github.com/tsukisic/gateway/internal/protocol/chat"
 	"github.com/tsukisic/gateway/internal/protocol/ir"
@@ -20,10 +22,12 @@ import (
 	"github.com/tsukisic/gateway/internal/protocol/sse"
 	"github.com/tsukisic/gateway/internal/proxy"
 	"github.com/tsukisic/gateway/internal/route"
+	"github.com/tsukisic/gateway/internal/upstreamslots"
 )
 
 func TestProtocolCombinations(t *testing.T) {
 	t.Setenv("REPLAY_KEY", "replay")
+	accounting := ledger.New(pgtest.Open(t))
 	for _, up := range []protocol.Protocol{protocol.ProtocolChat, protocol.ProtocolResponses} {
 		for _, scene := range []string{"text", "tool", "parallel", "reasoning", "length"} {
 			t.Run(string(up)+"/"+scene, func(t *testing.T) {
@@ -98,9 +102,9 @@ func TestProtocolCombinations(t *testing.T) {
 				}))
 				defer upstream.Close()
 				log := slog.New(slog.NewTextHandler(io.Discard, nil))
-				routes := route.New(config.Config{Upstreams: []config.Upstream{{ID: "up", BaseURL: upstream.URL, Protocol: up, APIKeyEnv: "REPLAY_KEY"}}, Capabilities: []config.Capability{{Name: "test", Kind: config.CapabilityChat, Candidates: []config.Candidate{{Upstream: "up", Model: "real-model"}}}}})
+				cfg := config.Config{Upstreams: []config.Upstream{{MaxConcurrency: 1, ID: "up", BaseURL: upstream.URL, Protocol: up, APIKeyEnv: "REPLAY_KEY"}}, Capabilities: []config.Capability{{Name: "test", Kind: config.CapabilityChat, Candidates: []config.Candidate{{Upstream: "up", Model: "real-model"}}}}}
 				router := New(log, func(context.Context) error { return nil })
-				RegisterChat(router.Group("/v1"), log, routes, proxy.New(), nil)
+				mountTestV1(router, NewV1(log, route.New(cfg), proxy.New(upstreamslots.New(cfg.Upstreams)), accounting))
 				for _, in := range []protocol.Protocol{protocol.ProtocolChat, protocol.ProtocolResponses} {
 					for _, stream := range []bool{false, true} {
 						t.Run(string(in)+"/"+map[bool]string{false: "nonstream", true: "stream"}[stream], func(t *testing.T) {
@@ -125,11 +129,11 @@ func TestProtocolCombinations(t *testing.T) {
 							}
 							var got ir.Collector
 							if stream {
-								var source proxy.EventReader = chat.EventReader{}
+								readEvents := (chat.EventReader{}).Read
 								if in == protocol.ProtocolResponses {
-									source = responses.EventReader{}
+									readEvents = (responses.EventReader{}).Read
 								}
-								err = source.Read(sse.NewLineReader(w.Body, nil), func(e ir.Event) error { got.Add(e); return nil })
+								err = readEvents(sse.NewLineReader(w.Body, nil), func(e ir.Event) error { got.Add(e); return nil })
 							} else {
 								if in == protocol.ProtocolChat {
 									var d chat.Decoder

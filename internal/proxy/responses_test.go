@@ -28,7 +28,7 @@ func TestResponsesReplay(t *testing.T) {
 	defer upstream.Close()
 	for _, stream := range []bool{false, true} {
 		writer := httptest.NewRecorder()
-		out := New().ForwardCross(httptest.NewRequest("POST", "/", nil), route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY", Protocol: "chat"}}, []byte(`{}`), chat.EventReader{}, responses.NewOutput(writer, stream, "test", "m", time.Now().Unix(), nil))
+		out := newTestProxy().forwardCrossProtocol(httptest.NewRequest("POST", "/", nil), route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY", Protocol: "chat"}}, []byte(`{}`), chat.EventReader{}, responses.NewOutput(writer, stream, "test", "m", time.Now().Unix(), nil))
 		if out.Status != call.StatusSucceeded || out.Usage == nil || out.Usage.TotalTokens == 0 || out.FirstOutputAt == nil || out.Attempts[0].FirstByteAt == nil || out.FirstOutputAt.Before(*out.Attempts[0].FirstByteAt) {
 			t.Fatalf("%+v", out)
 		}
@@ -50,11 +50,11 @@ func TestResponsesCancel(t *testing.T) {
 		close(canceled)
 	}))
 	defer upstream.Close()
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan call.Outcome, 1)
 	go func() {
-		done <- New().ForwardCross(httptest.NewRequest("POST", "/", nil).WithContext(ctx), route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY"}}, []byte(`{}`), chat.EventReader{}, responses.NewOutput(httptest.NewRecorder(), true, "test", "m", time.Now().Unix(), nil))
+		done <- newTestProxy().forwardCrossProtocol(httptest.NewRequest("POST", "/", nil).WithContext(ctx), route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY"}}, []byte(`{}`), chat.EventReader{}, responses.NewOutput(httptest.NewRecorder(), true, "test", "m", time.Now().Unix(), nil))
 	}()
 	select {
 	case <-started:
@@ -88,7 +88,7 @@ func TestCrossUpstreamErrorMessage(t *testing.T) {
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(400); _, _ = io.WriteString(w, tc.body) }))
 			defer upstream.Close()
 			writer := httptest.NewRecorder()
-			out := New().DispatchCandidates(writer, httptest.NewRequest("POST", "/", nil), call.Call{Protocol: protocol.ProtocolResponses, Stream: true}, []route.Candidate{{Upstream: config.Upstream{BaseURL: upstream.URL, Protocol: protocol.ProtocolChat, APIKeyEnv: "TEST_UPSTREAM_KEY"}}}, fallbackRequest(t, protocol.ProtocolResponses, true))
+			out := newTestProxy().DispatchCandidates(writer, httptest.NewRequest("POST", "/", nil), call.Call{Protocol: protocol.ProtocolResponses, Stream: true}, []route.Candidate{{Upstream: config.Upstream{BaseURL: upstream.URL, Protocol: protocol.ProtocolChat, APIKeyEnv: "TEST_UPSTREAM_KEY"}}}, fallbackRequest(t, protocol.ProtocolResponses, true))
 			if out.Status != call.StatusUpstreamError || writer.Code != 400 || !strings.Contains(writer.Body.String(), tc.want) || out.Attempts[0].FirstByteAt == nil {
 				t.Fatalf("%+v HTTP %d %s", out, writer.Code, writer.Body.String())
 			}
@@ -113,7 +113,7 @@ func TestCrossFailureBeforeClientOutput(t *testing.T) {
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, tc.body) }))
 			defer upstream.Close()
 			writer := httptest.NewRecorder()
-			out := New().DispatchCandidates(writer, httptest.NewRequest("POST", "/", nil), call.Call{Protocol: protocol.ProtocolResponses, Stream: tc.stream}, []route.Candidate{{Upstream: config.Upstream{BaseURL: upstream.URL, Protocol: protocol.ProtocolChat, APIKeyEnv: "TEST_UPSTREAM_KEY"}}}, fallbackRequest(t, protocol.ProtocolResponses, tc.stream))
+			out := newTestProxy().DispatchCandidates(writer, httptest.NewRequest("POST", "/", nil), call.Call{Protocol: protocol.ProtocolResponses, Stream: tc.stream}, []route.Candidate{{Upstream: config.Upstream{BaseURL: upstream.URL, Protocol: protocol.ProtocolChat, APIKeyEnv: "TEST_UPSTREAM_KEY"}}}, fallbackRequest(t, protocol.ProtocolResponses, tc.stream))
 			if out.Status != call.StatusBrokenStream || writer.Code != tc.want {
 				t.Fatalf("%s HTTP %d %s", out.Status, writer.Code, writer.Body.String())
 			}

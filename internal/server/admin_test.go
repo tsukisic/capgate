@@ -1,4 +1,4 @@
-package admin
+package server
 
 import (
 	"bytes"
@@ -13,12 +13,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tsukisic/gateway/internal/admin"
 	"github.com/tsukisic/gateway/internal/call"
 	"github.com/tsukisic/gateway/internal/config"
 	"github.com/tsukisic/gateway/internal/identity"
 	"github.com/tsukisic/gateway/internal/ledger"
 	"github.com/tsukisic/gateway/internal/pg/pgtest"
-	"github.com/tsukisic/gateway/internal/server"
+	"github.com/tsukisic/gateway/internal/protocol"
 )
 
 func TestReadAPI(t *testing.T) {
@@ -32,8 +33,8 @@ func TestReadAPI(t *testing.T) {
 			client = "curl"
 			trace = "other"
 		}
-		c := call.Call{ID: id, Capability: "chat-default", StartedAt: now}
-		if err := l.Start(context.Background(), c, identity.Principal{ProjectID: "default", ConsumerID: "me"}, client, trace); err != nil {
+		c := call.Call{ID: id, Capability: "chat-default", Protocol: protocol.ProtocolChat, StartedAt: now}
+		if err := l.Start(t.Context(), c, identity.Principal{ProjectID: "default", ConsumerID: "me"}, client, trace); err != nil {
 			t.Fatal(err)
 		}
 		out := call.Outcome{Usage: &call.Usage{PromptTokens: 3, CompletionTokens: 7}, FirstOutputAt: &now, EndedAt: now.Add(time.Second), Attempts: []call.Attempt{{Upstream: "test", Model: "flash", Protocol: "chat", HTTPStatus: 200, Status: call.StatusSucceeded, StartedAt: now, FirstByteAt: &now, FirstOutputAt: &now, EndedAt: now.Add(time.Second)}}}
@@ -48,8 +49,8 @@ func TestReadAPI(t *testing.T) {
 	cfg := config.Config{Upstreams: []config.Upstream{{ID: "test", BaseURL: "https://example.com/v1", Protocol: "chat", APIKeyEnv: "ADMIN_TEST_KEY", MaxConcurrency: 2}}, Capabilities: []config.Capability{{Name: "chat-default", Kind: "chat", Candidates: []config.Candidate{{Upstream: "test", Model: "flash"}}}}}
 	var logs bytes.Buffer
 	log := slog.New(slog.NewJSONHandler(&logs, nil))
-	r := server.New(log, func(context.Context) error { return nil })
-	Register(r.Group("/admin", identity.Middleware(identity.DefaultResolver{StaticToken: "door"})), l, cfg, log)
+	r := New(log, func(context.Context) error { return nil })
+	RegisterAdmin(r.Group("/admin", Authenticate(identity.DefaultResolver{StaticToken: "door"})), admin.New(l, cfg, log))
 	get := func(path, token string, want int) []byte {
 		t.Helper()
 		req := httptest.NewRequest("GET", "/admin/"+path, nil)
@@ -67,7 +68,7 @@ func TestReadAPI(t *testing.T) {
 				RequestID         string `json:"request_id"`
 			}
 			found := false
-			for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+			for line := range strings.SplitSeq(strings.TrimSpace(logs.String()), "\n") {
 				if err := json.Unmarshal([]byte(line), &entry); err != nil {
 					t.Fatal(err)
 				}
@@ -85,7 +86,7 @@ func TestReadAPI(t *testing.T) {
 		get(path, "", 401)
 		get(path, "wrong", 401)
 	}
-	var page RequestList
+	var page admin.RequestList
 	decode(t, get("requests?limit=1", "door", 200), &page)
 	if len(page.Items) != 1 || page.Items[0].ID != "c" || page.NextCursor == "" {
 		t.Fatalf("%+v", page)
@@ -109,7 +110,7 @@ func TestReadAPI(t *testing.T) {
 	if raw := get("requests/missing", "door", 404); string(raw) != `{"error":"request not found"}` {
 		t.Fatalf("unexpected 404 body: %s", raw)
 	}
-	var detail RequestDetail
+	var detail admin.RequestDetail
 	decode(t, get("requests/c", "door", 200), &detail)
 	if len(detail.Attempts) != 2 || detail.Attempts[0].HTTPStatus == nil || *detail.Attempts[0].HTTPStatus != 200 || detail.Request.Status != call.RequestOK || *detail.Request.InputTokens != 3 {
 		t.Fatalf("%+v", detail)

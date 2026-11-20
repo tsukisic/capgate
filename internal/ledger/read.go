@@ -53,10 +53,14 @@ type Filter struct {
 
 func (l *Ledger) Requests(ctx context.Context, f Filter) ([]Request, error) {
 	q := l.db.WithContext(ctx).Model(&requestRow{})
-	for column, value := range map[string]string{"consumer_id": f.ConsumerID, "trace_id": f.TraceID, "client": f.Client} {
-		if value != "" {
-			q = q.Where(column+" = ?", value)
-		}
+	if f.ConsumerID != "" {
+		q = q.Where("consumer_id = ?", f.ConsumerID)
+	}
+	if f.TraceID != "" {
+		q = q.Where("trace_id = ?", f.TraceID)
+	}
+	if f.Client != "" {
+		q = q.Where("client = ?", f.Client)
 	}
 	if f.Since != nil {
 		q = q.Where("started_at >= ?", *f.Since)

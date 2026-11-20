@@ -8,14 +8,8 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/tsukisic/gateway/internal/requestid"
 )
-
-type requestIDKey struct{}
-
-func RequestID(ctx context.Context) string {
-	id, _ := ctx.Value(requestIDKey{}).(string)
-	return id
-}
 
 // New registers infrastructure routes. Business routes can be added to the engine.
 func New(log *slog.Logger, ping func(context.Context) error) *gin.Engine {
@@ -37,7 +31,7 @@ func New(log *slog.Logger, ping func(context.Context) error) *gin.Engine {
 func requestLogger(log *slog.Logger) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		id := rand.Text()
-		c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), requestIDKey{}, id))
+		c.Request = c.Request.WithContext(requestid.WithContext(c.Request.Context(), id))
 		c.Header("X-Request-Id", id)
 		start := time.Now()
 		c.Next()

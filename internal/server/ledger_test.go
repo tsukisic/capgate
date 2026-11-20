@@ -2,12 +2,6 @@ package server
 
 import (
 	"context"
-	"github.com/tsukisic/gateway/internal/config"
-	"github.com/tsukisic/gateway/internal/identity"
-	"github.com/tsukisic/gateway/internal/ledger"
-	"github.com/tsukisic/gateway/internal/pg/pgtest"
-	"github.com/tsukisic/gateway/internal/proxy"
-	"github.com/tsukisic/gateway/internal/route"
 	"io"
 	"log/slog"
 	"net/http"
@@ -15,6 +9,13 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/tsukisic/gateway/internal/config"
+	"github.com/tsukisic/gateway/internal/ledger"
+	"github.com/tsukisic/gateway/internal/pg/pgtest"
+	"github.com/tsukisic/gateway/internal/proxy"
+	"github.com/tsukisic/gateway/internal/route"
+	"github.com/tsukisic/gateway/internal/upstreamslots"
 )
 
 func TestClientCancellationPersists(t *testing.T) {
@@ -26,14 +27,14 @@ func TestClientCancellationPersists(t *testing.T) {
 		<-r.Context().Done()
 	}))
 	defer up.Close()
-	cfg := config.Config{Upstreams: []config.Upstream{{ID: "test", BaseURL: up.URL, Protocol: "chat", APIKeyEnv: "CANCEL_KEY"}}, Capabilities: []config.Capability{{Name: "chat", Candidates: []config.Candidate{{Upstream: "test", Model: "test"}}}}}
+	cfg := config.Config{Upstreams: []config.Upstream{{MaxConcurrency: 1, ID: "test", BaseURL: up.URL, Protocol: "chat", APIKeyEnv: "CANCEL_KEY"}}, Capabilities: []config.Capability{{Name: "chat", Candidates: []config.Candidate{{Upstream: "test", Model: "test"}}}}}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	r := New(log, func(context.Context) error { return nil })
-	r.Use(identity.Middleware(identity.DefaultResolver{}))
-	RegisterChat(r.Group("/v1"), log, route.New(cfg), proxy.New(), ledger.New(db))
+
+	mountTestV1(r, NewV1(log, route.New(cfg), proxy.New(upstreamslots.New(cfg.Upstreams)), ledger.New(db)))
 	srv := httptest.NewServer(r)
 	defer srv.Close()
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	req, _ := http.NewRequestWithContext(ctx, "POST", srv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"chat","messages":[{"role":"user","content":"hello"}],"stream":true}`))
 	req.Header.Set("X-Client", "cancel-test")

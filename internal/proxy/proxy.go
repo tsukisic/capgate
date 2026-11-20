@@ -1,4 +1,4 @@
-// Package proxy forwards Chat Completions and returns accounting observations.
+// Package proxy dispatches ordered upstream candidates and returns their accounting data.
 package proxy
 
 import (
@@ -24,38 +24,37 @@ import (
 )
 
 const (
-	ResponseHeaderTimeout = 60 * time.Second
-	StreamIdleTimeout     = 120 * time.Second
+	responseHeaderTimeout = 60 * time.Second
+	streamIdleTimeout     = 120 * time.Second
 )
 
+type upstreamSlots interface {
+	TryAcquire(upstream string) (release func(), acquired bool)
+}
+
 type Proxy struct {
-	leases      UpstreamLeases
+	slots       upstreamSlots
 	client      *http.Client
 	idleTimeout time.Duration
 }
 
-func New() *Proxy {
+// New configures the HTTP client and the upstream slots used for every attempt.
+func New(slots upstreamSlots) *Proxy {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.ResponseHeaderTimeout = ResponseHeaderTimeout
-	return &Proxy{idleTimeout: StreamIdleTimeout, client: &http.Client{
+	transport.ResponseHeaderTimeout = responseHeaderTimeout
+	client := &http.Client{
 		Transport: transport,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
-	}}
+	}
+	return &Proxy{slots: slots, client: client, idleTimeout: streamIdleTimeout}
 }
 
-// WithUpstreamLeases installs the admission policy before serving requests.
-func (p *Proxy) WithUpstreamLeases(leases UpstreamLeases) *Proxy {
-	p.leases = leases
-	return p
-}
-
-// Forward owns the upstream connection until the response has completed.
-// The caller can persist Outcome after Forward returns, even after cancellation.
-func (p *Proxy) Forward(w http.ResponseWriter, r *http.Request, c call.Call, candidate route.Candidate, body []byte, observeFrame func(sse.Frame)) call.Outcome {
+// forwardSameProtocol copies the upstream status and body and observes usage and timing.
+func (p *Proxy) forwardSameProtocol(w http.ResponseWriter, r *http.Request, c call.Call, candidate route.Candidate, body []byte, observeFrame func(sse.Frame)) call.Outcome {
 	var message string
-	out := p.forward(r, candidate, body, func(resp *http.Response, reader io.Reader, cancel context.CancelFunc, a *call.Attempt) call.Status {
+	out := p.attemptUpstream(r, candidate, body, func(resp *http.Response, reader io.Reader, cancel context.CancelFunc, a *call.Attempt) call.Status {
 		w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
 		w.WriteHeader(resp.StatusCode)
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 || !c.Stream {
@@ -69,8 +68,8 @@ func (p *Proxy) Forward(w http.ResponseWriter, r *http.Request, c call.Call, can
 	return out
 }
 
-// forward owns the shared attempt and upstream HTTP lifecycle for every protocol path.
-func (p *Proxy) forward(r *http.Request, candidate route.Candidate, body []byte, deliver func(*http.Response, io.Reader, context.CancelFunc, *call.Attempt) call.Status) (out call.Outcome) {
+// attemptUpstream sends one HTTP request, delivers the response and records the attempt outcome.
+func (p *Proxy) attemptUpstream(r *http.Request, candidate route.Candidate, body []byte, deliver func(*http.Response, io.Reader, context.CancelFunc, *call.Attempt) call.Status) (out call.Outcome) {
 	a := call.Attempt{Upstream: candidate.Upstream.ID, Model: candidate.Model, Protocol: candidate.Upstream.Protocol, StartedAt: time.Now(), Status: call.StatusUpstreamError}
 	defer func() { out = finishAttempt(r.Context(), a) }()
 	ctx, cancel := context.WithCancel(r.Context())
@@ -254,8 +253,7 @@ func newObserver(a *call.Attempt) *observer {
 		switch e.Kind {
 		case ir.EventTextDelta, ir.EventReasoningDelta, ir.EventToolCallStart:
 			if a.FirstOutputAt == nil {
-				now := time.Now()
-				a.FirstOutputAt = &now
+				a.FirstOutputAt = new(time.Now())
 			}
 		case ir.EventUsage:
 			a.Usage = &call.Usage{PromptTokens: e.Usage.InputTokens, CompletionTokens: e.Usage.OutputTokens, TotalTokens: e.Usage.TotalTokens}
@@ -271,12 +269,6 @@ type responseObserver interface {
 	DecodeResponse([]byte, func(ir.Event)) error
 }
 
-func WriteError(w http.ResponseWriter, status int, code string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"message": code, "type": "gateway_error", "code": code}})
-}
-
 type firstByteReader struct {
 	io.Reader
 	attempt *call.Attempt
@@ -285,8 +277,7 @@ type firstByteReader struct {
 func (r *firstByteReader) Read(p []byte) (int, error) {
 	n, err := r.Reader.Read(p)
 	if n > 0 && r.attempt.FirstByteAt == nil {
-		now := time.Now()
-		r.attempt.FirstByteAt = &now
+		r.attempt.FirstByteAt = new(time.Now())
 	}
 	return n, err
 }
