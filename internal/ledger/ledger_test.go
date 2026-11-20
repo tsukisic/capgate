@@ -148,6 +148,68 @@ func TestBuildRejectionPersistence(t *testing.T) {
 	}
 }
 
+func TestCancellationBeforeFirstAttemptPersistence(t *testing.T) {
+	db := pgtest.Open(t)
+	accounting := New(db)
+	principal := identity.Principal{ProjectID: "default", ConsumerID: "me"}
+	raw := []byte(`{"model":"cap","messages":[{"role":"user","content":"hello"}]}`)
+	parsed, err := chat.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := proxy.Request{Protocol: protocol.ProtocolChat, Raw: raw, IR: parsed}
+	candidates := []route.Candidate{{Upstream: config.Upstream{Protocol: protocol.ProtocolChat}, Model: "fixture"}}
+	for _, tc := range []struct {
+		name   string
+		cause  error
+		status call.RequestStatus
+	}{
+		{"client", context.Canceled, call.RequestClientCanceled},
+		{"deadline", context.DeadlineExceeded, call.RequestUpstreamFailed},
+		{"shutdown", call.ErrShutdown, call.RequestUpstreamFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			invocation := call.Call{ID: tc.name, Protocol: protocol.ProtocolChat, Capability: "cap", StartedAt: time.Now()}
+			if err := accounting.Start(t.Context(), invocation, principal, "test", ""); err != nil {
+				t.Fatal(err)
+			}
+			var ctx context.Context
+			if tc.cause == context.DeadlineExceeded {
+				deadlineCtx, stop := context.WithDeadline(t.Context(), invocation.StartedAt)
+				defer stop()
+				ctx = deadlineCtx
+			} else {
+				canceledCtx, cancel := context.WithCancelCause(t.Context())
+				cancel(tc.cause)
+				ctx = canceledCtx
+			}
+			r := httptest.NewRequest(http.MethodPost, "/", nil).WithContext(ctx)
+			out := proxy.New().DispatchCandidates(httptest.NewRecorder(), r, invocation, candidates, request)
+			if err := accounting.Finish(invocation, out); err != nil {
+				t.Fatal(err)
+			}
+			var row struct {
+				Status     call.RequestStatus
+				DurationMs *int64
+				FinishedAt *time.Time
+			}
+			if err := db.Raw("SELECT status, duration_ms, finished_at FROM gw.requests WHERE id = ?", invocation.ID).Scan(&row).Error; err != nil {
+				t.Fatal(err)
+			}
+			if row.Status != tc.status || row.DurationMs == nil || *row.DurationMs < 0 || row.FinishedAt == nil {
+				t.Fatalf("request row: %+v", row)
+			}
+			var attempts int64
+			if err := db.Table("gw.attempts").Where("request_id = ?", invocation.ID).Count(&attempts).Error; err != nil {
+				t.Fatal(err)
+			}
+			if attempts != 0 {
+				t.Fatalf("stored %d attempts, want 0", attempts)
+			}
+		})
+	}
+}
+
 func TestFallbackAttemptsPersistence(t *testing.T) {
 	t.Setenv("TEST_FALLBACK_KEY", "fixture")
 	db := pgtest.Open(t)

@@ -2,14 +2,77 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/tsukisic/gateway/internal/call"
 	"github.com/tsukisic/gateway/internal/config"
 	"github.com/tsukisic/gateway/internal/protocol"
 	"github.com/tsukisic/gateway/internal/protocol/chat"
 	"github.com/tsukisic/gateway/internal/protocol/responses"
 	"github.com/tsukisic/gateway/internal/route"
-	"testing"
 )
+
+func TestDispatchCanceledBeforeFirstAttempt(t *testing.T) {
+	for _, entry := range []protocol.Protocol{protocol.ProtocolChat, protocol.ProtocolResponses} {
+		for _, tc := range []struct {
+			name       string
+			cause      error
+			status     call.Status
+			httpStatus int
+			code       string
+		}{
+			{"client", context.Canceled, call.StatusClientCanceled, 0, ""},
+			{"deadline", context.DeadlineExceeded, call.StatusRequestTimeout, http.StatusGatewayTimeout, "upstream_timeout"},
+			{"shutdown", call.ErrShutdown, call.StatusGatewayShutdown, http.StatusServiceUnavailable, "gateway_shutdown"},
+		} {
+			t.Run(string(entry)+"/"+tc.name, func(t *testing.T) {
+				started := time.Now()
+				var ctx context.Context
+				if tc.cause == context.DeadlineExceeded {
+					deadlineCtx, stop := context.WithDeadline(t.Context(), started.Add(-time.Second))
+					defer stop()
+					ctx = deadlineCtx
+				} else {
+					canceledCtx, cancel := context.WithCancelCause(t.Context())
+					cancel(tc.cause)
+					ctx = canceledCtx
+				}
+				w := httptest.NewRecorder()
+				w.Code = 0
+				c := call.Call{Protocol: entry, Stream: true, StartedAt: started}
+				request := fallbackRequest(t, entry, true)
+				candidates := []route.Candidate{{Upstream: config.Upstream{Protocol: entry}, Model: "fixture"}}
+				out := New().DispatchCandidates(w, httptest.NewRequest(http.MethodPost, "/", nil).WithContext(ctx), c, candidates, request)
+				if out.Status != tc.status || len(out.Attempts) != 0 || out.EndedAt.Before(started) || out.EndedAt.After(time.Now()) {
+					t.Fatalf("outcome: %+v", out)
+				}
+				if w.Code != tc.httpStatus {
+					t.Fatalf("HTTP status = %d, want %d, body = %q", w.Code, tc.httpStatus, w.Body)
+				}
+				if tc.httpStatus == 0 {
+					if w.Body.Len() != 0 || len(w.Header()) != 0 {
+						t.Fatalf("response written after client cancellation: %v %q", w.Header(), w.Body)
+					}
+					return
+				}
+				var body struct {
+					Error struct{ Code, Type, Message string }
+				}
+				if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+					t.Fatal(err)
+				}
+				if w.Header().Get("Content-Type") != "application/json" || body.Error.Code != tc.code || body.Error.Type != "gateway_error" || body.Error.Message == "" {
+					t.Fatalf("error response: %v %q", w.Header(), w.Body)
+				}
+			})
+		}
+	}
+}
 
 func TestCandidateBodies(t *testing.T) {
 	for _, entry := range []protocol.Protocol{protocol.ProtocolChat, protocol.ProtocolResponses} {

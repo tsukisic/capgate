@@ -69,11 +69,26 @@ func (p *Proxy) DispatchCandidates(w http.ResponseWriter, r *http.Request, c cal
 			break
 		}
 	}
-	if delivery == nil && r.Context().Err() == nil {
+	if delivery == nil {
+		ctx := r.Context()
+		err := ctx.Err()
+		result.EndedAt = time.Now()
+		switch {
+		case err == nil:
+			result.Status = call.StatusRejected
+			result.errorCode = gatewayErrorUpstreamCapacity
+			result.ErrorMessage = string(gatewayErrorUpstreamCapacity)
+		case errors.Is(context.Cause(ctx), call.ErrShutdown):
+			result.Status = call.StatusGatewayShutdown
+		case errors.Is(err, context.DeadlineExceeded):
+			result.Status = call.StatusRequestTimeout
+		default:
+			result.Status = call.StatusClientCanceled
+			return result.Outcome
+		}
 		delivery = newBufferedResponse(w)
-		result = candidateResult{Outcome: call.Outcome{Status: call.StatusRejected, ErrorMessage: string(gatewayErrorUpstreamCapacity), EndedAt: time.Now()}, errorCode: gatewayErrorUpstreamCapacity}
 	}
-	if delivery != nil && !clientGone(r.Context()) {
+	if !clientGone(r.Context()) {
 		shutdown := errors.Is(context.Cause(r.Context()), call.ErrShutdown)
 		if err := finishDelivery(w, delivery, c, request, last, result, shutdown); err != nil {
 			result.Status = call.StatusClientWriteError
@@ -133,6 +148,13 @@ func finishDelivery(w http.ResponseWriter, delivery *bufferedResponse, c call.Ca
 		// Cross protocol: keep the upstream status code with its error message in the client format.
 		if upstreamRejected {
 			status = attempt.HTTPStatus
+		}
+	} else {
+		switch out.Status {
+		case call.StatusRequestTimeout:
+			status, code = http.StatusGatewayTimeout, string(protocol.StreamErrorTimeout)
+		case call.StatusGatewayShutdown:
+			status, code = http.StatusServiceUnavailable, string(protocol.StreamErrorShutdown)
 		}
 	}
 	message := out.ErrorMessage

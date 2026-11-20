@@ -513,7 +513,7 @@ requests.protocol_in 记录客户端入口协议，attempts.protocol_out 记录�
 
 请求与尝试表见 [请求迁移](../migrations/00002_requests.sql)。0.1.0 引入全部列；parent_request_id 为可空的知识库子调用归属预留（0.4.0）；caller_id 从 0.1.0 起必填，当前写默认用户，v1.2 委托调用支持与计费归属不同的调用者，reserved_amount、cost 为 v1.3 结算预留，分别默认零和空。trace_id 从 X-Trace-Id 读取。consumer_id/trace_id 与 started_at 索引支持过滤，started_at 与 id 支持稳定分页，running 部分索引支持清扫。
 
-requests.status 使用 running | ok | rejected | upstream_failed | broken_after_output | client_canceled | abandoned；attempts.outcome 使用 ok | retryable_error | fatal_error | timeout | broken_after_output | canceled。RequestStatus 与 AttemptOutcome 在 call 包定义类型化常量，供账本与查询复用；代理内部细分原因由 call.Attempt.Terminal 唯一映射，原因码写 attempts.error。整体请求 deadline 到期使用 request_timeout，流中空闲超时使用 upstream_idle_timeout；输出前整体请求 deadline 映射 upstream_failed/timeout，空闲超时映射 upstream_failed/retryable_error；输出后均映射 broken_after_output。首个有效内容时间（FirstOutputAt）存在即视为已输出，成功 HTTP 响应在此后中断记 broken_after_output；客户端取消记 client_canceled/canceled。路由成功的请求先插入 running，返回后在同一事务插入 attempts 并更新请求，结束写入使用独立五秒 context，写入失败记录 request_id。清扫仅更新过期 running，后续正常结束可补齐终态与用量。
+requests.status 使用 running | ok | rejected | upstream_failed | broken_after_output | client_canceled | abandoned；attempts.outcome 使用 ok | retryable_error | fatal_error | timeout | broken_after_output | canceled。RequestStatus 与 AttemptOutcome 在 call 包定义类型化常量，供账本与查询复用；有尝试时由 call.Attempt.Terminal 映射传输结果，原因码写 attempts.error。首次尝试前结束时，客户端取消记 client_canceled，请求时限到期或停机取消记 upstream_failed，账本更新请求终态和耗时。整体请求 deadline 到期使用 request_timeout，流中空闲超时使用 upstream_idle_timeout；输出前整体请求 deadline 映射 upstream_failed/timeout，空闲超时映射 upstream_failed/retryable_error；输出后均映射 broken_after_output。首个有效内容时间（FirstOutputAt）存在即视为已输出，成功 HTTP 响应在此后中断记 broken_after_output；客户端取消记 client_canceled/canceled。路由成功的请求先插入 running，返回后在同一事务插入 attempts 并更新请求，结束写入使用独立五秒 context，写入失败记录 request_id。清扫仅更新过期 running，后续正常结束可补齐终态与用量。
 
 以下为后续版本的数据模型：
 
@@ -910,7 +910,7 @@ Go 客户端用 `github.com/twmb/franz-go`，默认开启幂等 producer。
 | `POST /v1/embeddings` | 非流式，同样经过准入、回退和记账 |
 | `POST /v1/rerank` | 请求体 `{model, query, documents, top_n}`，转发到上游的 rerank 接口 |
 
-Chat 入口错误码见 [Chat 入口](../internal/server/chat.go)，0.2.0 Responses 入口的 invalid_request 与 unsupported_feature 见 [Responses 入口](../internal/server/responses.go)；候选耗尽、容量与跨协议错误见 [交付实现](../internal/proxy/dispatch.go)；身份校验失败返回空正文 401。上游候选全部因容量满跳过时返回 429，`error.code=upstream_capacity`，错误体按客户端协议生成。后续准入错误使用 OpenAI 错误格式，`error.code` 取值：`consumer_concurrency`、`tpm_exceeded`、`insufficient_balance`、`forbidden`、`invalid_delegation`、`admission_unavailable`。每个响应带 `X-Request-Id`。
+Chat 入口错误码见 [Chat 入口](../internal/server/chat.go)，0.2.0 Responses 入口的 invalid_request 与 unsupported_feature 见 [Responses 入口](../internal/server/responses.go)；候选耗尽、容量与跨协议错误见 [交付实现](../internal/proxy/dispatch.go)；身份校验失败返回空正文 401。上游候选全部因容量满跳过时返回 429，`error.code=upstream_capacity`，错误体按客户端协议生成。首次尝试前，请求时限到期返回 504（upstream_timeout），停机取消返回 503（gateway_shutdown），两者均使用入口协议的 JSON 错误体。客户端自行断开时跳过响应写入。后续准入错误使用 OpenAI 错误格式，`error.code` 取值：`consumer_concurrency`、`tpm_exceeded`、`insufficient_balance`、`forbidden`、`invalid_delegation`、`admission_unavailable`。每个响应带 `X-Request-Id`。
 
 流中错误码由 [StreamErrorCode](../internal/protocol/failure.go) 定义：`upstream_stream_broken` 表示缺少终止帧或行/帧超限；`upstream_timeout` 表示空闲超时或整体 deadline；`upstream_error` 表示上游错误事件；`gateway_shutdown` 表示停机取消。message 带内部原因（如 broken_stream、upstream_idle_timeout、request_timeout、sse_line_too_large、sse_frame_too_large）或上游错误 message。
 

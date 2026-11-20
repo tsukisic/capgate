@@ -73,6 +73,8 @@ const (
 	StatusUpstreamIdleTimeout Status = "upstream_idle_timeout"
 	// StatusRequestTimeout means the overall request deadline expired.
 	StatusRequestTimeout Status = "request_timeout"
+	// StatusGatewayShutdown means shutdown canceled the request before its first attempt.
+	StatusGatewayShutdown Status = "gateway_shutdown"
 	// StatusBrokenStream means the stream ended or failed before a complete DONE frame.
 	StatusBrokenStream Status = "broken_stream"
 )
@@ -123,7 +125,7 @@ func (a Attempt) Terminal() (status RequestStatus, outcome AttemptOutcome, detai
 	return RequestUpstreamFailed, AttemptFatalError, string(a.Status)
 }
 
-// RequestStatus maps rejection before an attempt and the last transport attempt.
+// RequestStatus maps the last transport attempt or the result before dispatch.
 func (o Outcome) RequestStatus() RequestStatus {
 	if o.Status == StatusRejected {
 		return RequestRejected
@@ -131,6 +133,9 @@ func (o Outcome) RequestStatus() RequestStatus {
 	if len(o.Attempts) > 0 {
 		status, _, _ := o.Attempts[len(o.Attempts)-1].Terminal()
 		return status
+	}
+	if o.Status == StatusClientCanceled {
+		return RequestClientCanceled
 	}
 	return RequestUpstreamFailed
 }

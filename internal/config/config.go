@@ -41,7 +41,6 @@ func Load(path string) (Config, error) {
 	v.SetDefault("lifecycle.drain_timeout", "120s")
 	v.SetEnvPrefix("GW")
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
-	v.AutomaticEnv()
 	v.AllowEmptyEnv(true)
 	for _, key := range []string{"listen", "database.url", "auth.static_token"} {
 		if err := v.BindEnv(key); err != nil {
