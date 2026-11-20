@@ -653,6 +653,9 @@ type Document struct {
 	UpdatedAt           *timestamppb.Timestamp `protobuf:"bytes,4,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`
 	ChunkCount          uint32                 `protobuf:"varint,5,opt,name=chunk_count,json=chunkCount,proto3" json:"chunk_count,omitempty"`
 	ActiveVersionStatus string                 `protobuf:"bytes,6,opt,name=active_version_status,json=activeVersionStatus,proto3" json:"active_version_status,omitempty"`
+	ActiveVersionSeq    *uint32                `protobuf:"varint,7,opt,name=active_version_seq,json=activeVersionSeq,proto3,oneof" json:"active_version_seq,omitempty"`
+	LatestJobState      JobState               `protobuf:"varint,8,opt,name=latest_job_state,json=latestJobState,proto3,enum=knowledge.v1.JobState" json:"latest_job_state,omitempty"`
+	LatestVersionSeq    *uint32                `protobuf:"varint,9,opt,name=latest_version_seq,json=latestVersionSeq,proto3,oneof" json:"latest_version_seq,omitempty"`
 	unknownFields       protoimpl.UnknownFields
 	sizeCache           protoimpl.SizeCache
 }
@@ -729,6 +732,27 @@ func (x *Document) GetActiveVersionStatus() string {
 	return ""
 }
 
+func (x *Document) GetActiveVersionSeq() uint32 {
+	if x != nil && x.ActiveVersionSeq != nil {
+		return *x.ActiveVersionSeq
+	}
+	return 0
+}
+
+func (x *Document) GetLatestJobState() JobState {
+	if x != nil {
+		return x.LatestJobState
+	}
+	return JobState_JOB_STATE_UNSPECIFIED
+}
+
+func (x *Document) GetLatestVersionSeq() uint32 {
+	if x != nil && x.LatestVersionSeq != nil {
+		return *x.LatestVersionSeq
+	}
+	return 0
+}
+
 // Direct children of the requested prefix. Directory paths are relative to the
 // knowledge root and end in "/".
 type ListResponse struct {
@@ -790,8 +814,10 @@ type CreateDocumentMetadata struct {
 	Filename        *string                `protobuf:"bytes,3,opt,name=filename,proto3,oneof" json:"filename,omitempty"`
 	ContentType     *string                `protobuf:"bytes,4,opt,name=content_type,json=contentType,proto3,oneof" json:"content_type,omitempty"`
 	ParentRequestId string                 `protobuf:"bytes,5,opt,name=parent_request_id,json=parentRequestId,proto3" json:"parent_request_id,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// Defaults to the single-user deployment identity ("me").
+	ConsumerId    *string `protobuf:"bytes,6,opt,name=consumer_id,json=consumerId,proto3,oneof" json:"consumer_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *CreateDocumentMetadata) Reset() {
@@ -855,6 +881,13 @@ func (x *CreateDocumentMetadata) GetContentType() string {
 func (x *CreateDocumentMetadata) GetParentRequestId() string {
 	if x != nil {
 		return x.ParentRequestId
+	}
+	return ""
+}
+
+func (x *CreateDocumentMetadata) GetConsumerId() string {
+	if x != nil && x.ConsumerId != nil {
+		return *x.ConsumerId
 	}
 	return ""
 }
@@ -1037,6 +1070,7 @@ type GetJobResponse struct {
 	JobId         string                 `protobuf:"bytes,1,opt,name=job_id,json=jobId,proto3" json:"job_id,omitempty"`
 	State         JobState               `protobuf:"varint,2,opt,name=state,proto3,enum=knowledge.v1.JobState" json:"state,omitempty"`
 	Error         string                 `protobuf:"bytes,3,opt,name=error,proto3" json:"error,omitempty"`
+	VersionSeq    uint32                 `protobuf:"varint,4,opt,name=version_seq,json=versionSeq,proto3" json:"version_seq,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1090,6 +1124,13 @@ func (x *GetJobResponse) GetError() string {
 		return x.Error
 	}
 	return ""
+}
+
+func (x *GetJobResponse) GetVersionSeq() uint32 {
+	if x != nil {
+		return x.VersionSeq
+	}
+	return 0
 }
 
 type DeleteDocumentRequest struct {
@@ -1314,7 +1355,7 @@ const file_knowledge_v1_knowledge_proto_rawDesc = "" +
 	"\vListRequest\x12\x1b\n" +
 	"\x06prefix\x18\x01 \x01(\tH\x00R\x06prefix\x88\x01\x01\x12\x12\n" +
 	"\x04tags\x18\x02 \x03(\tR\x04tagsB\t\n" +
-	"\a_prefix\"\xd8\x01\n" +
+	"\a_prefix\"\xae\x03\n" +
 	"\bDocument\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x14\n" +
 	"\x05title\x18\x02 \x01(\tR\x05title\x12\x12\n" +
@@ -1323,18 +1364,26 @@ const file_knowledge_v1_knowledge_proto_rawDesc = "" +
 	"updated_at\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\x12\x1f\n" +
 	"\vchunk_count\x18\x05 \x01(\rR\n" +
 	"chunkCount\x122\n" +
-	"\x15active_version_status\x18\x06 \x01(\tR\x13activeVersionStatus\"f\n" +
+	"\x15active_version_status\x18\x06 \x01(\tR\x13activeVersionStatus\x121\n" +
+	"\x12active_version_seq\x18\a \x01(\rH\x00R\x10activeVersionSeq\x88\x01\x01\x12@\n" +
+	"\x10latest_job_state\x18\b \x01(\x0e2\x16.knowledge.v1.JobStateR\x0elatestJobState\x121\n" +
+	"\x12latest_version_seq\x18\t \x01(\rH\x01R\x10latestVersionSeq\x88\x01\x01B\x15\n" +
+	"\x13_active_version_seqB\x15\n" +
+	"\x13_latest_version_seq\"f\n" +
 	"\fListResponse\x12 \n" +
 	"\vdirectories\x18\x01 \x03(\tR\vdirectories\x124\n" +
-	"\tdocuments\x18\x02 \x03(\v2\x16.knowledge.v1.DocumentR\tdocuments\"\xd3\x01\n" +
+	"\tdocuments\x18\x02 \x03(\v2\x16.knowledge.v1.DocumentR\tdocuments\"\x89\x02\n" +
 	"\x16CreateDocumentMetadata\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x12\n" +
 	"\x04tags\x18\x02 \x03(\tR\x04tags\x12\x1f\n" +
 	"\bfilename\x18\x03 \x01(\tH\x00R\bfilename\x88\x01\x01\x12&\n" +
 	"\fcontent_type\x18\x04 \x01(\tH\x01R\vcontentType\x88\x01\x01\x12*\n" +
-	"\x11parent_request_id\x18\x05 \x01(\tR\x0fparentRequestIdB\v\n" +
+	"\x11parent_request_id\x18\x05 \x01(\tR\x0fparentRequestId\x12$\n" +
+	"\vconsumer_id\x18\x06 \x01(\tH\x02R\n" +
+	"consumerId\x88\x01\x01B\v\n" +
 	"\t_filenameB\x0f\n" +
-	"\r_content_type\"y\n" +
+	"\r_content_typeB\x0e\n" +
+	"\f_consumer_id\"y\n" +
 	"\x15CreateDocumentRequest\x12B\n" +
 	"\bmetadata\x18\x01 \x01(\v2$.knowledge.v1.CreateDocumentMetadataH\x00R\bmetadata\x12\x14\n" +
 	"\x04data\x18\x02 \x01(\fH\x00R\x04dataB\x06\n" +
@@ -1342,11 +1391,13 @@ const file_knowledge_v1_knowledge_proto_rawDesc = "" +
 	"\x16CreateDocumentResponse\x12\x15\n" +
 	"\x06job_id\x18\x01 \x01(\tR\x05jobId\"&\n" +
 	"\rGetJobRequest\x12\x15\n" +
-	"\x06job_id\x18\x01 \x01(\tR\x05jobId\"k\n" +
+	"\x06job_id\x18\x01 \x01(\tR\x05jobId\"\x8c\x01\n" +
 	"\x0eGetJobResponse\x12\x15\n" +
 	"\x06job_id\x18\x01 \x01(\tR\x05jobId\x12,\n" +
 	"\x05state\x18\x02 \x01(\x0e2\x16.knowledge.v1.JobStateR\x05state\x12\x14\n" +
-	"\x05error\x18\x03 \x01(\tR\x05error\"+\n" +
+	"\x05error\x18\x03 \x01(\tR\x05error\x12\x1f\n" +
+	"\vversion_seq\x18\x04 \x01(\rR\n" +
+	"versionSeq\"+\n" +
 	"\x15DeleteDocumentRequest\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\"\x18\n" +
 	"\x16DeleteDocumentResponse\";\n" +
@@ -1416,30 +1467,31 @@ var file_knowledge_v1_knowledge_proto_depIdxs = []int32{
 	6,  // 2: knowledge.v1.GrepResponse.matches:type_name -> knowledge.v1.GrepMatch
 	4,  // 3: knowledge.v1.ReadResponse.chunks:type_name -> knowledge.v1.DocumentChunk
 	22, // 4: knowledge.v1.Document.updated_at:type_name -> google.protobuf.Timestamp
-	11, // 5: knowledge.v1.ListResponse.documents:type_name -> knowledge.v1.Document
-	13, // 6: knowledge.v1.CreateDocumentRequest.metadata:type_name -> knowledge.v1.CreateDocumentMetadata
-	0,  // 7: knowledge.v1.GetJobResponse.state:type_name -> knowledge.v1.JobState
-	1,  // 8: knowledge.v1.Knowledge.Search:input_type -> knowledge.v1.SearchRequest
-	5,  // 9: knowledge.v1.Knowledge.Grep:input_type -> knowledge.v1.GrepRequest
-	8,  // 10: knowledge.v1.Knowledge.Read:input_type -> knowledge.v1.ReadRequest
-	10, // 11: knowledge.v1.Knowledge.List:input_type -> knowledge.v1.ListRequest
-	14, // 12: knowledge.v1.Knowledge.CreateDocument:input_type -> knowledge.v1.CreateDocumentRequest
-	16, // 13: knowledge.v1.Knowledge.GetJob:input_type -> knowledge.v1.GetJobRequest
-	18, // 14: knowledge.v1.Knowledge.DeleteDocument:input_type -> knowledge.v1.DeleteDocumentRequest
-	20, // 15: knowledge.v1.Knowledge.UpdateTags:input_type -> knowledge.v1.UpdateTagsRequest
-	3,  // 16: knowledge.v1.Knowledge.Search:output_type -> knowledge.v1.SearchResponse
-	7,  // 17: knowledge.v1.Knowledge.Grep:output_type -> knowledge.v1.GrepResponse
-	9,  // 18: knowledge.v1.Knowledge.Read:output_type -> knowledge.v1.ReadResponse
-	12, // 19: knowledge.v1.Knowledge.List:output_type -> knowledge.v1.ListResponse
-	15, // 20: knowledge.v1.Knowledge.CreateDocument:output_type -> knowledge.v1.CreateDocumentResponse
-	17, // 21: knowledge.v1.Knowledge.GetJob:output_type -> knowledge.v1.GetJobResponse
-	19, // 22: knowledge.v1.Knowledge.DeleteDocument:output_type -> knowledge.v1.DeleteDocumentResponse
-	21, // 23: knowledge.v1.Knowledge.UpdateTags:output_type -> knowledge.v1.UpdateTagsResponse
-	16, // [16:24] is the sub-list for method output_type
-	8,  // [8:16] is the sub-list for method input_type
-	8,  // [8:8] is the sub-list for extension type_name
-	8,  // [8:8] is the sub-list for extension extendee
-	0,  // [0:8] is the sub-list for field type_name
+	0,  // 5: knowledge.v1.Document.latest_job_state:type_name -> knowledge.v1.JobState
+	11, // 6: knowledge.v1.ListResponse.documents:type_name -> knowledge.v1.Document
+	13, // 7: knowledge.v1.CreateDocumentRequest.metadata:type_name -> knowledge.v1.CreateDocumentMetadata
+	0,  // 8: knowledge.v1.GetJobResponse.state:type_name -> knowledge.v1.JobState
+	1,  // 9: knowledge.v1.Knowledge.Search:input_type -> knowledge.v1.SearchRequest
+	5,  // 10: knowledge.v1.Knowledge.Grep:input_type -> knowledge.v1.GrepRequest
+	8,  // 11: knowledge.v1.Knowledge.Read:input_type -> knowledge.v1.ReadRequest
+	10, // 12: knowledge.v1.Knowledge.List:input_type -> knowledge.v1.ListRequest
+	14, // 13: knowledge.v1.Knowledge.CreateDocument:input_type -> knowledge.v1.CreateDocumentRequest
+	16, // 14: knowledge.v1.Knowledge.GetJob:input_type -> knowledge.v1.GetJobRequest
+	18, // 15: knowledge.v1.Knowledge.DeleteDocument:input_type -> knowledge.v1.DeleteDocumentRequest
+	20, // 16: knowledge.v1.Knowledge.UpdateTags:input_type -> knowledge.v1.UpdateTagsRequest
+	3,  // 17: knowledge.v1.Knowledge.Search:output_type -> knowledge.v1.SearchResponse
+	7,  // 18: knowledge.v1.Knowledge.Grep:output_type -> knowledge.v1.GrepResponse
+	9,  // 19: knowledge.v1.Knowledge.Read:output_type -> knowledge.v1.ReadResponse
+	12, // 20: knowledge.v1.Knowledge.List:output_type -> knowledge.v1.ListResponse
+	15, // 21: knowledge.v1.Knowledge.CreateDocument:output_type -> knowledge.v1.CreateDocumentResponse
+	17, // 22: knowledge.v1.Knowledge.GetJob:output_type -> knowledge.v1.GetJobResponse
+	19, // 23: knowledge.v1.Knowledge.DeleteDocument:output_type -> knowledge.v1.DeleteDocumentResponse
+	21, // 24: knowledge.v1.Knowledge.UpdateTags:output_type -> knowledge.v1.UpdateTagsResponse
+	17, // [17:25] is the sub-list for method output_type
+	9,  // [9:17] is the sub-list for method input_type
+	9,  // [9:9] is the sub-list for extension type_name
+	9,  // [9:9] is the sub-list for extension extendee
+	0,  // [0:9] is the sub-list for field type_name
 }
 
 func init() { file_knowledge_v1_knowledge_proto_init() }
@@ -1453,6 +1505,7 @@ func file_knowledge_v1_knowledge_proto_init() {
 	file_knowledge_v1_knowledge_proto_msgTypes[7].OneofWrappers = []any{}
 	file_knowledge_v1_knowledge_proto_msgTypes[8].OneofWrappers = []any{}
 	file_knowledge_v1_knowledge_proto_msgTypes[9].OneofWrappers = []any{}
+	file_knowledge_v1_knowledge_proto_msgTypes[10].OneofWrappers = []any{}
 	file_knowledge_v1_knowledge_proto_msgTypes[12].OneofWrappers = []any{}
 	file_knowledge_v1_knowledge_proto_msgTypes[13].OneofWrappers = []any{
 		(*CreateDocumentRequest_Metadata)(nil),

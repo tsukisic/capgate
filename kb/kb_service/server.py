@@ -1,5 +1,4 @@
 import asyncio
-import logging
 from hmac import compare_digest
 
 import grpc
@@ -8,8 +7,8 @@ from grpc_health.v1 import health_pb2, health_pb2_grpc
 from knowledge.v1 import knowledge_pb2, knowledge_pb2_grpc
 
 from .config import Settings, authorization
+from .documents import Knowledge
 
-logger = logging.getLogger(__name__)
 SERVICE_NAME = knowledge_pb2.DESCRIPTOR.services_by_name["Knowledge"].full_name
 
 
@@ -44,33 +43,6 @@ class ServiceTokenInterceptor(grpc.aio.ServerInterceptor):
         return factory(reject)
 
 
-class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
-    def __init__(self, database_url: str):
-        self.database_url = database_url
-
-    async def List(self, request, context):
-        try:
-            async with asyncio.timeout(2):
-                async with await psycopg.AsyncConnection.connect(
-                    self.database_url
-                ) as db:
-                    cursor = await db.execute(
-                        "SELECT EXISTS (SELECT 1 FROM kb.documents WHERE deleted_at IS NULL)"
-                    )
-                    (has_documents,) = await cursor.fetchone()
-        except (psycopg.Error, TimeoutError) as error:
-            logger.warning("List database check failed (%s)", type(error).__name__)
-            await context.abort(
-                grpc.StatusCode.UNAVAILABLE, "knowledge database unavailable"
-            )
-
-        if has_documents:
-            await context.abort(
-                grpc.StatusCode.UNIMPLEMENTED, "listing documents is pending"
-            )
-        return knowledge_pb2.ListResponse()
-
-
 class Health(health_pb2_grpc.HealthServicer):
     def __init__(self, database_url: str):
         self.database_url = database_url
@@ -98,8 +70,6 @@ def create_server(settings: Settings) -> grpc.aio.Server:
     server = grpc.aio.server(
         interceptors=[ServiceTokenInterceptor(settings.service_token)]
     )
-    knowledge_pb2_grpc.add_KnowledgeServicer_to_server(
-        Knowledge(settings.database_url), server
-    )
+    knowledge_pb2_grpc.add_KnowledgeServicer_to_server(Knowledge(settings), server)
     health_pb2_grpc.add_HealthServicer_to_server(Health(settings.database_url), server)
     return server

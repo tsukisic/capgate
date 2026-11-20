@@ -374,14 +374,9 @@ v1.3 起上游的 `max_concurrency` 由所有网关实例共享的租约执行�
 
 知识库回调网关走公开的 `/v1` 接口，对网关来说它就是一个普通的消费者。所以知识库的每次子调用都自动经过准入、账本和结算，网关里不需要为它另写一条内部计费路径。
 
-网关通过 gRPC 共享契约，并将请求的时限和取消信号传给知识库。
+[Knowledge gRPC 契约](../proto/knowledge/v1/knowledge.proto) 生成 Go 与 Python 绑定。上传首帧携带文档路径、类型线索、标签与父请求 ID，后续帧传原文件字节。知识库将文件与任务持久化后返回 `job_id`。此后的入库由后台 worker 执行，回调使用该任务的父请求 ID 和独立的 HTTP 超时。
 
-- **一份契约两种语言**：`buf generate` 从同一个 `.proto` 生成 Go 客户端和 Python 服务端代码。
-- **端到端 deadline**：Go 侧的 `context` deadline 通过 `grpc-timeout` 头传到 Python；知识库用 `context.time_remaining()` 算出回调网关时的 HTTP 超时。整条链路共用一个截止时间。
-- **端到端取消**：Go 侧 `context` 被取消时，gRPC 发出 RST_STREAM，`grpc.aio` 取消对应的服务端协程；协程里正在进行的 httpx 回调随之取消，网关检测到连接断开，再取消上游请求。用户在 pi 里按 Esc，embedding 和 rerank 也会停下。
-- 附带一点：文件上传用 client-streaming，首帧放元数据，后续帧放文件字节。
-
-[Knowledge gRPC 契约](../proto/knowledge/v1/knowledge.proto) 定义请求、响应与上传帧。上传元数据携带父请求 ID，入库 worker 回调网关时用它设置 `X-Parent-Request-Id`。
+检索类调用沿用网关传入的 gRPC 时限。知识库使用 `context.time_remaining()` 计算同步回调的 HTTP 超时。网关取消检索时，gRPC 取消知识库协程，HTTP 连接关闭后网关取消在途上游调用。
 
 知识库的 gRPC Health Check 使用同一内部服务令牌，能够访问已迁移的知识库时返回 `SERVING`。服务地址和配置见 [README](../README.md#运行)。
 
@@ -419,26 +414,28 @@ v1.3 起上游的 `max_concurrency` 由所有网关实例共享的租约执行�
 
 ### 6.5 入库 [v1.0]
 
+网关记录上传请求，把上传者和父请求 ID 一并发送给知识库。v1.2 起，网关要求上传路径落在写授权内，并签发 24 小时入库令牌。知识库落盘并提交入库任务后，网关可以携带 `job_id` 返回 202。
+
 ```text
-控制面板上传 / POST /api/kb/documents / MCP save_knowledge（path、内容、tags）──▶ 网关
-  网关：解析身份；v1.2 起 path 必须落在写授权内并签发 24h 入库令牌；插入 requests(kind=ingest)
-  网关 ──CreateDocument（client-streaming）──▶ 知识库
-    知识库：原文件写入存储卷；一个事务里插入 document_versions(pending) 和 ingest_jobs(pending)
+控制面板上传 / POST /api/kb/documents / MCP save_knowledge ──▶ 网关：记录 requests(kind=ingest)
+  网关 ──CreateDocument（client-streaming）──▶ 知识库：原文件落盘；同一事务插入 pending 版本与任务
   ◀── job_id ── 网关返回 202
-入库 worker（知识库进程内）：领取任务 → 解析 → 切块 → 批量 embedding → 写 chunks → 切换版本
+入库 worker（知识库进程内）：领取任务 → 解析 → 切块 → 批量 embedding（回调网关）→ 发布版本
 ```
 
-1. **领取任务**：`UPDATE ... WHERE id = (SELECT ... FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING *`，同时把 `lease_until` 设为两分钟后；处理期间定期延长。worker 崩溃后租约到期，其他 worker 可以重新领取。
-2. **去重**：原文件的 sha256 和当前生效版本相同时，直接标为完成，不重新计算 embedding。
-3. **解析**：Markdown 和 HTML 按标题层级解析；PDF 用 `pypdf` 抽取文本，再按字号和编号规律识别标题。
-4. **切块**：按标题层级切，每块不超过约 500 token，相邻块重叠约 50 token；表格和代码块不拆开；每块记录 `heading_path`（例如 `Redis > 内存告警 > 处理步骤`）。
-5. **embedding**：送去计算向量的文本是“文档标题 + 标题路径 + 正文”，让孤立的片段也带上所在位置的语义。每批 64 块，经网关 `/v1/embeddings`，带入库令牌。
-6. **关键词索引**：写入块正文时，ParadeDB 的 `pg_search` 用 jieba 分词更新 BM25 索引。
-7. **切换版本**：在一个事务里把版本标为 `ready`、把 `documents.active_version_id` 指向它、把任务标为 `done`。失败时任务标为 `failed`（最多重试 3 次，指数退避），`active_version_id` 保持旧版本，旧版本继续服务。旧版本的块由清理任务延后删除。
+1. **上传与版本分配**。原文件以流计算 SHA-256，临时文件同步后原子改名，以摘要作为存储卷内的文件名。文档、版本和任务使用 UUIDv4。上传事务持有文档行锁，在同一路径下串行递增版本序号，并同时建立 `pending` 版本与任务。重新上传软删路径时恢复原文档并分配新版本。文件和上传入口见 [原文件存储](../kb/kb_service/blobs.py) 与 [文档 RPC](../kb/kb_service/documents.py)。
+2. **领取与重试**。进程内有两个 worker，通过 `FOR UPDATE SKIP LOCKED` 领取任务。租期两分钟，每 30 秒续期。每次领取增加尝试次数，续期和写入要求次数匹配且租约有效。失去租约的任务由其他 worker 重新领取，可重试故障最多尝试三次，重试间隔从一秒起按指数增长。任务执行可重复，发布权由有效租约约束。见 [任务状态](../kb/kb_service/jobs.py) 与 [worker](../kb/kb_service/worker.py)。
+3. **去重**。新版本的 SHA-256 与当前生效版本相同时，任务直接 `done`，版本记为 `skipped`，读取继续使用现有版本和向量。并发任务可能同时开始计算，发布时会在文档行锁下再次比较摘要。
+4. **解析**。按文件类型选择 [解析器](../kb/kb_service/parsers.py)，输出 Markdown 正文及排序后的半开字符区间与页码。UTF-8 Markdown 与纯文本保留正文，页码区间为空。每次解析通过独立子进程执行，30 秒硬超时后杀死并回收进程。超时、异常退出或无效文本直接记录为失败。HTML 解析将转换为 Markdown，PDF 解析将在子进程调用 pymupdf4llm。
+5. **切块**。按顶层 Markdown 标题建立层级路径，同一标题段内约 500 个近似 token 一块，普通文本相邻块重叠至多约 50 个。汉字、假名、韩文、标点与其他独立符号逐字计数，其余词字符每连续至多 12 字符计一个，空白跳过。表格与代码块按原文整块保留，超长块可以超过切块目标。按源区间推导页码，详见 [切块](../kb/kb_service/chunks.py)。
+6. **向量与索引**。向量输入由文档标题、标题路径和块正文组成。每批至多 64 块且 JSON 请求不超过 2 MiB。单块超出请求限制时任务失败。回调网关使用内部服务令牌和上传的父请求 ID。429 每批最多就地重试两次，等待按 `Retry-After`，缺省按指数退避。需等待超过 30 秒或就地次数耗尽时交给任务重试，仍保留等待提示，提示最多计一天。响应须提供 1024 维向量与实际模型名，版本用该模型名与查询向量保持一致。写块时 ParadeDB 使用 jieba 维护 BM25 索引。见 [embedding 回调](../kb/kb_service/embeddings.py)。
+7. **发布**。写入块、版本标为 `ready`、切换生效指针与任务标为 `done` 在同一事务完成。文档记录发布序号 `published_seq`：版本序号高于它时才更新指针并推进该序号，按重复跳过的版本同样推进它。因此旧任务晚完成也只能供后续清理，最新一次上传的内容始终可见。终止失败时任务和版本同一事务标为 `failed`，查询继续读此前的生效版本。软删由文档状态控制可见性，发布只更新版本和指针。旧版本的块由清理任务延后删除。
 
-入库是“交给一个 worker 去执行”的任务：需要租约、重试、只执行一次，所以用知识库自己库里的任务表。网关侧的用量和权益是“已经发生的事实”，需要被多个订阅方消费，所以走 Kafka。两者各用各的机制。
+入库是交给 worker 执行的任务，需要租约、重试和单一发布者，所以用知识库自己库里的任务表。网关侧的用量和权益是已经发生的事实，需要被多个订阅方消费，v1.4 起走 Kafka。两者各用各的机制。
 
-`document_versions.embedding_model` 记录计算向量所用的模型；检索时查询向量必须用同一个模型。更换 embedding 模型等于对所有文档创建新版本。
+检索时查询向量必须由版本记录的同一模型计算。更换 embedding 模型等于对所有文档创建新版本。
+
+`Read` 用 `kb://<path>` 读取生效版本的连续块，到达字符预算或响应大小预算时返回下一块序号。第一块整体返回，以便读完超出字符预算的表格和代码块。`List` 展示前缀下的直接子目录和文档，分别报告生效版本与最新任务，便于显示更新中的状态。参见 [文档 RPC](../kb/kb_service/documents.py)。
 
 ### 6.6 检索与装载 [v1.0；重排 v1.1]
 
@@ -599,7 +596,7 @@ v1.4 完整结算流程的写入时机：
 - `documents` 以项目与路径标识文档。检索只看 `active_version_id` 指向的版本，并排除已软删除的文档。
 - `document_versions` 记录原文件位置、内容摘要和计算向量所用的模型。每个文档按版本序号递增。
 - `chunks` 按 `ord` 记录块序号。`heading_path` 保留标题路径，可空的 `page_start`、`page_end` 保留 PDF 页码。正文使用 jieba 分词的 BM25 索引和 `pg_trgm` 的 GIN 索引。向量使用余弦距离的 HNSW 索引，维度随 `embed-default` 模型确定（bge-m3 为 1024）。
-- `ingest_jobs.state` 是任务状态的唯一来源。任务以 `parent_request_id` 关联上传请求，回调产生的子请求也使用这个关联。
+- `ingest_jobs.state` 是任务状态的唯一来源。任务以 `parent_request_id` 关联上传请求，回调产生的子请求也使用这个关联。领取次数同时标识当前尝试，`source_type` 保留版本的解析器选择。参见 [入库迁移](../kb/migrations/00002_ingest_source_type.sql)。
 
 ### 7.2 迁移与表结构演进 [v1.0]
 

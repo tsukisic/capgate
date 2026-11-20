@@ -4,6 +4,7 @@ import signal
 
 from .config import Settings
 from .server import create_server
+from .worker import run_workers
 
 
 async def serve():
@@ -18,7 +19,10 @@ async def serve():
     await server.start()
     logging.getLogger(__name__).info("Knowledge gRPC listening on %s", settings.listen)
     try:
-        await stop.wait()
+        async with asyncio.TaskGroup() as group:
+            workers = group.create_task(run_workers(settings))
+            await stop.wait()
+            workers.cancel()
     finally:
         await server.stop(grace=5)
 

@@ -5,6 +5,8 @@ requires-python = "==3.12.*"
 dependencies = [
     "grpcio==1.81.0",
     "grpcio-health-checking==1.81.0",
+    "httpx==0.28.1",
+    "markdown-it-py==4.0.0",
     "protobuf==6.33.6",
     "psycopg[binary]==3.3.3",
 ]

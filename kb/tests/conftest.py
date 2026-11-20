@@ -1,8 +1,12 @@
+import asyncio
+import json
 import os
 import subprocess
 import time
 from contextlib import closing
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Thread
 
 import grpc
 import psycopg
@@ -11,6 +15,7 @@ from knowledge.v1 import knowledge_pb2_grpc
 
 from kb_service.config import Settings
 from kb_service.server import create_server
+from kb_service.worker import run_workers
 
 KB_ROOT = Path(__file__).resolve().parents[1]
 POSTGRES_IMAGE = "paradedb/paradedb:v0.26.0-pg17"
@@ -68,11 +73,84 @@ def database_url():
         docker("stop", container)
 
 
+class FakeGateway:
+    def __init__(self):
+        self.requests = []
+        self.respond = self.success
+
+    @staticmethod
+    def success(body, dimensions=1024):
+        return (
+            200,
+            {},
+            {
+                "model": "BAAI/bge-m3",
+                "data": [
+                    {"index": index, "embedding": [1] + [0] * (dimensions - 1)}
+                    for index in reversed(range(len(body["input"])))
+                ],
+            },
+        )
+
+
 @pytest.fixture
-async def channel(database_url, tmp_path):
-    settings = Settings(
-        database_url, TOKEN, tmp_path, "http://127.0.0.1:8080", "127.0.0.1:0"
-    )
+def gateway():
+    gateway = FakeGateway()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            gateway.requests.append((self.path, self.headers, body))
+            status, headers, result = gateway.respond(body)
+            data = json.dumps(result).encode()
+            self.send_response(status)
+            for key, value in headers.items():
+                self.send_header(key, value)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *_args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as http:
+        gateway.url = f"http://127.0.0.1:{http.server_port}"
+        thread = Thread(target=http.serve_forever, kwargs={"poll_interval": 0.05})
+        thread.start()
+        try:
+            yield gateway
+        finally:
+            http.shutdown()
+            thread.join()
+
+
+@pytest.fixture
+async def settings(database_url, tmp_path, gateway):
+    async with await psycopg.AsyncConnection.connect(database_url) as db:
+        await db.execute(
+            "TRUNCATE kb.chunks, kb.ingest_jobs, kb.document_versions, kb.documents"
+        )
+    return Settings(database_url, TOKEN, tmp_path, gateway.url, "127.0.0.1:0")
+
+
+@pytest.fixture
+async def start_workers(settings):
+    tasks = []
+
+    def start():
+        tasks.append(asyncio.create_task(run_workers(settings)))
+
+    yield start
+    for task in tasks:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+
+@pytest.fixture
+async def channel(settings):
     server = create_server(settings)
     port = server.add_insecure_port(settings.listen)
     await server.start()
