@@ -399,6 +399,24 @@ async def test_concurrent_uploads_allocate_unique_sequences(client, database_url
     assert doc.latest_job_state == pb.JOB_STATE_PENDING
 
 
+async def test_read_continues_only_in_the_requested_version(
+    client, start_workers, gateway
+):
+    start_workers()
+    path = "notes/versioned.md"
+    assert (await terminal(client, await upload(client, path, "# A\n\nfirst"))).state == DONE
+    first = await client("Read", pb.ReadRequest(uri=f"kb://{path}"))
+    assert first.version_seq == 1
+    assert (await terminal(client, await upload(client, path, "# B\n\nsecond"))).state == DONE
+
+    with pytest.raises(grpc.aio.AioRpcError) as changed:
+        await client("Read", pb.ReadRequest(uri=f"kb://{path}", version_seq=1))
+    assert changed.value.code() == grpc.StatusCode.FAILED_PRECONDITION
+    current = await client("Read", pb.ReadRequest(uri=f"kb://{path}", version_seq=2))
+    assert current.version_seq == 2
+    assert "second" in current.chunks[-1].text
+
+
 async def test_late_older_version_cannot_replace_newer(
     client, start_workers, gateway, database_url
 ):

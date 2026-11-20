@@ -202,8 +202,9 @@ class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
         ):
             await cursor.execute(
                 """
-                SELECT c.ord, c.heading_path, c.text, c.page_start, c.page_end
+                SELECT v.seq, c.ord, c.heading_path, c.text, c.page_start, c.page_end
                 FROM kb.documents AS d
+                JOIN kb.document_versions AS v ON v.id = d.active_version_id
                 LEFT JOIN kb.chunks AS c
                     ON c.version_id = d.active_version_id AND c.ord >= %s
                 WHERE d.project_id = %s AND d.path = %s AND d.deleted_at IS NULL
@@ -214,8 +215,17 @@ class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
             )
             cursor.itersize = 8
             found_document = False
-            async for ord_, heading, content, page_start, page_end in cursor:
-                found_document = True
+            async for seq, ord_, heading, content, page_start, page_end in cursor:
+                if not found_document:
+                    found_document = True
+                    # The pointer and chunks come from one snapshot, so every
+                    # chunk in this response belongs to this version.
+                    if request.HasField("version_seq") and request.version_seq != seq:
+                        await context.abort(
+                            grpc.StatusCode.FAILED_PRECONDITION,
+                            f"document changed to version {seq}; read again from chunk 0",
+                        )
+                    response.version_seq = seq
                 if ord_ is None:
                     break
                 chunk = pb.DocumentChunk(

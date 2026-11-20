@@ -20,14 +20,30 @@ service Knowledge {
 
 message SearchRequest {
   string query = 1;
+  // Relative path or, with a trailing "/", a literal directory prefix.
   optional string scope = 2;
+  // Matches documents with any of these tags. Empty means all tags.
   repeated string tags = 3;
   optional uint32 top_k = 4;
+  // Gateway tool request ID forwarded as X-Parent-Request-Id for query embedding.
+  string parent_request_id = 5;
 }
 
 message SearchResult {
+  // Loaded passage with a fragment-free kb:// URI, heading, text and page span.
   DocumentChunk chunk = 1;
+  // Highest retrieval score among the hits represented by this passage.
   double score = 2;
+  // Zero-based ordinal of the hit used in the citation.
+  uint32 hit_chunk = 3;
+  // Inclusive, zero-based ordinals of the first and last loaded chunks.
+  uint32 chunk_start = 4;
+  uint32 chunk_end = 5;
+  // True if the cited hit's text was shortened to fit the passage budget.
+  bool truncated = 6;
+  // Document version the passage was read from. Pass it to Read to continue
+  // in the same version.
+  uint32 version_seq = 7;
 }
 
 message SearchResponse {
@@ -45,13 +61,19 @@ message DocumentChunk {
 
 message GrepRequest {
   string pattern = 1;
+  // Same literal path or directory prefix as SearchRequest.scope.
   optional string scope = 2;
   bool regex = 3;
 }
 
 message GrepMatch {
+  // Fragment-free kb:// URI of the matching document.
   string uri = 1;
   string line = 2;
+  // Zero-based ordinal of the chunk containing the matching line.
+  uint32 hit_chunk = 3;
+  // Document version the line was read from.
+  uint32 version_seq = 4;
 }
 
 message GrepResponse {
@@ -62,11 +84,16 @@ message ReadRequest {
   string uri = 1;
   optional uint32 from_chunk = 2;
   optional uint32 max_chars = 3;
+  // Continue in this version. FAILED_PRECONDITION when it is no longer the
+  // active version, so the caller restarts instead of mixing two versions.
+  optional uint32 version_seq = 4;
 }
 
 message ReadResponse {
   repeated DocumentChunk chunks = 1;
   optional uint32 next_chunk = 2;
+  // Active version the chunks were read from.
+  uint32 version_seq = 3;
 }
 
 message ListRequest {
