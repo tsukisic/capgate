@@ -1,7 +1,0 @@
-services:
-  kb-token:
-    environment:
-      KB_SERVICE_TOKEN: &kb-token ${KB_SERVICE_TOKEN:-local-kb-development}
-  gateway-token:
-    environment:
-      GW_KB_SERVICE_TOKEN: *kb-token

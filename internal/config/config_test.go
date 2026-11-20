@@ -142,3 +142,14 @@ func TestKBAddress(t *testing.T) {
 		t.Fatalf("expected missing token configuration error, got %v", err)
 	}
 }
+
+func TestComposeUsesDevelopmentKBServiceToken(t *testing.T) {
+	compose, err := os.ReadFile(filepath.Join("..", "..", "deploy", "docker-compose.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fallback := "${KB_SERVICE_TOKEN:-" + DevelopmentKBServiceToken + "}"
+	if got := strings.Count(string(compose), fallback); got != 2 {
+		t.Fatalf("deploy/docker-compose.yml should give kb and gateway the fallback %s, found %d", fallback, got)
+	}
+}

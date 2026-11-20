@@ -1,7 +1,6 @@
 package config
 
 import (
-	_ "embed"
 	"fmt"
 	"net"
 	"net/url"
@@ -15,25 +14,10 @@ import (
 	"github.com/tsukisic/gateway/internal/protocol"
 )
 
-// Compose and startup validation use the same development default.
-//
-//go:embed kb-token.compose.yml
-var kbTokenCompose string
-
-func developmentKBToken() (string, error) {
-	v := viper.New()
-	v.SetConfigType("yaml")
-	if err := v.ReadConfig(strings.NewReader(kbTokenCompose)); err != nil {
-		return "", fmt.Errorf("read bundled KB token default: %w", err)
-	}
-	template := v.GetString("services.kb-token.environment.KB_SERVICE_TOKEN")
-	token, ok := strings.CutPrefix(template, "${KB_SERVICE_TOKEN:-")
-	token, closed := strings.CutSuffix(token, "}")
-	if !ok || !closed || token == "" {
-		return "", fmt.Errorf("invalid bundled KB token default")
-	}
-	return token, nil
-}
+// DevelopmentKBServiceToken is the internal service token deploy/docker-compose.yml
+// falls back to when KB_SERVICE_TOKEN is unset. It is public, so the gateway
+// refuses it once the door lock is enabled.
+const DevelopmentKBServiceToken = "local-kb-development"
 
 type Config struct {
 	Lifecycle struct {
@@ -89,11 +73,7 @@ func Load(path string) (Config, error) {
 			return cfg, fmt.Errorf("auth.kb_service_token_env: %q must name a non-empty environment variable", env)
 		}
 		if cfg.Auth.StaticToken != "" {
-			developmentToken, err := developmentKBToken()
-			if err != nil {
-				return cfg, err
-			}
-			if cfg.Auth.KBServiceToken == developmentToken {
+			if cfg.Auth.KBServiceToken == DevelopmentKBServiceToken {
 				return cfg, fmt.Errorf("auth.kb_service_token_env: set KB_SERVICE_TOKEN in the Compose environment when auth.static_token is enabled (or set %s when running directly)", env)
 			}
 		}

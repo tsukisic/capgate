@@ -276,7 +276,7 @@ type IdentityResolver interface {
 
 0.4.0 起，知识库通过 `Authorization: Bearer <内部服务令牌>` 和 `X-Parent-Request-Id` 回调网关的 `/v1`。网关用 [配置](../config.example.yaml) 指定的环境变量读取令牌，识别调用方 `svc:kb`。服务身份必须提供一个存在的父请求 ID，已结束的父请求也可以归属子调用。网关继承父请求的 `project_id`、`consumer_id`，写入 `parent_request_id` 与 `caller_id`。缺少父请求头、父请求不存在或普通调用者携带该头时返回 400。v1.2 为多个用户引入下面的委托令牌。
 
-门锁启用时，网关启动校验要求内部服务令牌与门锁及开发默认值均不同。网关校验与 Compose 共用同一份[开发默认值定义](../internal/config/kb-token.compose.yml)。Compose 用 `KB_SERVICE_TOKEN` 向两端配置同一个自选令牌。
+门锁启用时，网关启动校验要求内部服务令牌与门锁及开发默认值均不同。开发默认值定义为 [DevelopmentKBServiceToken](../internal/config/config.go)，[Compose](../deploy/docker-compose.yml) 在未设置 `KB_SERVICE_TOKEN` 时回退到同一个值，配置测试校验两处一致。Compose 用 `KB_SERVICE_TOKEN` 向两端配置同一个自选令牌。
 
 知识库处理一次检索时，要代用户调用网关的 embedding 和 rerank。这里有三个要求：费用记到发起检索的用户名下；知识库或泄露的服务 Key 不能把费用记到任意用户头上；知识库能代为调用的能力有限。
 
