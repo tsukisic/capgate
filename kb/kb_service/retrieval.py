@@ -69,23 +69,31 @@ GREP_LINES = f"""
         JOIN kb.chunks AS c ON c.version_id = v.id
         WHERE (NOT %(literal)s OR c.text ~* %(pattern)s)
     )
-    SELECT c.path, c.seq, c.version_id, c.ord, c.overlap_chars, line.end_offset,
+    SELECT c.path, c.seq, c.version_id, c.ord, c.overlap_chars, hit.end_offset,
            CASE WHEN length(line.parts[1]) <= {GREP_LINE_CHARS} THEN line.parts[1]
                 ELSE substring(line.parts[1] FROM greatest(1, least(
                     length(line.parts[1]) - {GREP_LINE_CHARS} + 1,
-                    regexp_instr(line.parts[1], %(pattern)s, 1, 1, 0, 'i') - {GREP_LINE_CHARS // 2}
+                    regexp_instr(line.parts[1], %(pattern)s, 1, 1, 0, 'i')
                 )) FOR {GREP_LINE_CHARS})
            END
     FROM candidates AS c
     CROSS JOIN LATERAL (
         SELECT parts, line_ord,
-               sum(length(parts[1]) + length(parts[2])) OVER (ORDER BY line_ord) AS end_offset
+               coalesce(sum(length(parts[1]) + length(parts[2])) OVER (
+                   ORDER BY line_ord ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+               ), 0) AS start_offset
         FROM regexp_matches(c.text, '([^\r\n]*)(\r\n|\r|\n|$)', 'g')
              WITH ORDINALITY AS split(parts, line_ord)
     ) AS line
+    CROSS JOIN LATERAL (
+        SELECT regexp_instr(line.parts[1], %(pattern)s, 1, 1, 1, 'i') AS after_match
+    ) AS pos
+    CROSS JOIN LATERAL (
+        SELECT line.start_offset + greatest(1, pos.after_match - 1) AS end_offset
+    ) AS hit
     WHERE (line.parts[1] <> '' OR line.parts[2] <> '')
-      AND line.parts[1] ~* %(pattern)s
-      AND line.end_offset > coalesce(c.overlap_chars, 0)
+      AND pos.after_match > 0
+      AND hit.end_offset > coalesce(c.overlap_chars, 0)
     ORDER BY c.path, c.ord, line.line_ord, c.id
 """
 

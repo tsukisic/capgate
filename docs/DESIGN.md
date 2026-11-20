@@ -571,7 +571,7 @@ runbooks/redis/high-memory.md  （high-memory，redis，5 块）
 5. **重排**（v1.1）。经网关调用 `rerank-default`，取前 `top_k`。失败或超时时沿用 RRF 顺序，`reranked` 为 `false`。
 6. **装载**。按分数先分配命中块正文，再加入同版本、同标题路径的前后各一块。相邻块合并为一段，共享的源文本保留一次。每段引用得分最高的命中块，并保留覆盖范围。总字符预算由 [`KB_SEARCH_MAX_CHARS`](../kb/kb_service/config.py) 控制，默认 6000。预算不足时舍弃低分命中，最高分命中自身超出总预算时截短并设置 `truncated`。
 
-`Grep` 先筛可见块，再用 `~*` 逐行做大小写不敏感匹配。字面模式转义后可用 `pg_trgm` GIN 索引预筛块。正则模式使用 PostgreSQL 扩展正则（ERE），逐行处理锚点和字符类。SQL 绑定模式参数，事务内的 `statement_timeout` 取剩余时限以内的值。非法表达式映射为 `INVALID_ARGUMENT`，超时映射为 `DEADLINE_EXCEEDED`。按路径、块序、行序返回前 50 条，共享源文本上的重复行保留一次。超长行截取包含首个命中的最多 1000 字符。`Read` 按 `ord` 顺序读取连续的块。
+`Grep` 先筛可见块，再用 `~*` 逐行做大小写不敏感匹配。字面模式转义后可用 `pg_trgm` GIN 索引预筛块。正则模式使用 PostgreSQL 扩展正则（ERE），逐行处理锚点和字符类。SQL 绑定模式参数，事务内的 `statement_timeout` 取剩余时限以内的值。非法表达式映射为 `INVALID_ARGUMENT`，超时映射为 `DEADLINE_EXCEEDED`。按路径、块序、行序返回前 50 条，共享源文本上的重复行保留一次。超长行返回最多 1000 个字符，片段包含首个命中。正则命中本身超过 1000 字符时返回该命中的前 1000 字符。`Read` 按 `ord` 顺序读取连续的块。
 
 ### 6.7 控制面板 [v1.0 起逐版扩展]
 

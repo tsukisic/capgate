@@ -366,3 +366,28 @@ async def test_grep_lines_literal_regex_overlap_limit_and_timeout(
                 pb.GrepRequest(pattern="E"), metadata=authorization, timeout=0.4
             )
         assert error.value.code() == grpc.StatusCode.DEADLINE_EXCEEDED
+
+
+async def test_grep_boundary_match_and_long_literal(client, settings):
+    overlap = "word " * 25 + "NEEDLE " + "word " * 24
+    literal = "a" * 800
+    async with await psycopg.AsyncConnection.connect(settings.database_url) as db:
+        doc = await seed_document(db, "boundary.md")
+        await seed_version(
+            db,
+            doc,
+            [
+                block("word " * 450 + overlap),
+                block(
+                    overlap + "new text\n" + "b" * 1000 + literal + "c" * 1000,
+                    overlap=len(overlap),
+                ),
+            ],
+        )
+
+    matches = (await client("Grep", pb.GrepRequest(pattern="NEEDLE"))).matches
+    assert [match.hit_chunk for match in matches] == [0]
+    matches = (await client("Grep", pb.GrepRequest(pattern=literal))).matches
+    assert len(matches) == 1
+    assert literal in matches[0].line
+    assert len(matches[0].line) == retrieval.GREP_LINE_CHARS
