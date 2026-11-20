@@ -64,6 +64,22 @@ def docker(*args):
     return subprocess.check_output(["docker", *args], text=True).strip()
 
 
+def migrate(url, *command):
+    subprocess.run(
+        [
+            "goose",
+            "-dir",
+            str(KB_ROOT / "migrations"),
+            "-table",
+            "public.goose_version_kb",
+            "postgres",
+            *command,
+        ],
+        env={**os.environ, "GOOSE_DBSTRING": url},
+        check=True,
+    )
+
+
 @pytest.fixture(scope="session")
 def database_url():
     container = docker(
@@ -93,19 +109,7 @@ def database_url():
                     pytest.fail(f"ParadeDB did not start:\n{docker('logs', container)}")
                 time.sleep(0.25)
 
-        subprocess.run(
-            [
-                "goose",
-                "-dir",
-                str(KB_ROOT / "migrations"),
-                "-table",
-                "public.goose_version_kb",
-                "postgres",
-                "up",
-            ],
-            env={**os.environ, "GOOSE_DBSTRING": url},
-            check=True,
-        )
+        migrate(url, "up")
         yield url
     finally:
         docker("stop", container)

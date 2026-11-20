@@ -1,15 +1,11 @@
 import asyncio
 from bisect import bisect_left
-from collections import deque
 from dataclasses import dataclass
 from fractions import Fraction
-from io import StringIO
-from itertools import pairwise
+from itertools import accumulate
 
 from knowledge.v1 import knowledge_pb2 as pb
 from psycopg.rows import class_row
-
-from .chunks import OVERLAP_TOKENS, TOKEN
 
 RECALL_LIMIT = 50
 FUSION_LIMIT = 30
@@ -62,12 +58,9 @@ LOAD_CHUNKS = """
     WHERE hit.id = ANY (%s)
 """
 
-# The caller supplies source.text: a candidate chunk for a literal lookup,
-# or the reconstructed document for regexes that depend on line boundaries.
 MATCHING_LINES = f"""
     SELECT line.line_ord,
            line.start_offset + pos.first_char AS match_start,
-           line.start_offset + greatest(1, pos.after_match - 1) AS match_end,
            substring(line.parts[1] FROM greatest(1, least(
                length(line.parts[1]) - {GREP_LINE_CHARS} + 1, pos.first_char
            )) FOR {GREP_LINE_CHARS}) AS excerpt
@@ -80,33 +73,39 @@ MATCHING_LINES = f"""
              WITH ORDINALITY AS split(parts, line_ord)
     ) AS line
     CROSS JOIN LATERAL (
-        SELECT regexp_instr(line.parts[1], %(pattern)s, 1, 1, 0, 'i') AS first_char,
-               regexp_instr(line.parts[1], %(pattern)s, 1, 1, 1, 'i') AS after_match
+        SELECT regexp_instr(line.parts[1], %(pattern)s, 1, 1, 0, 'i') AS first_char
     ) AS pos
     WHERE (line.parts[1] <> '' OR line.parts[2] <> '') AND pos.first_char > 0
 """
 
-GREP_LINES = f"""
-    WITH visible AS ({VISIBLE_VERSIONS}), candidates AS MATERIALIZED (
-        SELECT v.path, v.seq, c.version_id, c.ord, c.id, c.text, c.overlap_chars
-        FROM visible AS v
-        JOIN kb.chunks AS c ON c.version_id = v.id
-        WHERE c.text ~* %(pattern)s
-    )
-    SELECT source.path, source.seq, source.version_id, source.ord, source.overlap_chars,
-           hit.match_end, hit.excerpt
-    FROM candidates AS source
-    CROSS JOIN LATERAL ({MATCHING_LINES}) AS hit
-    WHERE hit.match_end > coalesce(source.overlap_chars, 0)
-    ORDER BY source.path, source.ord, hit.line_ord, source.id
+# Match literals against the assembled document before splitting lines. A
+# literal can straddle a boundary even though neither chunk contains it.
+GREP_SOURCES = f"""
+    SELECT v.path, v.seq, source.text, source.ordinals, source.widths, source.legacy
+    FROM ({VISIBLE_VERSIONS}) AS v
+    CROSS JOIN LATERAL (
+        SELECT string_agg(substring(c.text FROM c.overlap_chars + 1), '' ORDER BY c.ord) AS text,
+               array_agg(c.ord ORDER BY c.ord) AS ordinals,
+               array_agg(length(c.text) - c.overlap_chars ORDER BY c.ord) AS widths,
+               bool_or(c.overlap_chars IS NULL) AS legacy
+        FROM kb.chunks AS c
+        WHERE c.version_id = v.id
+    ) AS source
+    WHERE source.legacy
+       OR (source.text IS NOT NULL AND (NOT %(literal)s OR source.text ~* %(pattern)s))
+    ORDER BY v.path
 """
 
-REGEX_LINES = f"""
+GREP_MATCHES = f"""
     SELECT hit.match_start, hit.excerpt
     FROM (SELECT %(text)s::text AS text) AS source
     CROSS JOIN LATERAL ({MATCHING_LINES}) AS hit
     ORDER BY hit.line_ord LIMIT %(remaining)s
 """
+
+
+class OverlapUnavailable(Exception):
+    pass
 
 
 @dataclass(frozen=True)
@@ -175,6 +174,8 @@ async def search(db, scope, query, model, vector, top_k, budget, deadline):
     cursor = db.cursor(row_factory=class_row(Chunk))
     await cursor.execute(LOAD_CHUNKS, (hit_ids,))
     chunks = {chunk.key: chunk async for chunk in cursor}
+    if any(chunk.overlap_chars is None for chunk in chunks.values()):
+        raise OverlapUnavailable
     hits = {chunk.id: chunk for chunk in chunks.values() if chunk.id in scores}
     return load_passages(chunks, [hits[hit_id] for hit_id in hit_ids], scores, budget)
 
@@ -186,19 +187,6 @@ def fuse(*routes: list[int]) -> dict[int, Fraction]:
             scores[chunk_id] = scores.get(chunk_id, 0) + Fraction(1, RRF_K + rank)
     ordered = sorted(scores, key=lambda chunk_id: (-scores[chunk_id], chunk_id))
     return {chunk_id: scores[chunk_id] for chunk_id in ordered[:FUSION_LIMIT]}
-
-
-def legacy_overlap(previous: str, current: str) -> int:
-    # Older chunks lack source offsets. Overlap starts on one of the last
-    # OVERLAP_TOKENS token boundaries of the preceding chunk.
-    starts = deque(
-        (match.start() for match in TOKEN.finditer(previous)), maxlen=OVERLAP_TOKENS
-    )
-    for start in starts:
-        length = len(previous) - start
-        if length <= len(current) and previous[start:] == current[:length]:
-            return length
-    return 0
 
 
 def load_passages(chunks, hits, scores, budget):
@@ -220,16 +208,6 @@ def load_passages(chunks, hits, scores, budget):
     # Reserve the bodies of ranked hits before considering any neighbors.
     selected = {}
     admitted = []
-    overlaps = {}
-
-    def overlap(left, right):
-        if right.overlap_chars is not None:
-            return right.overlap_chars
-        if left.heading_path != right.heading_path:
-            return 0
-        if right.key not in overlaps:
-            overlaps[right.key] = legacy_overlap(left.text, right.text)
-        return overlaps[right.key]
 
     def add(chunk):
         nonlocal budget
@@ -239,9 +217,9 @@ def load_passages(chunks, hits, scores, budget):
         following = selected.get((chunk.version_id, chunk.ord + 1))
         cost = len(chunk.text)
         if previous is not None:
-            cost -= overlap(previous, chunk)
+            cost -= chunk.overlap_chars
         if following is not None:
-            cost -= overlap(chunk, following)
+            cost -= following.overlap_chars
         if cost > budget:
             return False
         selected[chunk.key] = chunk
@@ -280,7 +258,7 @@ def load_passages(chunks, hits, scores, budget):
             continue
         emitted.add(span[0].key)
         text = span[0].text + "".join(
-            right.text[overlap(left, right) :] for left, right in pairwise(span)
+            chunk.text[chunk.overlap_chars :] for chunk in span[1:]
         )
         response.results.append(passage_result(span, hit, scores, text))
     return response
@@ -308,99 +286,46 @@ def passage_result(span, hit, scores, text, *, truncated=False):
     )
 
 
-async def grep_regex(db, scope, pattern, deadline):
-    response = pb.GrepResponse()
-    versions = await db.execute(
-        f"SELECT path, seq, id FROM ({VISIBLE_VERSIONS}) AS visible ORDER BY path",
-        scope,
-    )
-    async for path, seq, version_id in versions:
-        await set_statement_timeout(db, deadline)
-        chunks = await db.execute(
-            "SELECT ord, text, heading_path, overlap_chars FROM kb.chunks "
-            "WHERE version_id = %s ORDER BY ord",
-            (version_id,),
-        )
-        source = StringIO()
-        ends, ordinals = [], []
-        previous = previous_heading = None
-        async for ordinal, text, heading, overlap in chunks:
-            if overlap is None:
-                overlap = 0
-                if previous is not None and heading == previous_heading:
-                    overlap = legacy_overlap(previous, text)
-            source.write(text[overlap:])
-            ends.append(source.tell())
-            ordinals.append(ordinal)
-            previous, previous_heading = text, heading
-
-        await set_statement_timeout(db, deadline)
-        matches = await db.execute(
-            REGEX_LINES,
-            {
-                "text": source.getvalue(),
-                "pattern": pattern,
-                "remaining": GREP_LIMIT - len(response.matches),
-            },
-        )
-        async for start, excerpt in matches:
-            # PostgreSQL counts characters from one. A zero-width match at
-            # the very end belongs to the final chunk.
-            index = min(bisect_left(ends, start), len(ends) - 1)
-            response.matches.add(
-                uri=f"kb://{path}",
-                line=excerpt,
-                hit_chunk=ordinals[index],
-                version_seq=seq,
-            )
-        if len(response.matches) == GREP_LIMIT:
-            break
-    return response
-
-
 async def grep(db, scope, pattern, literal, deadline):
     await db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
     await set_statement_timeout(db, deadline)
     # Validate even if the scope contains no rows.
     await db.execute("SELECT '' ~* %s", (pattern,))
     response = pb.GrepResponse()
-    if not literal:
-        return await grep_regex(db, scope, pattern, deadline)
-    legacy = {}
-    async with db.cursor(name="grep_lines") as cursor:
+    async with db.cursor(name="grep_sources") as sources:
         await set_statement_timeout(db, deadline)
-        await cursor.execute(GREP_LINES, {**scope, "pattern": pattern})
-        cursor.itersize = GREP_LIMIT
-        async for (
-            path,
-            seq,
-            version_id,
-            ord_,
-            overlap_chars,
-            end_offset,
-            line,
-        ) in cursor:
-            if overlap_chars is None and ord_ > 0:
-                key = version_id, ord_
-                if key not in legacy:
-                    await set_statement_timeout(db, deadline)
-                    previous = await db.execute(
-                        """
-                        SELECT p.text, c.text
-                        FROM kb.chunks AS c
-                        JOIN kb.chunks AS p ON p.version_id = c.version_id AND p.ord = c.ord - 1
-                           AND p.heading_path IS NOT DISTINCT FROM c.heading_path
-                        WHERE c.version_id = %s AND c.ord = %s
-                        """,
-                        key,
-                    )
-                    row = await previous.fetchone()
-                    legacy[key] = legacy_overlap(*row) if row else 0
-                if end_offset <= legacy[key]:
-                    continue
-            response.matches.add(
-                uri=f"kb://{path}", line=line, hit_chunk=ord_, version_seq=seq
-            )
-            if len(response.matches) == GREP_LIMIT:
+        await sources.execute(
+            GREP_SOURCES, {**scope, "pattern": pattern, "literal": literal}
+        )
+        while len(response.matches) < GREP_LIMIT:
+            # Fetch one document at a time to bound transfer and memory for
+            # broad scopes containing large documents.
+            await set_statement_timeout(db, deadline)
+            row = await sources.fetchone()
+            if row is None:
                 break
+            path, seq, text, ordinals, widths, legacy = row
+            if legacy:
+                raise OverlapUnavailable
+
+            await set_statement_timeout(db, deadline)
+            matches = await db.execute(
+                GREP_MATCHES,
+                {
+                    "text": text,
+                    "pattern": pattern,
+                    "remaining": GREP_LIMIT - len(response.matches),
+                },
+            )
+            ends = list(accumulate(widths))
+            async for start, excerpt in matches:
+                # PostgreSQL counts characters from one. A zero-width match
+                # at the very end belongs to the final chunk.
+                index = min(bisect_left(ends, start), len(ends) - 1)
+                response.matches.add(
+                    uri=f"kb://{path}",
+                    line=excerpt,
+                    hit_chunk=ordinals[index],
+                    version_seq=seq,
+                )
     return response

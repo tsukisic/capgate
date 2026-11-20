@@ -16,7 +16,7 @@ from .blobs import UploadTooLarge, blob_lock_key, publish_blob, stage_blob
 from .config import Settings
 from .embeddings import EmbeddingError, Embeddings, QueryTooLarge
 from .parsers import ParseError, source_type
-from .retrieval import grep, search
+from .retrieval import OverlapUnavailable, grep, search
 
 logger = logging.getLogger(__name__)
 PROJECT = "default"
@@ -82,6 +82,10 @@ async def retrieval_deadline(context):
     except (TimeoutError, psycopg.errors.QueryCanceled):
         await context.abort(
             grpc.StatusCode.DEADLINE_EXCEEDED, "knowledge retrieval deadline exceeded"
+        )
+    except OverlapUnavailable:
+        await context.abort(
+            grpc.StatusCode.UNAVAILABLE, "knowledge chunk offsets need recovery"
         )
     except psycopg.errors.InvalidRegularExpression:
         await context.abort(

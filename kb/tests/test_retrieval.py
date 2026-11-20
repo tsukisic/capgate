@@ -322,7 +322,7 @@ async def test_grep_lines_literal_regex_overlap_limit_and_timeout(
                 block("ignore E7\r\nE7 +\rE8 +\n"),
                 block("E8 +\nE9 +\n" + "z" * 1400 + " +\n", overlap=5),
                 block("legacy +\n"),
-                block("legacy +\nnext\n", overlap=None),
+                block("legacy +\nnext\n", overlap=len("legacy +\n")),
                 block("legacy +\n"),
             ],
         )
@@ -414,3 +414,27 @@ async def test_grep_regex_anchors_use_source_lines(client, settings):
     assert await grep("word $") == []
     assert await grep("^prefix .*suffix$") == [("prefix " + overlap + "suffix", 0)]
     assert await grep("^NEEDLE alone$") == [("NEEDLE alone", 1)]
+
+
+async def test_grep_literal_spans_new_chunks_and_cites_match_start(
+    client, start_workers
+):
+    start_workers()
+    path = "cross-boundary.md"
+    pattern = "乙" + "丙" * 50 + "丁"
+    body = "甲" * 449 + pattern
+    job = await upload(client, path, body + "\n")
+    assert (await terminal(client, job)).state == DONE
+
+    read = await client("Read", pb.ReadRequest(uri=f"kb://{path}"))
+    assert len(read.chunks) == 2
+    assert all(pattern not in chunk.text for chunk in read.chunks)
+
+    (hit,) = (await client("Search", search_request("乙", scope=path))).results
+    assert hit.chunk.text == body + "\n"
+    (match,) = (
+        await client("Grep", pb.GrepRequest(pattern=pattern, scope=path))
+    ).matches
+    assert (match.line, match.hit_chunk, match.version_seq) == (body, 0, 1)
+    (short,) = (await client("Grep", pb.GrepRequest(pattern="丁", scope=path))).matches
+    assert (short.line, short.hit_chunk) == (body, 1)
