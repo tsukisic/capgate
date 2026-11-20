@@ -38,8 +38,30 @@ type decodedEvent struct {
 }
 
 type Decoder struct {
-	done  bool
-	tools bool
+	done bool
+	// Map Responses output positions to tool-only indices in start order.
+	toolIndexes map[int]int
+}
+
+func (d *Decoder) startTool(outputIndex int) (int, error) {
+	if d.toolIndexes == nil {
+		d.toolIndexes = make(map[int]int)
+	}
+	if _, exists := d.toolIndexes[outputIndex]; exists {
+		return 0, fmt.Errorf("duplicate tool at output_index %d", outputIndex)
+	}
+	index := len(d.toolIndexes)
+	d.toolIndexes[outputIndex] = index
+	return index, nil
+}
+
+func (d *Decoder) emitArguments(outputIndex int, args string, emit func(ir.Event)) error {
+	index, ok := d.toolIndexes[outputIndex]
+	if !ok {
+		return fmt.Errorf("tool arguments before call at output_index %d", outputIndex)
+	}
+	emit(ir.Event{Kind: ir.EventToolArgsDelta, Index: index, Text: args})
+	return nil
 }
 
 func (d *Decoder) finish(r decodedResponse, emit func(ir.Event)) {
@@ -47,7 +69,7 @@ func (d *Decoder) finish(r decodedResponse, emit func(ir.Event)) {
 		emit(ir.Event{Kind: ir.EventUsage, Usage: ir.Usage{InputTokens: r.Usage.Input, OutputTokens: r.Usage.Output, TotalTokens: r.Usage.Total}})
 	}
 	stop := ir.StopReasonStop
-	if d.tools {
+	if len(d.toolIndexes) > 0 {
 		stop = ir.StopReasonToolCalls
 	}
 	if r.Incomplete != nil {
@@ -72,18 +94,27 @@ func (d *Decoder) DecodeChunk(data []byte, emit func(ir.Event)) error {
 		emit(ir.Event{Kind: ir.EventStart})
 	case "response.output_item.added":
 		if e.Item.Type == "function_call" || e.Item.Type == "custom_tool_call" {
-			d.tools = true
-			emit(ir.Event{Kind: ir.EventToolCallStart, Index: e.Index, CallID: e.Item.CallID, Name: e.Item.Name})
+			index, err := d.startTool(e.Index)
+			if err != nil {
+				return err
+			}
+			emit(ir.Event{Kind: ir.EventToolCallStart, Index: index, CallID: e.Item.CallID, Name: e.Item.Name})
 		}
 	case "response.output_text.delta":
-		emit(ir.Event{Kind: ir.EventTextDelta, Text: e.Delta})
+		if e.Delta != "" {
+			emit(ir.Event{Kind: ir.EventTextDelta, Text: e.Delta})
+		}
 	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
-		emit(ir.Event{Kind: ir.EventReasoningDelta, Text: e.Delta})
+		if e.Delta != "" {
+			emit(ir.Event{Kind: ir.EventReasoningDelta, Text: e.Delta})
+		}
 	case "response.custom_tool_call_input.done":
 		args, _ := json.Marshal(customArguments{Input: e.Input})
-		emit(ir.Event{Kind: ir.EventToolArgsDelta, Index: e.Index, Text: string(args)})
+		return d.emitArguments(e.Index, string(args), emit)
 	case "response.function_call_arguments.delta":
-		emit(ir.Event{Kind: ir.EventToolArgsDelta, Index: e.Index, Text: e.Delta})
+		if e.Delta != "" {
+			return d.emitArguments(e.Index, e.Delta, emit)
+		}
 	case "response.completed", "response.incomplete":
 		d.finish(e.Response, emit)
 	case "response.failed", "error":
@@ -109,20 +140,27 @@ func (d *Decoder) DecodeResponse(data []byte, emit func(ir.Event)) error {
 		switch item.Type {
 		case "message":
 			for _, p := range item.Content {
-				emit(ir.Event{Kind: ir.EventTextDelta, Text: p.Text})
+				if p.Text != "" {
+					emit(ir.Event{Kind: ir.EventTextDelta, Text: p.Text})
+				}
 			}
 		case "reasoning":
 			for _, p := range item.Summary {
-				emit(ir.Event{Kind: ir.EventReasoningDelta, Text: p.Text})
+				if p.Text != "" {
+					emit(ir.Event{Kind: ir.EventReasoningDelta, Text: p.Text})
+				}
 			}
 		case "function_call", "custom_tool_call":
 			if item.Type == "custom_tool_call" {
 				args, _ := json.Marshal(customArguments{Input: item.Input})
 				item.Arguments = string(args)
 			}
-			d.tools = true
-			emit(ir.Event{Kind: ir.EventToolCallStart, Index: i, CallID: item.CallID, Name: item.Name})
-			emit(ir.Event{Kind: ir.EventToolArgsDelta, Index: i, Text: item.Arguments})
+			index, err := d.startTool(i)
+			if err != nil {
+				return err
+			}
+			emit(ir.Event{Kind: ir.EventToolCallStart, Index: index, CallID: item.CallID, Name: item.Name})
+			emit(ir.Event{Kind: ir.EventToolArgsDelta, Index: index, Text: item.Arguments})
 		}
 	}
 	d.finish(r, emit)

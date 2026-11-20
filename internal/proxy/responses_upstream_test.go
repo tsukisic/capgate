@@ -40,7 +40,7 @@ func TestResponsesFailuresAndAccounting(t *testing.T) {
 			candidate := route.Candidate{Upstream: config.Upstream{ID: "replay", BaseURL: up.URL, Protocol: protocol.ProtocolResponses, APIKeyEnv: "TEST_RESPONSES_KEY"}, Model: "m"}
 			w := httptest.NewRecorder()
 			r := httptest.NewRequest("POST", "/", bytes.NewReader(nil))
-			out := newTestProxy().forwardCrossProtocol(r, candidate, []byte(`{}`), responses.EventReader{}, chat.NewOutput(w, false, "r", "m", 1))
+			out := newTestProxy().forwardCrossProtocol(r, candidate, []byte(`{}`), responses.EventReader{}, false, chat.NewOutput(w, false, "r", "m", 1))
 			if out.Status != tc.want {
 				t.Fatalf("%+v", out)
 			}

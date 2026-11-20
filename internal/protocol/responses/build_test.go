@@ -3,6 +3,7 @@ package responses
 import (
 	"bytes"
 	"encoding/json"
+	"slices"
 	"testing"
 
 	"github.com/tsukisic/gateway/internal/protocol/chat"
@@ -30,6 +31,7 @@ func TestBuildHistory(t *testing.T) {
 func TestInterleavedOutputIndexes(t *testing.T) {
 	var d Decoder
 	var collector ir.Collector
+	var indexes []int
 	for _, raw := range []string{
 		`{"type":"response.output_item.added","output_index":3,"item":{"type":"function_call","call_id":"a","name":"first"}}`,
 		`{"type":"response.output_item.added","output_index":7,"item":{"type":"function_call","call_id":"b","name":"second"}}`,
@@ -38,9 +40,17 @@ func TestInterleavedOutputIndexes(t *testing.T) {
 		`{"type":"response.function_call_arguments.delta","output_index":7,"delta":"2}"}`,
 		`{"type":"response.completed","response":{"usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}}`,
 	} {
-		if err := d.DecodeChunk([]byte(raw), collector.Add); err != nil {
+		if err := d.DecodeChunk([]byte(raw), func(ev ir.Event) {
+			if ev.Kind == ir.EventToolCallStart || ev.Kind == ir.EventToolArgsDelta {
+				indexes = append(indexes, ev.Index)
+			}
+			collector.Add(ev)
+		}); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if !slices.Equal(indexes, []int{0, 1, 1, 0, 1}) {
+		t.Fatalf("tool event indexes: %v", indexes)
 	}
 	result, err := collector.Result()
 	if err != nil {

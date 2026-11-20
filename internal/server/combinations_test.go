@@ -133,7 +133,17 @@ func TestProtocolCombinations(t *testing.T) {
 								if in == protocol.ProtocolResponses {
 									readEvents = (responses.EventReader{}).Read
 								}
-								err = readEvents(sse.NewLineReader(w.Body, nil), func(e ir.Event) error { got.Add(e); return nil })
+								nextTool := 0
+								err = readEvents(sse.NewLineReader(w.Body, nil), func(e ir.Event) error {
+									if in == protocol.ProtocolChat && e.Kind == ir.EventToolCallStart {
+										if e.Index != nextTool {
+											t.Fatalf("Chat tool index = %d, want %d", e.Index, nextTool)
+										}
+										nextTool++
+									}
+									got.Add(e)
+									return nil
+								})
 							} else {
 								if in == protocol.ProtocolChat {
 									var d chat.Decoder

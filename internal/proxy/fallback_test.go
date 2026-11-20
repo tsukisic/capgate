@@ -347,3 +347,36 @@ func TestFirstCommittedContentIsFlushed(t *testing.T) {
 		}
 	}
 }
+
+func TestFallbackBeforeResponsesDelivery(t *testing.T) {
+	t.Setenv("TEST_FALLBACK_KEY", "fixture")
+	for _, tc := range []struct {
+		name   string
+		stream bool
+		delta  string
+	}{
+		{"collected text", false, "private"},
+		{"empty stream delta", true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = fmt.Fprintf(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":%q}\n\n", tc.delta)
+			}))
+			defer bad.Close()
+			good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"healthy\"}\n\ndata: {\"type\":\"response.completed\"}\n\n")
+			}))
+			defer good.Close()
+			writer := httptest.NewRecorder()
+			entry := call.Call{Protocol: protocol.ProtocolChat, Stream: tc.stream}
+			candidates := []route.Candidate{fallbackCandidate(bad.URL, protocol.ProtocolResponses), fallbackCandidate(good.URL, protocol.ProtocolResponses)}
+			out := newTestProxy().DispatchCandidates(writer, httptest.NewRequest("POST", "/", nil), entry, candidates, fallbackRequest(t, entry.Protocol, tc.stream))
+			if len(out.Attempts) != 2 || out.RequestStatus() != call.RequestOK || out.FirstOutputAt == nil {
+				t.Fatalf("outcome: %+v", out)
+			}
+			if !out.Attempts[0].Retryable() || writer.Code != http.StatusOK || !strings.Contains(writer.Body.String(), "healthy") || strings.Contains(writer.Body.String(), "private") {
+				t.Fatalf("attempts=%+v body=%s", out.Attempts, writer.Body.String())
+			}
+		})
+	}
+}
