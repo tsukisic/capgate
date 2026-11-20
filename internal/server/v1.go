@@ -68,7 +68,7 @@ func (v *V1) handleCall(parse func([]byte) (proxy.Request, string, error)) gin.H
 			Capability: request.IR.Model, Stream: request.IR.Stream, StartedAt: time.Now(),
 		}
 		if err := v.accounting.Start(ctx, invocation, identity.FromContext(ctx), c.GetHeader("X-Client"), c.GetHeader("X-Trace-Id")); err != nil {
-			v.log.Error("ledger start", "error", err)
+			v.log.Error("ledger start", "request_id", invocation.ID, "error", err)
 			protocol.WriteError(c.Writer, http.StatusServiceUnavailable, "ledger_unavailable", "ledger_unavailable")
 			return
 		}
