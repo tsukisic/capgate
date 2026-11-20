@@ -26,7 +26,31 @@ export default {
       "upstream_model": "flash"
     }
   ],
+  "children": [
+    {
+      "caller_id": "svc:kb",
+      "capability": "embed-default",
+      "client": "kb",
+      "consumer_id": "me",
+      "duration_ms": 1000,
+      "finished_at": "2026-01-01T00:00:03Z",
+      "first_output_ms": null,
+      "id": "embed-child",
+      "input_tokens": 4,
+      "kind": "embedding",
+      "output_tokens": 0,
+      "parent_request_id": "c",
+      "project_id": "default",
+      "protocol_in": "embedding",
+      "started_at": "2026-01-01T00:00:02Z",
+      "status": "upstream_failed",
+      "stream": false,
+      "trace_id": "trace",
+      "usage_status": "reported"
+    }
+  ],
   "request": {
+    "caller_id": "me",
     "capability": "chat-default",
     "client": "pi",
     "consumer_id": "me",
@@ -35,7 +59,10 @@ export default {
     "first_output_ms": 0,
     "id": "c",
     "input_tokens": 3,
+    "kind": "chat",
     "output_tokens": 7,
+    "parent_request_id": null,
+    "project_id": "default",
     "protocol_in": "chat",
     "started_at": "2026-01-01T00:00:00Z",
     "status": "ok",

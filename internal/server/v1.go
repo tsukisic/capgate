@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/tsukisic/gateway/internal/call"
+	"github.com/tsukisic/gateway/internal/config"
 	"github.com/tsukisic/gateway/internal/identity"
 	"github.com/tsukisic/gateway/internal/ledger"
 	"github.com/tsukisic/gateway/internal/protocol"
@@ -31,7 +33,15 @@ func NewV1(log *slog.Logger, routes *route.Router, forwarder *proxy.Proxy, accou
 	return &V1{log: log, routes: routes, forwarder: forwarder, accounting: accounting}
 }
 
-func (v *V1) RegisterModels(r *gin.RouterGroup) {
+func (v *V1) Register(r *gin.RouterGroup) {
+	r.Use(v.attributeCaller)
+	v.registerModels(r)
+	v.registerChat(r)
+	v.registerResponses(r)
+	v.registerEmbeddings(r)
+}
+
+func (v *V1) registerModels(r *gin.RouterGroup) {
 	r.GET("/models", func(c *gin.Context) {
 		models := make([]map[string]string, 0)
 		for _, name := range v.routes.Names() {
@@ -57,9 +67,14 @@ func (v *V1) handleCall(parse func([]byte) (proxy.Request, string, error)) gin.H
 			protocol.WriteError(c.Writer, http.StatusBadRequest, code, err.Error())
 			return
 		}
-		candidates := v.routes.Candidates(request.IR.Model)
-		if len(candidates) == 0 {
+		capability, ok := v.routes.Lookup(request.IR.Model)
+		if !ok {
 			protocol.WriteError(c.Writer, http.StatusNotFound, "model_not_found", "model_not_found")
+			return
+		}
+		if kind := config.KindForProtocol(request.Protocol); capability.Kind != kind {
+			message := fmt.Sprintf("capability %q has kind %q, this endpoint requires %q", request.IR.Model, capability.Kind, kind)
+			protocol.WriteError(c.Writer, http.StatusBadRequest, "capability_kind_mismatch", message)
 			return
 		}
 		ctx := c.Request.Context()
@@ -72,7 +87,7 @@ func (v *V1) handleCall(parse func([]byte) (proxy.Request, string, error)) gin.H
 			protocol.WriteError(c.Writer, http.StatusServiceUnavailable, "ledger_unavailable", "ledger_unavailable")
 			return
 		}
-		outcome := v.forwarder.DispatchCandidates(c.Writer, c.Request, invocation, candidates, request)
+		outcome := v.forwarder.DispatchCandidates(c.Writer, c.Request, invocation, capability.Candidates, request)
 		if err := v.accounting.Finish(invocation, outcome); err != nil {
 			v.log.Error("ledger finish", "request_id", invocation.ID, "error", err)
 		}

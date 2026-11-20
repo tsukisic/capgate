@@ -9,7 +9,7 @@ import (
 	"github.com/tsukisic/gateway/internal/proxy"
 )
 
-func (v *V1) RegisterResponses(r *gin.RouterGroup) {
+func (v *V1) registerResponses(r *gin.RouterGroup) {
 	r.POST("/responses", v.handleCall(func(body []byte) (proxy.Request, string, error) {
 		request, err := responses.Parse(body)
 		if errors.Is(err, responses.ErrUnsupportedFeature) {

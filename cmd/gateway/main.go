@@ -46,11 +46,11 @@ func run(log *slog.Logger) error {
 	ui.Mount(router)
 	auth := server.Authenticate(identity.DefaultResolver{StaticToken: cfg.Auth.StaticToken})
 	server.RegisterAdmin(router.Group("/admin", auth), admin.New(accounting, cfg, log))
-	v1 := router.Group("/v1", auth)
+	v1 := router.Group("/v1", server.Authenticate(identity.DefaultResolver{
+		StaticToken: cfg.Auth.StaticToken, KBServiceToken: cfg.Auth.KBServiceToken,
+	}))
 	entries := server.NewV1(log, route.New(cfg), proxy.New(upstreamslots.New(cfg.Upstreams)), accounting)
-	entries.RegisterModels(v1)
-	entries.RegisterChat(v1)
-	entries.RegisterResponses(v1)
+	entries.Register(v1)
 	srv := &http.Server{
 		Addr:              cfg.Listen,
 		BaseContext:       lifecycle.BaseContext,

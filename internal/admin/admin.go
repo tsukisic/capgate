@@ -24,6 +24,7 @@ type RequestList struct {
 type RequestDetail struct {
 	Request  ledger.Request   `json:"request"`
 	Attempts []ledger.Attempt `json:"attempts"`
+	Children []ledger.Request `json:"children"`
 }
 type Upstream struct {
 	ID             string            `json:"id"`
@@ -136,7 +137,7 @@ func (h *Handler) ListRequests(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, result)
 }
 func (h *Handler) GetRequest(w http.ResponseWriter, r *http.Request, id string) {
-	row, attempts, err := h.ledger.Request(r.Context(), id)
+	row, attempts, children, err := h.ledger.Request(r.Context(), id)
 	if errors.Is(err, ledger.ErrNotFound) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "request not found"})
 		return
@@ -145,7 +146,7 @@ func (h *Handler) GetRequest(w http.ResponseWriter, r *http.Request, id string) 
 		h.queryFailed(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, RequestDetail{Request: row, Attempts: attempts})
+	writeJSON(w, http.StatusOK, RequestDetail{Request: row, Attempts: attempts, Children: children})
 }
 func (h *Handler) GetCapabilities(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, h.capabilities)

@@ -1,7 +1,7 @@
 import type { RequestDetail } from "../api";
 import { display, ms, date, Table } from "./shared";
 export default function Detail({
-  data: { request: r, attempts },
+  data: { request: r, attempts, children },
 }: {
   data: RequestDetail;
 }) {
@@ -14,9 +14,12 @@ export default function Detail({
         {Object.entries({
           "请求 ID": r.id,
           Client: r.client,
+          项目: r.project_id,
           消费者: r.consumer_id,
+          调用方: r.caller_id,
           "Trace ID": r.trace_id,
           能力: r.capability,
+          种类: r.kind,
           状态: r.status,
           输入协议: r.protocol_in,
           流式: r.stream ? "是" : "否",
@@ -33,6 +36,16 @@ export default function Detail({
             <dd>{display(v)}</dd>
           </div>
         ))}
+        {r.parent_request_id && (
+          <div>
+            <dt>父请求</dt>
+            <dd>
+              <a href={"/ui/requests/" + encodeURIComponent(r.parent_request_id)}>
+                {r.parent_request_id}
+              </a>
+            </dd>
+          </div>
+        )}
       </dl>
       <h2>尝试</h2>
       {attempts.length === 0 ? (
@@ -66,6 +79,26 @@ export default function Detail({
             </tr>
           ))}
         </Table>
+      )}
+      {children.length > 0 && (
+        <>
+          <h2>子请求</h2>
+          <Table headings={["开始时间", "能力 / 请求", "状态", "输入 token"]}>
+            {children.map((child) => (
+              <tr key={child.id}>
+                <td>{date(child.started_at)}</td>
+                <td>
+                  <a href={"/ui/requests/" + encodeURIComponent(child.id)}>
+                    {child.capability}
+                    <small>{child.id}</small>
+                  </a>
+                </td>
+                <td>{child.status}</td>
+                <td>{display(child.input_tokens)}</td>
+              </tr>
+            ))}
+          </Table>
+        </>
       )}
     </>
   );

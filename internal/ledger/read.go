@@ -15,21 +15,25 @@ import (
 var ErrNotFound = errors.New("ledger request not found")
 
 type Request struct {
-	ID            string             `json:"id"`
-	ConsumerID    string             `json:"consumer_id"`
-	Client        *string            `json:"client"`
-	TraceID       *string            `json:"trace_id"`
-	Capability    string             `json:"capability"`
-	ProtocolIn    *protocol.Protocol `json:"protocol_in"`
-	Stream        bool               `json:"stream"`
-	Status        call.RequestStatus `json:"status"`
-	InputTokens   *int64             `json:"input_tokens"`
-	OutputTokens  *int64             `json:"output_tokens"`
-	UsageStatus   *string            `json:"usage_status"`
-	FirstOutputMs *int64             `json:"first_output_ms"`
-	DurationMs    *int64             `json:"duration_ms"`
-	StartedAt     time.Time          `json:"started_at"`
-	FinishedAt    *time.Time         `json:"finished_at"`
+	ParentRequestID *string            `json:"parent_request_id"`
+	ProjectID       string             `json:"project_id"`
+	CallerID        string             `json:"caller_id"`
+	Kind            string             `json:"kind"`
+	ID              string             `json:"id"`
+	ConsumerID      string             `json:"consumer_id"`
+	Client          *string            `json:"client"`
+	TraceID         *string            `json:"trace_id"`
+	Capability      string             `json:"capability"`
+	ProtocolIn      *protocol.Protocol `json:"protocol_in"`
+	Stream          bool               `json:"stream"`
+	Status          call.RequestStatus `json:"status"`
+	InputTokens     *int64             `json:"input_tokens"`
+	OutputTokens    *int64             `json:"output_tokens"`
+	UsageStatus     *string            `json:"usage_status"`
+	FirstOutputMs   *int64             `json:"first_output_ms"`
+	DurationMs      *int64             `json:"duration_ms"`
+	StartedAt       time.Time          `json:"started_at"`
+	FinishedAt      *time.Time         `json:"finished_at"`
 }
 type Attempt struct {
 	Seq           int                 `json:"seq"`
@@ -75,10 +79,11 @@ func (l *Ledger) Requests(ctx context.Context, f Filter) ([]Request, error) {
 	}
 	return rows, err
 }
-func (l *Ledger) Request(ctx context.Context, id string) (Request, []Attempt, error) {
+func (l *Ledger) Request(ctx context.Context, id string) (Request, []Attempt, []Request, error) {
 	var row Request
 	// A snapshot keeps terminal request metadata and attempts consistent with Finish's transaction.
 	attempts := []Attempt{}
+	children := []Request{}
 	err := l.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Model(&requestRow{}).Where("id = ?", id).Take(&row).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -86,13 +91,19 @@ func (l *Ledger) Request(ctx context.Context, id string) (Request, []Attempt, er
 			}
 			return err
 		}
-		return tx.Model(&attemptRow{}).Where("request_id = ?", id).Order("seq").Find(&attempts).Error
+		if err := tx.Model(&attemptRow{}).Where("request_id = ?", id).Order("seq").Find(&attempts).Error; err != nil {
+			return err
+		}
+		return tx.Model(&requestRow{}).Where("parent_request_id = ?", id).Order("started_at, id").Find(&children).Error
 	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	row.timestampsUTC()
 	for i := range attempts {
 		attempts[i].StartedAt = attempts[i].StartedAt.UTC()
 	}
-	return row, attempts, err
+	for i := range children {
+		children[i].timestampsUTC()
+	}
+	return row, attempts, children, err
 }
 
 // timestampsUTC gives management JSON the same timestamp representation on every host.

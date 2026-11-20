@@ -54,8 +54,10 @@ func TestRouteValidationFields(t *testing.T) {
 		change func(*Config)
 		want   string
 	}{
-		{"protocol", func(c *Config) { c.Upstreams[0].Protocol = "invalid" }, `upstreams[0].protocol: must be chat or responses`},
+		{"protocol", func(c *Config) { c.Upstreams[0].Protocol = "invalid" }, `upstreams[0].protocol: must be chat, responses or embedding`},
 		{"duplicate upstream", func(c *Config) { c.Upstreams = append(c.Upstreams, c.Upstreams[0]) }, `upstreams[1].id: duplicate "up"`},
+		{"embedding candidate on chat", func(c *Config) { c.Upstreams[0].Protocol = protocol.ProtocolEmbedding }, `capabilities[0].candidates[0].upstream: "up" serves embedding, capability kind is chat`},
+		{"chat candidate on embedding", func(c *Config) { c.Capabilities[0].Kind = CapabilityEmbedding }, `capabilities[0].candidates[0].upstream: "up" serves chat, capability kind is embedding`},
 		{"candidate count", func(c *Config) { c.Capabilities[0].Candidates = nil }, `capabilities[0].candidates: at least one candidate required`},
 		{"unknown upstream", func(c *Config) { c.Capabilities[0].Candidates[0].Upstream = "missing" }, `capabilities[0].candidates[0].upstream: unknown upstream "missing"`},
 	} {
@@ -71,11 +73,39 @@ func TestRouteValidationFields(t *testing.T) {
 }
 
 func TestUpstreamProtocols(t *testing.T) {
-	for _, name := range []string{"chat", "responses"} {
+	for _, name := range []string{"chat", "responses", "embedding"} {
 		t.Run(name, func(t *testing.T) {
 			c := Config{Upstreams: []Upstream{{ID: "up", BaseURL: "https://example.test/v1", Protocol: protocol.Protocol(name), APIKeyEnv: "KEY", MaxConcurrency: 1}}}
 			if err := c.validateRoutes(); err != nil {
 				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestKBServiceToken(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "config.yaml")
+	body := "listen: ':8080'\ndatabase:\n  url: postgres://localhost/db\nauth:\n  kb_service_token_env: TEST_KB_SERVICE_TOKEN\n"
+	if err := os.WriteFile(file, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GW_AUTH_STATIC_TOKEN", "door")
+	for _, tc := range []struct{ name, token, wantError string }{
+		{"empty", "", "non-empty environment variable"},
+		{"same as door", "door", "must differ"},
+		{"separate", "service-only-token", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TEST_KB_SERVICE_TOKEN", tc.token)
+			cfg, err := Load(file)
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), "auth.kb_service_token_env") || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("expected config error mentioning %q, got %v", tc.wantError, err)
+				}
+				return
+			}
+			if err != nil || cfg.Auth.KBServiceToken != tc.token {
+				t.Fatalf("service token failed to load: %v", err)
 			}
 		})
 	}

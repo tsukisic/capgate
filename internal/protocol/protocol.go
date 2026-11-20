@@ -6,4 +6,5 @@ type Protocol string
 const (
 	ProtocolChat      Protocol = "chat"
 	ProtocolResponses Protocol = "responses"
+	ProtocolEmbedding Protocol = "embedding"
 )

@@ -16,6 +16,10 @@ export type AttemptOutcome =
 export type UsageStatus = "reported" | "estimated" | "unknown" | null;
 export interface Request {
   id: string;
+  parent_request_id: string | null;
+  project_id: string;
+  caller_id: string;
+  kind: string;
   consumer_id: string;
   client: string | null;
   trace_id: string | null;
@@ -50,6 +54,7 @@ export interface RequestList {
 export interface RequestDetail {
   request: Request;
   attempts: Attempt[];
+  children: Request[];
 }
 export interface Capabilities {
   upstreams: {

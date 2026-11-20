@@ -19,7 +19,7 @@ import (
 
 func TestCapacityRejectionPersists(t *testing.T) {
 	db := pgtest.Open(t)
-	cfg := config.Config{Upstreams: []config.Upstream{{ID: "up", Protocol: "chat", MaxConcurrency: 1}}, Capabilities: []config.Capability{{Name: "cap", Candidates: []config.Candidate{{Upstream: "up", Model: "m"}}}}}
+	cfg := config.Config{Upstreams: []config.Upstream{{ID: "up", Protocol: "chat", MaxConcurrency: 1}}, Capabilities: []config.Capability{{Name: "cap", Kind: "chat", Candidates: []config.Candidate{{Upstream: "up", Model: "m"}}}}}
 	leases := upstreamslots.New(cfg.Upstreams)
 	release, ok := leases.TryAcquire("up")
 	if !ok {

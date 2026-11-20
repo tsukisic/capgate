@@ -177,9 +177,10 @@ func (p *Proxy) dispatchCandidate(delivery *bufferedResponse, r *http.Request, c
 	if request.Protocol == candidate.Upstream.Protocol {
 		var failure protocol.StreamFailureWriter
 		var observeFrame func(sse.Frame)
-		if c.Protocol == protocol.ProtocolChat {
+		switch c.Protocol {
+		case protocol.ProtocolChat:
 			failure = chat.NewFailureWriter(delivery)
-		} else {
+		case protocol.ProtocolResponses:
 			responseFailure := responses.NewFailureWriter(delivery, c.ID, c.Capability, c.StartedAt.Unix())
 			failure = responseFailure
 			observeFrame = responseFailure.ObserveFrame
@@ -203,12 +204,17 @@ func (p *Proxy) dispatchCandidate(delivery *bufferedResponse, r *http.Request, c
 
 func (request Request) bodyFor(candidate route.Candidate) ([]byte, eventReader, error) {
 	if request.Protocol == candidate.Upstream.Protocol {
-		if request.Protocol == protocol.ProtocolChat {
+		switch request.Protocol {
+		case protocol.ProtocolEmbedding:
+			body, err := rewriteEmbedding(request.Raw, candidate.Model)
+			return body, nil, err
+		case protocol.ProtocolChat:
 			body, err := chat.Rewrite(request.Raw, candidate.Model)
 			return body, nil, err
+		default:
+			body, err := responses.Rewrite(request.Raw, candidate.Model)
+			return body, nil, err
 		}
-		body, err := responses.Rewrite(request.Raw, candidate.Model)
-		return body, nil, err
 	}
 	irRequest := request.IR
 	irRequest.Model = candidate.Model

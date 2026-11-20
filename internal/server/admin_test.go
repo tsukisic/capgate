@@ -110,6 +110,14 @@ func TestReadAPI(t *testing.T) {
 	if raw := get("requests/missing", "door", 404); string(raw) != `{"error":"request not found"}` {
 		t.Fatalf("unexpected 404 body: %s", raw)
 	}
+	child := call.Call{ID: "embed-child", Capability: "embed-default", Protocol: protocol.ProtocolEmbedding, StartedAt: now.Add(2 * time.Second)}
+	caller := identity.Principal{ProjectID: "default", ConsumerID: "me", CallerID: identity.KBCallerID, ParentRequestID: new("c")}
+	if err := l.Start(t.Context(), child, caller, "kb", "trace"); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Finish(child, call.Outcome{Status: call.StatusSucceeded, Usage: &call.Usage{PromptTokens: 4}, EndedAt: now.Add(3 * time.Second)}); err != nil {
+		t.Fatal(err)
+	}
 	var detail admin.RequestDetail
 	decode(t, get("requests/c", "door", 200), &detail)
 	if len(detail.Attempts) != 2 || detail.Attempts[0].HTTPStatus == nil || *detail.Attempts[0].HTTPStatus != 200 || detail.Request.Status != call.RequestOK || *detail.Request.InputTokens != 3 {

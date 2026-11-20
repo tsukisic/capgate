@@ -274,7 +274,7 @@ type IdentityResolver interface {
 
 ### 5.3 代理调用：委托令牌 [v1.2]
 
-v1.0 里网关和知识库在同一个内网、只有一个用户：知识库回调网关时只带 `X-Parent-Request-Id`，网关在内网信任它，按父请求的归属记账。v1.2 出现多个用户后，换成下面的委托令牌，放在同一个位置。
+0.4.0 起，知识库通过 `Authorization: Bearer <内部服务令牌>` 和 `X-Parent-Request-Id` 回调网关的 `/v1`。网关用 [配置](../config.example.yaml) 指定的环境变量读取令牌，识别调用方 `svc:kb`。服务身份必须提供一个存在的父请求 ID，已结束的父请求也可以归属子调用。网关继承父请求的 `project_id`、`consumer_id`，写入 `parent_request_id` 与 `caller_id`。缺少父请求头、父请求不存在或普通调用者携带该头时返回 400。v1.2 为多个用户引入下面的委托令牌。
 
 知识库处理一次检索时，要代用户调用网关的 embedding 和 rerank。这里有三个要求：费用记到发起检索的用户名下；知识库或泄露的服务 Key 不能把费用记到任意用户头上；知识库能代为调用的能力有限。
 
@@ -305,7 +305,9 @@ v1.0 里网关和知识库在同一个内网、只有一个用户：知识库回
 
 ### 6.1 模型 [v1.0；rerank v1.1；HTTP 工具 v1.2]
 
-0.3.0 的上游、候选顺序和并发配置以 [配置示例](../config.example.yaml) 为准。每项 Chat 能力至少有一个候选，启动校验引用与 URL；密钥通过 `api_key_env` 指向进程环境变量。候选并发行为见 §4.3。
+上游、候选顺序和并发配置以 [配置示例](../config.example.yaml) 为准。每项能力至少有一个候选。启动时校验引用、URL 和候选的协议种类。Chat 能力使用 Chat 或 Responses 上游，embedding 能力使用 embedding 上游。密钥通过 `api_key_env` 指向进程环境变量。候选并发行为见 §4.3。
+
+Embedding 与 rerank 部署在自建 GPU 机器上的 OpenAI 兼容服务中，作为网关上游配置。0.4.0 的 `embed-default` 使用 `BAAI/bge-m3`（1024 维），示例为该上游配置一个并发槽。BGE 服务单次接收最多 256 条输入、请求体最多 2 MiB，满载返回 429 与 `Retry-After`。检索与入库争用并发槽的退避随 1.0.0 引入。
 
 后续版本在同一个能力模型上扩展，新增的配置形状如下（上游与候选写法同配置示例）：
 
@@ -315,11 +317,6 @@ capabilities:
     kind: chat
     price: { input_per_mtok: 2000000, output_per_mtok: 8000000 }   # 微单位，1 元 = 1,000,000；v1.2 起用于计算成本
     candidates: [...]
-  - name: embed-default        # 0.4.0
-    kind: embedding
-    price: { input_per_mtok: 500000 }
-    candidates:
-      - { upstream: commandcode, model: BAAI/bge-m3 }
   - name: rerank-default       # v1.1
     kind: rerank
     price: { per_call: 1000 }
@@ -907,10 +904,10 @@ Go 客户端用 `github.com/twmb/franz-go`，默认开启幂等 producer。
 | `GET /v1/models` | 0.1.0 返回配置中的能力名；v1.2 起按套餐过滤 |
 | `POST /v1/chat/completions` | Chat Completions 入口，`stream: true/false` |
 | `POST /v1/responses` | [0.2.0] Responses 入口，`stream: true/false` |
-| `POST /v1/embeddings` | 非流式，同样经过准入、回退和记账 |
+| `POST /v1/embeddings` | [0.4.0] 非流式。按候选替换 `model`，其余请求字段与成功响应透传。账本记录 `kind=embedding`，输入用量取上游 `usage.prompt_tokens` |
 | `POST /v1/rerank` | 请求体 `{model, query, documents, top_n}`，转发到上游的 rerank 接口 |
 
-[共用入口流程](../internal/server/v1.go) 定义正文读取、路由和账本错误码。[Chat 入口](../internal/server/chat.go) 与 [Responses 入口](../internal/server/responses.go) 分别定义解析错误码。入口与[候选交付](../internal/proxy/dispatch.go) 使用同一种 [JSON 错误体](../internal/protocol/error.go)。身份校验失败返回空正文 401。上游候选全部因容量满跳过时返回 429，`error.code=upstream_capacity`，使用共用 JSON 错误体。首次尝试前，请求时限到期返回 504（upstream_timeout），停机取消返回 503（gateway_shutdown），两者均使用共用 JSON 错误体。客户端自行断开时跳过响应写入。后续准入错误使用 OpenAI 错误格式，`error.code` 取值：`consumer_concurrency`、`tpm_exceeded`、`insufficient_balance`、`forbidden`、`invalid_delegation`、`admission_unavailable`。每个响应带 `X-Request-Id`，请求 ID 也存入 [request context](../internal/requestid/requestid.go)。
+[共用入口流程](../internal/server/v1.go) 定义正文读取、路由和账本错误码。Chat 和 Responses 入口接收 `kind: chat`，embeddings 入口接收 `kind: embedding`。能力种类不匹配时返回 400 `capability_kind_mismatch`，消息包含实际和所需种类。服务调用的归属校验见 §5.3。[Chat 入口](../internal/server/chat.go) 与 [Responses 入口](../internal/server/responses.go) 分别定义解析错误码。入口与[候选交付](../internal/proxy/dispatch.go) 使用同一种 [JSON 错误体](../internal/protocol/error.go)。身份校验失败返回空正文 401。上游候选全部因容量满跳过时返回 429，`error.code=upstream_capacity`，使用共用 JSON 错误体。首次尝试前，请求时限到期返回 504（upstream_timeout），停机取消返回 503（gateway_shutdown），两者均使用共用 JSON 错误体。客户端自行断开时跳过响应写入。后续准入错误使用 OpenAI 错误格式，`error.code` 取值：`consumer_concurrency`、`tpm_exceeded`、`insufficient_balance`、`forbidden`、`invalid_delegation`、`admission_unavailable`。每个响应带 `X-Request-Id`，请求 ID 也存入 [request context](../internal/requestid/requestid.go)。
 
 流中错误码由 [StreamErrorCode](../internal/protocol/failure.go) 定义：`upstream_stream_broken` 表示缺少终止帧或行/帧超限；`upstream_timeout` 表示空闲超时或整体 deadline；`upstream_error` 表示上游错误事件；`gateway_shutdown` 表示停机取消。message 带内部原因（如 broken_stream、upstream_idle_timeout、request_timeout、sse_line_too_large、sse_frame_too_large）或上游错误 message。
 
@@ -935,7 +932,7 @@ v1.0 只有门锁令牌，面板用到的三个只读接口和其他接口一样
 | 接口 | 版本 | 行为 |
 | --- | --- | --- |
 | `GET /admin/requests?consumer_id=&trace_id=&since=&client=&limit=&cursor=` | v1.0 | 请求列表，按 started_at DESC、id DESC 的 keyset 分页 |
-| `GET /admin/requests/{id}` | v1.0 | 0.1.0 返回请求详情与全部 attempts；子调用随知识库接入 |
+| `GET /admin/requests/{id}` | v1.0 | 返回请求详情与全部 `attempts`，0.4.0 起返回直接子请求数组 `children` |
 | `GET /admin/capabilities` | v1.0 | 当前生效的上游与能力配置，不含密钥 |
 | `GET /admin/traces/{trace_id}` | v1.1 | 一个 trace 下的全部请求与子请求，汇总调用次数、token、成本、耗时；评测按题读取 |
 | `POST /admin/plans`、`PUT /admin/plans/{id}` | v1.2 | 创建、修改套餐；修改时同事务写 `entitlement.v1`（v1.4 起） |
@@ -947,7 +944,7 @@ v1.0 只有门锁令牌，面板用到的三个只读接口和其他接口一样
 | `GET /admin/reconcile` | v1.4 | 返回余额与流水合计不一致的钱包、已结束但未扣费的请求数、outbox 积压数、死信数 |
 | `POST /admin/dlq/{topic}/replay` | v1.4 | 把死信重新投回原 topic |
 
-只读接口实现见 [internal/admin](../internal/admin/admin.go)，响应类型与账本读模型显式定义。管理响应时间统一序列化为 UTC。列表默认 50 条、最多 100 条，since 接受 RFC3339 时间并包含边界；next_cursor 为空表示末页，非空游标用于相同过滤条件的下一页。非法查询参数返回 400 与 field。详情在一致快照中按 seq 读取全部 attempts，缺失请求返回 404。能力响应白名单包含 api_key_env 变量名，密钥值始终由环境变量留在服务端。认证与 /v1 共用 identity 中间件。面板遇到 401 清除本地令牌并回到输入界面。
+只读接口实现见 [internal/admin](../internal/admin/admin.go)，响应类型与账本读模型显式定义。管理响应时间统一序列化为 UTC。列表默认 50 条、最多 100 条，since 接受 RFC3339 时间并包含边界；next_cursor 为空表示末页，非空游标用于相同过滤条件的下一页。非法查询参数返回 400 与 field。详情在一致快照中按 seq 读取全部 attempts，并按 started_at、id 升序读取直接子请求。请求记录包含 project_id、consumer_id、caller_id、parent_request_id 和 kind。缺失请求返回 404。能力响应白名单包含 api_key_env 变量名，密钥值始终由环境变量留在服务端。认证与 /v1 共用 identity 中间件。面板遇到 401 清除本地令牌并回到输入界面。
 
 接口集成测试将真实 PG 的 HTTP 响应与 web/src/api/fixtures 中的 JSON 对象表达式对比；夹具以 TypeScript 模块保存，使用 satisfies 检查页面共用类型及状态字面量联合类型。修改序列化字段会触发 Go 夹具差异；同步夹具后 TypeScript 检查类型兼容性。
 
@@ -1114,6 +1111,5 @@ v1.0 的验收见 MVP.md 第 2.4 节。
 - 预留额估算的系数（字节数 / 3）用真实请求校准。
 - outbox 已发布行的清理方式：定时 `DELETE` 还是按天分区后整区删除。
 - v1.5 世界模型的规模、文档类型配比与题型配比。
-- embedding 与 rerank 的部署：SiliconFlow 等托管 API，或在自有 GPU 机器上用 TEI 自建；两者都作为上游配置，切换不影响知识库代码。
 - 关键词召回的排序：`ts_rank_cd` 与 BM25 有差距，评测显示关键词一路拖后腿时，再评估 ParadeDB `pg_search`。
 - embedding 维度写死在 `kb.chunks.embedding vector(1024)`。换成维度不同的模型需要一次迁移，届时再定是加一列新维度的向量，还是按模型分表。
