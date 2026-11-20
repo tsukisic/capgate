@@ -117,12 +117,17 @@ func newUpstreamRequest(ctx context.Context, candidate route.Candidate, body []b
 	if err != nil {
 		return nil, call.StatusUpstreamError
 	}
-	key := os.Getenv(candidate.Upstream.APIKeyEnv)
-	if key == "" {
-		return nil, call.StatusUpstreamKeyMissing
-	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+key)
+	// An upstream without api_key_env, such as a self-hosted service without
+	// authentication, receives no Authorization header. A configured variable
+	// must hold a key.
+	if env := candidate.Upstream.APIKeyEnv; env != "" {
+		key := os.Getenv(env)
+		if key == "" {
+			return nil, call.StatusUpstreamKeyMissing
+		}
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
 	return req, ""
 }
 

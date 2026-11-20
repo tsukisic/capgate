@@ -46,6 +46,38 @@ func TestForward(t *testing.T) {
 		})
 	}
 }
+func TestUpstreamAuthorization(t *testing.T) {
+	var got []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, r.Header.Get("Authorization"))
+		_, _ = io.WriteString(w, `{"id":"x","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
+	}))
+	defer upstream.Close()
+	t.Setenv("TEST_EMPTY_KEY", "")
+	for _, tc := range []struct {
+		name, env string
+		want      call.Status
+		header    string
+	}{
+		{"keyless upstream", "", call.StatusSucceeded, ""},
+		{"configured but empty", "TEST_EMPTY_KEY", call.StatusUpstreamKeyMissing, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got = nil
+			outcome := newTestProxy().forwardSameProtocol(httptest.NewRecorder(), httptest.NewRequest("POST", "/", nil), call.Call{}, route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: tc.env}}, []byte(`{}`), nil)
+			if outcome.Status != tc.want {
+				t.Fatalf("status=%s, want %s", outcome.Status, tc.want)
+			}
+			if tc.want == call.StatusSucceeded && (len(got) != 1 || got[0] != tc.header) {
+				t.Fatalf("authorization headers %q", got)
+			}
+			if tc.want != call.StatusSucceeded && len(got) != 0 {
+				t.Fatalf("upstream called without a configured key: %q", got)
+			}
+		})
+	}
+}
+
 func TestCancelUpstream(t *testing.T) {
 	t.Setenv("TEST_UPSTREAM_KEY", "test-key")
 	started := make(chan struct{})

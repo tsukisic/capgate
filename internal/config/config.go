@@ -150,9 +150,6 @@ func (c Config) validateRoutes() error {
 		if kind == "" {
 			return fmt.Errorf("%s.protocol: must be chat, responses or embedding", field)
 		}
-		if u.APIKeyEnv == "" {
-			return fmt.Errorf("%s.api_key_env: required", field)
-		}
 		if u.MaxConcurrency < 1 {
 			return fmt.Errorf("%s.max_concurrency: must be positive", field)
 		}

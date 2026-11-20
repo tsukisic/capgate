@@ -305,7 +305,7 @@ type IdentityResolver interface {
 
 ### 6.1 模型 [v1.0；rerank v1.1；HTTP 工具 v1.2]
 
-上游、候选顺序和并发配置以 [配置示例](../config.example.yaml) 为准。每项能力至少有一个候选。启动时校验引用、URL 和候选的协议种类。Chat 能力使用 Chat 或 Responses 上游，embedding 能力使用 embedding 上游。密钥通过 `api_key_env` 指向进程环境变量。候选并发行为见 §4.3。
+上游、候选顺序和并发配置以 [配置示例](../config.example.yaml) 为准。每项能力至少有一个候选。启动时校验引用、URL 和候选的协议种类。Chat 能力使用 Chat 或 Responses 上游，embedding 能力使用 embedding 上游。密钥通过 `api_key_env` 指向进程环境变量；不设 `api_key_env` 的上游（如未开启鉴权的自建服务）不发送 `Authorization`，设了但变量为空时该候选记为缺少密钥。候选并发行为见 §4.3。
 
 Embedding 与 rerank 部署在自建 GPU 机器上的 OpenAI 兼容服务中，作为网关上游配置。0.4.0 的 `embed-default` 使用 `BAAI/bge-m3`（1024 维），示例为该上游配置一个并发槽。BGE 服务单次接收最多 256 条输入、请求体最多 2 MiB，满载返回 429 与 `Retry-After`。检索与入库争用并发槽的退避随 1.0.0 引入。
 
