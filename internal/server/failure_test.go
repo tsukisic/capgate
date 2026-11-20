@@ -38,7 +38,7 @@ func TestStreamFailurePersists(t *testing.T) {
 					// Responses reports usage only on its terminal event; a failed stream has unknown usage.
 					up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, data) }))
 					defer up.Close()
-					cfg := config.Config{Upstreams: []config.Upstream{{MaxConcurrency: 1, ID: "up", BaseURL: up.URL, Protocol: protocol.Protocol(upstream), APIKeyEnv: "FAILURE_KEY"}}, Capabilities: []config.Capability{{Name: "cap", Candidates: []config.Candidate{{Upstream: "up", Model: "m"}}}}}
+					cfg := config.Config{Upstreams: []config.Upstream{{MaxConcurrency: 1, ID: "up", BaseURL: up.URL, Protocol: protocol.Protocol(upstream), APIKeyEnv: "FAILURE_KEY"}}, Capabilities: []config.Capability{{Name: "cap", Kind: "chat", Candidates: []config.Candidate{{Upstream: "up", Model: "m"}}}}}
 					log := slog.New(slog.NewTextHandler(io.Discard, nil))
 					router := New(log, func(context.Context) error { return nil })
 

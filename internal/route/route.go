@@ -11,26 +11,34 @@ type Candidate struct {
 	Upstream config.Upstream
 	Model    string
 }
+type Capability struct {
+	Kind       config.CapabilityKind
+	Candidates []Candidate
+}
 type Router struct {
-	candidates map[string][]Candidate
-	names      []string
+	capabilities map[string]Capability
+	names        []string
 }
 
 func New(cfg config.Config) *Router {
-	r := &Router{candidates: make(map[string][]Candidate)}
+	r := &Router{capabilities: make(map[string]Capability)}
 	upstreams := make(map[string]config.Upstream)
 	for _, u := range cfg.Upstreams {
 		upstreams[u.ID] = u
 	}
 	for _, cap := range cfg.Capabilities {
 		r.names = append(r.names, cap.Name)
+		capability := Capability{Kind: cap.Kind}
 		for _, c := range cap.Candidates {
-			r.candidates[cap.Name] = append(r.candidates[cap.Name], Candidate{Upstream: upstreams[c.Upstream], Model: c.Model})
+			capability.Candidates = append(capability.Candidates, Candidate{Upstream: upstreams[c.Upstream], Model: c.Model})
 		}
+		r.capabilities[cap.Name] = capability
 	}
 	return r
 }
-func (r *Router) Candidates(capability string) []Candidate {
-	return slices.Clone(r.candidates[capability])
+func (r *Router) Lookup(name string) (Capability, bool) {
+	capability, ok := r.capabilities[name]
+	capability.Candidates = slices.Clone(capability.Candidates)
+	return capability, ok
 }
 func (r *Router) Names() []string { return slices.Clone(r.names) }

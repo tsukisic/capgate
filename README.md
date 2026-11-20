@@ -40,7 +40,11 @@ mise run check
 
 前端开发在 `web/` 执行 `npm ci && npm run dev`，开发服务器将 JSON 请求代理到 `:8080`。`npm run typecheck && npm run build` 检查并生成嵌入产物，随后重新编译 Go。只有占位文件时 Go 仍可编译，`/ui` 返回 503 并提示构建命令。
 
-[配置示例](config.example.yaml) 中的 `chat-default` 依次使用 Chat、Responses 两个候选，`responses-default` 使用单个 Responses 候选，均调用 Command Code 的 DeepSeek Flash。启动前将 `COMMANDCODE_API_KEY` 注入环境。`GET /v1/models` 列出能力名。两个调用入口都支持流式和非流式，同协议校验后透传并替换模型，跨协议经 IR 转换。
+[配置示例](config.example.yaml) 中的 `chat-default` 依次使用 Chat、Responses 两个候选，`responses-default` 使用单个 Responses 候选，均调用 Command Code 的 DeepSeek Flash。调用前将 `COMMANDCODE_API_KEY` 注入环境。Chat 和 Responses 入口支持流式和非流式，同协议校验后透传并替换模型，跨协议经 IR 转换。
+
+`embed-default` 经非流式 `POST /v1/embeddings` 调用 1024 维的 `BAAI/bge-m3`。使用前将 embedding 上游的 `base_url` 指向实际服务并注入 `BGE_API_KEY`。`GET /v1/models` 列出能力名，调用入口按能力种类校验模型。
+
+启用知识库回调时，将 `auth.kb_service_token_env` 设为保存内部服务令牌的环境变量名，例如 `GW_KB_SERVICE_TOKEN`。网关启动时读取令牌，其值须非空且与门锁令牌不同。知识库回调时用该令牌做 Bearer 认证，并传入 `X-Parent-Request-Id`。请求详情可查看归属、调用方、尝试结果及子请求，父子请求 ID 均可点击跳转。
 
 代理按候选顺序最多尝试三次。首个有效内容前暂存响应，连接失败、429、5xx 或提前断流等故障触发回退，400 等上游请求错误直接返回。流式有效内容提交后发生断流时，代理按客户端协议发送错误帧。每个上游 ID 的 `max_concurrency` 限制进程内在途尝试数。容量满时跳过该候选，全部候选因容量满跳过时返回 429 `upstream_capacity`。
 

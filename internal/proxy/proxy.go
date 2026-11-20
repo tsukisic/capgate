@@ -56,6 +56,9 @@ func (p *Proxy) forwardSameProtocol(w http.ResponseWriter, r *http.Request, c ca
 	var message string
 	out := p.attemptUpstream(r, candidate, body, func(resp *http.Response, reader io.Reader, cancel context.CancelFunc, a *call.Attempt) call.Status {
 		w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
+		if delay := resp.Header.Get("Retry-After"); c.Protocol == protocol.ProtocolEmbedding && resp.StatusCode == http.StatusTooManyRequests && delay != "" {
+			w.Header().Set("Retry-After", delay)
+		}
 		w.WriteHeader(resp.StatusCode)
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 || !c.Stream {
 			return copyBody(w, reader, resp.StatusCode, a)
@@ -104,8 +107,11 @@ func finishAttempt(ctx context.Context, a call.Attempt) call.Outcome {
 
 func newUpstreamRequest(ctx context.Context, candidate route.Candidate, body []byte) (*http.Request, call.Status) {
 	path := "/chat/completions"
-	if candidate.Upstream.Protocol == protocol.ProtocolResponses {
+	switch candidate.Upstream.Protocol {
+	case protocol.ProtocolResponses:
 		path = "/responses"
+	case protocol.ProtocolEmbedding:
+		path = "/embeddings"
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(candidate.Upstream.BaseURL, "/")+path, bytes.NewReader(body))
 	if err != nil {
@@ -122,16 +128,22 @@ func newUpstreamRequest(ctx context.Context, candidate route.Candidate, body []b
 
 func copyBody(w http.ResponseWriter, reader io.Reader, status int, a *call.Attempt) call.Status {
 	data, readErr := io.ReadAll(reader)
-	observer := newObserver(a)
-	// Read and decode the complete response before committing the client response.
-	_ = observer.decoder.DecodeResponse(data, observer.emit)
+	var valid bool
+	if a.Protocol == protocol.ProtocolEmbedding {
+		valid = readErr == nil && status >= 200 && status < 300 && observeEmbedding(data, a)
+	} else {
+		observer := newObserver(a)
+		_ = observer.decoder.DecodeResponse(data, observer.emit)
+		valid = json.Valid(data) && !observer.decoder.Failed()
+	}
 	if status < 200 || status >= 300 {
 		if _, err := w.Write(data); err != nil {
 			return call.StatusClientWriteError
 		}
 		return call.StatusUpstreamError
 	}
-	if readErr != nil || !json.Valid(data) || observer.decoder.Failed() {
+	// Read and decode the complete response before committing the client response.
+	if readErr != nil || !valid {
 		return call.StatusUpstreamError
 	}
 	if err := commitResponse(w); err != nil {

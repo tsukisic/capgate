@@ -3,10 +3,12 @@ package ledger
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"time"
 
 	"github.com/tsukisic/gateway/internal/call"
+	"github.com/tsukisic/gateway/internal/config"
 	"github.com/tsukisic/gateway/internal/identity"
 	"gorm.io/gorm"
 )
@@ -16,21 +18,35 @@ const WriteTimeout = 5 * time.Second
 type Ledger struct{ db *gorm.DB }
 
 func New(db *gorm.DB) *Ledger { return &Ledger{db: db} }
+
+func (l *Ledger) Owner(ctx context.Context, id string) (project, consumer string, err error) {
+	var row requestRow
+	err = l.db.WithContext(ctx).Select("project_id", "consumer_id").Where("id = ?", id).Take(&row).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return "", "", ErrNotFound
+	}
+	return row.ProjectID, row.ConsumerID, err
+}
+
 func (l *Ledger) Start(ctx context.Context, c call.Call, p identity.Principal, client, trace string) error {
 	row := requestRow{
-		ID:          c.ID,
-		ConsumerID:  p.ConsumerID,
-		Client:      &client,
-		TraceID:     &trace,
-		Capability:  c.Capability,
-		ProtocolIn:  &c.Protocol,
-		Stream:      c.Stream,
-		Status:      call.RequestRunning,
-		UsageStatus: new("unknown"),
-		StartedAt:   c.StartedAt,
-		ProjectID:   p.ProjectID,
-		CallerID:    p.ConsumerID,
-		Kind:        "chat",
+		ID:              c.ID,
+		ParentRequestID: p.ParentRequestID,
+		ConsumerID:      p.ConsumerID,
+		Client:          &client,
+		TraceID:         &trace,
+		Capability:      c.Capability,
+		ProtocolIn:      &c.Protocol,
+		Stream:          c.Stream,
+		Status:          call.RequestRunning,
+		UsageStatus:     new("unknown"),
+		StartedAt:       c.StartedAt,
+		ProjectID:       p.ProjectID,
+		CallerID:        p.CallerID,
+		Kind:            string(config.KindForProtocol(c.Protocol)),
+	}
+	if row.CallerID == "" {
+		row.CallerID = p.ConsumerID
 	}
 	return l.db.WithContext(ctx).Create(&row).Error
 }

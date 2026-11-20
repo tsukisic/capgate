@@ -3,6 +3,8 @@ database:
   url: postgres://gw:gw@127.0.0.1:5432/gw?sslmode=disable
 auth:
   static_token: ""
+  # 启用知识库回调时填 GW_KB_SERVICE_TOKEN，并在环境中设置其值。
+  kb_service_token_env: ""
 upstreams:
   - id: commandcode
     base_url: https://api.commandcode.ai/provider/v1
@@ -14,6 +16,11 @@ upstreams:
     protocol: responses
     api_key_env: COMMANDCODE_API_KEY
     max_concurrency: 10
+  - id: bge
+    base_url: http://127.0.0.1:18080/v1
+    protocol: embedding
+    api_key_env: BGE_API_KEY
+    max_concurrency: 1
 capabilities:
   - name: chat-default
     kind: chat
@@ -28,6 +35,12 @@ capabilities:
     candidates:
       - upstream: commandcode-responses
         model: deepseek/deepseek-v4-flash
+
+  - name: embed-default
+    kind: embedding
+    candidates:
+      - upstream: bge
+        model: BAAI/bge-m3 # 1024 维
 
 # 请求上限与进程生命周期
 lifecycle:

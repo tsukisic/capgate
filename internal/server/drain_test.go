@@ -30,7 +30,7 @@ func TestShutdownDrainsStream(t *testing.T) {
 		_, _ = io.WriteString(w, "data: [DONE]\n\n")
 	}))
 	defer up.Close()
-	cfg := config.Config{Upstreams: []config.Upstream{{MaxConcurrency: 1, ID: "test", BaseURL: up.URL, Protocol: "chat", APIKeyEnv: "DRAIN_KEY"}}, Capabilities: []config.Capability{{Name: "chat", Candidates: []config.Candidate{{Upstream: "test", Model: "test"}}}}}
+	cfg := config.Config{Upstreams: []config.Upstream{{MaxConcurrency: 1, ID: "test", BaseURL: up.URL, Protocol: "chat", APIKeyEnv: "DRAIN_KEY"}}, Capabilities: []config.Capability{{Name: "chat", Kind: "chat", Candidates: []config.Candidate{{Upstream: "test", Model: "test"}}}}}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	r := New(log, func(context.Context) error { return nil })
 	mountTestV1(r, NewV1(log, route.New(cfg), proxy.New(upstreamslots.New(cfg.Upstreams)), ledger.New(pgtest.Open(t))))

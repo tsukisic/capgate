@@ -2,6 +2,7 @@ import type { RequestList } from "../index";
 export default {
   "items": [
     {
+      "caller_id": "me",
       "capability": "chat-default",
       "client": "curl",
       "consumer_id": "me",
@@ -10,7 +11,10 @@ export default {
       "first_output_ms": 0,
       "id": "a",
       "input_tokens": 3,
+      "kind": "chat",
       "output_tokens": 7,
+      "parent_request_id": null,
+      "project_id": "default",
       "protocol_in": "chat",
       "started_at": "2026-01-01T00:00:00Z",
       "status": "ok",

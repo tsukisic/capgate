@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -27,7 +28,9 @@ type Config struct {
 		URL string `mapstructure:"url"`
 	} `mapstructure:"database"`
 	Auth struct {
-		StaticToken string `mapstructure:"static_token"`
+		StaticToken       string `mapstructure:"static_token"`
+		KBServiceTokenEnv string `mapstructure:"kb_service_token_env"`
+		KBServiceToken    string `mapstructure:"-"`
 	} `mapstructure:"auth"`
 }
 
@@ -55,6 +58,15 @@ func Load(path string) (Config, error) {
 	}
 	if err := cfg.validate(); err != nil {
 		return cfg, err
+	}
+	if env := cfg.Auth.KBServiceTokenEnv; env != "" {
+		cfg.Auth.KBServiceToken = os.Getenv(env)
+		if cfg.Auth.KBServiceToken == "" {
+			return cfg, fmt.Errorf("auth.kb_service_token_env: %q must name a non-empty environment variable", env)
+		}
+		if cfg.Auth.KBServiceToken == cfg.Auth.StaticToken {
+			return cfg, fmt.Errorf("auth.kb_service_token_env: token must differ from auth.static_token")
+		}
 	}
 	return cfg, nil
 }
@@ -108,7 +120,7 @@ type Capability struct {
 }
 
 func (c Config) validateRoutes() error {
-	upstreams := make(map[string]bool)
+	upstreams := make(map[string]CapabilityKind)
 	for i, u := range c.Upstreams {
 		field := fmt.Sprintf("upstreams[%d]", i)
 		parsed, err := url.Parse(u.BaseURL)
@@ -118,11 +130,12 @@ func (c Config) validateRoutes() error {
 		if u.ID == "" {
 			return fmt.Errorf("%s.id: required", field)
 		}
-		if upstreams[u.ID] {
+		if _, exists := upstreams[u.ID]; exists {
 			return fmt.Errorf("%s.id: duplicate %q", field, u.ID)
 		}
-		if u.Protocol != protocol.ProtocolChat && u.Protocol != protocol.ProtocolResponses {
-			return fmt.Errorf("%s.protocol: must be chat or responses", field)
+		kind := KindForProtocol(u.Protocol)
+		if kind == "" {
+			return fmt.Errorf("%s.protocol: must be chat, responses or embedding", field)
 		}
 		if u.APIKeyEnv == "" {
 			return fmt.Errorf("%s.api_key_env: required", field)
@@ -130,7 +143,7 @@ func (c Config) validateRoutes() error {
 		if u.MaxConcurrency < 1 {
 			return fmt.Errorf("%s.max_concurrency: must be positive", field)
 		}
-		upstreams[u.ID] = true
+		upstreams[u.ID] = kind
 	}
 	names := make(map[string]bool)
 	for i, cap := range c.Capabilities {
@@ -141,16 +154,20 @@ func (c Config) validateRoutes() error {
 		if names[cap.Name] {
 			return fmt.Errorf("%s.name: duplicate %q", field, cap.Name)
 		}
-		if cap.Kind != CapabilityChat {
-			return fmt.Errorf("%s.kind: must be %q", field, CapabilityChat)
+		if cap.Kind != CapabilityChat && cap.Kind != CapabilityEmbedding {
+			return fmt.Errorf("%s.kind: must be chat or embedding", field)
 		}
 		if len(cap.Candidates) == 0 {
 			return fmt.Errorf("%s.candidates: at least one candidate required", field)
 		}
 		names[cap.Name] = true
 		for j, candidate := range cap.Candidates {
-			if !upstreams[candidate.Upstream] {
+			kind, exists := upstreams[candidate.Upstream]
+			if !exists {
 				return fmt.Errorf("%s.candidates[%d].upstream: unknown upstream %q", field, j, candidate.Upstream)
+			}
+			if kind != cap.Kind {
+				return fmt.Errorf("%s.candidates[%d].upstream: %q serves %s, capability kind is %s", field, j, candidate.Upstream, kind, cap.Kind)
 			}
 			if candidate.Model == "" {
 				return fmt.Errorf("%s.candidates[%d].model: required", field, j)
@@ -162,4 +179,18 @@ func (c Config) validateRoutes() error {
 
 type CapabilityKind string
 
-const CapabilityChat CapabilityKind = "chat"
+const (
+	CapabilityChat      CapabilityKind = "chat"
+	CapabilityEmbedding CapabilityKind = "embedding"
+)
+
+func KindForProtocol(p protocol.Protocol) CapabilityKind {
+	switch p {
+	case protocol.ProtocolChat, protocol.ProtocolResponses:
+		return CapabilityChat
+	case protocol.ProtocolEmbedding:
+		return CapabilityEmbedding
+	default:
+		return ""
+	}
+}

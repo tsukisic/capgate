@@ -7,7 +7,7 @@ import (
 	"github.com/tsukisic/gateway/internal/proxy"
 )
 
-func (v *V1) RegisterChat(r *gin.RouterGroup) {
+func (v *V1) registerChat(r *gin.RouterGroup) {
 	r.POST("/chat/completions", v.handleCall(func(body []byte) (proxy.Request, string, error) {
 		request, err := chat.Parse(body)
 		if err != nil {

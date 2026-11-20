@@ -27,7 +27,7 @@ func TestClientCancellationPersists(t *testing.T) {
 		<-r.Context().Done()
 	}))
 	defer up.Close()
-	cfg := config.Config{Upstreams: []config.Upstream{{MaxConcurrency: 1, ID: "test", BaseURL: up.URL, Protocol: "chat", APIKeyEnv: "CANCEL_KEY"}}, Capabilities: []config.Capability{{Name: "chat", Candidates: []config.Candidate{{Upstream: "test", Model: "test"}}}}}
+	cfg := config.Config{Upstreams: []config.Upstream{{MaxConcurrency: 1, ID: "test", BaseURL: up.URL, Protocol: "chat", APIKeyEnv: "CANCEL_KEY"}}, Capabilities: []config.Capability{{Name: "chat", Kind: "chat", Candidates: []config.Candidate{{Upstream: "test", Model: "test"}}}}}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	r := New(log, func(context.Context) error { return nil })
 

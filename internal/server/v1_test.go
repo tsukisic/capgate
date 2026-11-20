@@ -7,7 +7,5 @@ import (
 
 func mountTestV1(router *gin.Engine, entries *V1) {
 	group := router.Group("/v1", Authenticate(identity.DefaultResolver{}))
-	entries.RegisterModels(group)
-	entries.RegisterChat(group)
-	entries.RegisterResponses(group)
+	entries.Register(group)
 }
