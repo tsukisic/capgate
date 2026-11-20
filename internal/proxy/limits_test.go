@@ -13,6 +13,7 @@ import (
 	"github.com/tsukisic/gateway/internal/config"
 	"github.com/tsukisic/gateway/internal/protocol"
 	"github.com/tsukisic/gateway/internal/route"
+	"github.com/tsukisic/gateway/internal/upstreamslots"
 )
 
 const contentFrame = "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n"
@@ -38,7 +39,7 @@ func TestCapacityDuringStream(t *testing.T) {
 	second.Upstream.ID = "second"
 	first.Upstream.MaxConcurrency = 1
 	second.Upstream.MaxConcurrency = 1
-	p := New().WithUpstreamLeases(NewUpstreamLimits([]config.Upstream{first.Upstream, second.Upstream}))
+	p := New(upstreamslots.New([]config.Upstream{first.Upstream, second.Upstream}))
 	request := fallbackRequest(t, protocol.ProtocolChat, true)
 	done := make(chan call.Outcome, 1)
 	go func() {
@@ -89,10 +90,10 @@ func TestSlotsReleasedAfterAttempt(t *testing.T) {
 			defer up.Close()
 			candidate := fallbackCandidate(up.URL, protocol.ProtocolChat)
 			candidate.Upstream.MaxConcurrency = 1
-			p := New().WithUpstreamLeases(NewUpstreamLimits([]config.Upstream{candidate.Upstream}))
+			p := New(upstreamslots.New([]config.Upstream{candidate.Upstream}))
 			request := fallbackRequest(t, protocol.ProtocolChat, true)
-			for i := 0; i < 5; i++ {
-				ctx, cancel := context.WithCancelCause(context.Background())
+			for i := range 5 {
+				ctx, cancel := context.WithCancelCause(t.Context())
 				done := make(chan call.Outcome, 1)
 				go func() {
 					done <- p.DispatchCandidates(httptest.NewRecorder(), httptest.NewRequest("POST", "/", nil).WithContext(ctx), call.Call{Protocol: protocol.ProtocolChat, Stream: true}, []route.Candidate{candidate}, request)
@@ -120,11 +121,11 @@ func TestSlotsReleasedAfterAttempt(t *testing.T) {
 }
 
 func TestConcurrentAdmission(t *testing.T) {
-	limits := NewUpstreamLimits([]config.Upstream{{ID: "up", MaxConcurrency: 1}})
+	limits := upstreamslots.New([]config.Upstream{{ID: "up", MaxConcurrency: 1}})
 	var wg sync.WaitGroup
-	for i := 0; i < 40; i++ {
+	for range 40 {
 		wg.Go(func() {
-			for j := 0; j < 100; j++ {
+			for range 100 {
 				release, ok := limits.TryAcquire("up")
 				if ok {
 					release()
@@ -155,14 +156,14 @@ func TestCapacitySkipPreservesLastFailure(t *testing.T) {
 	candidate.Upstream.MaxConcurrency = 1
 	full := candidate
 	full.Upstream.ID = "full"
-	leases := NewUpstreamLimits([]config.Upstream{candidate.Upstream, full.Upstream})
+	leases := upstreamslots.New([]config.Upstream{candidate.Upstream, full.Upstream})
 	release, ok := leases.TryAcquire("full")
 	if !ok {
 		t.Fatal("acquire")
 	}
 	defer release()
 	w := httptest.NewRecorder()
-	out := New().WithUpstreamLeases(leases).DispatchCandidates(w, httptest.NewRequest("POST", "/", nil), call.Call{Protocol: protocol.ProtocolChat}, []route.Candidate{full, candidate, full}, fallbackRequest(t, protocol.ProtocolChat, false))
+	out := New(leases).DispatchCandidates(w, httptest.NewRequest("POST", "/", nil), call.Call{Protocol: protocol.ProtocolChat}, []route.Candidate{full, candidate, full}, fallbackRequest(t, protocol.ProtocolChat, false))
 	if w.Code != 503 || len(out.Attempts) != 1 || out.Status != call.StatusUpstreamError || !strings.Contains(w.Body.String(), "unavailable") {
 		t.Fatalf("%+v %d %s", out, w.Code, w.Body.String())
 	}

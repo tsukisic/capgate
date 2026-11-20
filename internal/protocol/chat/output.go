@@ -19,12 +19,6 @@ type errorResponse struct {
 	Error errorDetail `json:"error"`
 }
 
-func WriteError(w http.ResponseWriter, status int, code, message string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(errorResponse{Error: errorDetail{Message: message, Type: "gateway_error", Code: code}})
-}
-
 // Output owns Chat client encoding, including non-streaming collection.
 type Output struct {
 	writer    http.ResponseWriter

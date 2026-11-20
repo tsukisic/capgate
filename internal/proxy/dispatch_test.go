@@ -47,7 +47,7 @@ func TestDispatchCanceledBeforeFirstAttempt(t *testing.T) {
 				c := call.Call{Protocol: entry, Stream: true, StartedAt: started}
 				request := fallbackRequest(t, entry, true)
 				candidates := []route.Candidate{{Upstream: config.Upstream{Protocol: entry}, Model: "fixture"}}
-				out := New().DispatchCandidates(w, httptest.NewRequest(http.MethodPost, "/", nil).WithContext(ctx), c, candidates, request)
+				out := newTestProxy().DispatchCandidates(w, httptest.NewRequest(http.MethodPost, "/", nil).WithContext(ctx), c, candidates, request)
 				if out.Status != tc.status || len(out.Attempts) != 0 || out.EndedAt.Before(started) || out.EndedAt.After(time.Now()) {
 					t.Fatalf("outcome: %+v", out)
 				}

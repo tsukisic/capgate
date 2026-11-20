@@ -1,7 +1,6 @@
 package ledger
 
 import (
-	"context"
 	"database/sql"
 	"encoding/json"
 	"maps"
@@ -21,7 +20,7 @@ func TestPersistenceColumns(t *testing.T) {
 		t.Fatal(err)
 	}
 	l := New(db)
-	ctx := context.Background()
+	ctx := t.Context()
 	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	principal := identity.Principal{ProjectID: "project", ConsumerID: "consumer"}
 
@@ -29,8 +28,8 @@ func TestPersistenceColumns(t *testing.T) {
 	const attemptSQL = "SELECT to_jsonb(a) FROM gw.attempts a WHERE request_id = $1 AND seq = $2"
 
 	// Compare whole database rows independently of the ledger's read mapping.
-	t.Run("default protocol and reported zero usage", func(t *testing.T) {
-		c := call.Call{ID: "reported", Capability: "chat-default", StartedAt: start}
+	t.Run("chat protocol and reported zero usage", func(t *testing.T) {
+		c := call.Call{ID: "reported", Protocol: protocol.ProtocolChat, Capability: "chat-default", StartedAt: start}
 		if err := l.Start(ctx, c, principal, "", ""); err != nil {
 			t.Fatal(err)
 		}

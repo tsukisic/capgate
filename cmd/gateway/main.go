@@ -19,6 +19,7 @@ import (
 	"github.com/tsukisic/gateway/internal/route"
 	"github.com/tsukisic/gateway/internal/server"
 	"github.com/tsukisic/gateway/internal/ui"
+	"github.com/tsukisic/gateway/internal/upstreamslots"
 )
 
 func run(log *slog.Logger) error {
@@ -43,10 +44,13 @@ func run(log *slog.Logger) error {
 	stopSweep := startSweeper(accounting, cfg, log)
 	defer stopSweep()
 	ui.Mount(router)
-	auth := identity.Middleware(identity.DefaultResolver{StaticToken: cfg.Auth.StaticToken})
-	admin.Register(router.Group("/admin", auth), accounting, cfg, log)
+	auth := server.Authenticate(identity.DefaultResolver{StaticToken: cfg.Auth.StaticToken})
+	server.RegisterAdmin(router.Group("/admin", auth), admin.New(accounting, cfg, log))
 	v1 := router.Group("/v1", auth)
-	server.RegisterChat(v1, log, route.New(cfg), proxy.New().WithUpstreamLeases(proxy.NewUpstreamLimits(cfg.Upstreams)), accounting)
+	entries := server.NewV1(log, route.New(cfg), proxy.New(upstreamslots.New(cfg.Upstreams)), accounting)
+	entries.RegisterModels(v1)
+	entries.RegisterChat(v1)
+	entries.RegisterResponses(v1)
 	srv := &http.Server{
 		Addr:              cfg.Listen,
 		BaseContext:       lifecycle.BaseContext,

@@ -73,7 +73,7 @@ func TestFallbackReplay(t *testing.T) {
 					invocation := call.Call{ID: "test", Protocol: entry, Stream: stream, StartedAt: time.Unix(1, 0)}
 					candidate := fallbackCandidate(good.URL, target)
 					baseline := httptest.NewRecorder()
-					expected := New().DispatchCandidates(baseline, httptest.NewRequest("POST", "/", nil), invocation, []route.Candidate{candidate}, request)
+					expected := newTestProxy().DispatchCandidates(baseline, httptest.NewRequest("POST", "/", nil), invocation, []route.Candidate{candidate}, request)
 					if expected.Status != call.StatusSucceeded {
 						t.Fatalf("baseline %+v", expected)
 					}
@@ -107,7 +107,7 @@ func TestFallbackReplay(t *testing.T) {
 							if fault == "connect" {
 								bad.Close()
 							}
-							p := New()
+							p := newTestProxy()
 							p.client.Transport.(*http.Transport).ResponseHeaderTimeout = 20 * time.Millisecond
 							writer := httptest.NewRecorder()
 							out := p.DispatchCandidates(writer, httptest.NewRequest("POST", "/", nil), invocation, []route.Candidate{fallbackCandidate(url, failedProtocol), candidate}, request)
@@ -137,7 +137,7 @@ func TestFallbackStops(t *testing.T) {
 		}))
 		candidate := fallbackCandidate(up.URL, protocol.ProtocolChat)
 		w := httptest.NewRecorder()
-		out := New().DispatchCandidates(w, httptest.NewRequest("POST", "/", nil), call.Call{Protocol: protocol.ProtocolChat}, []route.Candidate{candidate, candidate, candidate, candidate}, fallbackRequest(t, protocol.ProtocolChat, false))
+		out := newTestProxy().DispatchCandidates(w, httptest.NewRequest("POST", "/", nil), call.Call{Protocol: protocol.ProtocolChat}, []route.Candidate{candidate, candidate, candidate, candidate}, fallbackRequest(t, protocol.ProtocolChat, false))
 		up.Close()
 		want := 3
 		if status == 400 {
@@ -162,13 +162,13 @@ func TestFallbackPendingAndCancel(t *testing.T) {
 		}
 	}))
 	defer up.Close()
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	w := httptest.NewRecorder()
 	candidate := fallbackCandidate(up.URL, protocol.ProtocolChat)
 	done := make(chan call.Outcome, 1)
 	go func() {
-		done <- New().DispatchCandidates(w, httptest.NewRequest("POST", "/", nil).WithContext(ctx), call.Call{Protocol: protocol.ProtocolChat, Stream: true}, []route.Candidate{candidate, candidate}, fallbackRequest(t, protocol.ProtocolChat, true))
+		done <- newTestProxy().DispatchCandidates(w, httptest.NewRequest("POST", "/", nil).WithContext(ctx), call.Call{Protocol: protocol.ProtocolChat, Stream: true}, []route.Candidate{candidate, candidate}, fallbackRequest(t, protocol.ProtocolChat, true))
 	}()
 	<-started
 	cancel()
@@ -217,7 +217,7 @@ func TestNoClientWritesBeforeContent(t *testing.T) {
 			done := make(chan call.Outcome, 1)
 			request := fallbackRequest(t, entry, true)
 			go func() {
-				done <- New().DispatchCandidates(w, httptest.NewRequest("POST", "/", nil), call.Call{Protocol: entry, Stream: true}, []route.Candidate{fallbackCandidate(up.URL, protocol.ProtocolChat)}, request)
+				done <- newTestProxy().DispatchCandidates(w, httptest.NewRequest("POST", "/", nil), call.Call{Protocol: entry, Stream: true}, []route.Candidate{fallbackCandidate(up.URL, protocol.ProtocolChat)}, request)
 			}()
 			<-pending
 			select {
@@ -249,7 +249,7 @@ func TestNonStreamObservationFailurePassesThrough(t *testing.T) {
 	defer up.Close()
 	candidate := fallbackCandidate(up.URL, protocol.ProtocolChat)
 	writer := httptest.NewRecorder()
-	out := New().DispatchCandidates(writer, httptest.NewRequest("POST", "/", nil), call.Call{Protocol: protocol.ProtocolChat}, []route.Candidate{candidate, candidate}, fallbackRequest(t, protocol.ProtocolChat, false))
+	out := newTestProxy().DispatchCandidates(writer, httptest.NewRequest("POST", "/", nil), call.Call{Protocol: protocol.ProtocolChat}, []route.Candidate{candidate, candidate}, fallbackRequest(t, protocol.ProtocolChat, false))
 	if out.Status != call.StatusSucceeded || len(out.Attempts) != 1 || hits != 1 || writer.Code != 200 || writer.Body.String() != body {
 		t.Fatalf("%+v hits=%d body=%s", out, hits, writer.Body.String())
 	}
@@ -267,7 +267,7 @@ func TestFinalTransportErrorReplacesPrivateOutput(t *testing.T) {
 		}))
 		candidate := fallbackCandidate(up.URL, protocol.ProtocolChat)
 		writer := httptest.NewRecorder()
-		out := New().DispatchCandidates(writer, httptest.NewRequest("POST", "/", nil), call.Call{Protocol: entry, Stream: true}, []route.Candidate{candidate, candidate}, fallbackRequest(t, entry, true))
+		out := newTestProxy().DispatchCandidates(writer, httptest.NewRequest("POST", "/", nil), call.Call{Protocol: entry, Stream: true}, []route.Candidate{candidate, candidate}, fallbackRequest(t, entry, true))
 		up.Close()
 		if len(out.Attempts) != 2 || writer.Code != 502 || strings.Contains(writer.Body.String(), "data:") || !strings.Contains(writer.Body.String(), `"message":"broken_stream"`) {
 			t.Fatalf("%+v %d %s", out, writer.Code, writer.Body.String())
@@ -284,7 +284,7 @@ func TestCrossUpstreamRejectionKeepsStatus(t *testing.T) {
 	defer up.Close()
 	writer := httptest.NewRecorder()
 	candidate := fallbackCandidate(up.URL, protocol.ProtocolChat)
-	out := New().DispatchCandidates(writer, httptest.NewRequest("POST", "/", nil), call.Call{Protocol: protocol.ProtocolResponses, Stream: true}, []route.Candidate{candidate, candidate}, fallbackRequest(t, protocol.ProtocolResponses, true))
+	out := newTestProxy().DispatchCandidates(writer, httptest.NewRequest("POST", "/", nil), call.Call{Protocol: protocol.ProtocolResponses, Stream: true}, []route.Candidate{candidate, candidate}, fallbackRequest(t, protocol.ProtocolResponses, true))
 	if len(out.Attempts) != 1 || writer.Code != http.StatusBadRequest || !strings.Contains(writer.Body.String(), `"message":"temperature out of range"`) {
 		t.Fatalf("%+v %d %s", out, writer.Code, writer.Body.String())
 	}
@@ -298,11 +298,11 @@ func TestDeadlineBeforeContentDeliversError(t *testing.T) {
 		<-r.Context().Done()
 	}))
 	defer up.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancel()
 	writer := httptest.NewRecorder()
 	candidate := fallbackCandidate(up.URL, protocol.ProtocolChat)
-	out := New().DispatchCandidates(writer, httptest.NewRequest("POST", "/", nil).WithContext(ctx), call.Call{Protocol: protocol.ProtocolChat, Stream: true}, []route.Candidate{candidate, candidate}, fallbackRequest(t, protocol.ProtocolChat, true))
+	out := newTestProxy().DispatchCandidates(writer, httptest.NewRequest("POST", "/", nil).WithContext(ctx), call.Call{Protocol: protocol.ProtocolChat, Stream: true}, []route.Candidate{candidate, candidate}, fallbackRequest(t, protocol.ProtocolChat, true))
 	if out.Status != call.StatusRequestTimeout || len(out.Attempts) != 1 || writer.Code != http.StatusBadGateway || !strings.Contains(writer.Body.String(), "request_timeout") {
 		t.Fatalf("%+v %d %s", out, writer.Code, writer.Body.String())
 	}
@@ -334,7 +334,7 @@ func TestFirstCommittedContentIsFlushed(t *testing.T) {
 	defer up.Close()
 	defer close(release)
 	writer := &flushRecorder{ResponseRecorder: httptest.NewRecorder(), flushed: make(chan string, 16)}
-	go New().DispatchCandidates(writer, httptest.NewRequest("POST", "/", nil), call.Call{Protocol: protocol.ProtocolResponses, Stream: true}, []route.Candidate{fallbackCandidate(up.URL, protocol.ProtocolChat)}, fallbackRequest(t, protocol.ProtocolResponses, true))
+	go newTestProxy().DispatchCandidates(writer, httptest.NewRequest("POST", "/", nil), call.Call{Protocol: protocol.ProtocolResponses, Stream: true}, []route.Candidate{fallbackCandidate(up.URL, protocol.ProtocolChat)}, fallbackRequest(t, protocol.ProtocolResponses, true))
 	deadline := time.After(3 * time.Second)
 	for {
 		select {

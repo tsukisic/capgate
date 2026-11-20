@@ -10,12 +10,12 @@ import (
 	"testing"
 
 	"github.com/tsukisic/gateway/internal/config"
-	"github.com/tsukisic/gateway/internal/identity"
 	"github.com/tsukisic/gateway/internal/ledger"
 	"github.com/tsukisic/gateway/internal/pg/pgtest"
 	"github.com/tsukisic/gateway/internal/protocol"
 	"github.com/tsukisic/gateway/internal/proxy"
 	"github.com/tsukisic/gateway/internal/route"
+	"github.com/tsukisic/gateway/internal/upstreamslots"
 )
 
 func TestStreamFailurePersists(t *testing.T) {
@@ -38,11 +38,11 @@ func TestStreamFailurePersists(t *testing.T) {
 					// Responses reports usage only on its terminal event; a failed stream has unknown usage.
 					up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, data) }))
 					defer up.Close()
-					cfg := config.Config{Upstreams: []config.Upstream{{ID: "up", BaseURL: up.URL, Protocol: protocol.Protocol(upstream), APIKeyEnv: "FAILURE_KEY"}}, Capabilities: []config.Capability{{Name: "cap", Candidates: []config.Candidate{{Upstream: "up", Model: "m"}}}}}
+					cfg := config.Config{Upstreams: []config.Upstream{{MaxConcurrency: 1, ID: "up", BaseURL: up.URL, Protocol: protocol.Protocol(upstream), APIKeyEnv: "FAILURE_KEY"}}, Capabilities: []config.Capability{{Name: "cap", Candidates: []config.Candidate{{Upstream: "up", Model: "m"}}}}}
 					log := slog.New(slog.NewTextHandler(io.Discard, nil))
 					router := New(log, func(context.Context) error { return nil })
-					router.Use(identity.Middleware(identity.DefaultResolver{}))
-					RegisterChat(router.Group("/v1"), log, route.New(cfg), proxy.New(), ledger.New(db))
+
+					mountTestV1(router, NewV1(log, route.New(cfg), proxy.New(upstreamslots.New(cfg.Upstreams)), ledger.New(db)))
 					path, body := "/v1/chat/completions", `{"model":"cap","messages":[{"role":"user","content":"hello"}],"stream":true}`
 					if entry == "responses" {
 						path = "/v1/responses"

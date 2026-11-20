@@ -138,9 +138,9 @@ worker 收到 SIGTERM 后停止拉取，处理完当前批次并提交 offset �
 
 ### 4.0 同协议透传 [Chat 0.1.0，Responses 0.2.0]
 
-两个入口在路由前无条件解析和校验一次，错误 message 带字段位置。入口协议、原始字节、IR 与 custom 表组成请求值；Dispatch 按候选独立构造上游正文，请求值在候选之间保持不变。实现见 [候选调度](../internal/proxy/dispatch.go)、[同协议代理](../internal/proxy/proxy.go) 与 [入口](../internal/server/chat.go)。SSE 按行读取、空行结束一帧并 Flush，Chat 以 `[DONE]` 标记正常结束，Responses 以 response.completed 或 response.incomplete 标记正常结束；EOF 提前出现记为 broken_stream。选定的同协议响应保留上游状态与正文；流式有效内容边界和失败交付见 §4.3。
+[Chat](../internal/server/chat.go) 与 [Responses](../internal/server/responses.go) 分别提供解析、错误码与调度请求。两者共用 [入口流程](../internal/server/v1.go)，依次限长读取、解析校验、查找候选、开始记账、调度、写入终态并记录 `call` 日志。解析错误的 message 保留字段位置。入口协议、原始字节、IR 与 custom 表组成请求值。[候选调度](../internal/proxy/dispatch.go) 按候选独立构造上游正文，请求值在候选之间保持不变。SSE 按行读取、空行结束一帧并 Flush，Chat 以 `[DONE]` 标记正常结束，Responses 以 response.completed 或 response.incomplete 标记正常结束；EOF 提前出现记为 broken_stream。选定的同协议响应保留上游状态与正文；流式有效内容边界和失败交付见 §4.3。
 
-HTTP Client 整体超时为零；Transport 等响应头上限 60 秒；流读取有独立的 120 秒空闲计时器，收到一行后重置，超时取消上游 context。SSE 单行上限 8 MiB，超过上限（含 scanner 缓冲超限）记为 sse_line_too_large；一帧内各 data 行累计上限 8 MiB，上游一直不发空行分隔时内存有界，超过记为 sse_frame_too_large；流空闲到期记为 upstream_idle_timeout，其余读错误或缺少协议终止帧的 EOF 记为 broken_stream。流在读错误或 EOF 处留下的未以换行结束的尾部按 SSE 规则丢弃，不转发给客户端。入口请求体上限 32 MiB，超过上限返回 413，其他正文读取失败返回 400。客户端 context 取消会关闭上游请求，最终状态为 client_canceled；代理返回前关闭响应体并停止计时器。
+HTTP Client 整体超时为零；Transport 等响应头上限 60 秒；流读取有独立的 120 秒空闲计时器，收到一行后重置，超时取消上游 context。SSE 单行上限 8 MiB，超过上限（含 scanner 缓冲超限）记为 sse_line_too_large；一帧内各 data 行累计上限 8 MiB，上游一直不发空行分隔时内存有界，超过记为 sse_frame_too_large；流空闲到期记为 upstream_idle_timeout，其余读错误或缺少协议终止帧的 EOF 记为 broken_stream。流在读错误或 EOF 处留下的未以换行结束的尾部按 SSE 规则丢弃，不转发给客户端。入口请求体上限 32 MiB，超过上限返回 413，其他正文读取失败返回 400。两种读取失败都在 JSON 错误体的 message 中保留读取原因。客户端 context 取消会关闭上游请求，最终状态为 client_canceled；代理返回前关闭响应体并停止计时器。
 
 [call 契约](../internal/call/call.go) 定义 Call、Attempt、Outcome 与内部传输原因 Status，持久化终态由 Attempt.Terminal 统一映射。Outcome 返回终态、可选 usage、可选首包观察时间、结束时间与 attempts；每次 attempt 包含上游、模型、协议、起止时间、HTTP 状态和用量。Attempt.FirstByteAt 由代理首次读到上游响应正文字节时设置，写入 attempts.first_byte_ms。Attempt.FirstOutputAt 与 Outcome.FirstOutputAt 由对应上游协议的旁路解码器首次产出 EventTextDelta、EventReasoningDelta 或 EventToolCallStart 时设置，写入 requests.first_output_ms。角色帧、空内容与纯 usage 帧到达时，首字节可已有值，首个有效内容时间保持为空。同协议非流式响应在完整正文解码时观察首个有效内容；跨协议请求统一读取上游流，通过 IR 收集后输出客户端整包。Attempt.Terminal 使用 FirstOutputAt 判定部分输出失败。usage 缺失保持 nil，流式使用上游提供的 usage 帧；网关对 Chat 上游的 stream:true 设置 stream_options.include_usage:true，保留其他 stream_options 字段，因为兼容上游依赖此选项才在流末报告 usage；usage 帧原样透传。报告用量时 usage_status=reported，否则 unknown。handler 在 DispatchCandidates 前创建请求记录，返回后用独立于客户端取消的 context 持久化 Outcome，代理层保持与账本解耦。身份与记账由入口组装。
 
@@ -189,7 +189,7 @@ Chat 的 `max_tokens` 与 `max_completion_tokens` 都映射到 MaxTokens，同�
 
 Responses 入口 [0.2.0] 的请求映射见 [请求解析器](../internal/protocol/responses/request.go)，事件状态机及整包响应见 [编码器](../internal/protocol/responses/response.go)，跨协议读取与写出见 [代理](../internal/proxy/cross.go)。请求由类型化线格式直接构造 IR；工具参数的 JSON 对象校验由 IR 维护。事件及 output item 使用具名结构，文本用 Builder 累积，流式与非流式共用结束原因映射；非流式由 Result 直接构造响应。
 
-跨协议统一请求流式上游，由候选调度按上游协议选择请求构建与 EventReader，按入口协议选择 ClientOutput。handler 提供请求与调用信息，客户端输出对象持有 custom 工具表、流式编码器和非流式 Collector。代理在独立 consume 边界交付事件；流式逐帧 Flush，非流式汇总后输出。attempt 开始、HTTP 请求与收尾由同协议和跨协议路径共用，SSE LineReader 统一读取原始行、检查长度并触发空闲计时器重置。首字节、首个有效内容、usage、取消、行与帧上限和空闲时限沿用 §4.0 的语义。0.3.0 在客户端交付边界统一应用 [暂存与提交](../internal/proxy/buffer.go)，候选回退和输出后错误帧见 §4.3。协议名由 [Protocol](../internal/protocol/protocol.go) 的类型化常量贯穿配置、调用、attempt 与账本读写。
+跨协议统一请求流式上游，由候选调度按上游协议选择请求构建方式与事件读取器，按入口协议选择输出编码器。handler 提供请求与调用信息，客户端输出对象持有 custom 工具表、流式编码器和非流式 Collector。代理在独立 consume 边界交付事件；流式逐帧 Flush，非流式汇总后输出。attempt 开始、HTTP 请求与收尾由同协议和跨协议路径共用，SSE LineReader 统一读取原始行、检查长度并触发空闲计时器重置。首字节、首个有效内容、usage、取消、行与帧上限和空闲时限沿用 §4.0 的语义。0.3.0 在客户端交付边界统一应用 [暂存与提交](../internal/proxy/buffer.go)，候选回退和输出后错误帧见 §4.3。协议名由 [Protocol](../internal/protocol/protocol.go) 的类型化常量贯穿配置、调用、attempt 与账本读写。
 
 四种组合共用候选分派：Chat → Chat、Responses → Responses 保留原始协议字节；Chat → Responses、Responses → Chat 经 IR 转换。Responses 同协议也先执行 Parse 校验，保持两类上游一致的功能边界。其他供应商通过上游配置加入。
 
@@ -226,14 +226,14 @@ Command Code 的 deepseek/deepseek-v4-flash 接受任意名称 custom 工具：e
 - [暂存与提交](../internal/proxy/buffer.go) 在候选之间隔离响应头和正文。流式在首个有效内容处提交；非流式在整包就绪后交付。同协议的角色帧、空内容和纯 usage 帧可在首个有效内容前暂存；成功结束时，即使只有元数据也交付响应。
 - [尝试分类](../internal/call/call.go) 统一驱动回退和记账。首个有效内容前的连接失败、响应头超时、429、5xx、提前 EOF、空闲超时、行或帧超限、缺失上游密钥记为 `retryable_error`，候选循环继续。400/401/403/404 等不可重试的上游 HTTP 错误记为 `fatal_error`，直接交付该错误。整体 deadline、客户端取消和停机结束候选遍历。
 - 首个有效内容后停止回退。中断记为 `broken_after_output`，已提交的流按 §4.1 写客户端协议的错误帧。已报告的 usage 保留，缺失时记 `unknown`。客户端断开会取消上游请求，账本记录 `client_canceled` 与 `canceled`。
-- [进程内槽](../internal/proxy/limits.go) 在每次尝试前按上游 ID 非阻塞获取，尝试结束时释放。容量满时跳过该候选，跳过项无 attempt，也不计入三次上限。全部候选因容量满跳过时，按客户端协议返回 429 `upstream_capacity`，请求记 `rejected`，attempts 为空。有实际尝试时，候选耗尽后交付最后一次尝试的结果。v1.3 以 Redis 共享租约接替进程内槽。
+- [进程内槽](../internal/upstreamslots/slots.go) 在每次尝试前按上游 ID 非阻塞获取，尝试结束时释放。容量满时跳过该候选，跳过项无 attempt，也不计入三次上限。全部候选因容量满跳过时，按客户端协议返回 429 `upstream_capacity`，请求记 `rejected`，attempts 为空。有实际尝试时，候选耗尽后交付最后一次尝试的结果。v1.3 以 Redis 共享租约接替进程内槽。
 - 请求的首个有效内容耗时以请求开始为基准，取最终尝试的观察时间。
 
 ## 5. 身份与权益 [默认身份 v1.0，完整 v1.2]
 
 ### 5.1 IdentityResolver
 
-0.1.0 实现见 [internal/identity](../internal/identity/identity.go)：Principal 持有 ProjectID、ConsumerID，Resolver 返回身份与认证结果。DefaultResolver 以 SHA-256 定长摘要做常量时间比较；/v1 与 /admin 路由组统一挂载认证中间件，健康检查与 /ui 公开。以下为后续完整身份契约。
+0.1.0 实现见 [internal/identity](../internal/identity/identity.go)：Principal 持有 ProjectID、ConsumerID，Resolver 返回身份与认证结果。DefaultResolver 以 SHA-256 定长摘要做常量时间比较；/v1 与 /admin 路由组统一挂载[认证中间件](../internal/server/auth.go)，验证通过后将 Principal 写入 request context，健康检查与 /ui 公开。以下为后续完整身份契约。
 
 ```go
 type Principal struct {
@@ -910,7 +910,7 @@ Go 客户端用 `github.com/twmb/franz-go`，默认开启幂等 producer。
 | `POST /v1/embeddings` | 非流式，同样经过准入、回退和记账 |
 | `POST /v1/rerank` | 请求体 `{model, query, documents, top_n}`，转发到上游的 rerank 接口 |
 
-Chat 入口错误码见 [Chat 入口](../internal/server/chat.go)，0.2.0 Responses 入口的 invalid_request 与 unsupported_feature 见 [Responses 入口](../internal/server/responses.go)；候选耗尽、容量与跨协议错误见 [交付实现](../internal/proxy/dispatch.go)；身份校验失败返回空正文 401。上游候选全部因容量满跳过时返回 429，`error.code=upstream_capacity`，错误体按客户端协议生成。首次尝试前，请求时限到期返回 504（upstream_timeout），停机取消返回 503（gateway_shutdown），两者均使用入口协议的 JSON 错误体。客户端自行断开时跳过响应写入。后续准入错误使用 OpenAI 错误格式，`error.code` 取值：`consumer_concurrency`、`tpm_exceeded`、`insufficient_balance`、`forbidden`、`invalid_delegation`、`admission_unavailable`。每个响应带 `X-Request-Id`。
+[共用入口流程](../internal/server/v1.go) 定义正文读取、路由和账本错误码。[Chat 入口](../internal/server/chat.go) 与 [Responses 入口](../internal/server/responses.go) 分别定义解析错误码。入口与[候选交付](../internal/proxy/dispatch.go) 使用同一种 [JSON 错误体](../internal/protocol/error.go)。身份校验失败返回空正文 401。上游候选全部因容量满跳过时返回 429，`error.code=upstream_capacity`，使用共用 JSON 错误体。首次尝试前，请求时限到期返回 504（upstream_timeout），停机取消返回 503（gateway_shutdown），两者均使用共用 JSON 错误体。客户端自行断开时跳过响应写入。后续准入错误使用 OpenAI 错误格式，`error.code` 取值：`consumer_concurrency`、`tpm_exceeded`、`insufficient_balance`、`forbidden`、`invalid_delegation`、`admission_unavailable`。每个响应带 `X-Request-Id`，请求 ID 也存入 [request context](../internal/requestid/requestid.go)。
 
 流中错误码由 [StreamErrorCode](../internal/protocol/failure.go) 定义：`upstream_stream_broken` 表示缺少终止帧或行/帧超限；`upstream_timeout` 表示空闲超时或整体 deadline；`upstream_error` 表示上游错误事件；`gateway_shutdown` 表示停机取消。message 带内部原因（如 broken_stream、upstream_idle_timeout、request_timeout、sse_line_too_large、sse_frame_too_large）或上游错误 message。
 

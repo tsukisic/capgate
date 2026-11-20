@@ -11,8 +11,11 @@ import (
 	"testing"
 
 	"github.com/tsukisic/gateway/internal/config"
+	"github.com/tsukisic/gateway/internal/ledger"
+	"github.com/tsukisic/gateway/internal/pg/pgtest"
 	"github.com/tsukisic/gateway/internal/proxy"
 	"github.com/tsukisic/gateway/internal/route"
+	"github.com/tsukisic/gateway/internal/upstreamslots"
 )
 
 func TestChatRoutes(t *testing.T) {
@@ -32,10 +35,10 @@ func TestChatRoutes(t *testing.T) {
 		_, _ = io.WriteString(w, `{"choices":[],"usage":{"total_tokens":5}}`)
 	}))
 	defer upstream.Close()
-	cfg := config.Config{Upstreams: []config.Upstream{{ID: "up", BaseURL: upstream.URL, Protocol: "chat", APIKeyEnv: "CHAT_TEST_KEY"}}, Capabilities: []config.Capability{{Name: "public-model", Kind: "chat", Candidates: []config.Candidate{{Upstream: "up", Model: "actual-model"}}}}}
+	cfg := config.Config{Upstreams: []config.Upstream{{MaxConcurrency: 1, ID: "up", BaseURL: upstream.URL, Protocol: "chat", APIKeyEnv: "CHAT_TEST_KEY"}}, Capabilities: []config.Capability{{Name: "public-model", Kind: "chat", Candidates: []config.Candidate{{Upstream: "up", Model: "actual-model"}}}}}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	r := New(log, func(context.Context) error { return nil })
-	RegisterChat(r.Group("/v1"), log, route.New(cfg), proxy.New(), nil)
+	mountTestV1(r, NewV1(log, route.New(cfg), proxy.New(upstreamslots.New(cfg.Upstreams)), ledger.New(pgtest.Open(t))))
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, httptest.NewRequest("GET", "/v1/models", nil))
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"id":"public-model"`) {
@@ -64,26 +67,37 @@ type failedBody struct{}
 func (failedBody) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
 func (failedBody) Close() error             { return nil }
 
-func TestChatBodyReadErrors(t *testing.T) {
+func TestV1BodyReadErrors(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	r := New(log, func(context.Context) error { return nil })
-	RegisterChat(r.Group("/v1"), log, route.New(config.Config{}), proxy.New(), nil)
-	for _, tc := range []struct {
-		name   string
-		body   io.Reader
-		status int
-		code   string
-	}{
-		{"connection failure", failedBody{}, http.StatusBadRequest, "invalid_request"},
-		{"limit exceeded", strings.NewReader(strings.Repeat("x", MaxRequestBytes+1)), http.StatusRequestEntityTooLarge, "request_too_large"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			w := httptest.NewRecorder()
-			r.ServeHTTP(w, httptest.NewRequest("POST", "/v1/chat/completions", tc.body))
-			if w.Code != tc.status || !strings.Contains(w.Body.String(), tc.code) {
-				t.Fatalf("got %d %s", w.Code, w.Body.String())
-			}
-		})
+	mountTestV1(r, NewV1(log, route.New(config.Config{}), proxy.New(upstreamslots.New(nil)), ledger.New(pgtest.Open(t))))
+	for _, path := range []string{"/v1/chat/completions", "/v1/responses"} {
+		for _, tc := range []struct {
+			name    string
+			body    func() io.Reader
+			status  int
+			code    string
+			message string
+		}{
+			{"connection failure", func() io.Reader { return failedBody{} }, http.StatusBadRequest, "invalid_request", io.ErrUnexpectedEOF.Error()},
+			{"limit exceeded", func() io.Reader {
+				return strings.NewReader(strings.Repeat("x", maxRequestBytes+1))
+			}, http.StatusRequestEntityTooLarge, "request_too_large", (&http.MaxBytesError{Limit: maxRequestBytes}).Error()},
+		} {
+			t.Run(path+"/"+tc.name, func(t *testing.T) {
+				w := httptest.NewRecorder()
+				r.ServeHTTP(w, httptest.NewRequest("POST", path, tc.body()))
+				var body struct {
+					Error struct{ Code, Message, Type string }
+				}
+				if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+					t.Fatal(err)
+				}
+				if w.Code != tc.status || body.Error.Code != tc.code || body.Error.Message != tc.message || body.Error.Type != "gateway_error" {
+					t.Fatalf("got %d %s", w.Code, w.Body.String())
+				}
+			})
+		}
 	}
 }
 
@@ -102,10 +116,10 @@ func TestStreamUsageInjection(t *testing.T) {
 		_, _ = io.WriteString(w, "data: {\"usage\":{\"prompt_tokens\":3}}\n\ndata: [DONE]\n\n")
 	}))
 	defer up.Close()
-	cfg := config.Config{Upstreams: []config.Upstream{{ID: "up", BaseURL: up.URL, Protocol: "chat", APIKeyEnv: "CHAT_TEST_KEY"}}, Capabilities: []config.Capability{{Name: "chat", Candidates: []config.Candidate{{Upstream: "up", Model: "actual"}}}}}
+	cfg := config.Config{Upstreams: []config.Upstream{{MaxConcurrency: 1, ID: "up", BaseURL: up.URL, Protocol: "chat", APIKeyEnv: "CHAT_TEST_KEY"}}, Capabilities: []config.Capability{{Name: "chat", Candidates: []config.Candidate{{Upstream: "up", Model: "actual"}}}}}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	r := New(log, func(context.Context) error { return nil })
-	RegisterChat(r.Group("/v1"), log, route.New(cfg), proxy.New(), nil)
+	mountTestV1(r, NewV1(log, route.New(cfg), proxy.New(upstreamslots.New(cfg.Upstreams)), ledger.New(pgtest.Open(t))))
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"chat","messages":[{"role":"user","content":"hello"}],"stream":true,"stream_options":{"include_usage":false,"custom":"keep"}}`)))
 	if !strings.Contains(w.Body.String(), "prompt_tokens") || !strings.Contains(w.Body.String(), "[DONE]") {
@@ -116,7 +130,7 @@ func TestStreamUsageInjection(t *testing.T) {
 func TestChatParseErrorLocation(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	router := New(log, func(context.Context) error { return nil })
-	RegisterChat(router.Group("/v1"), log, route.New(config.Config{}), proxy.New(), nil)
+	mountTestV1(router, NewV1(log, route.New(config.Config{}), proxy.New(upstreamslots.New(nil)), ledger.New(pgtest.Open(t))))
 	writer := httptest.NewRecorder()
 	router.ServeHTTP(writer, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"m","messages":[{"role":"user","content":[{"type":"unknown"}]}]}`)))
 	if writer.Code != 400 || !strings.Contains(writer.Body.String(), "messages[0]: content: [0].type") {

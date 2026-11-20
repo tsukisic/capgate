@@ -2,7 +2,6 @@ package server
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"log/slog"
 	"net/http/httptest"
@@ -10,6 +9,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/tsukisic/gateway/internal/pg/pgtest"
+	"github.com/tsukisic/gateway/internal/requestid"
 )
 
 func TestMigrationDefaults(t *testing.T) {
@@ -31,12 +31,12 @@ func TestHealthAndRequestID(t *testing.T) {
 	}
 	var logs bytes.Buffer
 	r := New(slog.New(slog.NewJSONHandler(&logs, nil)), pool.PingContext)
-	r.GET("/context", func(c *gin.Context) { c.String(200, RequestID(c.Request.Context())) })
+	r.GET("/context", func(c *gin.Context) { c.String(200, requestid.FromContext(c.Request.Context())) })
 	check := func(path string, status int) string {
 		t.Helper()
 		logs.Reset()
 		w := httptest.NewRecorder()
-		req := httptest.NewRequest("GET", path, nil).WithContext(context.Background())
+		req := httptest.NewRequest("GET", path, nil).WithContext(t.Context())
 		req.Header.Set("X-Request-Id", "untrusted")
 		r.ServeHTTP(w, req)
 		id := w.Header().Get("X-Request-Id")

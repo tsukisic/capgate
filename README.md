@@ -57,21 +57,23 @@ curl -N localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 | `internal/config` | YAML、环境变量覆盖、类型解析与边界校验 |
 | `internal/call` | 调用、尝试与结构化 Outcome 契约 |
 | `internal/route` | 能力名到候选列表的静态路由 |
-| `internal/protocol` | 配置、调用与账本共用的协议名类型与常量 |
+| `internal/protocol` | 配置、调用与账本共用的协议名，以及 /v1 共用的 JSON 错误写出 |
 | `internal/protocol/ir` | 两种协议共享的请求、内容、事件、用量与按 Index 累积的 Collector |
 | `internal/protocol/chat` | Chat 请求 parse/build、SSE decode/encode、流式与非流式客户端输出 |
 | `internal/protocol/responses` | Responses 请求 parse/build、上游事件与整包解码、客户端输出状态机 |
 | `internal/protocol/sse` | 共用 SSE 帧读取、event/data 组装、原始行扫描与单行上限 |
 | `internal/protocol/chat/testdata/chat` | 五组真实请求体、SSE 录制与 Result golden；测试用进程内 HTTP 回放 |
 | `internal/protocol/responses/testdata` | 五组 Responses 上游真实请求、SSE 与 Result golden |
-| `internal/proxy` | `dispatch.go` 组织候选与最终交付，`buffer.go` 暂存输出直至提交，`limits.go` 管理按上游 ID 分配的进程内槽，`proxy.go` 与 `cross.go` 负责共用尝试生命周期、同协议透传和 IR 跨协议转换 |
-| `internal/identity` | 默认身份与共享令牌中间件 |
+| `internal/proxy` | `dispatch.go` 组织候选与最终交付，`buffer.go` 暂存输出直至提交，`proxy.go` 与 `cross.go` 负责共用尝试生命周期、同协议透传和 IR 跨协议转换 |
+| `internal/upstreamslots` | 按上游 ID 获取和释放进程内并发槽 |
+| `internal/identity` | 默认身份解析与 Principal 的 context 存取 |
+| `internal/requestid` | 请求 ID 的 context 存取 |
 | `internal/admin` | 只读请求列表、详情与能力配置 JSON 接口 |
 | `internal/ledger` | 请求与尝试持久化、过期 running 清扫 |
 | `internal/pg` | 单个 GORM 连接池 |
 | `internal/pg/pgtest` | 测试启动真实 PostgreSQL 并执行迁移 |
 | `internal/ui` | 嵌入静态资源、SPA 深层路径回落与 /ui 挂载 |
-| `internal/server` | Gin 路由、request_id、健康检查 |
+| `internal/server` | Gin 路由与认证中间件、/v1 入口流程、请求日志与健康检查 |
 | `web` | 控制面板请求列表、详情、能力页与令牌认证，Vite 开发与构建 |
 | `migrations` | 网关纯 SQL 迁移与基础数据 |
 | `deploy` | 网关和迁移镜像、Compose 编排 |

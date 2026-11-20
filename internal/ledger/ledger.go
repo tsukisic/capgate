@@ -6,11 +6,9 @@ import (
 	"log/slog"
 	"time"
 
-	"gorm.io/gorm"
-
 	"github.com/tsukisic/gateway/internal/call"
 	"github.com/tsukisic/gateway/internal/identity"
-	"github.com/tsukisic/gateway/internal/protocol"
+	"gorm.io/gorm"
 )
 
 const WriteTimeout = 5 * time.Second
@@ -19,25 +17,20 @@ type Ledger struct{ db *gorm.DB }
 
 func New(db *gorm.DB) *Ledger { return &Ledger{db: db} }
 func (l *Ledger) Start(ctx context.Context, c call.Call, p identity.Principal, client, trace string) error {
-	if c.Protocol == "" {
-		c.Protocol = protocol.ProtocolChat
-	}
 	row := requestRow{
-		Request: Request{
-			ID:          c.ID,
-			ConsumerID:  p.ConsumerID,
-			Client:      &client,
-			TraceID:     &trace,
-			Capability:  c.Capability,
-			ProtocolIn:  &c.Protocol,
-			Stream:      c.Stream,
-			Status:      call.RequestRunning,
-			UsageStatus: new("unknown"),
-			StartedAt:   c.StartedAt,
-		},
-		ProjectID: p.ProjectID,
-		CallerID:  p.ConsumerID,
-		Kind:      "chat",
+		ID:          c.ID,
+		ConsumerID:  p.ConsumerID,
+		Client:      &client,
+		TraceID:     &trace,
+		Capability:  c.Capability,
+		ProtocolIn:  &c.Protocol,
+		Stream:      c.Stream,
+		Status:      call.RequestRunning,
+		UsageStatus: new("unknown"),
+		StartedAt:   c.StartedAt,
+		ProjectID:   p.ProjectID,
+		CallerID:    p.ConsumerID,
+		Kind:        "chat",
 	}
 	return l.db.WithContext(ctx).Create(&row).Error
 }
@@ -50,19 +43,17 @@ func (l *Ledger) Finish(c call.Call, out call.Outcome) error {
 		for i, a := range out.Attempts {
 			_, result, detail := a.Terminal()
 			attempts[i] = attemptRow{
-				RequestID: c.ID,
-				Attempt: Attempt{
-					Seq:           i + 1,
-					UpstreamID:    a.Upstream,
-					UpstreamModel: new(a.Model),
-					ProtocolOut:   new(a.Protocol),
-					Outcome:       result,
-					HTTPStatus:    new(a.HTTPStatus),
-					Error:         &detail,
-					FirstByteMs:   milliseconds(a.StartedAt, a.FirstByteAt),
-					DurationMs:    new(a.EndedAt.Sub(a.StartedAt).Milliseconds()),
-					StartedAt:     a.StartedAt,
-				},
+				RequestID:     c.ID,
+				Seq:           i + 1,
+				UpstreamID:    a.Upstream,
+				UpstreamModel: new(a.Model),
+				ProtocolOut:   new(a.Protocol),
+				Outcome:       result,
+				HTTPStatus:    new(a.HTTPStatus),
+				Error:         &detail,
+				FirstByteMs:   milliseconds(a.StartedAt, a.FirstByteAt),
+				DurationMs:    new(a.EndedAt.Sub(a.StartedAt).Milliseconds()),
+				StartedAt:     a.StartedAt,
 			}
 		}
 		if len(attempts) > 0 {
@@ -71,13 +62,13 @@ func (l *Ledger) Finish(c call.Call, out call.Outcome) error {
 			}
 		}
 
-		terminal := requestRow{Request: Request{
+		terminal := requestRow{
 			Status:        out.RequestStatus(),
 			UsageStatus:   new("unknown"),
 			FirstOutputMs: milliseconds(c.StartedAt, out.FirstOutputAt),
 			DurationMs:    new(out.EndedAt.Sub(c.StartedAt).Milliseconds()),
 			FinishedAt:    &out.EndedAt,
-		}}
+		}
 		if out.Usage != nil {
 			terminal.InputTokens = &out.Usage.PromptTokens
 			terminal.OutputTokens = &out.Usage.CompletionTokens

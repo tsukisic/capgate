@@ -2,11 +2,10 @@
 package identity
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"net/http"
-
-	"github.com/gin-gonic/gin"
 )
 
 type Principal struct{ ProjectID, ConsumerID string }
@@ -25,15 +24,13 @@ func (d DefaultResolver) Resolve(r *http.Request) (Principal, bool) {
 	}
 	return Principal{ProjectID: "default", ConsumerID: "me"}, true
 }
-func Middleware(resolver Resolver) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		p, ok := resolver.Resolve(c.Request)
-		if !ok {
-			c.AbortWithStatus(http.StatusUnauthorized)
-			return
-		}
-		c.Set("principal", p)
-		c.Next()
-	}
+
+type contextKey struct{}
+
+func WithContext(ctx context.Context, principal Principal) context.Context {
+	return context.WithValue(ctx, contextKey{}, principal)
 }
-func From(c *gin.Context) Principal { return c.MustGet("principal").(Principal) }
+
+func FromContext(ctx context.Context) Principal {
+	return ctx.Value(contextKey{}).(Principal)
+}
