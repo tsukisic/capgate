@@ -19,16 +19,6 @@ DONE = pb.JOB_STATE_DONE
 FAILED = pb.JOB_STATE_FAILED
 
 
-@pytest.fixture
-def client(knowledge, authorization):
-    async def call(method, request):
-        return await getattr(knowledge, method)(
-            request, metadata=authorization, timeout=5
-        )
-
-    return call
-
-
 async def upload(client, path, text, *, parent="parent-upload", tags=(), consumer=None):
     data = text.encode()
     metadata = pb.CreateDocumentMetadata(

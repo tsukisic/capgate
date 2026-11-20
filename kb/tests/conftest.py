@@ -169,3 +169,13 @@ def knowledge(channel):
 @pytest.fixture
 def authorization():
     return (("authorization", f"Bearer {TOKEN}"),)
+
+
+@pytest.fixture
+def client(knowledge, authorization):
+    async def call(method, request):
+        return await getattr(knowledge, method)(
+            request, metadata=authorization, timeout=5
+        )
+
+    return call

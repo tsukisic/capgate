@@ -2,6 +2,9 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+DEFAULT_CLEANUP_RETENTION_SECONDS = 7 * 24 * 60 * 60
+DEFAULT_CLEANUP_INTERVAL_SECONDS = 60 * 60
+
 
 def required_env(name: str) -> str:
     value = os.getenv(name, "")
@@ -16,6 +19,16 @@ def authorization(token: str) -> str:
     return f"Bearer {token}"
 
 
+def positive_seconds(name: str, default: int) -> int:
+    try:
+        value = int(os.getenv(name, str(default)))
+    except ValueError:
+        value = 0
+    if not 0 < value <= 2**31 - 1:
+        raise SystemExit(f"{name} must be an integer from 1 to {2**31 - 1}")
+    return value
+
+
 @dataclass(frozen=True)
 class Settings:
     database_url: str
@@ -23,6 +36,8 @@ class Settings:
     storage_dir: Path
     gateway_url: str
     listen: str
+    cleanup_retention_seconds: int = DEFAULT_CLEANUP_RETENTION_SECONDS
+    cleanup_interval_seconds: int = DEFAULT_CLEANUP_INTERVAL_SECONDS
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -32,4 +47,10 @@ class Settings:
             storage_dir=Path(required_env("KB_STORAGE_DIR")),
             gateway_url=required_env("KB_GATEWAY_URL"),
             listen=os.getenv("KB_LISTEN", "127.0.0.1:50051"),
+            cleanup_retention_seconds=positive_seconds(
+                "KB_CLEANUP_RETENTION_SECONDS", DEFAULT_CLEANUP_RETENTION_SECONDS
+            ),
+            cleanup_interval_seconds=positive_seconds(
+                "KB_CLEANUP_INTERVAL_SECONDS", DEFAULT_CLEANUP_INTERVAL_SECONDS
+            ),
         )

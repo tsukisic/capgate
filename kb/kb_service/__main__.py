@@ -2,6 +2,7 @@ import asyncio
 import logging
 import signal
 
+from .cleanup import run_cleanup
 from .config import Settings
 from .server import create_server
 from .worker import run_workers
@@ -21,8 +22,10 @@ async def serve():
     try:
         async with asyncio.TaskGroup() as group:
             workers = group.create_task(run_workers(settings))
+            cleanup = group.create_task(run_cleanup(settings))
             await stop.wait()
             workers.cancel()
+            cleanup.cancel()
     finally:
         await server.stop(grace=5)
 
