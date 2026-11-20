@@ -1,0 +1,144 @@
+syntax = "proto3";
+
+package knowledge.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/tsukisic/gateway/internal/gen/knowledge/v1;knowledgev1";
+
+// Send authorization: Bearer <service token> in gRPC metadata.
+service Knowledge {
+  rpc Search(SearchRequest) returns (SearchResponse);
+  rpc Grep(GrepRequest) returns (GrepResponse);
+  rpc Read(ReadRequest) returns (ReadResponse);
+  rpc List(ListRequest) returns (ListResponse);
+  rpc CreateDocument(stream CreateDocumentRequest) returns (CreateDocumentResponse);
+  rpc GetJob(GetJobRequest) returns (GetJobResponse);
+  rpc DeleteDocument(DeleteDocumentRequest) returns (DeleteDocumentResponse);
+  rpc UpdateTags(UpdateTagsRequest) returns (UpdateTagsResponse);
+}
+
+message SearchRequest {
+  string query = 1;
+  optional string scope = 2;
+  repeated string tags = 3;
+  optional uint32 top_k = 4;
+}
+
+message SearchResult {
+  DocumentChunk chunk = 1;
+  double score = 2;
+}
+
+message SearchResponse {
+  repeated SearchResult results = 1;
+  bool reranked = 2;
+}
+
+message DocumentChunk {
+  string uri = 1;
+  string heading_path = 2;
+  string text = 3;
+  optional uint32 page_start = 4;
+  optional uint32 page_end = 5;
+}
+
+message GrepRequest {
+  string pattern = 1;
+  optional string scope = 2;
+  bool regex = 3;
+}
+
+message GrepMatch {
+  string uri = 1;
+  string line = 2;
+}
+
+message GrepResponse {
+  repeated GrepMatch matches = 1;
+}
+
+message ReadRequest {
+  string uri = 1;
+  optional uint32 from_chunk = 2;
+  optional uint32 max_chars = 3;
+}
+
+message ReadResponse {
+  repeated DocumentChunk chunks = 1;
+  optional uint32 next_chunk = 2;
+}
+
+message ListRequest {
+  optional string prefix = 1;
+  repeated string tags = 2;
+}
+
+message Document {
+  string path = 1;
+  string title = 2;
+  repeated string tags = 3;
+  google.protobuf.Timestamp updated_at = 4;
+  uint32 chunk_count = 5;
+  string active_version_status = 6;
+}
+
+// Direct children of the requested prefix. Directory paths are relative to the
+// knowledge root and end in "/".
+message ListResponse {
+  repeated string directories = 1;
+  repeated Document documents = 2;
+}
+
+message CreateDocumentMetadata {
+  string path = 1;
+  repeated string tags = 2;
+  optional string filename = 3;
+  optional string content_type = 4;
+  string parent_request_id = 5;
+}
+
+message CreateDocumentRequest {
+  // The first frame carries metadata with a filename or content_type.
+  // Subsequent frames carry consecutive bytes of the original file.
+  oneof part {
+    CreateDocumentMetadata metadata = 1;
+    bytes data = 2;
+  }
+}
+
+message CreateDocumentResponse {
+  string job_id = 1;
+}
+
+message GetJobRequest {
+  string job_id = 1;
+}
+
+enum JobState {
+  JOB_STATE_UNSPECIFIED = 0;
+  JOB_STATE_PENDING = 1;
+  JOB_STATE_RUNNING = 2;
+  JOB_STATE_DONE = 3;
+  JOB_STATE_FAILED = 4;
+}
+
+message GetJobResponse {
+  string job_id = 1;
+  JobState state = 2;
+  string error = 3;
+}
+
+message DeleteDocumentRequest {
+  string path = 1;
+}
+
+message DeleteDocumentResponse {}
+
+message UpdateTagsRequest {
+  string path = 1;
+  // Replaces the full tag list. An empty list clears the tags.
+  repeated string tags = 2;
+}
+
+message UpdateTagsResponse {}

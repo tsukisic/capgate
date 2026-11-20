@@ -1,0 +1,7 @@
+version: v2
+lint:
+  use:
+    - STANDARD
+  except:
+    # Keep the contract service name Knowledge.
+    - SERVICE_SUFFIX

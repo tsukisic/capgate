@@ -104,7 +104,7 @@ v1.0 分五个里程碑交付。第一个里程碑一次搭好地基，之后每
 | 0.1.0 地基与透传 | `docker compose up` 起 PG、执行迁移、起网关；pi 用 Chat 协议经网关调用第三方平台，流式输出和按 Esc 取消都正常；每次调用写入 `requests`、`attempts`；门锁令牌、默认身份与归属列就位；SIGTERM 时在途对话输出完再退出；CI 跑 Go 与前端检查 | 请求记录、能力 | Go、Gin、viper、GORM、PostgreSQL（pgvector）、goose、testcontainers、Docker Compose、React + TypeScript + Vite、GitHub Actions |
 | 0.2.0 协议互转 | 协议 IR；Responses 入口 ↔ Chat 上游、Chat 入口 ↔ Responses 上游（Command Code），四种组合流式与非流式都可用；Codex 接入；Go 测试内回放真实录制的流；整体验收使用真实上游 | 请求详情显示入口协议与上游协议 | 无（golden 测试） |
 | 0.3.0 回退与可靠性 | 候选按配置顺序最多尝试三次；首个有效内容前遇可重试故障时回退；流式有效内容提交后失败时按客户端协议写错误帧；每个上游 ID 的进程内并发上限，满载候选跳过，全部满载返回 429；Go 测试内的录制流与故障场景；整体验收使用真实上游 | 请求详情显示多次尝试 | 无 |
-| 0.4.0 知识库入库 | Python 知识库服务；网关 → 知识库的 gRPC；`/v1/embeddings`；异步入库与版本原子切换；入库的 embedding 子调用出现在请求记录里 | 文档页 | Python（uv）、gRPC + buf、psycopg 与 pgvector 客户端、jieba、pypdf |
+| 0.4.0 知识库入库 | Python 知识库服务；网关 → 知识库的 gRPC；`/v1/embeddings`；异步入库与版本原子切换；入库的 embedding 子调用出现在请求记录里 | 文档页 | Python（uv）、gRPC + buf、psycopg 与 pgvector 客户端、ParadeDB（PG 17 + pg_search）、pypdf |
 | 1.0.0 检索与 MCP | 混合检索与装载；`/mcp` 与五个工具；第 2.4 节全部验收通过 | 无新页面 | MCP go-sdk |
 
 Milestone 以版本号命名，该里程碑最后一个 PR 提升 `VERSION`，合并后打 `v<版本>` tag。v1.1 起每个版本一个里程碑：1.1.0 到 1.5.0。

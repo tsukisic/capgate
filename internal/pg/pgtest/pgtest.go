@@ -17,7 +17,7 @@ import (
 func Open(t *testing.T) *gorm.DB {
 	t.Helper()
 	ctx := context.Background()
-	container, err := postgres.Run(ctx, "pgvector/pgvector:0.8.1-pg17", postgres.WithDatabase("gw"), postgres.WithUsername("gw"), postgres.WithPassword("gw"), postgres.BasicWaitStrategies())
+	container, err := postgres.Run(ctx, "paradedb/paradedb:v0.26.0-pg17", postgres.WithDatabase("gw"), postgres.WithUsername("gw"), postgres.WithPassword("gw"), postgres.BasicWaitStrategies())
 	if err != nil {
 		t.Fatal(err)
 	}

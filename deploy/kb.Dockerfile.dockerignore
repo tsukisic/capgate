@@ -1,0 +1,9 @@
+**
+!kb/
+!kb/pyproject.toml
+!kb/uv.lock
+!kb/kb_service/
+!kb/kb_service/**/*.py
+!kb/generated/
+!kb/generated/**/
+!kb/generated/**/*.py
