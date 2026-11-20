@@ -376,6 +376,16 @@ v1.3 起上游的 `max_concurrency` 由所有网关实例共享的租约执行�
 
 [Knowledge gRPC 契约](../proto/knowledge/v1/knowledge.proto) 生成 Go 与 Python 绑定。上传首帧携带文档路径、类型线索、标签与父请求 ID，后续帧传原文件字节。知识库将文件与任务持久化后返回 `job_id`。此后的入库由后台 worker 执行，回调使用该任务的父请求 ID 和独立的 HTTP 超时。
 
+| 消息 | 字段与语义 |
+| --- | --- |
+| `SearchRequest` | `query` 是查询正文，`scope` 与 `tags` 按第 6.6 节过滤，`top_k` 缺省为 8，显式值为 1–20。网关将已持久化的工具请求 ID 写入 `parent_request_id`，知识库查询 embedding 时将它作为 `X-Parent-Request-Id` 传回网关。 |
+| `SearchResponse` | `results` 是按排名返回的装载段落。v1.0 使用 RRF 排名，`reranked` 为 `false`。 |
+| `SearchResult` | `chunk` 复用 `DocumentChunk` 表示整段。其 `uri` 为文档的 `kb://<path>`，`heading_path` 和 `text` 分别是标题路径与段正文，`page_start`、`page_end` 是覆盖块的 PDF 页码范围（从 1 开始，含两端，无页码时省略）。`chunk_start`、`chunk_end` 是段覆盖的首尾块序号（从 0 开始，含两端）。`hit_chunk` 是段内得分最高的命中块序号，`score` 是该命中的分数。分数相同时取检索排名靠前的命中。该命中块正文因预算被截短时，`truncated` 为 `true`。 |
+| `GrepRequest` | `pattern` 按字面匹配，`regex=true` 时按简单正则匹配。`scope` 与 Search 使用同一语义。匹配在知识库内完成。 |
+| `GrepResponse` / `GrepMatch` | `matches` 中每条包含文档 `uri`、命中块序号 `hit_chunk` 与命中行 `line`，最多 50 条。 |
+
+Search 和 Grep 的 RPC `uri` 均为无片段的文档 URI。网关用零基 `hit_chunk` 拼出模型引用 `kb://<path>#chunk-N`。引用按读取时的生效版本解析。
+
 检索类调用沿用网关传入的 gRPC 时限。知识库使用 `context.time_remaining()` 计算同步回调的 HTTP 超时。网关取消检索时，gRPC 取消知识库协程，HTTP 连接关闭后网关取消在途上游调用。
 
 知识库的 gRPC Health Check 使用同一内部服务令牌，能够访问已迁移的知识库时返回 `SERVING`。服务地址和配置见 [README](../README.md#运行)。
@@ -387,27 +397,124 @@ v1.3 起上游的 `max_concurrency` 由所有网关实例共享的租约执行�
 工具是给 Agent 用的接口，按 Agent 的使用方式设计：
 
 - 描述里写清楚什么时候用、什么时候换另一个工具。
-- 返回给模型的是紧凑的文本，每段带可引用的 `uri`；同时在 MCP 的 `structuredContent` 里返回结构化数据，供评测程序读取。
+- 返回给模型的是紧凑文本，搜索段落与精确匹配行带块引用。MCP 的 `structuredContent` 提供同一结果的结构化数据，供评测程序读取。
 - 返回量有上限，超出时告诉模型怎么取后续内容。
 - 出错时返回工具错误，错误信息说明下一步怎么做（例如“scope 超出可读范围，可读前缀为 runbooks/、k8s/”）。
 
 | 工具 | 参数 | 返回 | 适用场景 |
 | --- | --- | --- | --- |
-| `search_knowledge` | `query`，可选 `scope`、`tags`、`top_k`（默认 8，上限 20） | 重排、装载后的片段：`uri`、标题路径、正文、分数；末尾提示可用 `read_document` 展开 | 语义问题的首选入口 |
-| `grep_knowledge` | `pattern`（字面量或简单正则），可选 `scope` | 命中行和所在 `uri`，最多 50 条 | 错误码、命令名、配置项、指标名等精确标识 |
-| `read_document` | `uri`，可选 `from_chunk`、`max_chars`（默认 4000） | 从指定块开始的连续正文，以及 `next_chunk` | 片段不够完整时，顺着文档往下读 |
+| `search_knowledge` | `query`，可选 `scope`、`tags`、`top_k`（默认 8，上限 20） | 装载后的段落及命中块引用、分数与截断状态 | 语义问题的首选入口 |
+| `grep_knowledge` | `pattern`，可选 `scope`、`regex`（默认 `false`） | 命中行及块引用，最多 50 条 | 错误码、命令名、配置项、指标名等精确标识 |
+| `read_document` | `uri`（可带 `#chunk-N`），可选 `from_chunk`、`max_chars`（默认 4000） | 从指定块开始的连续整块及 `next_chunk` | 展开命中块或继续阅读文档 |
 | `list_knowledge` | 可选 `prefix`、`tags` | 子目录和文档：路径、标题、标签、更新时间、块数 | 浏览目录，确定后续检索的 `scope` |
 | `save_knowledge` | `path`、`content`（Markdown），可选 `tags` | `job_id`；入库完成后即可被检索 | Agent 记录结论、整理笔记；同路径写入生成新版本 |
 
-`search_knowledge` 返回给模型的文本形如：
+`read_document` 在 MCP 层拆分 URI。显式 `from_chunk` 优先（包括 0），其次用片段里的非负十进制块序号，二者都省略时从第 0 块开始。非法片段返回工具参数错误。Read RPC 接收无片段的 `uri` 和起始块序号，路径含 `#` 时返回参数错误。Read 首块始终整块返回，即使超过 `max_chars`。Search 标记截断时，用 `read_document(uri, from_chunk=hit_chunk)` 重读命中整块。`next_chunk` 指向下一待返回的整块，读完时为 `null`。
+
+以下各工具依次给出 `content` 中的文本和 `structuredContent` 中的 JSON。JSON 使用 proto 的字段名，空列表返回 `[]`，缺省的页码与版本序号返回 `null`。
+
+**`search_knowledge`**
 
 ```text
-[1] kb://runbooks/redis/high-memory.md#chunk-3  （Redis > 内存告警 > 处理步骤）  0.82
-<片段正文>
+kb://runbooks/redis/high-memory.md#chunk-3  （Redis > 内存告警）  0.01639344
+先执行 redis-cli INFO memory。
+命中块已截断。用 read_document("kb://runbooks/redis/high-memory.md#chunk-3") 读取整块。
+```
 
-[2] ...
+```json
+{
+  "results": [{
+    "chunk": {
+      "uri": "kb://runbooks/redis/high-memory.md",
+      "heading_path": "Redis > 内存告警",
+      "text": "先执行 redis-cli INFO memory。",
+      "page_start": null,
+      "page_end": null
+    },
+    "score": 0.01639344,
+    "hit_chunk": 3,
+    "chunk_start": 3,
+    "chunk_end": 3,
+    "truncated": true
+  }],
+  "reranked": false
+}
+```
 
-需要上下文时调用 read_document(uri, from_chunk)。
+**`grep_knowledge`**
+
+```text
+kb://runbooks/redis/high-memory.md#chunk-3  先执行 redis-cli INFO memory。
+```
+
+```json
+{
+  "matches": [{
+    "uri": "kb://runbooks/redis/high-memory.md",
+    "hit_chunk": 3,
+    "line": "先执行 redis-cli INFO memory。"
+  }]
+}
+```
+
+**`read_document`**
+
+```text
+kb://runbooks/redis/high-memory.md#chunk-3  （Redis > 内存告警）
+先执行 redis-cli INFO memory。
+检查 used_memory 与 maxmemory。
+
+继续阅读时用 read_document("kb://runbooks/redis/high-memory.md", from_chunk=4)。
+```
+
+```json
+{
+  "chunks": [{
+    "uri": "kb://runbooks/redis/high-memory.md",
+    "heading_path": "Redis > 内存告警",
+    "text": "先执行 redis-cli INFO memory。\n检查 used_memory 与 maxmemory。",
+    "page_start": null,
+    "page_end": null
+  }],
+  "next_chunk": 4
+}
+```
+
+**`list_knowledge`**（`prefix="runbooks/redis/"`）
+
+```text
+runbooks/redis/examples/
+runbooks/redis/high-memory.md  （high-memory，redis，5 块）
+```
+
+```json
+{
+  "directories": ["runbooks/redis/examples/"],
+  "documents": [{
+    "path": "runbooks/redis/high-memory.md",
+    "title": "high-memory",
+    "tags": ["redis"],
+    "updated_at": "2026-11-20T08:00:00Z",
+    "chunk_count": 5,
+    "active_version_status": "ready",
+    "active_version_seq": 2,
+    "latest_job_state": "done",
+    "latest_version_seq": 2,
+    "active_scanned_page_count": null
+  }]
+}
+```
+
+`updated_at` 用 UTC RFC 3339 字符串，`latest_job_state` 沿用文档管理接口的 `pending`、`running`、`done`、`failed`、`unknown`。`active_scanned_page_count` 在生效版本无扫描页统计时为 `null`。
+
+**`save_knowledge`**
+
+```text
+已提交入库任务 7c36b8d5-48fa-4982-948c-da92153d0028。入库完成后可检索。
+```
+
+```json
+{"job_id": "7c36b8d5-48fa-4982-948c-da92153d0028"}
 ```
 
 每次工具调用按单次价格计费；它内部发起的 embedding、rerank 子调用通过委托令牌单独计费，在请求详情里显示为子请求。
@@ -447,8 +554,8 @@ v1.3 起上游的 `max_concurrency` 由所有网关实例共享的租约执行�
 
 `Search` 的处理流程：
 
-1. **范围**：可读范围（v1.0 为整个项目；v1.2 起取令牌里的 `rp`、`rt`）与请求的 `scope`、`tags` 取交集，转成 `path LIKE ANY(...)` 与 `tags && ...` 条件；交集为空时返回工具错误。
-2. **查询向量**：经网关调用 `embed-default`，带委托令牌。
+1. **范围**。Search 和 Grep 在召回前应用 `scope`，省略时使用整个可读范围。以 `/` 结尾时按字面目录前缀匹配，例如 `runbooks/redis/` 包含子目录中的文档。其他值按完整相对路径精确匹配。目录前缀与路径中的 `%`、`_` 都是普通字符。Search 的 `tags` 与 List 一致，空列表放行所有标签，非空列表命中任一标签即可（`tags && ...`）。路径与标签同时满足才纳入候选。可读范围在 v1.0 为整个项目，v1.2 起由令牌里的 `rp`、`rt` 限定。
+2. **查询向量**。经网关调用 `embed-default`，v1.0 使用服务令牌与 `X-Parent-Request-Id`，见第 6.3 节。
 3. **两路召回**，都只看生效版本、都按范围过滤：
    - 向量召回 top 50：HNSW 索引，余弦距离。
    - 关键词召回 top 50：`pg_search` 按索引的 jieba 分词器处理查询，按 BM25 得分排序。
@@ -457,10 +564,10 @@ v1.3 起上游的 `max_concurrency` 由所有网关实例共享的租约执行�
 6. **装载**：
    - 邻块扩展：命中块的前后各一块，只要它们属于同一个标题段落就并入。
    - 合并去重：同一文档里相邻或重叠的块合成一段。
-   - 预算：总长度不超过 6000 字符（可配），超出时从低分段落开始舍弃。
-   - 每段保留 `uri` 作为引用。
+   - 装载总长度上限为 6000 字符（可配）。优先保留命中块正文，超出预算时从低分段落开始舍弃。超长命中块截短时设置 `truncated`。
+   - 每段保留覆盖范围，以及用于引用的 `hit_chunk`，见第 6.3 节。
 
-`Grep` 用 `text ~* pattern` 匹配，配合 `pg_trgm` 的 GIN 索引加速，同样按范围过滤。`Read` 按 `ord` 顺序读取连续的块。
+`Grep` 用 `text ~* pattern` 匹配，字面模式先转义模式字符，配合 `pg_trgm` 的 GIN 索引加速。先按范围筛块，再返回命中行。`Read` 按 `ord` 顺序读取连续的块。
 
 ### 6.7 控制面板 [v1.0 起逐版扩展]
 
