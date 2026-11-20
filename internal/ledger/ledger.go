@@ -71,10 +71,9 @@ func (l *Ledger) Finish(c call.Call, out call.Outcome) error {
 			}
 		}
 
-		usageStatus := "unknown"
 		terminal := requestRow{Request: Request{
 			Status:        out.RequestStatus(),
-			UsageStatus:   &usageStatus,
+			UsageStatus:   new("unknown"),
 			FirstOutputMs: milliseconds(c.StartedAt, out.FirstOutputAt),
 			DurationMs:    new(out.EndedAt.Sub(c.StartedAt).Milliseconds()),
 			FinishedAt:    &out.EndedAt,
@@ -82,7 +81,7 @@ func (l *Ledger) Finish(c call.Call, out call.Outcome) error {
 		if out.Usage != nil {
 			terminal.InputTokens = &out.Usage.PromptTokens
 			terminal.OutputTokens = &out.Usage.CompletionTokens
-			usageStatus = "reported"
+			terminal.UsageStatus = new("reported")
 		}
 		// Select the terminal columns so Updates also writes NULL and zero values.
 		return tx.Model(&requestRow{}).Where("id = ?", c.ID).
