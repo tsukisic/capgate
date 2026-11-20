@@ -48,7 +48,7 @@ export KB_GATEWAY_URL=http://127.0.0.1:8080
 PYTHONPATH=kb:kb/generated mise exec -- uv run --project kb --locked python -m kb_service
 ```
 
-知识库进程同时运行 gRPC 服务与两个入库 worker。客户端应先提交上传元数据和父请求 ID，再以小于 gRPC 单帧限制的分片传输 UTF-8 Markdown 或纯文本。单文件上限为 10 MiB。`CreateDocument` 返回 `job_id` 后，用 `GetJob` 查询入库结果。`List` 返回生效版本和最新任务，`Read` 根据 `kb://<path>` 分块读取生效正文。worker 使用 `KB_GATEWAY_URL` 调用网关的 `embed-default`，原文件保存在 `KB_STORAGE_DIR`。
+知识库进程同时运行 gRPC 服务与两个入库 worker。客户端应先提交上传元数据和父请求 ID，再以小于 gRPC 单帧限制的分片传输 Markdown、纯文本、HTML 或带文字层的 PDF。单文件上限为 10 MiB。解析在子进程中执行，`KB_PARSE_TIMEOUT_SECONDS`（默认 120）限定时长，Linux 上 `KB_PARSER_MEMORY_MIB`（默认 512）限定地址空间。`CreateDocument` 返回 `job_id` 后，用 `GetJob` 查询入库结果。`List` 返回生效版本和最新任务，`Read` 根据 `kb://<path>` 分块读取生效正文。worker 使用 `KB_GATEWAY_URL` 调用网关的 `embed-default`，原文件保存在 `KB_STORAGE_DIR`。
 
 知识库进程同时定时清理过期的软删文档、旧版本块和无引用原文件。`KB_CLEANUP_RETENTION_SECONDS` 默认 `604800`（7 天），`KB_CLEANUP_INTERVAL_SECONDS` 默认 `3600`（1 小时）。两项均使用正整数秒。
 

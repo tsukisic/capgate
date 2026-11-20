@@ -161,7 +161,8 @@ class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
         async with self.database(context) as db:
             cursor = await db.execute(
                 """
-                SELECT j.state, j.last_error, v.seq FROM kb.ingest_jobs AS j
+                SELECT j.state, j.last_error, v.seq, v.scanned_page_count
+                FROM kb.ingest_jobs AS j
                 JOIN kb.document_versions AS v ON v.id = j.version_id WHERE j.id = %s
                 """,
                 (request.job_id,),
@@ -169,9 +170,13 @@ class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
             job = await cursor.fetchone()
         if job is None:
             await context.abort(grpc.StatusCode.NOT_FOUND, "job not found")
-        state, error, seq = job
+        state, error, seq, scanned_page_count = job
         return pb.GetJobResponse(
-            job_id=request.job_id, state=JOB_STATES[state], error=error, version_seq=seq
+            job_id=request.job_id,
+            state=JOB_STATES[state],
+            error=error,
+            version_seq=seq,
+            scanned_page_count=scanned_page_count,
         )
 
     async def Read(self, request, context):
@@ -259,6 +264,7 @@ class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
                 )
                 SELECT d.path, d.title, d.tags, d.relative_path,
                        active.status AS active_version_status, active.seq AS active_version_seq,
+                       active.scanned_page_count AS active_scanned_page_count,
                        latest.seq AS latest_version_seq, latest.state AS latest_job_state,
                        COALESCE(latest.created_at, active.created_at, d.created_at) AS updated_at,
                        (SELECT COUNT(*) FROM kb.chunks WHERE version_id = active.id) AS chunk_count
@@ -288,6 +294,7 @@ class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
                     chunk_count=row["chunk_count"],
                     active_version_status=row["active_version_status"],
                     active_version_seq=row["active_version_seq"],
+                    active_scanned_page_count=row["active_scanned_page_count"],
                     latest_version_seq=row["latest_version_seq"],
                     latest_job_state=JOB_STATES.get(row["latest_job_state"]),
                 )

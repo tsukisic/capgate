@@ -425,8 +425,8 @@ v1.3 起上游的 `max_concurrency` 由所有网关实例共享的租约执行�
 
 1. **上传与版本分配**。原文件以流计算 SHA-256，临时文件同步后原子改名，以摘要作为存储卷内的文件名。文档、版本和任务使用 UUIDv4。上传事务持有文档行锁，在同一路径下串行递增版本序号，并同时建立 `pending` 版本与任务。重新上传软删路径时恢复原文档并分配新版本。文件和上传入口见 [原文件存储](../kb/kb_service/blobs.py) 与 [文档 RPC](../kb/kb_service/documents.py)。
 2. **领取与重试**。进程内有两个 worker，通过 `FOR UPDATE SKIP LOCKED` 领取任务。租期两分钟，每 30 秒续期。每次领取增加尝试次数，续期和写入要求次数匹配且租约有效。失去租约的任务由其他 worker 重新领取，可重试故障最多尝试三次，重试间隔从一秒起按指数增长。任务执行可重复，发布权由有效租约约束。见 [任务状态](../kb/kb_service/jobs.py) 与 [worker](../kb/kb_service/worker.py)。
-3. **去重**。新版本的 SHA-256 与当前生效版本相同时，任务直接 `done`，版本记为 `skipped`，读取继续使用现有版本和向量。并发任务可能同时开始计算，发布时会在文档行锁下再次比较摘要。
-4. **解析**。按文件类型选择 [解析器](../kb/kb_service/parsers.py)，输出 Markdown 正文及排序后的半开字符区间与页码。UTF-8 Markdown 与纯文本保留正文，页码区间为空。每次解析通过独立子进程执行，30 秒硬超时后杀死并回收进程。超时、异常退出或无效文本直接记录为失败。HTML 解析将转换为 Markdown，PDF 解析将在子进程调用 pymupdf4llm。
+3. **去重**。新版本的 SHA-256 与解析类型都与当前生效版本相同时（同样的字节换一种解析器会得到不同正文，需要重新处理），任务直接 `done`，版本记为 `skipped`，读取继续使用现有版本和向量。并发任务可能同时开始计算，发布时会在文档行锁下再次比较摘要与解析类型。
+4. **解析**。按文件类型选择 [解析器](../kb/kb_service/parsers.py)，输出统一文档格式。正文为 Markdown，PDF 另带按正文排序、互不重叠的半开字符区间及原文件页码。UTF-8 Markdown 和纯文本保留原文。HTML 剥离脚本、样式等不可见节点，再转换为 Markdown。PDF 用 pymupdf4llm 的规则模式逐页生成 Markdown，跳过没有可提取文字的页。此类页计入版本的扫描页数，`List` 返回生效版本的计数，`GetJob` 返回该任务对应版本的计数。全扫描文档以“扫描件需要 OCR，当前不支持”失败。解析沿用上传大小上限，通过独立子进程执行，Linux 用 [解析内存设置](../kb/kb_service/config.py) 限制子进程的地址空间。硬超时默认 120 秒（`KB_PARSE_TIMEOUT_SECONDS`；约 600 页的文字层书籍实测约 20 秒），超时后杀死并回收进程。标题路径取标题的纯文本，去掉粗体等行内标记。超时、异常退出或解析错误直接记录为失败。
 5. **切块**。按顶层 Markdown 标题建立层级路径，同一标题段内约 500 个近似 token 一块，普通文本相邻块重叠至多约 50 个。汉字、假名、韩文、标点与其他独立符号逐字计数，其余词字符每连续至多 12 字符计一个，空白跳过。表格与代码块按原文整块保留，超长块可以超过切块目标。按源区间推导页码，详见 [切块](../kb/kb_service/chunks.py)。
 6. **向量与索引**。向量输入由文档标题、标题路径和块正文组成。每批至多 64 块且 JSON 请求不超过 2 MiB。单块超出请求限制时任务失败。回调网关使用内部服务令牌和上传的父请求 ID。429 每批最多就地重试两次，等待按 `Retry-After`，缺省按指数退避。需等待超过 30 秒或就地次数耗尽时交给任务重试，仍保留等待提示，提示最多计一天。响应须提供 1024 维向量与实际模型名，版本用该模型名与查询向量保持一致。写块时 ParadeDB 使用 jieba 维护 BM25 索引。见 [embedding 回调](../kb/kb_service/embeddings.py)。
 7. **发布**。写入块、版本标为 `ready`、切换生效指针与任务标为 `done` 在同一事务完成。文档记录发布序号 `published_seq`：版本序号高于它时才更新指针并推进该序号，按重复跳过的版本同样推进它。因此旧任务晚完成也只能供后续清理，最新一次上传的内容始终可见。终止失败时任务和版本同一事务标为 `failed`，查询继续读此前的生效版本。软删由文档状态控制可见性，发布在文档行锁下更新版本和指针。软删文档在保留期内可以通过重新上传恢复，版本切换与软删后的数据回收由定时任务执行。
@@ -890,7 +890,8 @@ v1.0 只有门锁令牌，面板用到的三个只读接口和其他接口一样
 | MCP | `github.com/modelcontextprotocol/go-sdk` v1.8.0 | 无状态模式 + JSON 响应，见第 6.2 节 |
 | gRPC | `google.golang.org/grpc`、Python `grpcio`，`buf` 生成两种语言的代码 | 网关 → 知识库，见第 6.3 节 |
 | 委托令牌 | `github.com/golang-jwt/jwt/v5`（EdDSA）、Python `PyJWT` | 网关签发，知识库验证 |
-| 知识库 | Python 3.12 + uv、`grpcio`、`psycopg` 3、`pgvector`、`pypdf`、`httpx` | 不用 ORM，SQL 直写 |
+| 知识库 | Python 3.12 + uv、`grpcio`、`psycopg` 3、`pgvector`、`httpx` | 不用 ORM，SQL 直写 |
+| 文档解析 | HTML 用 `markdownify` 与 `beautifulsoup4`（MIT），PDF 用 `pymupdf4llm` 与 `PyMuPDF`（AGPL-3.0 或 Artifex 商业许可证） | 锁定版本见 [Python 依赖](../kb/pyproject.toml)。PDF 使用规则提取 |
 | 配置 | `github.com/spf13/viper` | v1.0–v1.1 能力配置在 YAML；v1.2 起移入 PG、在面板编辑；上游密钥始终只从环境变量读 |
 | 控制面板 | React + TypeScript + Vite；Node 由 mise 固定版本，npm + `package-lock.json` | 构建产物经 `go:embed` 打进网关二进制，见第 6.7 节 |
 | 工具版本 | mise（`mise.toml`） | Go、Node、goose、golangci-lint、Python、uv、buf 与 Go 代码生成器固定版本，本地与 CI 一致 |

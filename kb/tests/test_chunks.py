@@ -36,3 +36,9 @@ def test_code_and_table_stay_whole_and_heading_paths_follow_sections():
     assert chunks[2].text == code + "\n"
     assert chunks[3].text == table + "\n"
     assert "".join(chunk.text for chunk in chunks) == markdown
+
+
+def test_heading_path_drops_inline_markup():
+    chunks = split_document(ParsedDocument("# **Intro** to `gw`\n\n## *Setup*\n\nbody"))
+    chunk = chunks[-1]
+    assert chunk.heading_path == "Intro to gw > Setup"

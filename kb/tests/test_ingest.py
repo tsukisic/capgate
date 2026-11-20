@@ -19,10 +19,23 @@ DONE = pb.JOB_STATE_DONE
 FAILED = pb.JOB_STATE_FAILED
 
 
-async def upload(client, path, text, *, parent="parent-upload", tags=(), consumer=None):
-    data = text.encode()
+async def upload(
+    client,
+    path,
+    content,
+    *,
+    parent="parent-upload",
+    tags=(),
+    consumer=None,
+    content_type=None,
+):
+    data = content.encode() if isinstance(content, str) else content
     metadata = pb.CreateDocumentMetadata(
-        path=path, tags=tags, parent_request_id=parent, consumer_id=consumer
+        path=path,
+        tags=tags,
+        parent_request_id=parent,
+        consumer_id=consumer,
+        content_type=content_type,
     )
     response = await client(
         "CreateDocument",
@@ -135,6 +148,22 @@ async def test_upload_read_and_list(client, start_workers, gateway, settings):
             f"guide\n{heading}\n{chunk}" for heading, chunk in zip(headings, retrieved)
         ],
     }
+
+
+async def test_same_bytes_with_another_parser_are_reprocessed(
+    client, start_workers, gateway, database_url
+):
+    start_workers()
+    path = "notes/page"
+    source = "<h1>Title</h1><p>body</p>"
+    first = await upload(client, path, source, content_type="text/plain")
+    assert (await terminal(client, first)).state == DONE
+    second = await upload(client, path, source, content_type="text/html")
+    assert (await terminal(client, second)).state == DONE
+    assert (await version(database_url, second))[0] == "ready"
+    chunk = (await client("Read", pb.ReadRequest(uri=f"kb://{path}"))).chunks[0]
+    assert chunk.heading_path == "Title"
+    assert "<h1>" not in chunk.text
 
 
 async def test_duplicate_tags_delete_and_restore(
@@ -422,7 +451,9 @@ async def test_skipped_duplicate_fences_older_running_version(
     middle = await upload(client, path, "slow", parent="middle")
     try:
         async with asyncio.timeout(5):
-            while not any("slow" in body["input"][0] for _, _, body in gateway.requests):
+            while not any(
+                "slow" in body["input"][0] for _, _, body in gateway.requests
+            ):
                 await asyncio.sleep(0.02)
         latest = await upload(client, path, "alpha", parent="latest")
         assert (await terminal(client, latest)).state == DONE
@@ -472,3 +503,66 @@ async def test_parser_abnormal_exit(client, start_workers, gateway, monkeypatch)
     assert job.state == FAILED
     assert job.error == "parser exited with status 7"
     assert not gateway.requests
+
+
+async def test_pdf_ingest_exposes_pages_and_scan_count(client, start_workers, make_pdf):
+    start_workers()
+    path = "notes/guide.pdf"
+    job_id = await upload(client, path, make_pdf())
+    job = await terminal(client, job_id)
+    assert job.state == DONE, job.error
+    assert job.scanned_page_count == 1
+    (doc,) = (await list_path(client)).documents
+    assert doc.active_scanned_page_count == 1
+    page = await client("Read", pb.ReadRequest(uri=f"kb://{path}"))
+    assert [(c.heading_path, c.page_start, c.page_end) for c in page.chunks] == [
+        ("Runbook", 1, 1),
+        ("Runbook > Cache", 1, 1),
+        ("Runbook > Recovery", 3, 3),
+    ]
+
+    job_id = await upload(client, path, make_pdf(with_scan=False))
+    job = await terminal(client, job_id)
+    assert job.state == DONE, job.error
+    assert job.HasField("scanned_page_count")
+    assert job.scanned_page_count == 0
+
+
+async def test_all_scan_pdf_fails_with_persisted_scan_count(
+    client, start_workers, gateway, make_pdf
+):
+    start_workers()
+    job_id = await upload(
+        client, "scan", make_pdf(with_text=False), content_type="application/pdf"
+    )
+    job = await terminal(client, job_id)
+    assert job.state == FAILED
+    assert job.error == "扫描件需要 OCR，当前不支持"
+    assert job.scanned_page_count == 1
+    assert not gateway.requests
+
+
+async def test_corrupt_pdf_update_preserves_active_version(
+    client, start_workers, gateway, database_url, make_pdf
+):
+    start_workers()
+    path = "notes/guide.pdf"
+    pdf = make_pdf()
+    old_id = await upload(client, path, pdf)
+    old_job = await terminal(client, old_id)
+    assert old_job.state == DONE, old_job.error
+    request = pb.ReadRequest(uri=f"kb://{path}")
+    old_content = await client("Read", request)
+
+    new_id = await upload(client, path, pdf[:40])
+    new_job = await terminal(client, new_id)
+    assert new_job.state == FAILED
+    assert new_job.error == "invalid PDF"
+    assert not new_job.HasField("scanned_page_count")
+    assert (await version(database_url, new_id))[:2] == ("failed", 1)
+    (doc,) = (await list_path(client)).documents
+    assert doc.active_version_seq == 1
+    assert doc.latest_version_seq == 2
+    assert doc.latest_job_state == FAILED
+    assert await client("Read", request) == old_content
+    assert len(gateway.requests) == 1
