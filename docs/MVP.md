@@ -119,7 +119,7 @@ Milestone 以版本号命名，该里程碑最后一个 PR 提升 `VERSION`，�
 | --- | --- | --- |
 | Principal 解析中间件 | `DefaultResolver`：校验可选的 static token，然后返回 `{project: default, consumer: me}` | 换成 `api_key` 或 `jwt` 实现，下游代码不变 |
 | 归属列 | `requests`、`kb.documents` 等表从第一版起就有 `project_id` 和 `consumer_id`（或 `created_by`），文档路径按 `(project_id, path)` 保证唯一 | 不需要改表 |
-| 查询过滤与授权 | 查询使用默认项目。`Search` 预留 `scope` 和 `tags`，`Grep` 预留 `scope`。`List` 按 `prefix` 和 `tags` 过滤，`Read` 按 URI 和块分页参数读取 | v1.2 通过 gRPC metadata 传入委托令牌，将授权的项目、前缀和标签应用到各查询，并与请求自带的过滤条件取交集 |
+| 查询过滤与授权 | 查询使用默认项目。`Search` 按 `scope` 和 `tags` 过滤，`Grep` 按 `scope` 过滤，见 [检索与装载](DESIGN.md#66-检索与装载-v10重排-v11)。`List` 按 `prefix` 和 `tags` 过滤，`Read` 按 URI 和块分页参数读取 | v1.2 通过 gRPC metadata 传入委托令牌，将授权的项目、前缀和标签应用到各查询，并与请求自带的过滤条件取交集 |
 | 子调用归属 | 知识库回调网关时带 `X-Parent-Request-Id`，网关在内网里信任这个头，按父请求的归属记账 | 换成签名的委托令牌，放在同一个位置 |
 | 调用结果 | 代理层返回结构化的 `Outcome`（状态、用量、首包时间），而不只是往响应里写字节 | 账本、计费、结算都读 `Outcome`，代理层不改 |
 | 上游候选 | 静态路由返回有序候选；代理逐个尝试，使用进程内上游槽 | v1.3 为同一候选循环接入跨实例共享租约 |

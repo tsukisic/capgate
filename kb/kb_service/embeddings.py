@@ -21,11 +21,21 @@ BODY_SUFFIX = b"]}"
 
 class EmbeddingError(Exception):
     def __init__(
-        self, message: str, *, retryable: bool = False, retry_after: float = 0
+        self,
+        message: str,
+        *,
+        retryable: bool = False,
+        retry_after: float = 0,
+        busy: bool = False,
     ):
         super().__init__(message)
         self.retryable = retryable
         self.retry_after = retry_after
+        self.busy = busy
+
+
+class QueryTooLarge(EmbeddingError):
+    pass
 
 
 def batches(chunks: list[Chunk], title: str) -> Iterator[tuple[bytes, int]]:
@@ -105,7 +115,9 @@ class Embeddings:
         self.url = settings.gateway_url.rstrip("/") + "/v1/embeddings"
         self.auth = authorization(settings.service_token)
 
-    async def request(self, body: bytes, parent_request_id: str) -> httpx.Response:
+    async def request(
+        self, body: bytes, parent_request_id: str, *, deadline: float | None = None
+    ) -> httpx.Response:
         headers = {
             "Authorization": self.auth,
             "Content-Type": "application/json",
@@ -113,7 +125,9 @@ class Embeddings:
         }
         for attempt in range(MAX_429_RETRIES + 1):
             try:
-                async with asyncio.timeout(30):
+                # Search owns the absolute timeout, including backoff and SQL.
+                # Worker batches retain an independent HTTP timeout per attempt.
+                async with asyncio.timeout(30 if deadline is None else None):
                     response = await self.client.post(
                         self.url, content=body, headers=headers
                     )
@@ -129,12 +143,26 @@ class Embeddings:
                     )
                 return response
             delay = retry_delay(response.headers.get("Retry-After", ""), attempt)
-            if attempt == MAX_429_RETRIES or delay > MAX_INLINE_DELAY:
+            if attempt == MAX_429_RETRIES or (
+                deadline is None and delay > MAX_INLINE_DELAY
+            ):
                 raise EmbeddingError(
-                    "embedding HTTP 429", retryable=True, retry_after=delay
+                    "embedding HTTP 429", retryable=True, retry_after=delay, busy=True
                 )
             await asyncio.sleep(delay)
         raise AssertionError("429 retry budget exhausted")
+
+    async def query(
+        self, text: str, parent_request_id: str, deadline: float
+    ) -> tuple[str, str | None]:
+        body = BODY_PREFIX + json.dumps(text, ensure_ascii=False).encode() + BODY_SUFFIX
+        if len(body) > MAX_BODY_BYTES:
+            raise QueryTooLarge("query exceeds the embedding request limit")
+        response = await self.request(body, parent_request_id, deadline=deadline)
+        model, (vector,) = decode_response(response, 1)
+        if not any(vector):
+            return model, None
+        return model, json.dumps(vector, separators=(",", ":"))
 
     async def embed(
         self, chunks: list[Chunk], title: str, parent_request_id: str

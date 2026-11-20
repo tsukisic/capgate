@@ -22,6 +22,7 @@ class Chunk:
     text: str
     page_start: int | None
     page_end: int | None
+    overlap_chars: int = 0
 
     def embedding_input(self, title: str) -> str:
         return "\n".join(part for part in (title, self.heading_path, self.text) if part)
@@ -93,6 +94,7 @@ def split_document(document: "ParsedDocument") -> list[Chunk]:
 
     def append_section(end: int) -> None:
         heading_path = " > ".join(title for _, title in headings)
+        previous_stop = section_start
         for start, stop in chunk_ranges(markdown, section_start, end, blocks):
             first = bisect_right(page_ends, start)
             after_last = bisect_left(page_starts, stop)
@@ -107,8 +109,10 @@ def split_document(document: "ParsedDocument") -> list[Chunk]:
                     markdown[start:stop],
                     page_start,
                     page_end,
+                    max(0, previous_stop - start),
                 )
             )
+            previous_stop = stop
 
     for index, token in enumerate(tokens):
         if token.map is None:

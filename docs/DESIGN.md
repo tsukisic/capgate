@@ -389,7 +389,7 @@ v1.3 起上游的 `max_concurrency` 由所有网关实例共享的租约执行�
 
 Search 和 Grep 的 RPC `uri` 均为无片段的文档 URI。网关用零基 `hit_chunk` 拼出模型引用 `kb://<path>#chunk-N`。引用按读取时的生效版本解析；Search、Grep、Read 都返回所读的 `version_seq`，续读时带上它，文档在两次读取之间发布了新版本时，调用方得到明确错误并从头读取，而不会把两个版本的块拼在一起。
 
-检索类调用沿用网关传入的 gRPC 时限。知识库使用 `context.time_remaining()` 计算同步回调的 HTTP 超时。网关取消检索时，gRPC 取消知识库协程，HTTP 连接关闭后网关取消在途上游调用。
+检索类调用沿用网关传入的 gRPC 时限。知识库把 `context.time_remaining()` 换算为单个单调时钟 deadline，用它约束 HTTP 回调、退避和数据库查询。网关取消检索时，gRPC 取消知识库协程，HTTP 连接关闭后网关取消在途上游调用。
 
 知识库的 gRPC Health Check 使用同一内部服务令牌，能够访问已迁移的知识库时返回 `SERVING`。服务地址和配置见 [README](../README.md#运行)。
 
@@ -560,22 +560,18 @@ runbooks/redis/high-memory.md  （high-memory，redis，5 块）
 
 ### 6.6 检索与装载 [v1.0；重排 v1.1]
 
-`Search` 的处理流程：
+`Search` 的处理流程见 [检索实现](../kb/kb_service/retrieval.py)。
 
 1. **范围**。Search 和 Grep 在召回前应用 `scope`，省略时使用整个可读范围。以 `/` 结尾时按字面目录前缀匹配，例如 `runbooks/redis/` 包含子目录中的文档。其他值按完整相对路径精确匹配。目录前缀与路径中的 `%`、`_` 都是普通字符。Search 的 `tags` 与 List 一致，空列表放行所有标签，非空列表命中任一标签即可（`tags && ...`）。路径与标签同时满足才纳入候选。可读范围在 v1.0 为整个项目，v1.2 起由令牌里的 `rp`、`rt` 限定。
-2. **查询向量**。经网关调用 `embed-default`，v1.0 使用服务令牌与 `X-Parent-Request-Id`，见第 6.3 节。
-3. **两路召回**，都只看生效版本、都按范围过滤：
-   - 向量召回 top 50：HNSW 索引，余弦距离。
-   - 关键词召回 top 50：`pg_search` 按索引的 jieba 分词器处理查询，按 BM25 得分排序。
-4. **融合**：RRF（k = 60），取前 30。
-5. **重排**（v1.1；v1.0 直接取 RRF 前 `top_k`）：经网关调用 `rerank-default`，取前 `top_k`。重排失败或超时时退回 RRF 顺序，`structuredContent` 里标记 `reranked: false`。
-6. **装载**：
-   - 邻块扩展：命中块的前后各一块，只要它们属于同一个标题段落就并入。
-   - 合并去重：同一文档里相邻或重叠的块合成一段。
-   - 装载总长度上限为 6000 字符（可配）。优先保留命中块正文，超出预算时从低分段落开始舍弃。超长命中块截短时设置 `truncated`。
-   - 每段保留覆盖范围，以及用于引用的 `hit_chunk`，见第 6.3 节。
+2. **查询向量**。经网关调用 `embed-default`，使用服务令牌与 `X-Parent-Request-Id`。HTTP 429 沿用 [入库的等待规则](../kb/kb_service/embeddings.py)，最多重试两次。重试耗尽返回可重试的 `RESOURCE_EXHAUSTED`，整体时限耗尽返回 `DEADLINE_EXCEEDED`，客户端取消时结束等待或在途调用。
+3. **两路召回**。获取查询向量后开启只读 `REPEATABLE READ` 事务。关键词召回、向量召回和装载共用同一快照，发布切换时一次检索只看到其中一个生效版本。
+   - **关键词**。按 `pdb.jieba` 分词，保留含字母或数字的词。词数组为空时跳过。使用绑定的词数组做全词匹配，限定项目、未软删文档、生效版本、路径和标签后取 BM25 前 50。
+   - **向量**。在同样的范围内，额外限定版本的 `embedding_model` 等于查询回调返回的实际模型名，按余弦距离取前 50。规划器可选择范围内精确排序或 HNSW 迭代扫描。HNSW 召回可能少于 50，赋名次前按实际距离重排，并以块 ID 打破距离并列。
+4. **融合**。按块 ID 合并两路排名，用 RRF（k = 60）计分，并列时按块 ID 排序，取前 30。v1.0 从中取前 `top_k`，默认 8、上限 20，`reranked` 为 `false`。
+5. **重排**（v1.1）。经网关调用 `rerank-default`，取前 `top_k`。失败或超时时沿用 RRF 顺序，`reranked` 为 `false`。
+6. **装载**。按分数先分配命中块正文，再加入同版本、同标题路径的前后各一块。相邻块合并为一段，共享的源文本保留一次。每段引用得分最高的命中块，并保留覆盖范围。总字符预算由 [`KB_SEARCH_MAX_CHARS`](../kb/kb_service/config.py) 控制，默认 6000。预算不足时舍弃低分命中，最高分命中自身超出总预算时截短并设置 `truncated`。
 
-`Grep` 用 `text ~* pattern` 匹配，字面模式先转义模式字符，配合 `pg_trgm` 的 GIN 索引加速。先按范围筛块，再返回命中行。`Read` 按 `ord` 顺序读取连续的块。
+`Grep` 先筛可见块，再用 `~*` 逐行做大小写不敏感匹配。字面模式转义后可用 `pg_trgm` GIN 索引预筛块。正则模式使用 PostgreSQL 扩展正则（ERE），逐行处理锚点和字符类。SQL 绑定模式参数，事务内的 `statement_timeout` 取剩余时限以内的值。非法表达式映射为 `INVALID_ARGUMENT`，超时映射为 `DEADLINE_EXCEEDED`。按路径、块序、行序返回前 50 条，共享源文本上的重复行保留一次。超长行截取包含首个命中的最多 1000 字符。`Read` 按 `ord` 顺序读取连续的块。
 
 ### 6.7 控制面板 [v1.0 起逐版扩展]
 
@@ -716,7 +712,7 @@ v1.4 完整结算流程的写入时机：
 
 - `documents` 以项目与路径标识文档。检索只看 `active_version_id` 指向的版本，并排除已软删除的文档。
 - `document_versions` 记录原文件位置、内容摘要和计算向量所用的模型。每个文档按版本序号递增。
-- `chunks` 按 `ord` 记录块序号。`heading_path` 保留标题路径，可空的 `page_start`、`page_end` 保留 PDF 页码。正文使用 jieba 分词的 BM25 索引和 `pg_trgm` 的 GIN 索引。向量使用余弦距离的 HNSW 索引，维度随 `embed-default` 模型确定（bge-m3 为 1024）。
+- `chunks` 按 `ord` 记录块序号。`heading_path` 保留标题路径，可空的 `page_start`、`page_end` 保留 PDF 页码。[块重叠长度](../kb/migrations/00004_chunk_overlap.sql) 用于合并正文和去重匹配行。旧块按前块末尾的切块词边界与下块开头推断重叠。正文使用 jieba 分词的 BM25 索引和 `pg_trgm` 的 GIN 索引。向量使用余弦距离的 HNSW 索引，维度随 `embed-default` 模型确定（bge-m3 为 1024）。
 - `ingest_jobs.state` 是任务状态的唯一来源。任务以 `parent_request_id` 关联上传请求，回调产生的子请求也使用这个关联。领取次数同时标识当前尝试，`source_type` 保留版本的解析器选择。参见 [入库迁移](../kb/migrations/00002_ingest_source_type.sql)。
 
 ### 7.2 迁移与表结构演进 [v1.0]
