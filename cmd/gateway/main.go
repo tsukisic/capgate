@@ -18,6 +18,7 @@ import (
 	"github.com/tsukisic/gateway/internal/proxy"
 	"github.com/tsukisic/gateway/internal/route"
 	"github.com/tsukisic/gateway/internal/server"
+	"github.com/tsukisic/gateway/internal/tools/kb"
 	"github.com/tsukisic/gateway/internal/ui"
 	"github.com/tsukisic/gateway/internal/upstreamslots"
 )
@@ -46,6 +47,15 @@ func run(log *slog.Logger) error {
 	ui.Mount(router)
 	auth := server.Authenticate(identity.DefaultResolver{StaticToken: cfg.Auth.StaticToken})
 	server.RegisterAdmin(router.Group("/admin", auth), admin.New(accounting, cfg, log))
+	var knowledge *kb.Client
+	if cfg.KB.Address != "" {
+		knowledge, err = kb.New(cfg.KB.Address, cfg.Auth.KBServiceToken, kb.DefaultTimeout)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = knowledge.Close() }()
+	}
+	server.RegisterKB(router.Group("/api/kb", auth), knowledge, accounting, log)
 	v1 := router.Group("/v1", server.Authenticate(identity.DefaultResolver{
 		StaticToken: cfg.Auth.StaticToken, KBServiceToken: cfg.Auth.KBServiceToken,
 	}))

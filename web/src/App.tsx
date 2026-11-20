@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import {
   get,
   Unauthorized,
@@ -10,13 +10,16 @@ import Requests from "./pages/Requests";
 import Detail from "./pages/RequestDetail";
 import CapabilityPage from "./pages/Capabilities";
 import Token from "./pages/Token";
+import Documents from "./pages/Documents";
 export function App({
   capabilities,
+  documents,
   id,
   known,
   title,
 }: {
   capabilities: boolean;
+  documents: boolean;
   id: string;
   known: boolean;
   title: string;
@@ -25,8 +28,9 @@ export function App({
   const [auth, setAuth] = useState(false);
   const [error, setError] = useState("");
   const [revision, setRevision] = useState(0);
+  const requireToken = useCallback(() => setAuth(true), []);
   useEffect(() => {
-    if (!known) return;
+    if (!known || documents) return;
     const controller = new AbortController();
     setData(null);
     setError("");
@@ -61,7 +65,7 @@ export function App({
         else setError(e.message);
       });
     return () => controller.abort();
-  }, [revision, capabilities, id, known]);
+  }, [revision, capabilities, documents, id, known]);
   return (
     <div className="layout">
       <aside>
@@ -71,7 +75,7 @@ export function App({
         <nav aria-label="主导航">
           <a
             href="/ui/requests"
-            aria-current={!capabilities && known ? "page" : undefined}
+            aria-current={!capabilities && !documents && known ? "page" : undefined}
           >
             请求记录
           </a>
@@ -80,6 +84,9 @@ export function App({
             aria-current={capabilities ? "page" : undefined}
           >
             能力
+          </a>
+          <a href="/ui/documents" aria-current={documents ? "page" : undefined}>
+            文档
           </a>
         </nav>
       </aside>
@@ -92,30 +99,12 @@ export function App({
             <a href="/ui/requests">返回请求记录</a>
           </p>
         ) : auth ? (
-          <form
-            className="login"
-            onSubmit={(e) => {
-              e.preventDefault();
-              const token = new FormData(e.currentTarget).get(
-                "token",
-              ) as string;
-              localStorage.setItem("gateway-token", token);
-              setAuth(false);
-              setRevision((v) => v + 1);
-            }}
-          >
-            <h2>输入访问令牌</h2>
-            <label>
-              令牌
-              <input
-                name="token"
-                type="password"
-                required
-                autoComplete="current-password"
-              />
-            </label>
-            <button>连接</button>
-          </form>
+          <Token onConnect={() => {
+            setAuth(false);
+            setRevision((v) => v + 1);
+          }} />
+        ) : documents ? (
+          <Documents onUnauthorized={requireToken} />
         ) : error ? (
           <div className="state" role="alert">
             <p>{error}</p>

@@ -29,6 +29,14 @@ func (l *Ledger) Owner(ctx context.Context, id string) (project, consumer string
 }
 
 func (l *Ledger) Start(ctx context.Context, c call.Call, p identity.Principal, client, trace string) error {
+	return l.start(ctx, c, p, client, trace, string(config.KindForProtocol(c.Protocol)))
+}
+
+func (l *Ledger) StartIngest(ctx context.Context, c call.Call, p identity.Principal, client, trace string) error {
+	return l.start(ctx, c, p, client, trace, "ingest")
+}
+
+func (l *Ledger) start(ctx context.Context, c call.Call, p identity.Principal, client, trace, kind string) error {
 	row := requestRow{
 		ID:              c.ID,
 		ParentRequestID: p.ParentRequestID,
@@ -36,14 +44,16 @@ func (l *Ledger) Start(ctx context.Context, c call.Call, p identity.Principal, c
 		Client:          &client,
 		TraceID:         &trace,
 		Capability:      c.Capability,
-		ProtocolIn:      &c.Protocol,
 		Stream:          c.Stream,
 		Status:          call.RequestRunning,
 		UsageStatus:     new("unknown"),
 		StartedAt:       c.StartedAt,
 		ProjectID:       p.ProjectID,
 		CallerID:        p.CallerID,
-		Kind:            string(config.KindForProtocol(c.Protocol)),
+		Kind:            kind,
+	}
+	if kind != "ingest" {
+		row.ProtocolIn = &c.Protocol
 	}
 	if row.CallerID == "" {
 		row.CallerID = p.ConsumerID
@@ -52,6 +62,14 @@ func (l *Ledger) Start(ctx context.Context, c call.Call, p identity.Principal, c
 }
 
 func (l *Ledger) Finish(c call.Call, out call.Outcome) error {
+	return l.finish(c, out, out.RequestStatus())
+}
+
+func (l *Ledger) FinishIngest(c call.Call, status call.RequestStatus, endedAt time.Time) error {
+	return l.finish(c, call.Outcome{EndedAt: endedAt}, status)
+}
+
+func (l *Ledger) finish(c call.Call, out call.Outcome, status call.RequestStatus) error {
 	ctx, cancel := context.WithTimeout(context.Background(), WriteTimeout)
 	defer cancel()
 	return l.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -79,7 +97,7 @@ func (l *Ledger) Finish(c call.Call, out call.Outcome) error {
 		}
 
 		terminal := requestRow{
-			Status:        out.RequestStatus(),
+			Status:        status,
 			UsageStatus:   new("unknown"),
 			FirstOutputMs: milliseconds(c.StartedAt, out.FirstOutputAt),
 			DurationMs:    new(out.EndedAt.Sub(c.StartedAt).Milliseconds()),

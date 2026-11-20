@@ -110,3 +110,33 @@ func TestKBServiceToken(t *testing.T) {
 		})
 	}
 }
+
+func TestKBAddress(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "config.yaml")
+	body := "listen: ':8080'\ndatabase:\n  url: postgres://localhost/db\nkb:\n  address: localhost:50051\nauth:\n  kb_service_token_env: TEST_KB_SERVICE_TOKEN\n"
+	if err := os.WriteFile(file, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TEST_KB_SERVICE_TOKEN", "service-only")
+	for _, address := range []string{"", "kb:50051", "[::1]:50051"} {
+		t.Setenv("GW_KB_ADDRESS", address)
+		cfg, err := Load(file)
+		if err != nil || cfg.KB.Address != address {
+			t.Fatalf("address %q: got %q, %v", address, cfg.KB.Address, err)
+		}
+	}
+	for _, address := range []string{"http://kb:50051", ":50051", "kb:65536"} {
+		t.Setenv("GW_KB_ADDRESS", address)
+		if _, err := Load(file); err == nil || !strings.Contains(err.Error(), "kb.address") {
+			t.Fatalf("address %q: want kb.address validation error, got %v", address, err)
+		}
+	}
+	t.Setenv("GW_KB_ADDRESS", "kb:50051")
+	body = strings.ReplaceAll(body, "  kb_service_token_env: TEST_KB_SERVICE_TOKEN", "  kb_service_token_env: ''")
+	if err := os.WriteFile(file, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(file); err == nil || !strings.Contains(err.Error(), "auth.kb_service_token_env") {
+		t.Fatalf("expected missing token configuration error, got %v", err)
+	}
+}

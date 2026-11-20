@@ -57,6 +57,8 @@ services:
     environment:
       GW_DATABASE_URL: postgres://gw:gw@postgres:5432/gw?sslmode=disable
       GIN_MODE: release
+      GW_KB_ADDRESS: kb:50051
+      GW_KB_SERVICE_TOKEN: ${KB_SERVICE_TOKEN:-local-kb-development}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:

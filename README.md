@@ -23,25 +23,26 @@ docker compose -f deploy/docker-compose.yml exec kb python -m kb_service.healthc
 docker compose -f deploy/docker-compose.yml exec postgres psql -U gw -d gw -c 'table gw.projects'
 ```
 
-Compose 等 ParadeDB（PG 17）健康，依次执行 `gw` 与 `kb` 迁移，再启动网关和知识库。数据库保存在 `pgdata` 卷中，知识库原文件存储目录挂载 `kbdata` 卷。知识库 gRPC 端口只在 Compose 网络内监听。容器内使用镜像附带的 `config.example.yaml`，运行配置可挂载到 `/app/config.yaml`；`deploy/.env` 可选，供运行时环境变量使用。开发库用户名和密码均为 `gw`，数据库端口只绑定本机。
+Compose 等 ParadeDB（PG 17）健康，依次执行 `gw` 与 `kb` 迁移，再启动网关和知识库。数据库保存在 `pgdata` 卷中，知识库原文件存储目录挂载 `kbdata` 卷。网关经 Compose 网络连接 `kb:50051`，知识库 gRPC 端口只在该网络内监听。网关管理调用与知识库回调使用同一个内部服务令牌。打开面板的「文档」可上传文件、查看入库任务并预览切块。容器内使用镜像附带的 `config.example.yaml`，运行配置可挂载到 `/app/config.yaml`；`deploy/.env` 可选，供运行时环境变量使用。开发库用户名和密码均为 `gw`，数据库端口只绑定本机。
 
 本地开发：
 
 ```bash
 mise install
 cp config.example.yaml config.yaml
-docker compose -f deploy/docker-compose.yml up -d postgres
+docker compose -f deploy/docker-compose.yml up -d postgres migrate
 export GW_DATABASE_URL='postgres://gw:gw@127.0.0.1:5432/gw?sslmode=disable'
 export KB_DATABASE_URL="$GW_DATABASE_URL"
-mise run db:migrate
-go run ./cmd/gateway
+export GW_KB_SERVICE_TOKEN=local-kb-development
+mise exec -- go run ./cmd/gateway
 ```
 
-`GW_LISTEN`、`GW_DATABASE_URL`、`GW_AUTH_STATIC_TOKEN` 覆盖 YAML 对应字段，空环境变量也参与覆盖。启动校验失败会退出并报告字段名。`auth.static_token` 保护 `/v1/*` 与 `/admin/*`，使用 `Authorization: Bearer <token>`；留空时放行并归属 default/me。`X-Client` 与 `X-Trace-Id` 写入请求记录。`/healthz` 检查进程存活，`/readyz` 在两秒内检查 PostgreSQL。响应头 `X-Request-Id` 与请求 context、JSON 请求日志共享新生成的 ID。
+`GW_LISTEN`、`GW_DATABASE_URL`、`GW_AUTH_STATIC_TOKEN`、`GW_KB_ADDRESS` 覆盖 YAML 对应字段，空环境变量也参与覆盖。启动校验失败会退出并报告字段名。`auth.static_token` 保护 `/v1/*`、`/admin/*` 与 `/api/kb/*`，使用 `Authorization: Bearer <token>`；留空时放行并归属 default/me。`X-Client` 与 `X-Trace-Id` 写入请求记录。`/healthz` 检查进程存活，`/readyz` 在两秒内检查 PostgreSQL。响应头 `X-Request-Id` 与请求 context、JSON 请求日志共享新生成的 ID。
 
-本地知识库进程使用 `KB_DATABASE_URL`、`KB_SERVICE_TOKEN`、`KB_STORAGE_DIR` 和 `KB_GATEWAY_URL`。`KB_LISTEN` 默认是 `127.0.0.1:50051`。gRPC 请求（含健康检查）在 metadata 中发送 `authorization: Bearer <令牌>`。Compose 提供本地开发令牌，部署时用环境变量 `KB_SERVICE_TOKEN` 注入自己的令牌。
+执行上述命令后，在另一个终端启动本地知识库进程。知识库进程使用 `KB_DATABASE_URL`、`KB_SERVICE_TOKEN`、`KB_STORAGE_DIR` 和 `KB_GATEWAY_URL`。`KB_LISTEN` 默认是 `127.0.0.1:50051`。gRPC 请求（含健康检查）在 metadata 中发送 `authorization: Bearer <令牌>`。Compose 提供本地开发令牌，部署时在运行 Compose 的环境中设置 `KB_SERVICE_TOKEN`，两端会收到同一个值。直接运行网关时，`kb.address` 默认指向本地知识库，`GW_KB_SERVICE_TOKEN` 必须与知识库的 `KB_SERVICE_TOKEN` 相同。仅启用模型网关时，将 `kb.address` 与 `auth.kb_service_token_env` 留空。
 
 ```bash
+export KB_DATABASE_URL='postgres://gw:gw@127.0.0.1:5432/gw?sslmode=disable'
 export KB_SERVICE_TOKEN=local-kb-development
 export KB_STORAGE_DIR=./kbdata
 export KB_GATEWAY_URL=http://127.0.0.1:8080
@@ -54,11 +55,11 @@ PYTHONPATH=kb:kb/generated mise exec -- uv run --project kb --locked python -m k
 
 `mise run proto:generate` 更新 Go 和 Python 绑定。`mise run check` 使用 Docker 跑 Go 和知识库的真实数据库集成测试，同时检查 lint、契约生成一致性与 CI 规则。
 
-前端开发在 `web/` 执行 `npm ci && npm run dev`，开发服务器将 JSON 请求代理到 `:8080`。`npm run typecheck && npm run build` 检查并生成嵌入产物，随后重新编译 Go。只有占位文件时 Go 仍可编译，`/ui` 返回 503 并提示构建命令。
+前端开发在 `web/` 执行 `npm ci && npm run dev`，开发服务器将 API 请求代理到 `:8080`。`npm run typecheck && npm run build` 检查并生成嵌入产物，随后重新编译 Go。只有占位文件时 Go 仍可编译，`/ui` 返回 503 并提示构建命令。
 
 [配置示例](config.example.yaml) 中的 `chat-default` 依次使用 Chat、Responses 两个候选，`responses-default` 使用单个 Responses 候选，均调用 Command Code 的 DeepSeek Flash。调用前将 `COMMANDCODE_API_KEY` 注入环境。Chat 和 Responses 入口支持流式和非流式，同协议校验后透传并替换模型，跨协议经 IR 转换。
 
-`embed-default` 经非流式 `POST /v1/embeddings` 调用 1024 维的 `BAAI/bge-m3`。示例的 `base_url` 面向 Compose：网关容器经 `host.docker.internal` 访问宿主机端口（Compose 为网关声明了 `host-gateway` 映射，Linux 上同样可用）；直接在宿主机运行网关时改为 `127.0.0.1`。服务开启鉴权时注入 `BGE_API_KEY`，未开启时该变量可以留空。`GET /v1/models` 列出能力名，调用入口按能力种类校验模型。
+`embed-default` 经非流式 `POST /v1/embeddings` 调用 1024 维的 `BAAI/bge-m3`。示例的 `base_url` 面向 Compose：网关容器经 `host.docker.internal` 访问宿主机端口（Compose 为网关声明了 `host-gateway` 映射，Linux 上同样可用）；直接在宿主机运行网关时改为 `127.0.0.1`。通过 `BGE_API_KEY` 配置 embedding 上游的 Bearer 值。`GET /v1/models` 列出能力名，调用入口按能力种类校验模型。
 
 启用知识库回调时，将 `auth.kb_service_token_env` 设为保存内部服务令牌的环境变量名，例如 `GW_KB_SERVICE_TOKEN`。网关启动时读取令牌，其值须非空且与门锁令牌不同。知识库回调时用该令牌做 Bearer 认证，并传入 `X-Parent-Request-Id`。请求详情可查看归属、调用方、尝试结果及子请求，父子请求 ID 均可点击跳转。
 
@@ -93,8 +94,9 @@ curl -N localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 | `internal/pg` | 单个 GORM 连接池 |
 | `internal/pg/pgtest` | 测试启动真实 PostgreSQL 并执行迁移 |
 | `internal/ui` | 嵌入静态资源、SPA 深层路径回落与 /ui 挂载 |
-| `internal/server` | Gin 路由与认证中间件、/v1 入口流程、请求日志与健康检查 |
-| `web` | 控制面板请求列表、详情、能力页与令牌认证，Vite 开发与构建 |
+| `internal/server` | Gin 路由与认证中间件、/v1 与文档管理入口、请求日志与健康检查 |
+| `internal/tools/kb` | 知识库 gRPC 连接、内部服务令牌、调用时限与上传分片 |
+| `web` | 控制面板请求列表、详情、能力页、文档页与令牌认证，Vite 开发与构建 |
 | `proto/knowledge/v1` | 网关与知识库的 gRPC 契约 |
 | `internal/gen/knowledge/v1` | 生成的 Go Protobuf 类型和 gRPC 客户端绑定 |
 | `kb/kb_service` | Python gRPC 服务、异步入库 worker、Markdown 解析切块和版本切换 |

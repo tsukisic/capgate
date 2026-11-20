@@ -3,8 +3,10 @@ database:
   url: postgres://gw:gw@127.0.0.1:5432/gw?sslmode=disable
 auth:
   static_token: ""
-  # 启用知识库回调时填 GW_KB_SERVICE_TOKEN，并在环境中设置其值。
-  kb_service_token_env: ""
+  kb_service_token_env: GW_KB_SERVICE_TOKEN
+kb:
+  # Compose 通过 GW_KB_ADDRESS 覆盖地址。
+  address: "127.0.0.1:50051"
 upstreams:
   - id: commandcode
     base_url: https://api.commandcode.ai/provider/v1
