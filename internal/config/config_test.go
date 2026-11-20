@@ -89,13 +89,15 @@ func TestKBServiceToken(t *testing.T) {
 	if err := os.WriteFile(file, []byte(body), 0600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("GW_AUTH_STATIC_TOKEN", "door")
-	for _, tc := range []struct{ name, token, wantError string }{
-		{"empty", "", "non-empty environment variable"},
-		{"same as door", "door", "must differ"},
-		{"separate", "service-only-token", ""},
+	for _, tc := range []struct{ name, door, token, wantError string }{
+		{"empty", "door", "", "non-empty environment variable"},
+		{"same as door", "door", "door", "must differ"},
+		{"separate", "door", "service-only-token", ""},
+		{"development token with door", "door", "local-kb-development", "set KB_SERVICE_TOKEN"},
+		{"development token without door", "", "local-kb-development", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GW_AUTH_STATIC_TOKEN", tc.door)
 			t.Setenv("TEST_KB_SERVICE_TOKEN", tc.token)
 			cfg, err := Load(file)
 			if tc.wantError != "" {
@@ -138,5 +140,16 @@ func TestKBAddress(t *testing.T) {
 	}
 	if _, err := Load(file); err == nil || !strings.Contains(err.Error(), "auth.kb_service_token_env") {
 		t.Fatalf("expected missing token configuration error, got %v", err)
+	}
+}
+
+func TestComposeUsesDevelopmentKBServiceToken(t *testing.T) {
+	compose, err := os.ReadFile(filepath.Join("..", "..", "deploy", "docker-compose.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fallback := "${KB_SERVICE_TOKEN:-" + DevelopmentKBServiceToken + "}"
+	if got := strings.Count(string(compose), fallback); got != 2 {
+		t.Fatalf("deploy/docker-compose.yml should give kb and gateway the fallback %s, found %d", fallback, got)
 	}
 }

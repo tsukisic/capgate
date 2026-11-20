@@ -14,6 +14,11 @@ import (
 	"github.com/tsukisic/gateway/internal/protocol"
 )
 
+// DevelopmentKBServiceToken is the internal service token deploy/docker-compose.yml
+// falls back to when KB_SERVICE_TOKEN is unset. It is public, so the gateway
+// refuses it once the door lock is enabled.
+const DevelopmentKBServiceToken = "local-kb-development"
+
 type Config struct {
 	Lifecycle struct {
 		MaxRequestDuration time.Duration `mapstructure:"max_request_duration"`
@@ -66,6 +71,11 @@ func Load(path string) (Config, error) {
 		cfg.Auth.KBServiceToken = os.Getenv(env)
 		if cfg.Auth.KBServiceToken == "" {
 			return cfg, fmt.Errorf("auth.kb_service_token_env: %q must name a non-empty environment variable", env)
+		}
+		if cfg.Auth.StaticToken != "" {
+			if cfg.Auth.KBServiceToken == DevelopmentKBServiceToken {
+				return cfg, fmt.Errorf("auth.kb_service_token_env: set KB_SERVICE_TOKEN in the Compose environment when auth.static_token is enabled (or set %s when running directly)", env)
+			}
 		}
 		if cfg.Auth.KBServiceToken == cfg.Auth.StaticToken {
 			return cfg, fmt.Errorf("auth.kb_service_token_env: token must differ from auth.static_token")

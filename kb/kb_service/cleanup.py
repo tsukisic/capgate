@@ -1,15 +1,32 @@
 import asyncio
 import logging
+import os
 from itertools import batched
+from pathlib import Path
 
 import psycopg
 from psycopg import IsolationLevel, sql
 
-from .blobs import blob_lock_key, stored_blobs
+from .blobs import UPLOAD_PREFIX, blob_lock_key, stored_blobs
 from .config import Settings
 
 logger = logging.getLogger(__name__)
 BATCH_SIZE = 100
+
+
+def clean_staged_uploads(root: Path) -> None:
+    # The single KB instance calls this before it accepts uploads.
+    try:
+        entries = os.scandir(root)
+    except FileNotFoundError:
+        return
+    with entries:
+        for entry in entries:
+            if entry.name.startswith(UPLOAD_PREFIX) and entry.is_file(
+                follow_symlinks=False
+            ):
+                os.unlink(entry.path)
+
 
 ELIGIBLE_VERSIONS = sql.SQL("""
     SELECT v.id, d.id

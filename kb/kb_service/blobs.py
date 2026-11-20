@@ -8,6 +8,7 @@ from tempfile import NamedTemporaryFile
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 SHA256_FILENAME = re.compile(r"[0-9a-f]{64}")
+UPLOAD_PREFIX = ".upload-"
 
 
 class UploadTooLarge(Exception):
@@ -19,7 +20,7 @@ async def stage_blob(root: Path, frames: AsyncIterator[bytes]):
     root.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256()
     size = 0
-    with NamedTemporaryFile(dir=root, prefix=".upload-", delete_on_close=False) as temp:
+    with NamedTemporaryFile(dir=root, prefix=UPLOAD_PREFIX, delete_on_close=False) as temp:
         async for data in frames:
             size += len(data)
             if size > MAX_UPLOAD_BYTES:

@@ -2,8 +2,13 @@ import sys
 
 import pytest
 
-from kb_service.chunks import split_document
-from kb_service.parsers import ParseError, parse_document, source_type
+from kb_service.parsers import (
+    ParseError,
+    parse_document,
+    parse_html,
+    parse_pdf,
+    source_type,
+)
 
 
 @pytest.mark.parametrize(
@@ -35,7 +40,7 @@ async def test_html_markdown_golden(tmp_path):
 <template><p>Ignored</p></template></body></html>""",
         encoding="utf-8",
     )
-    parsed = await parse_document("html", html)
+    parsed = parse_html(html)
     assert (
         parsed.markdown
         == """# 缓存手册
@@ -58,12 +63,14 @@ redis-cli info
     )
     assert parsed.pages == ()
     assert parsed.scanned_page_count is None
+    chunked = await parse_document("html", html)
+    assert "".join(chunk.text for chunk in chunked.chunks) == parsed.markdown
 
 
 async def test_pdf_markdown_and_page_ranges_golden(tmp_path, make_pdf):
     pdf = tmp_path / "blob"
     pdf.write_bytes(make_pdf())
-    parsed = await parse_document("pdf", pdf)
+    parsed = parse_pdf(pdf)
     assert (
         parsed.markdown
         == """# Runbook
@@ -88,9 +95,11 @@ redis-cli info
     )
     assert parsed.pages == ((0, 80, 1), (82, 145, 3))
     assert parsed.scanned_page_count == 1
+    chunked = await parse_document("pdf", pdf)
+    assert chunked.scanned_page_count == 1
     assert [
         (chunk.heading_path, chunk.page_start, chunk.page_end)
-        for chunk in split_document(parsed)
+        for chunk in chunked.chunks
     ] == [
         ("Runbook", 1, 1),
         ("Runbook > Cache", 1, 1),

@@ -29,6 +29,11 @@ def parse_timeout_seconds() -> int:
     return seconds
 
 
+def parser_output_limit_bytes() -> int:
+    mib = 1024 * 1024
+    return positive_integer("KB_PARSER_OUTPUT_MIB", 32, sys.maxsize // mib) * mib
+
+
 def required_env(name: str) -> str:
     value = os.getenv(name, "")
     if not value.strip():
@@ -42,13 +47,13 @@ def authorization(token: str) -> str:
     return f"Bearer {token}"
 
 
-def positive_seconds(name: str, default: int) -> int:
+def positive_integer(name: str, default: int, maximum: int = 2**31 - 1) -> int:
     try:
         value = int(os.getenv(name, str(default)))
     except ValueError:
         value = 0
-    if not 0 < value <= 2**31 - 1:
-        raise SystemExit(f"{name} must be an integer from 1 to {2**31 - 1}")
+    if not 0 < value <= maximum:
+        raise SystemExit(f"{name} must be an integer from 1 to {maximum}")
     return value
 
 
@@ -70,10 +75,10 @@ class Settings:
             storage_dir=Path(required_env("KB_STORAGE_DIR")),
             gateway_url=required_env("KB_GATEWAY_URL"),
             listen=os.getenv("KB_LISTEN", "127.0.0.1:50051"),
-            cleanup_retention_seconds=positive_seconds(
+            cleanup_retention_seconds=positive_integer(
                 "KB_CLEANUP_RETENTION_SECONDS", DEFAULT_CLEANUP_RETENTION_SECONDS
             ),
-            cleanup_interval_seconds=positive_seconds(
+            cleanup_interval_seconds=positive_integer(
                 "KB_CLEANUP_INTERVAL_SECONDS", DEFAULT_CLEANUP_INTERVAL_SECONDS
             ),
         )

@@ -5,11 +5,16 @@ import json
 import sys
 from collections.abc import Callable
 from contextlib import redirect_stdout
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from .blobs import MAX_UPLOAD_BYTES
-from .config import parse_timeout_seconds, parser_memory_limit_bytes
+from .chunks import Chunk, split_document
+from .config import (
+    parse_timeout_seconds,
+    parser_memory_limit_bytes,
+    parser_output_limit_bytes,
+)
 
 
 class ParseError(Exception):
@@ -24,6 +29,12 @@ class ParsedDocument:
     # Sorted, non-overlapping, half-open character ranges in markdown.
     pages: tuple[tuple[int, int, int], ...] = ()
     scanned_page_count: int | None = None
+
+
+@dataclass(frozen=True)
+class ChunkedDocument:
+    chunks: list[Chunk]
+    scanned_page_count: int | None
 
 
 def parse_utf8(path: Path) -> ParsedDocument:
@@ -109,6 +120,7 @@ EXTENSIONS = {
 # A 600-page born-digital book takes about 20 seconds; the limit leaves room
 # for larger files within the upload size cap.
 PARSE_TIMEOUT = parse_timeout_seconds()
+PARSER_OUTPUT_LIMIT = parser_output_limit_bytes()
 
 
 def source_type(path: str, filename: str, content_type: str) -> str:
@@ -126,23 +138,33 @@ def parser_command(kind: str, blob: Path) -> tuple[str, ...]:
     return sys.executable, "-m", "kb_service.parsers", kind, str(blob)
 
 
-async def parse_document(kind: str, blob: Path) -> ParsedDocument:
+async def parse_document(kind: str, blob: Path) -> ChunkedDocument:
     process = await asyncio.create_subprocess_exec(
         *parser_command(kind, blob.resolve()),
         cwd=Path(__file__).resolve().parents[1],
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
     )
-    output = asyncio.create_task(process.communicate())
+    pipe = process.stdout
+    assert pipe is not None  # stdout=PIPE
     try:
         async with asyncio.timeout(PARSE_TIMEOUT):
-            stdout, _ = await asyncio.shield(output)
-    except (TimeoutError, asyncio.CancelledError) as error:
+            try:
+                await pipe.readexactly(PARSER_OUTPUT_LIMIT + 1)
+            except asyncio.IncompleteReadError as eof:
+                stdout = eof.partial
+            else:
+                raise ParseError("parser output exceeds byte limit")
+            await process.wait()
+    except (ParseError, TimeoutError, asyncio.CancelledError) as error:
         try:
             process.kill()
         except ProcessLookupError:
             pass
-        await output
+        # Drain in bounded reads so a paused pipe can close and wait() can finish.
+        while await pipe.read(64 * 1024):
+            pass
+        await process.wait()
         if isinstance(error, TimeoutError):
             raise ParseError("parser timed out") from error
         raise
@@ -157,9 +179,8 @@ async def parse_document(kind: str, blob: Path) -> ParsedDocument:
         raise ParseError(
             payload["error"], scanned_page_count=payload.get("scanned_page_count")
         )
-    return ParsedDocument(
-        payload["markdown"],
-        tuple(tuple(span) for span in payload["pages"]),
+    return ChunkedDocument(
+        [Chunk(**chunk) for chunk in payload["chunks"]],
         payload["scanned_page_count"],
     )
 
@@ -194,6 +215,17 @@ def main(kind: str, filename: str) -> None:
                 "document contains a NUL character",
                 scanned_page_count=parsed.scanned_page_count,
             )
+        chunks = split_document(parsed)
+        if not chunks:
+            raise ParseError(
+                "document contains no text",
+                scanned_page_count=parsed.scanned_page_count,
+            )
+        payload = {
+            "chunks": [asdict(chunk) for chunk in chunks],
+            "scanned_page_count": parsed.scanned_page_count,
+        }
+        output = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     except UnicodeDecodeError:
         payload = {"error": "document must be UTF-8"}
     except ParseError as error:
@@ -203,12 +235,9 @@ def main(kind: str, filename: str) -> None:
     except OSError:
         payload = {"error": "original file could not be read"}
     else:
-        payload = {
-            "markdown": parsed.markdown,
-            "pages": parsed.pages,
-            "scanned_page_count": parsed.scanned_page_count,
-        }
-    print(json.dumps(payload, ensure_ascii=True))
+        sys.stdout.buffer.write(output)
+        return
+    print(json.dumps(payload))
 
 
 if __name__ == "__main__":

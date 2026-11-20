@@ -25,7 +25,41 @@ docker compose -f deploy/docker-compose.yml exec postgres psql -U gw -d gw -c 't
 
 Compose 等 ParadeDB（PG 17）健康，依次执行 `gw` 与 `kb` 迁移，再启动网关和知识库。数据库保存在 `pgdata` 卷中，知识库原文件存储目录挂载 `kbdata` 卷。网关经 Compose 网络连接 `kb:50051`，知识库 gRPC 端口只在该网络内监听。网关管理调用与知识库回调使用同一个内部服务令牌。打开面板的「文档」可上传文件、查看入库任务并预览切块。容器内使用镜像附带的 `config.example.yaml`，运行配置可挂载到 `/app/config.yaml`；`deploy/.env` 可选，供运行时环境变量使用。开发库用户名和密码均为 `gw`，数据库端口只绑定本机。
 
-本地开发：
+### 从 0.3.0 升级到 0.4.0
+
+ParadeDB 需要用自己的镜像初始化新卷，以安装扩展并使用新镜像的排序规则。0.3.0 的 pgvector 数据卷仅由旧镜像打开。需要保留历史请求时，在 0.4.0 仓库根目录执行以下步骤。将旧 Compose 文件路径、旧项目名和新项目名换成实际值。新项目须使用尚未初始化的 `pgdata` 卷。
+
+```bash
+set -e
+umask 077
+old_compose=/path/to/0.3.0/deploy/docker-compose.yml
+old_project=deploy
+new_project=gateway040
+dump=./gateway-0.3.0.dump
+
+# 停止旧网关写入，用 0.3.0 镜像的 pg_dump 导出整个 gw 数据库。
+docker compose -p "$old_project" -f "$old_compose" stop gateway
+docker compose -p "$old_project" -f "$old_compose" up -d --wait postgres
+docker compose -p "$old_project" -f "$old_compose" exec -T postgres \
+  pg_dump -U gw -d gw -Fc > "$dump"
+docker compose -p "$old_project" -f "$old_compose" stop postgres
+
+# 首先只启动 ParadeDB，在启动 migrate 前恢复 gw schema 和 goose 版本表。
+docker compose -p "$new_project" -f deploy/docker-compose.yml up -d --wait postgres
+docker compose -p "$new_project" -f deploy/docker-compose.yml exec -T postgres \
+  pg_restore -U gw -d gw --single-transaction --no-owner --no-privileges < "$dump"
+
+# 在启动服务前完成下文的自定义配置更新。
+docker compose -p "$new_project" -f deploy/docker-compose.yml up -d --build --wait
+curl --retry 10 --retry-connrefused -fsS http://localhost:8080/readyz
+docker compose -p "$new_project" -f deploy/docker-compose.yml exec kb python -m kb_service.healthcheck
+```
+
+恢复会保留 `public.goose_version_gw`，这样 `migrate` 从旧库的网关迁移位置继续，再执行知识库迁移。网关就绪后可在 `/admin/requests` 查看旧记录。保留备份和旧卷，回退时先停止新项目，再用原 0.3.0 Compose 文件和项目名启动旧服务。回退后旧库的请求历史截止于导出时刻。无需保留数据的开发环境可以直接用新项目名初始化，再启动服务。
+
+继续挂载自定义的 0.3.0 网关配置时，在现有 `auth` 中加上 `kb_service_token_env: GW_KB_SERVICE_TOKEN`。再按 [配置示例](config.example.yaml) 加入 `protocol: embedding` 的上游，以及使用该上游的 `embed-default` 能力，配置可达的 1024 维 embedding 模型。如果只运行模型网关，可继续使用原 0.3.0 配置，用 `GW_KB_ADDRESS= docker compose -p "$new_project" -f deploy/docker-compose.yml up -d --build gateway` 清空知识库地址并只启动网关及其迁移依赖。
+
+### 本地开发
 
 ```bash
 mise install
@@ -39,7 +73,7 @@ mise exec -- go run ./cmd/gateway
 
 `GW_LISTEN`、`GW_DATABASE_URL`、`GW_AUTH_STATIC_TOKEN`、`GW_KB_ADDRESS` 覆盖 YAML 对应字段，空环境变量也参与覆盖。启动校验失败会退出并报告字段名。`auth.static_token` 保护 `/v1/*`、`/admin/*` 与 `/api/kb/*`，使用 `Authorization: Bearer <token>`；留空时放行并归属 default/me。`X-Client` 与 `X-Trace-Id` 写入请求记录。`/healthz` 检查进程存活，`/readyz` 在两秒内检查 PostgreSQL。响应头 `X-Request-Id` 与请求 context、JSON 请求日志共享新生成的 ID。
 
-执行上述命令后，在另一个终端启动本地知识库进程。知识库进程使用 `KB_DATABASE_URL`、`KB_SERVICE_TOKEN`、`KB_STORAGE_DIR` 和 `KB_GATEWAY_URL`。`KB_LISTEN` 默认是 `127.0.0.1:50051`。gRPC 请求（含健康检查）在 metadata 中发送 `authorization: Bearer <令牌>`。Compose 提供本地开发令牌，部署时在运行 Compose 的环境中设置 `KB_SERVICE_TOKEN`，两端会收到同一个值。直接运行网关时，`kb.address` 默认指向本地知识库，`GW_KB_SERVICE_TOKEN` 必须与知识库的 `KB_SERVICE_TOKEN` 相同。仅启用模型网关时，将 `kb.address` 与 `auth.kb_service_token_env` 留空。
+执行上述命令后，在另一个终端启动本地知识库进程。知识库进程使用 `KB_DATABASE_URL`、`KB_SERVICE_TOKEN`、`KB_STORAGE_DIR` 和 `KB_GATEWAY_URL`。`KB_LISTEN` 默认是 `127.0.0.1:50051`。gRPC 请求（含健康检查）在 metadata 中发送 `authorization: Bearer <令牌>`。Compose 在未设置 `KB_SERVICE_TOKEN` 时使用开发令牌 `local-kb-development`，门锁启用时网关拒绝该值。配置门锁时，在运行 Compose 的环境中设置自选的 `KB_SERVICE_TOKEN`，Compose 把同一个值传给两端。直接运行网关时，`kb.address` 默认指向本地知识库，`GW_KB_SERVICE_TOKEN` 必须与知识库的 `KB_SERVICE_TOKEN` 相同。仅启用模型网关时，将 `kb.address` 与 `auth.kb_service_token_env` 留空。
 
 ```bash
 export KB_DATABASE_URL='postgres://gw:gw@127.0.0.1:5432/gw?sslmode=disable'
@@ -49,9 +83,9 @@ export KB_GATEWAY_URL=http://127.0.0.1:8080
 PYTHONPATH=kb:kb/generated mise exec -- uv run --project kb --locked python -m kb_service
 ```
 
-知识库进程同时运行 gRPC 服务与两个入库 worker。客户端应先提交上传元数据和父请求 ID，再以小于 gRPC 单帧限制的分片传输 Markdown、纯文本、HTML 或带文字层的 PDF。单文件上限为 10 MiB。解析在子进程中执行，`KB_PARSE_TIMEOUT_SECONDS`（默认 120）限定时长，Linux 上 `KB_PARSER_MEMORY_MIB`（默认 512）限定地址空间。`CreateDocument` 返回 `job_id` 后，用 `GetJob` 查询入库结果。`List` 返回生效版本和最新任务，`Read` 根据 `kb://<path>` 分块读取生效正文。worker 使用 `KB_GATEWAY_URL` 调用网关的 `embed-default`，原文件保存在 `KB_STORAGE_DIR`。
+知识库进程同时运行 gRPC 服务与两个入库 worker。客户端应先提交上传元数据和父请求 ID，再以小于 gRPC 单帧限制的分片传输 Markdown、纯文本、HTML 或带文字层的 PDF。单文件上限为 10 MiB。文件解析、结构分析与切块在同一子进程执行，`KB_PARSE_TIMEOUT_SECONDS`（默认 120）限定时长，Linux 上 `KB_PARSER_MEMORY_MIB`（默认 512）限定地址空间。主进程以 `KB_PARSER_OUTPUT_MIB`（默认 32）限制回传的字节数，超限时任务失败。`CreateDocument` 返回 `job_id` 后，用 `GetJob` 查询入库结果。`List` 返回生效版本和最新任务，`Read` 根据 `kb://<path>` 分块读取生效正文。worker 使用 `KB_GATEWAY_URL` 调用网关的 `embed-default`，原文件保存在 `KB_STORAGE_DIR`。
 
-知识库进程同时定时清理过期的软删文档、旧版本块和无引用原文件。`KB_CLEANUP_RETENTION_SECONDS` 默认 `604800`（7 天），`KB_CLEANUP_INTERVAL_SECONDS` 默认 `3600`（1 小时）。两项均使用正整数秒。
+单实例知识库在接受上传前回收存储目录中遗留的 `.upload-*` 暂存文件。运行期间定时清理过期的软删文档、旧版本块和无引用原文件。`KB_CLEANUP_RETENTION_SECONDS` 默认 `604800`（7 天），`KB_CLEANUP_INTERVAL_SECONDS` 默认 `3600`（1 小时）。两项均使用正整数秒。
 
 `mise run proto:generate` 更新 Go 和 Python 绑定。`mise run check` 使用 Docker 跑 Go 和知识库的真实数据库集成测试，同时检查 lint、契约生成一致性与 CI 规则。
 
@@ -61,7 +95,7 @@ PYTHONPATH=kb:kb/generated mise exec -- uv run --project kb --locked python -m k
 
 `embed-default` 经非流式 `POST /v1/embeddings` 调用 1024 维的 `BAAI/bge-m3`。示例的 `base_url` 面向 Compose：网关容器经 `host.docker.internal` 访问宿主机端口（Compose 为网关声明了 `host-gateway` 映射，Linux 上同样可用）；直接在宿主机运行网关时改为 `127.0.0.1`。示例的 embedding 上游未设 `api_key_env`，网关不发送 `Authorization`；服务开启鉴权时为该上游设置 `api_key_env` 并注入对应环境变量。`GET /v1/models` 列出能力名，调用入口按能力种类校验模型。
 
-启用知识库回调时，将 `auth.kb_service_token_env` 设为保存内部服务令牌的环境变量名，例如 `GW_KB_SERVICE_TOKEN`。网关启动时读取令牌，其值须非空且与门锁令牌不同。知识库回调时用该令牌做 Bearer 认证，并传入 `X-Parent-Request-Id`。请求详情可查看归属、调用方、尝试结果及子请求，父子请求 ID 均可点击跳转。
+启用知识库回调时，将 `auth.kb_service_token_env` 设为保存内部服务令牌的环境变量名，例如 `GW_KB_SERVICE_TOKEN`。网关启动时读取令牌。启用门锁后，服务令牌必须是有别于门锁和开发默认值的非空值。知识库回调时用该令牌做 Bearer 认证，并传入 `X-Parent-Request-Id`。请求详情可查看归属、调用方、尝试结果及子请求，父子请求 ID 均可点击跳转。
 
 代理按候选顺序最多尝试三次。首个有效内容前暂存响应，连接失败、429、5xx 或提前断流等故障触发回退，400 等上游请求错误直接返回。流式有效内容提交后发生断流时，代理按客户端协议发送错误帧。每个上游 ID 的 `max_concurrency` 限制进程内在途尝试数。容量满时跳过该候选，全部候选因容量满跳过时返回 429 `upstream_capacity`。
 

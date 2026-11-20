@@ -30,6 +30,7 @@ services:
       dockerfile: deploy/kb.Dockerfile
     environment:
       KB_DATABASE_URL: postgres://gw:gw@postgres:5432/gw?sslmode=disable
+      # 开发默认值与 internal/config 的 DevelopmentKBServiceToken 一致；设置门锁时必须改用自己的令牌。
       KB_SERVICE_TOKEN: ${KB_SERVICE_TOKEN:-local-kb-development}
       KB_STORAGE_DIR: /data
       KB_GATEWAY_URL: http://gateway:8080
@@ -57,7 +58,7 @@ services:
     environment:
       GW_DATABASE_URL: postgres://gw:gw@postgres:5432/gw?sslmode=disable
       GIN_MODE: release
-      GW_KB_ADDRESS: kb:50051
+      GW_KB_ADDRESS: ${GW_KB_ADDRESS-kb:50051}
       GW_KB_SERVICE_TOKEN: ${KB_SERVICE_TOKEN:-local-kb-development}
     extra_hosts:
       - "host.docker.internal:host-gateway"
