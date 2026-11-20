@@ -115,6 +115,11 @@ type Event struct {
 	Usage  Usage
 }
 
+// StartsOutput reports whether this event exposes effective content to the client.
+func (e Event) StartsOutput() bool {
+	return e.Kind == EventToolCallStart || ((e.Kind == EventTextDelta || e.Kind == EventReasoningDelta) && e.Text != "")
+}
+
 type Result struct {
 	Parts []Part
 	Stop  StopReason

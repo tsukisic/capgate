@@ -92,7 +92,7 @@ func (o candidateOutput) Consume(ev ir.Event) error {
 	if err := o.clientOutput.Consume(ev); err != nil {
 		return err
 	}
-	if o.stream && (ev.Kind == ir.EventTextDelta || ev.Kind == ir.EventReasoningDelta || ev.Kind == ir.EventToolCallStart) {
+	if o.stream && ev.StartsOutput() {
 		return o.delivery.commit()
 	}
 	return nil

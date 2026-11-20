@@ -133,14 +133,6 @@ func newUpstreamRequest(ctx context.Context, candidate route.Candidate, body []b
 
 func copyBody(w http.ResponseWriter, reader io.Reader, status int, a *call.Attempt) call.Status {
 	data, readErr := io.ReadAll(reader)
-	var valid bool
-	if a.Protocol == protocol.ProtocolEmbedding {
-		valid = readErr == nil && status >= 200 && status < 300 && observeEmbedding(data, a)
-	} else {
-		observer := newObserver(a)
-		_ = observer.decoder.DecodeResponse(data, observer.emit)
-		valid = json.Valid(data) && !observer.decoder.Failed()
-	}
 	if status < 200 || status >= 300 {
 		if _, err := w.Write(data); err != nil {
 			return call.StatusClientWriteError
@@ -148,9 +140,23 @@ func copyBody(w http.ResponseWriter, reader io.Reader, status int, a *call.Attem
 		return call.StatusUpstreamError
 	}
 	// Read and decode the complete response before committing the client response.
-	if readErr != nil || !valid {
+	if readErr != nil {
 		return call.StatusUpstreamError
 	}
+	if a.Protocol == protocol.ProtocolEmbedding {
+		if !observeEmbedding(data, a) {
+			return call.StatusUpstreamError
+		}
+	} else if !json.Valid(data) {
+		return call.StatusUpstreamError
+	} else {
+		decoder := newResponseObserver(a.Protocol)
+		_ = decoder.DecodeResponse(data, func(ev ir.Event) { observeEvent(a, ev) })
+		if decoder.Failed() {
+			return call.StatusUpstreamError
+		}
+	}
+
 	if err := commitResponse(w); err != nil {
 		return call.StatusClientWriteError
 	}
@@ -164,7 +170,7 @@ func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelFu
 	idle := newIdleTimer(cancel, timeout)
 	defer idle.stop()
 	lines := sse.NewLineReader(reader, idle.reset)
-	observer := newObserver(a)
+	decoder := newResponseObserver(a.Protocol)
 	var framer sse.Framer
 	var readErr error
 	for {
@@ -180,8 +186,8 @@ func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelFu
 		}
 		if complete {
 			// Observation never interrupts forwarding: a frame the observer cannot decode is still sent to the client.
-			_ = observer.decoder.Observe(frame, func(ev ir.Event) {
-				observer.emit(ev)
+			_ = decoder.Observe(frame, func(ev ir.Event) {
+				observeEvent(a, ev)
 				if ev.Kind == ir.EventError {
 					message = ev.Text
 				}
@@ -202,10 +208,10 @@ func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelFu
 			if err := http.NewResponseController(w).Flush(); err != nil {
 				return call.StatusClientWriteError, message
 			}
-			if observer.decoder.Failed() {
+			if decoder.Failed() {
 				return call.StatusUpstreamError, message
 			}
-			if observer.decoder.Completed() {
+			if decoder.Completed() {
 				return call.StatusSucceeded, message
 			}
 		}
@@ -256,27 +262,20 @@ func (idle *idleTimer) expired() bool {
 }
 func (idle *idleTimer) stop() { idle.timer.Stop() }
 
-type observer struct {
-	decoder responseObserver
-	emit    func(ir.Event)
+func newResponseObserver(proto protocol.Protocol) responseObserver {
+	if proto == protocol.ProtocolResponses {
+		return &responses.Observer{}
+	}
+	return &chat.Observer{}
 }
 
-func newObserver(a *call.Attempt) *observer {
-	o := &observer{decoder: &chat.Observer{}}
-	if a.Protocol == protocol.ProtocolResponses {
-		o.decoder = &responses.Observer{}
+func observeEvent(a *call.Attempt, ev ir.Event) {
+	if ev.Kind == ir.EventUsage {
+		a.Usage = &call.Usage{PromptTokens: ev.Usage.InputTokens, CompletionTokens: ev.Usage.OutputTokens, TotalTokens: ev.Usage.TotalTokens}
 	}
-	o.emit = func(e ir.Event) {
-		switch e.Kind {
-		case ir.EventTextDelta, ir.EventReasoningDelta, ir.EventToolCallStart:
-			if a.FirstOutputAt == nil {
-				a.FirstOutputAt = new(time.Now())
-			}
-		case ir.EventUsage:
-			a.Usage = &call.Usage{PromptTokens: e.Usage.InputTokens, CompletionTokens: e.Usage.OutputTokens, TotalTokens: e.Usage.TotalTokens}
-		}
+	if ev.StartsOutput() && a.FirstOutputAt == nil {
+		a.FirstOutputAt = new(time.Now())
 	}
-	return o
 }
 
 type responseObserver interface {

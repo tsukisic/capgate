@@ -198,7 +198,7 @@ func (p *Proxy) dispatchCandidate(delivery *bufferedResponse, r *http.Request, c
 		output = responses.NewOutput(delivery, c.Stream, c.ID, c.Capability, c.StartedAt.Unix(), request.Custom)
 	}
 	bufferedOutput := candidateOutput{clientOutput: output, delivery: delivery, stream: c.Stream}
-	out := p.forwardCrossProtocol(r, candidate, body, source, bufferedOutput)
+	out := p.forwardCrossProtocol(r, candidate, body, source, c.Stream, bufferedOutput)
 	return candidateResult{Outcome: out, failure: output}
 }
 

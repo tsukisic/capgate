@@ -28,7 +28,7 @@ func TestResponsesReplay(t *testing.T) {
 	defer upstream.Close()
 	for _, stream := range []bool{false, true} {
 		writer := httptest.NewRecorder()
-		out := newTestProxy().forwardCrossProtocol(httptest.NewRequest("POST", "/", nil), route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY", Protocol: "chat"}}, []byte(`{}`), chat.EventReader{}, responses.NewOutput(writer, stream, "test", "m", time.Now().Unix(), nil))
+		out := newTestProxy().forwardCrossProtocol(httptest.NewRequest("POST", "/", nil), route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY", Protocol: "chat"}}, []byte(`{}`), chat.EventReader{}, stream, responses.NewOutput(writer, stream, "test", "m", time.Now().Unix(), nil))
 		if out.Status != call.StatusSucceeded || out.Usage == nil || out.Usage.TotalTokens == 0 || out.FirstOutputAt == nil || out.Attempts[0].FirstByteAt == nil || out.FirstOutputAt.Before(*out.Attempts[0].FirstByteAt) {
 			t.Fatalf("%+v", out)
 		}
@@ -54,7 +54,7 @@ func TestResponsesCancel(t *testing.T) {
 	defer cancel()
 	done := make(chan call.Outcome, 1)
 	go func() {
-		done <- newTestProxy().forwardCrossProtocol(httptest.NewRequest("POST", "/", nil).WithContext(ctx), route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY"}}, []byte(`{}`), chat.EventReader{}, responses.NewOutput(httptest.NewRecorder(), true, "test", "m", time.Now().Unix(), nil))
+		done <- newTestProxy().forwardCrossProtocol(httptest.NewRequest("POST", "/", nil).WithContext(ctx), route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY"}}, []byte(`{}`), chat.EventReader{}, true, responses.NewOutput(httptest.NewRecorder(), true, "test", "m", time.Now().Unix(), nil))
 	}()
 	select {
 	case <-started:
@@ -117,9 +117,26 @@ func TestCrossFailureBeforeClientOutput(t *testing.T) {
 			if out.Status != call.StatusBrokenStream || writer.Code != tc.want {
 				t.Fatalf("%s HTTP %d %s", out.Status, writer.Code, writer.Body.String())
 			}
+			if tc.want == http.StatusBadGateway && (out.FirstOutputAt != nil || out.RequestStatus() != call.RequestUpstreamFailed || !out.Attempts[0].Retryable()) {
+				t.Fatalf("private response classified as delivered: %+v", out)
+			}
 			if tc.want == http.StatusBadGateway && !strings.Contains(writer.Body.String(), `"code":"upstream_error"`) {
 				t.Fatalf("error body: %s", writer.Body.String())
 			}
 		})
+	}
+}
+
+func TestNonStreamShortBodyWithValidJSON(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "1024")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"partial"}}]}`)
+	}))
+	defer up.Close()
+	candidate := route.Candidate{Upstream: config.Upstream{Protocol: protocol.ProtocolChat, BaseURL: up.URL}}
+	writer := httptest.NewRecorder()
+	out := newTestProxy().DispatchCandidates(writer, httptest.NewRequest("POST", "/", nil), call.Call{Protocol: protocol.ProtocolChat}, []route.Candidate{candidate}, fallbackRequest(t, protocol.ProtocolChat, false))
+	if out.FirstOutputAt != nil || !out.Attempts[0].Retryable() || writer.Code != http.StatusBadGateway {
+		t.Fatalf("outcome=%+v HTTP %d", out, writer.Code)
 	}
 }
