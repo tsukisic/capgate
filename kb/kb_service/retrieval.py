@@ -1,7 +1,9 @@
 import asyncio
+from bisect import bisect_left
 from collections import deque
 from dataclasses import dataclass
 from fractions import Fraction
+from io import StringIO
 from itertools import pairwise
 
 from knowledge.v1 import knowledge_pb2 as pb
@@ -60,41 +62,50 @@ LOAD_CHUNKS = """
     WHERE hit.id = ANY (%s)
 """
 
-# A literal hit on a line also occurs in the original chunk. Regex anchors
-# and character classes must instead operate on the individual line.
+# The caller supplies source.text: a candidate chunk for a literal lookup,
+# or the reconstructed document for regexes that depend on line boundaries.
+MATCHING_LINES = f"""
+    SELECT line.line_ord,
+           line.start_offset + pos.first_char AS match_start,
+           line.start_offset + greatest(1, pos.after_match - 1) AS match_end,
+           substring(line.parts[1] FROM greatest(1, least(
+               length(line.parts[1]) - {GREP_LINE_CHARS} + 1, pos.first_char
+           )) FOR {GREP_LINE_CHARS}) AS excerpt
+    FROM (
+        SELECT parts, line_ord,
+               coalesce(sum(length(parts[1]) + length(parts[2])) OVER (
+                   ORDER BY line_ord ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+               ), 0) AS start_offset
+        FROM regexp_matches(source.text, '([^\r\n]*)(\r\n|\r|\n|$)', 'g')
+             WITH ORDINALITY AS split(parts, line_ord)
+    ) AS line
+    CROSS JOIN LATERAL (
+        SELECT regexp_instr(line.parts[1], %(pattern)s, 1, 1, 0, 'i') AS first_char,
+               regexp_instr(line.parts[1], %(pattern)s, 1, 1, 1, 'i') AS after_match
+    ) AS pos
+    WHERE (line.parts[1] <> '' OR line.parts[2] <> '') AND pos.first_char > 0
+"""
+
 GREP_LINES = f"""
     WITH visible AS ({VISIBLE_VERSIONS}), candidates AS MATERIALIZED (
         SELECT v.path, v.seq, c.version_id, c.ord, c.id, c.text, c.overlap_chars
         FROM visible AS v
         JOIN kb.chunks AS c ON c.version_id = v.id
-        WHERE (NOT %(literal)s OR c.text ~* %(pattern)s)
+        WHERE c.text ~* %(pattern)s
     )
-    SELECT c.path, c.seq, c.version_id, c.ord, c.overlap_chars, hit.end_offset,
-           CASE WHEN length(line.parts[1]) <= {GREP_LINE_CHARS} THEN line.parts[1]
-                ELSE substring(line.parts[1] FROM greatest(1, least(
-                    length(line.parts[1]) - {GREP_LINE_CHARS} + 1,
-                    regexp_instr(line.parts[1], %(pattern)s, 1, 1, 0, 'i')
-                )) FOR {GREP_LINE_CHARS})
-           END
-    FROM candidates AS c
-    CROSS JOIN LATERAL (
-        SELECT parts, line_ord,
-               coalesce(sum(length(parts[1]) + length(parts[2])) OVER (
-                   ORDER BY line_ord ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
-               ), 0) AS start_offset
-        FROM regexp_matches(c.text, '([^\r\n]*)(\r\n|\r|\n|$)', 'g')
-             WITH ORDINALITY AS split(parts, line_ord)
-    ) AS line
-    CROSS JOIN LATERAL (
-        SELECT regexp_instr(line.parts[1], %(pattern)s, 1, 1, 1, 'i') AS after_match
-    ) AS pos
-    CROSS JOIN LATERAL (
-        SELECT line.start_offset + greatest(1, pos.after_match - 1) AS end_offset
-    ) AS hit
-    WHERE (line.parts[1] <> '' OR line.parts[2] <> '')
-      AND pos.after_match > 0
-      AND hit.end_offset > coalesce(c.overlap_chars, 0)
-    ORDER BY c.path, c.ord, line.line_ord, c.id
+    SELECT source.path, source.seq, source.version_id, source.ord, source.overlap_chars,
+           hit.match_end, hit.excerpt
+    FROM candidates AS source
+    CROSS JOIN LATERAL ({MATCHING_LINES}) AS hit
+    WHERE hit.match_end > coalesce(source.overlap_chars, 0)
+    ORDER BY source.path, source.ord, hit.line_ord, source.id
+"""
+
+REGEX_LINES = f"""
+    SELECT hit.match_start, hit.excerpt
+    FROM (SELECT %(text)s::text AS text) AS source
+    CROSS JOIN LATERAL ({MATCHING_LINES}) AS hit
+    ORDER BY hit.line_ord LIMIT %(remaining)s
 """
 
 
@@ -297,18 +308,68 @@ def passage_result(span, hit, scores, text, *, truncated=False):
     )
 
 
+async def grep_regex(db, scope, pattern, deadline):
+    response = pb.GrepResponse()
+    versions = await db.execute(
+        f"SELECT path, seq, id FROM ({VISIBLE_VERSIONS}) AS visible ORDER BY path",
+        scope,
+    )
+    async for path, seq, version_id in versions:
+        await set_statement_timeout(db, deadline)
+        chunks = await db.execute(
+            "SELECT ord, text, heading_path, overlap_chars FROM kb.chunks "
+            "WHERE version_id = %s ORDER BY ord",
+            (version_id,),
+        )
+        source = StringIO()
+        ends, ordinals = [], []
+        previous = previous_heading = None
+        async for ordinal, text, heading, overlap in chunks:
+            if overlap is None:
+                overlap = 0
+                if previous is not None and heading == previous_heading:
+                    overlap = legacy_overlap(previous, text)
+            source.write(text[overlap:])
+            ends.append(source.tell())
+            ordinals.append(ordinal)
+            previous, previous_heading = text, heading
+
+        await set_statement_timeout(db, deadline)
+        matches = await db.execute(
+            REGEX_LINES,
+            {
+                "text": source.getvalue(),
+                "pattern": pattern,
+                "remaining": GREP_LIMIT - len(response.matches),
+            },
+        )
+        async for start, excerpt in matches:
+            # PostgreSQL counts characters from one. A zero-width match at
+            # the very end belongs to the final chunk.
+            index = min(bisect_left(ends, start), len(ends) - 1)
+            response.matches.add(
+                uri=f"kb://{path}",
+                line=excerpt,
+                hit_chunk=ordinals[index],
+                version_seq=seq,
+            )
+        if len(response.matches) == GREP_LIMIT:
+            break
+    return response
+
+
 async def grep(db, scope, pattern, literal, deadline):
     await db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
     await set_statement_timeout(db, deadline)
     # Validate even if the scope contains no rows.
     await db.execute("SELECT '' ~* %s", (pattern,))
     response = pb.GrepResponse()
+    if not literal:
+        return await grep_regex(db, scope, pattern, deadline)
     legacy = {}
     async with db.cursor(name="grep_lines") as cursor:
         await set_statement_timeout(db, deadline)
-        await cursor.execute(
-            GREP_LINES, {**scope, "pattern": pattern, "literal": literal}
-        )
+        await cursor.execute(GREP_LINES, {**scope, "pattern": pattern})
         cursor.itersize = GREP_LIMIT
         async for (
             path,

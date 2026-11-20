@@ -391,3 +391,26 @@ async def test_grep_boundary_match_and_long_literal(client, settings):
     assert len(matches) == 1
     assert literal in matches[0].line
     assert len(matches[0].line) == retrieval.GREP_LINE_CHARS
+
+
+async def test_grep_regex_anchors_use_source_lines(client, settings):
+    overlap = "NEEDLE " + "word " * 49
+    async with await psycopg.AsyncConnection.connect(settings.database_url) as db:
+        doc = await seed_document(db, "anchor.md")
+        await seed_version(
+            db,
+            doc,
+            [
+                block("prefix " + overlap),
+                block(overlap + "suffix\r\nNEEDLE alone\n", overlap=len(overlap)),
+            ],
+        )
+
+    async def grep(pattern):
+        result = await client("Grep", pb.GrepRequest(pattern=pattern, regex=True))
+        return [(r.line, r.hit_chunk) for r in result.matches]
+
+    assert await grep("^NEEDLE.*suffix$") == []
+    assert await grep("word $") == []
+    assert await grep("^prefix .*suffix$") == [("prefix " + overlap + "suffix", 0)]
+    assert await grep("^NEEDLE alone$") == [("NEEDLE alone", 1)]
