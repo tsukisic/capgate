@@ -97,7 +97,13 @@ class Jobs:
             return True
 
     async def publish(
-        self, job: Job, chunks: list[Chunk], vectors: list[str], model: str
+        self,
+        job: Job,
+        chunks: list[Chunk],
+        vectors: list[str],
+        model: str,
+        *,
+        scanned_page_count: int | None = None,
     ) -> None:
         async with await psycopg.AsyncConnection.connect(
             self.database_url, connect_timeout=5
@@ -132,10 +138,11 @@ class Jobs:
             await db.execute(
                 """
                 UPDATE kb.document_versions
-                SET status = 'ready', embedding_model = %s, ready_at = now()
+                SET status = 'ready', embedding_model = %s, ready_at = now(),
+                    scanned_page_count = %s
                 WHERE id = %s
                 """,
-                (model, job.version_id),
+                (model, scanned_page_count, job.version_id),
             )
             if job.seq > published_seq:
                 await db.execute(
@@ -148,7 +155,13 @@ class Jobs:
             await mark_done(db, job)
 
     async def fail(
-        self, job: Job, error: str, *, retryable: bool, retry_after: float = 0
+        self,
+        job: Job,
+        error: str,
+        *,
+        retryable: bool,
+        retry_after: float = 0,
+        scanned_page_count: int | None = None,
     ) -> None:
         async with await psycopg.AsyncConnection.connect(
             self.database_url, connect_timeout=5
@@ -156,7 +169,7 @@ class Jobs:
             if not await lock_attempt(db, job):
                 return
             if not retryable or job.tries >= MAX_ATTEMPTS:
-                await mark_failed(db, job, error)
+                await mark_failed(db, job, error, scanned_page_count=scanned_page_count)
                 return
 
             delay = max(2 ** (job.tries - 1), retry_after)
@@ -230,10 +243,15 @@ async def mark_skipped(db, job: Job) -> None:
     await mark_done(db, job)
 
 
-async def mark_failed(db, job: Job, error: str) -> None:
+async def mark_failed(
+    db, job: Job, error: str, *, scanned_page_count: int | None = None
+) -> None:
     await db.execute(
-        "UPDATE kb.document_versions SET status = 'failed', error = %s WHERE id = %s",
-        (error, job.version_id),
+        """
+        UPDATE kb.document_versions
+        SET status = 'failed', error = %s, scanned_page_count = %s WHERE id = %s
+        """,
+        (error, scanned_page_count, job.version_id),
     )
     await db.execute(
         "UPDATE kb.ingest_jobs SET state = 'failed', lease_until = NULL, last_error = %s WHERE id = %s",

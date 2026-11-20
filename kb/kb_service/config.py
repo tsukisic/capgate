@@ -1,9 +1,21 @@
 import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 DEFAULT_CLEANUP_RETENTION_SECONDS = 7 * 24 * 60 * 60
 DEFAULT_CLEANUP_INTERVAL_SECONDS = 60 * 60
+
+
+def parser_memory_limit_bytes() -> int:
+    name = "KB_PARSER_MEMORY_MIB"
+    try:
+        limit = int(os.getenv(name, "512")) * 1024 * 1024
+    except ValueError as error:
+        raise ValueError(f"invalid {name}") from error
+    if not 0 < limit <= sys.maxsize:
+        raise ValueError(f"invalid {name}")
+    return limit
 
 
 def required_env(name: str) -> str:

@@ -3,12 +3,16 @@ name = "gateway-kb"
 version = "0.0.0"
 requires-python = "==3.12.*"
 dependencies = [
+    "beautifulsoup4==4.15.0",
     "grpcio==1.81.0",
     "grpcio-health-checking==1.81.0",
     "httpx==0.28.1",
     "markdown-it-py==4.0.0",
+    "markdownify==1.2.4",
     "protobuf==6.33.6",
     "psycopg[binary]==3.3.3",
+    "pymupdf==1.27.1",
+    "pymupdf4llm==0.3.4",
 ]
 
 [dependency-groups]

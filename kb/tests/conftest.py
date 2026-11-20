@@ -10,6 +10,7 @@ from threading import Thread
 
 import grpc
 import psycopg
+import pymupdf
 import pytest
 from knowledge.v1 import knowledge_pb2_grpc
 
@@ -20,6 +21,43 @@ from kb_service.worker import run_workers
 KB_ROOT = Path(__file__).resolve().parents[1]
 POSTGRES_IMAGE = "paradedb/paradedb:v0.26.0-pg17"
 TOKEN = "kb-integration-test"
+
+
+@pytest.fixture
+def make_pdf():
+    def generate(*, with_text=True, with_scan=True):
+        with pymupdf.open() as pdf:
+            if with_text:
+                page = pdf.new_page()
+                page.insert_text((72, 72), "Runbook", fontsize=24)
+                page.insert_text((72, 110), "Cache", fontsize=16)
+                page.insert_text((72, 140), "Watch memory usage.")
+                for y in (158, 180, 202):
+                    page.draw_line((72, y), (248, y))
+                for x in (72, 160, 248):
+                    page.draw_line((x, 158), (x, 202))
+                for x, y, text in (
+                    (78, 173, "Metric"),
+                    (166, 173, "Value"),
+                    (78, 195, "Memory"),
+                    (166, 195, "80%"),
+                ):
+                    page.insert_text((x, y), text)
+            if with_scan:
+                page = pdf.new_page()
+                image = pymupdf.Pixmap(
+                    pymupdf.csGRAY, pymupdf.IRect(0, 0, 32, 32), False
+                )
+                image.clear_with(120)
+                page.insert_image(pymupdf.Rect(72, 72, 300, 300), pixmap=image)
+            if with_text:
+                page = pdf.new_page()
+                page.insert_text((72, 72), "Recovery", fontsize=16)
+                page.insert_text((72, 102), "Run the diagnostic first.")
+                page.insert_text((72, 130), "redis-cli info", fontname="cour")
+            return pdf.tobytes()
+
+    return generate
 
 
 def docker(*args):

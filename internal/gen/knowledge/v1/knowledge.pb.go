@@ -656,8 +656,10 @@ type Document struct {
 	ActiveVersionSeq    *uint32                `protobuf:"varint,7,opt,name=active_version_seq,json=activeVersionSeq,proto3,oneof" json:"active_version_seq,omitempty"`
 	LatestJobState      JobState               `protobuf:"varint,8,opt,name=latest_job_state,json=latestJobState,proto3,enum=knowledge.v1.JobState" json:"latest_job_state,omitempty"`
 	LatestVersionSeq    *uint32                `protobuf:"varint,9,opt,name=latest_version_seq,json=latestVersionSeq,proto3,oneof" json:"latest_version_seq,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	// Present for an active PDF version.
+	ActiveScannedPageCount *uint32 `protobuf:"varint,10,opt,name=active_scanned_page_count,json=activeScannedPageCount,proto3,oneof" json:"active_scanned_page_count,omitempty"`
+	unknownFields          protoimpl.UnknownFields
+	sizeCache              protoimpl.SizeCache
 }
 
 func (x *Document) Reset() {
@@ -749,6 +751,13 @@ func (x *Document) GetLatestJobState() JobState {
 func (x *Document) GetLatestVersionSeq() uint32 {
 	if x != nil && x.LatestVersionSeq != nil {
 		return *x.LatestVersionSeq
+	}
+	return 0
+}
+
+func (x *Document) GetActiveScannedPageCount() uint32 {
+	if x != nil && x.ActiveScannedPageCount != nil {
+		return *x.ActiveScannedPageCount
 	}
 	return 0
 }
@@ -1066,13 +1075,15 @@ func (x *GetJobRequest) GetJobId() string {
 }
 
 type GetJobResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	JobId         string                 `protobuf:"bytes,1,opt,name=job_id,json=jobId,proto3" json:"job_id,omitempty"`
-	State         JobState               `protobuf:"varint,2,opt,name=state,proto3,enum=knowledge.v1.JobState" json:"state,omitempty"`
-	Error         string                 `protobuf:"bytes,3,opt,name=error,proto3" json:"error,omitempty"`
-	VersionSeq    uint32                 `protobuf:"varint,4,opt,name=version_seq,json=versionSeq,proto3" json:"version_seq,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	JobId      string                 `protobuf:"bytes,1,opt,name=job_id,json=jobId,proto3" json:"job_id,omitempty"`
+	State      JobState               `protobuf:"varint,2,opt,name=state,proto3,enum=knowledge.v1.JobState" json:"state,omitempty"`
+	Error      string                 `protobuf:"bytes,3,opt,name=error,proto3" json:"error,omitempty"`
+	VersionSeq uint32                 `protobuf:"varint,4,opt,name=version_seq,json=versionSeq,proto3" json:"version_seq,omitempty"`
+	// Present when PDF text-layer detection completed, including all-scan failures.
+	ScannedPageCount *uint32 `protobuf:"varint,5,opt,name=scanned_page_count,json=scannedPageCount,proto3,oneof" json:"scanned_page_count,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *GetJobResponse) Reset() {
@@ -1129,6 +1140,13 @@ func (x *GetJobResponse) GetError() string {
 func (x *GetJobResponse) GetVersionSeq() uint32 {
 	if x != nil {
 		return x.VersionSeq
+	}
+	return 0
+}
+
+func (x *GetJobResponse) GetScannedPageCount() uint32 {
+	if x != nil && x.ScannedPageCount != nil {
+		return *x.ScannedPageCount
 	}
 	return 0
 }
@@ -1355,7 +1373,7 @@ const file_knowledge_v1_knowledge_proto_rawDesc = "" +
 	"\vListRequest\x12\x1b\n" +
 	"\x06prefix\x18\x01 \x01(\tH\x00R\x06prefix\x88\x01\x01\x12\x12\n" +
 	"\x04tags\x18\x02 \x03(\tR\x04tagsB\t\n" +
-	"\a_prefix\"\xae\x03\n" +
+	"\a_prefix\"\x8c\x04\n" +
 	"\bDocument\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x14\n" +
 	"\x05title\x18\x02 \x01(\tR\x05title\x12\x12\n" +
@@ -1367,9 +1385,12 @@ const file_knowledge_v1_knowledge_proto_rawDesc = "" +
 	"\x15active_version_status\x18\x06 \x01(\tR\x13activeVersionStatus\x121\n" +
 	"\x12active_version_seq\x18\a \x01(\rH\x00R\x10activeVersionSeq\x88\x01\x01\x12@\n" +
 	"\x10latest_job_state\x18\b \x01(\x0e2\x16.knowledge.v1.JobStateR\x0elatestJobState\x121\n" +
-	"\x12latest_version_seq\x18\t \x01(\rH\x01R\x10latestVersionSeq\x88\x01\x01B\x15\n" +
+	"\x12latest_version_seq\x18\t \x01(\rH\x01R\x10latestVersionSeq\x88\x01\x01\x12>\n" +
+	"\x19active_scanned_page_count\x18\n" +
+	" \x01(\rH\x02R\x16activeScannedPageCount\x88\x01\x01B\x15\n" +
 	"\x13_active_version_seqB\x15\n" +
-	"\x13_latest_version_seq\"f\n" +
+	"\x13_latest_version_seqB\x1c\n" +
+	"\x1a_active_scanned_page_count\"f\n" +
 	"\fListResponse\x12 \n" +
 	"\vdirectories\x18\x01 \x03(\tR\vdirectories\x124\n" +
 	"\tdocuments\x18\x02 \x03(\v2\x16.knowledge.v1.DocumentR\tdocuments\"\x89\x02\n" +
@@ -1391,13 +1412,15 @@ const file_knowledge_v1_knowledge_proto_rawDesc = "" +
 	"\x16CreateDocumentResponse\x12\x15\n" +
 	"\x06job_id\x18\x01 \x01(\tR\x05jobId\"&\n" +
 	"\rGetJobRequest\x12\x15\n" +
-	"\x06job_id\x18\x01 \x01(\tR\x05jobId\"\x8c\x01\n" +
+	"\x06job_id\x18\x01 \x01(\tR\x05jobId\"\xd6\x01\n" +
 	"\x0eGetJobResponse\x12\x15\n" +
 	"\x06job_id\x18\x01 \x01(\tR\x05jobId\x12,\n" +
 	"\x05state\x18\x02 \x01(\x0e2\x16.knowledge.v1.JobStateR\x05state\x12\x14\n" +
 	"\x05error\x18\x03 \x01(\tR\x05error\x12\x1f\n" +
 	"\vversion_seq\x18\x04 \x01(\rR\n" +
-	"versionSeq\"+\n" +
+	"versionSeq\x121\n" +
+	"\x12scanned_page_count\x18\x05 \x01(\rH\x00R\x10scannedPageCount\x88\x01\x01B\x15\n" +
+	"\x13_scanned_page_count\"+\n" +
 	"\x15DeleteDocumentRequest\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\"\x18\n" +
 	"\x16DeleteDocumentResponse\";\n" +
@@ -1511,6 +1534,7 @@ func file_knowledge_v1_knowledge_proto_init() {
 		(*CreateDocumentRequest_Metadata)(nil),
 		(*CreateDocumentRequest_Data)(nil),
 	}
+	file_knowledge_v1_knowledge_proto_msgTypes[16].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{

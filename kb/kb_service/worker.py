@@ -54,33 +54,50 @@ class Worker:
             await asyncio.gather(attempt, heartbeat, return_exceptions=True)
 
     async def ingest(self, job: Job) -> None:
+        scanned_page_count = None
         try:
             if await self.jobs.skip_duplicate(job):
                 return
             parsed = await parse_document(
                 job.source_type, self.storage_dir / job.blob_path
             )
+            scanned_page_count = parsed.scanned_page_count
             chunks = await asyncio.to_thread(split_document, parsed)
             if not chunks:
-                raise ParseError("document contains no text")
+                raise ParseError(
+                    "document contains no text", scanned_page_count=scanned_page_count
+                )
             model, vectors = await self.embeddings.embed(
                 chunks, job.title or job.path, job.parent_request_id
             )
-            await self.jobs.publish(job, chunks, vectors, model)
+            await self.jobs.publish(
+                job, chunks, vectors, model, scanned_page_count=scanned_page_count
+            )
         except ParseError as error:
-            await self.jobs.fail(job, str(error), retryable=False)
+            await self.jobs.fail(
+                job,
+                str(error),
+                retryable=False,
+                scanned_page_count=error.scanned_page_count,
+            )
         except EmbeddingError as error:
             await self.jobs.fail(
                 job,
                 str(error),
                 retryable=error.retryable,
                 retry_after=error.retry_after,
+                scanned_page_count=scanned_page_count,
             )
         except (psycopg.Error, OSError) as error:
             logger.warning(
                 "ingest attempt %s failed (%s)", job.id, type(error).__name__
             )
-            await self.jobs.fail(job, "ingest storage operation failed", retryable=True)
+            await self.jobs.fail(
+                job,
+                "ingest storage operation failed",
+                retryable=True,
+                scanned_page_count=scanned_page_count,
+            )
 
 
 async def run_workers(settings: Settings) -> None:
