@@ -59,6 +59,12 @@ docker compose -p "$new_project" -f deploy/docker-compose.yml exec kb python -m 
 
 继续挂载自定义的 0.3.0 网关配置时，在现有 `auth` 中加上 `kb_service_token_env: GW_KB_SERVICE_TOKEN`。再按 [配置示例](config.example.yaml) 加入 `protocol: embedding` 的上游，以及使用该上游的 `embed-default` 能力，配置可达的 1024 维 embedding 模型。如果只运行模型网关，可继续使用原 0.3.0 配置，用 `GW_KB_ADDRESS= docker compose -p "$new_project" -f deploy/docker-compose.yml up -d --build gateway` 清空知识库地址并只启动网关及其迁移依赖。
 
+### 从 0.4.0 升级到 1.0.0
+
+沿用 0.4.0 的 Compose 项目名、`pgdata` 和 `kbdata` 两个卷，在 1.0.0 目录按上面的运行命令重建并启动服务。迁移为知识库块追加重叠长度列。知识库启动后会从保留的原件恢复旧文档的重叠长度；恢复期间仍可按块读取，检索遇到待恢复数据时提示稍后重试。
+
+如果同一文档持续无法检索，用 `docker compose -f deploy/docker-compose.yml logs kb` 查看恢复失败的版本及原因，并确认挂载了对应的原件卷。回退时用同一项目名和数据卷启动 0.4.0 服务，保留新增列。回退期间写入的文档会在下次启动 1.0.0 后恢复重叠长度。
+
 ### 本地开发
 
 ```bash
