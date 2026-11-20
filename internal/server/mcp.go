@@ -36,10 +36,10 @@ func RegisterMCP(r *gin.RouterGroup, client *kb.Client, accounting *ledger.Ledge
 		return server
 	}, &mcp.StreamableHTTPOptions{
 		Stateless: true, JSONResponse: true, PropagateRequestCancellation: true, Logger: log,
+		// A Markdown byte may occupy six JSON bytes when Unicode-escaped.
+		MaxRequestBodyBytes: 6*kb.MaxUploadBytes + 1024*1024,
 	})
 	r.Any("", func(c *gin.Context) {
-		// JSON can expand a single Markdown byte to a six-byte Unicode escape.
-		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 6*kb.MaxUploadBytes+1024*1024)
 		handler.ServeHTTP(c.Writer, c.Request)
 	})
 }
@@ -116,7 +116,7 @@ func (tools knowledgeTools) toolError(ctx context.Context, err error) error {
 	case codes.InvalidArgument:
 		state, message = call.RequestRejected, "Check the tool arguments: "+rpc.Message()
 	case codes.ResourceExhausted:
-		state, message = call.RequestRejected, "Reduce the input size: "+rpc.Message()
+		state, message = call.RequestRejected, rpc.Message()
 	case codes.NotFound:
 		state, message = call.RequestRejected, "Document not found. Use list_knowledge to find an available path."
 	case codes.FailedPrecondition:

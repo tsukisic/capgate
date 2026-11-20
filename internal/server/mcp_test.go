@@ -50,6 +50,8 @@ func (s mcpTestKnowledge) Search(ctx context.Context, req *pb.SearchRequest) (*p
 		<-ctx.Done()
 		s.stopped <- ctx.Err()
 		return nil, status.FromContextError(ctx.Err()).Err()
+	case "busy":
+		return nil, status.Error(codes.ResourceExhausted, "query embedding busy; retry the search")
 	case "empty":
 		return &pb.SearchResponse{}, nil
 	}
@@ -122,7 +124,7 @@ func (s mcpTestKnowledge) CreateDocument(stream pb.Knowledge_CreateDocumentServe
 		}
 		content.Write(frame.GetData())
 	}
-	if content.String() != "# 设计\n检索用例" {
+	if content.String() != "# 设计\n检索用例" && content.String() != strings.Repeat("a", 5<<20) {
 		return status.Error(codes.InvalidArgument, "invalid Markdown data")
 	}
 	s.uploads <- m
@@ -265,6 +267,13 @@ func TestMCPKnowledge(t *testing.T) {
 		}
 		assertCall(tc.name, tc.invalidArgs, call.RequestRejected, "arguments")
 	}
+	markdownArgs := func(size int) string {
+		return `{"path":"` + testKBPath + `","tags":["design"],"content":"` + strings.Repeat("a", size) + `"}`
+	}
+	assertCall("save_knowledge", markdownArgs(5<<20), call.RequestOK, "searchable once indexing completes")
+	<-fake.uploads
+	assertCall("save_knowledge", markdownArgs(kb.MaxUploadBytes+1), call.RequestRejected, "10 MiB")
+	assertCall("search_knowledge", `{"query":"busy"}`, call.RequestRejected, "retry the search")
 	assertCall("unknown", `{}`, call.RequestRejected, "")
 	assertCall("search_knowledge", `{"query":"empty"}`, call.RequestOK, "No matching passages", `"results":[]`)
 	assertCall("read_document", strings.Replace(readArgs, `"max_chars"`, `"from_chunk":0,"max_chars"`, 1),
