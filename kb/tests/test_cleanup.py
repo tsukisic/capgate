@@ -15,6 +15,21 @@ from kb_service.jobs import Jobs
 pytestmark = pytest.mark.asyncio
 
 
+async def test_startup_cleanup_removes_staged_uploads(tmp_path):
+    root = tmp_path / "storage"
+    cleanup.clean_staged_uploads(root)
+    root.mkdir()
+    staged = root / ".upload-abandoned"
+    stored = root / sha256(b"published").hexdigest()
+    other = root / ".keep"
+    for path in (staged, stored, other):
+        path.touch()
+
+    cleanup.clean_staged_uploads(root)
+
+    assert set(root.iterdir()) == {stored, other}
+
+
 def blob(settings, text):
     return settings.storage_dir / sha256(text.encode()).hexdigest()
 

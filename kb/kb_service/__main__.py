@@ -2,7 +2,7 @@ import asyncio
 import logging
 import signal
 
-from .cleanup import run_cleanup
+from .cleanup import clean_staged_uploads, run_cleanup
 from .config import Settings
 from .server import create_server
 from .worker import run_workers
@@ -10,6 +10,7 @@ from .worker import run_workers
 
 async def serve():
     settings = Settings.from_env()
+    clean_staged_uploads(settings.storage_dir)
     server = create_server(settings)
     server.add_insecure_port(settings.listen)
     stop = asyncio.Event()

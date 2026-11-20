@@ -4,7 +4,6 @@ import logging
 import httpx
 import psycopg
 
-from .chunks import split_document
 from .config import Settings
 from .embeddings import EmbeddingError, Embeddings
 from .jobs import Job, Jobs
@@ -62,11 +61,7 @@ class Worker:
                 job.source_type, self.storage_dir / job.blob_path
             )
             scanned_page_count = parsed.scanned_page_count
-            chunks = await asyncio.to_thread(split_document, parsed)
-            if not chunks:
-                raise ParseError(
-                    "document contains no text", scanned_page_count=scanned_page_count
-                )
+            chunks = parsed.chunks
             model, vectors = await self.embeddings.embed(
                 chunks, job.title or job.path, job.parent_request_id
             )

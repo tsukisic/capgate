@@ -2,10 +2,10 @@ import re
 from bisect import bisect_left, bisect_right
 from collections.abc import Iterator
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
-from markdown_it import MarkdownIt
-
-from .parsers import ParsedDocument
+if TYPE_CHECKING:
+    from .parsers import ParsedDocument
 
 TARGET_TOKENS = 500
 OVERLAP_TOKENS = 50
@@ -73,7 +73,9 @@ def chunk_ranges(
         yield chunk_start, end
 
 
-def split_document(document: ParsedDocument) -> list[Chunk]:
+def split_document(document: "ParsedDocument") -> list[Chunk]:
+    from markdown_it import MarkdownIt
+
     markdown = document.markdown
     # markdown-it's source maps count CRLF and CR as single line endings.
     offsets = [

@@ -25,12 +25,15 @@ services:
       postgres:
         condition: service_healthy
   kb:
+    extends:
+      file: ../internal/config/kb-token.compose.yml
+      service: kb-token
     build:
       context: ..
       dockerfile: deploy/kb.Dockerfile
     environment:
       KB_DATABASE_URL: postgres://gw:gw@postgres:5432/gw?sslmode=disable
-      KB_SERVICE_TOKEN: ${KB_SERVICE_TOKEN:-local-kb-development}
+      KB_PARSER_OUTPUT_MIB:
       KB_STORAGE_DIR: /data
       KB_GATEWAY_URL: http://gateway:8080
       KB_LISTEN: 0.0.0.0:50051
@@ -47,6 +50,9 @@ services:
       timeout: 3s
       retries: 30
   gateway:
+    extends:
+      file: ../internal/config/kb-token.compose.yml
+      service: gateway-token
     stop_grace_period: 135s
     build:
       context: ..
@@ -57,8 +63,7 @@ services:
     environment:
       GW_DATABASE_URL: postgres://gw:gw@postgres:5432/gw?sslmode=disable
       GIN_MODE: release
-      GW_KB_ADDRESS: kb:50051
-      GW_KB_SERVICE_TOKEN: ${KB_SERVICE_TOKEN:-local-kb-development}
+      GW_KB_ADDRESS: ${GW_KB_ADDRESS-kb:50051}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:

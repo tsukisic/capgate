@@ -245,6 +245,52 @@ async def test_failed_embedding_preserves_active_version(
     )
 
 
+@pytest.mark.parametrize(
+    ("limit", "content", "expected_error"),
+    [
+        ("output", "新" * 400, "parser output exceeds byte limit"),
+        pytest.param(
+            "memory",
+            "one\n\n" * 120_000,
+            "parser memory limit exceeded",
+            marks=pytest.mark.skipif(
+                sys.platform != "linux", reason="requires Linux RLIMIT_AS"
+            ),
+        ),
+    ],
+)
+async def test_parser_limit_preserves_active_version(
+    client,
+    start_workers,
+    gateway,
+    database_url,
+    monkeypatch,
+    limit,
+    content,
+    expected_error,
+):
+    start_workers()
+    path = "notes/guide.md"
+    first = await upload(client, path, "old content")
+    assert (await terminal(client, first)).state == DONE
+
+    if limit == "memory":
+        monkeypatch.setenv("KB_PARSER_MEMORY_MIB", "64")
+    else:
+        monkeypatch.setattr(parsers, "PARSER_OUTPUT_LIMIT", 1024)
+
+    second = await upload(client, path, content)
+    job = await terminal(client, second)
+    assert job.state == FAILED
+    assert job.error == expected_error
+    assert (await version(database_url, second))[:2] == ("failed", 1)
+    assert len(gateway.requests) == 1
+    (doc,) = (await list_path(client)).documents
+    assert doc.active_version_seq == 1
+    page = await client("Read", pb.ReadRequest(uri=f"kb://{path}"))
+    assert page.chunks[0].text == "old content"
+
+
 async def test_429_retries_and_wrong_vector_dimension(
     client, start_workers, gateway, database_url
 ):

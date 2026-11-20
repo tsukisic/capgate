@@ -1,6 +1,7 @@
 package config
 
 import (
+	_ "embed"
 	"fmt"
 	"net"
 	"net/url"
@@ -13,6 +14,26 @@ import (
 
 	"github.com/tsukisic/gateway/internal/protocol"
 )
+
+// Compose and startup validation use the same development default.
+//
+//go:embed kb-token.compose.yml
+var kbTokenCompose string
+
+func developmentKBToken() (string, error) {
+	v := viper.New()
+	v.SetConfigType("yaml")
+	if err := v.ReadConfig(strings.NewReader(kbTokenCompose)); err != nil {
+		return "", fmt.Errorf("read bundled KB token default: %w", err)
+	}
+	template := v.GetString("services.kb-token.environment.KB_SERVICE_TOKEN")
+	token, ok := strings.CutPrefix(template, "${KB_SERVICE_TOKEN:-")
+	token, closed := strings.CutSuffix(token, "}")
+	if !ok || !closed || token == "" {
+		return "", fmt.Errorf("invalid bundled KB token default")
+	}
+	return token, nil
+}
 
 type Config struct {
 	Lifecycle struct {
@@ -66,6 +87,15 @@ func Load(path string) (Config, error) {
 		cfg.Auth.KBServiceToken = os.Getenv(env)
 		if cfg.Auth.KBServiceToken == "" {
 			return cfg, fmt.Errorf("auth.kb_service_token_env: %q must name a non-empty environment variable", env)
+		}
+		if cfg.Auth.StaticToken != "" {
+			developmentToken, err := developmentKBToken()
+			if err != nil {
+				return cfg, err
+			}
+			if cfg.Auth.KBServiceToken == developmentToken {
+				return cfg, fmt.Errorf("auth.kb_service_token_env: set KB_SERVICE_TOKEN in the Compose environment when auth.static_token is enabled (or set %s when running directly)", env)
+			}
 		}
 		if cfg.Auth.KBServiceToken == cfg.Auth.StaticToken {
 			return cfg, fmt.Errorf("auth.kb_service_token_env: token must differ from auth.static_token")

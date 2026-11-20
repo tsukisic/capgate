@@ -119,7 +119,7 @@ Milestone 以版本号命名，该里程碑最后一个 PR 提升 `VERSION`，�
 | --- | --- | --- |
 | Principal 解析中间件 | `DefaultResolver`：校验可选的 static token，然后返回 `{project: default, consumer: me}` | 换成 `api_key` 或 `jwt` 实现，下游代码不变 |
 | 归属列 | `requests`、`kb.documents` 等表从第一版起就有 `project_id` 和 `consumer_id`（或 `created_by`），文档路径按 `(project_id, path)` 保证唯一 | 不需要改表 |
-| 范围参数 | 知识库的每个查询接口都接收 `Scope{project, read_prefixes, read_tags}`；MVP 传入"整个默认项目" | 只改 `Scope` 的来源：从用户的文档授权里算出来 |
+| 查询过滤与授权 | 查询使用默认项目。`Search` 预留 `scope` 和 `tags`，`Grep` 预留 `scope`。`List` 按 `prefix` 和 `tags` 过滤，`Read` 按 URI 和块分页参数读取 | v1.2 通过 gRPC metadata 传入委托令牌，将授权的项目、前缀和标签应用到各查询，并与请求自带的过滤条件取交集 |
 | 子调用归属 | 知识库回调网关时带 `X-Parent-Request-Id`，网关在内网里信任这个头，按父请求的归属记账 | 换成签名的委托令牌，放在同一个位置 |
 | 调用结果 | 代理层返回结构化的 `Outcome`（状态、用量、首包时间），而不只是往响应里写字节 | 账本、计费、结算都读 `Outcome`，代理层不改 |
 | 上游候选 | 静态路由返回有序候选；代理逐个尝试，使用进程内上游槽 | v1.3 为同一候选循环接入跨实例共享租约 |
@@ -162,7 +162,7 @@ Milestone 以版本号命名，该里程碑最后一个 PR 提升 `VERSION`，�
   - 身份与授权：`api_key` 身份；管理员凭证（admin token）；委托令牌（EdDSA）。
   - 能力配置从 YAML 移到 PG，在面板里编辑，单实例内热加载。
   - HTTP 工具（按次计价）；价格与成本计算。
-- **改动面**：新增 `identity`、`entitlement`、`delegation` 三个包；`Scope` 改为从授权计算；知识库的拦截器改为校验委托令牌；面板新增管理页面。代理层和协议层不动。
+- **改动面**：新增 `identity`、`entitlement`、`delegation` 三个包。知识库拦截器校验 gRPC metadata 中的委托令牌，从授权计算查询的可读范围。面板新增管理页面。
 - **验收**：同一项目里的两个用户看到不同的文档和工具；撤销 Key 后返回 401；知识库的子调用记在发起检索的用户名下；用户的并发上限设为 1 时，工具调用不会死锁。
 
 ### v1.3 多实例与准入
