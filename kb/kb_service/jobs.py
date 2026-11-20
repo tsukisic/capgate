@@ -105,8 +105,8 @@ class Jobs:
             if not await lock_attempt(db, job):
                 return
             # Comparing under the document lock prevents a late worker
-            # from publishing over a version that finished first.
-            active_seq, active_hash = await lock_document(db, job.document_id)
+            # from publishing over a version that finished or was skipped first.
+            published_seq, active_hash = await lock_document(db, job.document_id)
             if active_hash == job.content_sha256:
                 await mark_skipped(db, job)
                 return
@@ -137,10 +137,13 @@ class Jobs:
                 """,
                 (model, job.version_id),
             )
-            if active_seq is None or job.seq > active_seq:
+            if job.seq > published_seq:
                 await db.execute(
-                    "UPDATE kb.documents SET active_version_id = %s WHERE id = %s",
-                    (job.version_id, job.document_id),
+                    """
+                    UPDATE kb.documents SET active_version_id = %s, published_seq = %s
+                    WHERE id = %s
+                    """,
+                    (job.version_id, job.seq, job.document_id),
                 )
             await mark_done(db, job)
 
@@ -186,20 +189,24 @@ async def lock_attempt(db, job: Job) -> bool:
 
 
 async def lock_document(db, document_id: str):
-    # Read the pointer from the locked row, then fetch that immutable version
-    # in a fresh snapshot in case the lock waited for another publisher.
+    """Lock the document and return its publication fence and active digest.
+
+    The pointer is read from the locked row, then the immutable active version
+    is fetched in a fresh snapshot in case the lock waited for a publisher.
+    """
     result = await db.execute(
-        "SELECT active_version_id FROM kb.documents WHERE id = %s FOR UPDATE",
+        "SELECT active_version_id, published_seq FROM kb.documents WHERE id = %s FOR UPDATE",
         (document_id,),
     )
-    (active_id,) = await result.fetchone()
+    active_id, published_seq = await result.fetchone()
     if active_id is None:
-        return None, None
+        return published_seq, None
     result = await db.execute(
-        "SELECT seq, content_sha256 FROM kb.document_versions WHERE id = %s",
+        "SELECT content_sha256 FROM kb.document_versions WHERE id = %s",
         (active_id,),
     )
-    return await result.fetchone()
+    (active_hash,) = await result.fetchone()
+    return published_seq, active_hash
 
 
 async def mark_done(db, job: Job) -> None:
@@ -210,9 +217,15 @@ async def mark_done(db, job: Job) -> None:
 
 
 async def mark_skipped(db, job: Job) -> None:
+    # A skipped duplicate asks for the active content, so it fences every
+    # older job the same way a published version does.
     await db.execute(
         "UPDATE kb.document_versions SET status = 'skipped' WHERE id = %s",
         (job.version_id,),
+    )
+    await db.execute(
+        "UPDATE kb.documents SET published_seq = GREATEST(published_seq, %s) WHERE id = %s",
+        (job.seq, job.document_id),
     )
     await mark_done(db, job)
 

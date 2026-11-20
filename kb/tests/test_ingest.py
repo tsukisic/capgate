@@ -415,6 +415,40 @@ async def test_late_older_version_cannot_replace_newer(
     ].text == "fast"
 
 
+async def test_skipped_duplicate_fences_older_running_version(
+    client, start_workers, gateway, database_url
+):
+    release = Event()
+
+    def respond(body):
+        if "slow" in body["input"][0]:
+            release.wait(8)
+        return gateway.success(body)
+
+    gateway.respond = respond
+    start_workers()
+    path = "notes/guide.md"
+    assert (await terminal(client, await upload(client, path, "alpha"))).state == DONE
+    middle = await upload(client, path, "slow", parent="middle")
+    try:
+        async with asyncio.timeout(5):
+            while not any("slow" in body["input"][0] for _, _, body in gateway.requests):
+                await asyncio.sleep(0.02)
+        latest = await upload(client, path, "alpha", parent="latest")
+        assert (await terminal(client, latest)).state == DONE
+        assert (await version(database_url, latest))[0] == "skipped"
+    finally:
+        release.set()
+
+    assert (await terminal(client, middle)).state == DONE
+    assert (await version(database_url, middle))[0] == "ready"
+    (document,) = (await list_path(client)).documents
+    assert document.active_version_seq == 1
+    assert (await client("Read", pb.ReadRequest(uri=f"kb://{path}"))).chunks[
+        0
+    ].text == "alpha"
+
+
 async def test_upload_size_limit_cleans_temporary_file(client, settings, monkeypatch):
     monkeypatch.setattr(blobs, "MAX_UPLOAD_BYTES", 10)
     with pytest.raises(grpc.aio.AioRpcError) as invalid:
