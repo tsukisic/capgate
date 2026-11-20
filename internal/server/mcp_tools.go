@@ -1,0 +1,246 @@
+package server
+
+import (
+	"context"
+	"fmt"
+	"strconv"
+	"strings"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	pb "github.com/tsukisic/gateway/internal/gen/knowledge/v1"
+	"github.com/tsukisic/gateway/internal/identity"
+	"github.com/tsukisic/gateway/internal/requestid"
+	"github.com/tsukisic/gateway/internal/tools/kb"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+func (tools knowledgeTools) register(server *mcp.Server) {
+	readOnly := &mcp.ToolAnnotations{ReadOnlyHint: true}
+	addKnowledgeTool(tools, server, &mcp.Tool{
+		Name: "search_knowledge", Description: "Search the knowledge base for relevant passages. Use grep_knowledge for exact text and read_document to expand a citation.",
+		Annotations: readOnly,
+	}, tools.search)
+	addKnowledgeTool(tools, server, &mcp.Tool{
+		Name: "grep_knowledge", Description: "Find exact error codes, commands, or other text in the knowledge base. Returns up to 50 matching lines.",
+		Annotations: readOnly,
+	}, tools.grep)
+	addKnowledgeTool(tools, server, &mcp.Tool{
+		Name: "read_document", Description: "Read consecutive whole chunks from a kb:// citation. Use next_chunk and version_seq to continue in the same version.",
+		Annotations: readOnly,
+	}, tools.read)
+	addKnowledgeTool(tools, server, &mcp.Tool{
+		Name: "list_knowledge", Description: "List the immediate subdirectories and documents of a directory. Use these paths to choose a search scope or read a document.",
+		Annotations: readOnly,
+	}, tools.list)
+	addKnowledgeTool(tools, server, &mcp.Tool{
+		Name: "save_knowledge", Description: "Submit a Markdown note for indexing. Saving to the same path creates a new version.",
+	}, tools.save)
+}
+
+type searchKnowledgeInput struct {
+	Query string   `json:"query" jsonschema:"Natural language query."`
+	Scope *string  `json:"scope,omitempty" jsonschema:"Document path or directory prefix ending in a slash."`
+	Tags  []string `json:"tags,omitempty" jsonschema:"Match any of these tags."`
+	TopK  *uint32  `json:"top_k,omitempty" jsonschema:"Number of hits, 1–20. Defaults to 8."`
+}
+
+type knowledgeSearchResult struct {
+	Chunk      kbChunk `json:"chunk"`
+	Score      float64 `json:"score"`
+	HitChunk   uint32  `json:"hit_chunk"`
+	ChunkStart uint32  `json:"chunk_start"`
+	ChunkEnd   uint32  `json:"chunk_end"`
+	Truncated  bool    `json:"truncated"`
+	VersionSeq *uint32 `json:"version_seq"`
+}
+
+func (tools knowledgeTools) search(ctx context.Context, in searchKnowledgeInput) (string, any, error) {
+	response, err := tools.client.Search(ctx, &pb.SearchRequest{
+		Query: in.Query, Scope: in.Scope, Tags: in.Tags, TopK: in.TopK,
+		ParentRequestId: requestid.FromContext(ctx),
+	})
+	if err != nil {
+		return "", nil, err
+	}
+	results := make([]knowledgeSearchResult, 0, len(response.Results))
+	var text strings.Builder
+	for _, result := range response.Results {
+		chunk := projectKBChunk(result.Chunk)
+		results = append(results, knowledgeSearchResult{
+			Chunk: chunk, Score: result.Score, HitChunk: result.HitChunk,
+			ChunkStart: result.ChunkStart, ChunkEnd: result.ChunkEnd,
+			Truncated: result.Truncated, VersionSeq: knowledgeVersion(result.VersionSeq),
+		})
+		ref := chunkReference(chunk.URI, result.HitChunk)
+		fmt.Fprintf(&text, "%s%s  %.8g\n%s\n", ref, chunkHeading(chunk), result.Score, chunk.Text)
+		if result.Truncated {
+			fmt.Fprintf(&text, "The hit was truncated. Use read_document with uri=%q to read the whole chunk.\n", ref)
+		}
+		text.WriteByte('\n')
+	}
+	if len(results) == 0 {
+		text.WriteString("No matching passages. Try a broader query or scope.")
+	}
+	return strings.TrimRight(text.String(), "\n"), map[string]any{"results": results, "reranked": response.Reranked}, nil
+}
+
+type grepKnowledgeInput struct {
+	Pattern string  `json:"pattern" jsonschema:"Literal text to find, or a simple regular expression when regex is true."`
+	Scope   *string `json:"scope,omitempty" jsonschema:"Document path or directory prefix ending in a slash."`
+	Regex   bool    `json:"regex,omitempty"`
+}
+
+type knowledgeGrepMatch struct {
+	URI        string  `json:"uri"`
+	HitChunk   uint32  `json:"hit_chunk"`
+	Line       string  `json:"line"`
+	VersionSeq *uint32 `json:"version_seq"`
+}
+
+func (tools knowledgeTools) grep(ctx context.Context, in grepKnowledgeInput) (string, any, error) {
+	response, err := tools.client.Grep(ctx, &pb.GrepRequest{Pattern: in.Pattern, Scope: in.Scope, Regex: in.Regex})
+	if err != nil {
+		return "", nil, err
+	}
+	matches := make([]knowledgeGrepMatch, 0, len(response.Matches))
+	var text strings.Builder
+	for _, match := range response.Matches {
+		matches = append(matches, knowledgeGrepMatch{
+			URI: match.Uri, HitChunk: match.HitChunk, Line: match.Line,
+			VersionSeq: knowledgeVersion(match.VersionSeq),
+		})
+		fmt.Fprintf(&text, "%s  %s\n", chunkReference(match.Uri, match.HitChunk), match.Line)
+	}
+	if len(matches) == 0 {
+		text.WriteString("No matching lines. Try a shorter pattern or a broader scope.")
+	}
+	return strings.TrimRight(text.String(), "\n"), map[string]any{"matches": matches}, nil
+}
+
+type readDocumentInput struct {
+	URI        string  `json:"uri" jsonschema:"Document URI kb://path, optionally ending in #chunk-N."`
+	FromChunk  *uint32 `json:"from_chunk,omitempty" jsonschema:"Zero-based starting chunk. Overrides the URI fragment."`
+	MaxChars   *uint32 `json:"max_chars,omitempty" jsonschema:"Character budget, defaults to 4000. The first chunk is always returned whole."`
+	VersionSeq *uint32 `json:"version_seq,omitempty" jsonschema:"Version from the previous response when continuing a read."`
+}
+
+func (tools knowledgeTools) read(ctx context.Context, in readDocumentInput) (string, any, error) {
+	uri, fragment, hasFragment := strings.Cut(in.URI, "#")
+	if !strings.HasPrefix(uri, "kb://") || uri == "kb://" {
+		return "", nil, status.Error(codes.InvalidArgument, "use a kb:// document URI")
+	}
+	from := in.FromChunk
+	if hasFragment {
+		digits, ok := strings.CutPrefix(fragment, "chunk-")
+		offset, err := strconv.ParseUint(digits, 10, 32)
+		if !ok || err != nil {
+			return "", nil, status.Error(codes.InvalidArgument, "use a fragment of the form #chunk-N with a zero-based decimal index")
+		}
+		if from == nil {
+			from = new(uint32(offset))
+		}
+	}
+	request := &pb.ReadRequest{Uri: uri, FromChunk: from, MaxChars: in.MaxChars, VersionSeq: in.VersionSeq}
+	response, err := tools.client.Read(ctx, request)
+	if err != nil {
+		return "", nil, err
+	}
+	chunks := make([]kbChunk, 0, len(response.Chunks))
+	var text strings.Builder
+	for i, chunk := range response.Chunks {
+		projected := projectKBChunk(chunk)
+		chunks = append(chunks, projected)
+		fmt.Fprintf(&text, "%s%s\n%s\n\n", chunkReference(projected.URI, request.GetFromChunk()+uint32(i)), chunkHeading(projected), projected.Text)
+	}
+	if len(chunks) == 0 {
+		text.WriteString("No chunks at this offset. Use an earlier chunk index to read the document.")
+	}
+	version := knowledgeVersion(response.VersionSeq)
+	if response.NextChunk != nil {
+		fmt.Fprintf(&text, "Continue with read_document using uri=%q, from_chunk=%d", uri, *response.NextChunk)
+		if version != nil {
+			fmt.Fprintf(&text, ", version_seq=%d", *version)
+		}
+		text.WriteByte('.')
+	}
+	return strings.TrimRight(text.String(), "\n"), map[string]any{
+		"chunks": chunks, "next_chunk": response.NextChunk, "version_seq": version,
+	}, nil
+}
+
+type listKnowledgeInput struct {
+	Prefix *string  `json:"prefix,omitempty" jsonschema:"Directory prefix such as runbooks/; omit to list the root."`
+	Tags   []string `json:"tags,omitempty" jsonschema:"Match any of these tags."`
+}
+
+type knowledgeListDocument struct {
+	kbDocument
+	ActiveScannedPageCount *uint32 `json:"active_scanned_page_count"`
+}
+
+func (tools knowledgeTools) list(ctx context.Context, in listKnowledgeInput) (string, any, error) {
+	response, err := tools.client.List(ctx, &pb.ListRequest{Prefix: in.Prefix, Tags: in.Tags})
+	if err != nil {
+		return "", nil, err
+	}
+	documents := make([]knowledgeListDocument, 0, len(response.Documents))
+	directories := append([]string{}, response.Directories...)
+	var text strings.Builder
+	for _, directory := range directories {
+		fmt.Fprintln(&text, directory)
+	}
+	for _, doc := range response.Documents {
+		documents = append(documents, knowledgeListDocument{
+			kbDocument: projectKBDocument(doc), ActiveScannedPageCount: doc.ActiveScannedPageCount,
+		})
+		details := append([]string{doc.Title}, doc.Tags...)
+		details = append(details, fmt.Sprintf("%d chunks", doc.ChunkCount))
+		fmt.Fprintf(&text, "%s  (%s)\n", doc.Path, strings.Join(details, ", "))
+	}
+	if len(directories) == 0 && len(documents) == 0 {
+		text.WriteString("No directories or documents. Try another prefix or tag.")
+	}
+	return strings.TrimRight(text.String(), "\n"), map[string]any{
+		"directories": directories, "documents": documents,
+	}, nil
+}
+
+type saveKnowledgeInput struct {
+	Path    string   `json:"path" jsonschema:"Relative document path, for example notes/runbook.md."`
+	Content string   `json:"content" jsonschema:"UTF-8 Markdown text, up to 10 MiB."`
+	Tags    []string `json:"tags,omitempty"`
+}
+
+func (tools knowledgeTools) save(ctx context.Context, in saveKnowledgeInput) (string, any, error) {
+	if len(in.Content) > kb.MaxUploadBytes {
+		return "", nil, status.Error(codes.ResourceExhausted, "Markdown exceeds the 10 MiB upload limit")
+	}
+	response, err := tools.client.Upload(ctx, &pb.CreateDocumentMetadata{
+		Path: in.Path, Tags: in.Tags, ContentType: new("text/markdown; charset=utf-8"),
+		ParentRequestId: requestid.FromContext(ctx), ConsumerId: new(identity.FromContext(ctx).ConsumerID),
+	}, strings.NewReader(in.Content))
+	if err != nil {
+		return "", nil, err
+	}
+	return fmt.Sprintf("Submitted indexing job %s. The note will be searchable once indexing completes.", response.JobId),
+		map[string]any{"job_id": response.JobId}, nil
+}
+
+func knowledgeVersion(version uint32) *uint32 {
+	if version == 0 {
+		return nil
+	}
+	return &version
+}
+
+func chunkReference(uri string, index uint32) string {
+	return fmt.Sprintf("%s#chunk-%d", uri, index)
+}
+
+func chunkHeading(chunk kbChunk) string {
+	if chunk.HeadingPath == "" {
+		return ""
+	}
+	return "  (" + chunk.HeadingPath + ")"
+}

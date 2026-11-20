@@ -7,4 +7,5 @@ const (
 	ProtocolChat      Protocol = "chat"
 	ProtocolResponses Protocol = "responses"
 	ProtocolEmbedding Protocol = "embedding"
+	ProtocolMCP       Protocol = "mcp"
 )

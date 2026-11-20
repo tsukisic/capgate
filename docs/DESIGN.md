@@ -70,6 +70,8 @@ Agent 循环与编排、项目之上的组织层级与细粒度 RBAC、真实支
 
 0.3.0 在路由成功后插入一行 `running` 请求。候选循环在进程内获取并释放上游槽，保留按顺序发起的尝试及最终结果。请求结束时，在同一事务内插入全部尝试并更新请求终态。
 
+MCP 的 `tools/call` 在参数校验和转发前写入 `kind=tool`、`protocol_in=mcp` 的父请求，能力名取该工具名。工具返回后以独立的短时上下文写入终态，知识库的 embedding 回调另有自己的请求和尝试记录。
+
 ```text
 gw 实例                                 Redis                    PostgreSQL               Kafka / worker
 ───────                                 ─────                    ──────────               ──────────────
@@ -274,7 +276,7 @@ type IdentityResolver interface {
 
 ### 5.3 代理调用 [内部服务令牌 0.4.0，委托令牌 v1.2]
 
-0.4.0 起，知识库通过 `Authorization: Bearer <内部服务令牌>` 和 `X-Parent-Request-Id` 回调网关的 `/v1`。网关用 [配置](../config.example.yaml) 指定的环境变量读取令牌，识别调用方 `svc:kb`。服务身份必须提供一个存在的父请求 ID，已结束的父请求也可以归属子调用。网关继承父请求的 `project_id`、`consumer_id`，写入 `parent_request_id` 与 `caller_id`。缺少父请求头、父请求不存在或普通调用者携带该头时返回 400 `invalid_parent_request`。归属校验见 [服务身份中间件](../internal/server/attribution.go)。v1.2 为多个用户引入下面的委托令牌。
+0.4.0 起，知识库通过 `Authorization: Bearer <内部服务令牌>` 和 `X-Parent-Request-Id` 回调网关的 `/v1`。网关用 [配置](../config.example.yaml) 指定的环境变量读取令牌，识别调用方 `svc:kb`。服务身份必须提供一个存在的父请求 ID，已结束的父请求也可以归属子调用。MCP 的 `search_knowledge` 和 `save_knowledge` 将已持久化的工具请求 ID 传给知识库。前者在同步检索中使用它，后者将它与入库任务一起持久化，供后台 worker 回调。网关继承父请求的 `project_id`、`consumer_id`，写入 `parent_request_id` 与 `caller_id`。缺少父请求头、父请求不存在或普通调用者携带该头时返回 400 `invalid_parent_request`。归属校验见 [服务身份中间件](../internal/server/attribution.go)。v1.2 为多个用户引入下面的委托令牌。
 
 门锁启用时，网关启动校验要求内部服务令牌与门锁及开发默认值均不同。开发默认值定义为 [DevelopmentKBServiceToken](../internal/config/config.go)，[Compose](../deploy/docker-compose.yml) 在未设置 `KB_SERVICE_TOKEN` 时回退到同一个值，配置测试校验两处一致。Compose 用 `KB_SERVICE_TOKEN` 向两端配置同一个自选令牌。
 
@@ -341,29 +343,18 @@ v1.3 起上游的 `max_concurrency` 由所有网关实例共享的租约执行�
 
 ### 6.2 MCP [v1.0]
 
-- 传输：MCP Streamable HTTP 的无状态模式，客户端 POST 一条 JSON-RPC，网关直接返回 `application/json`，不开 SSE 长连接，任一实例都能处理任一请求。
+[网关入口](../internal/server/mcp.go) 用官方 SDK 提供无状态 Streamable HTTP。每个 POST 创建临时会话，工具响应使用 `application/json`。门锁启用时，每个 HTTP 请求都带外部门锁令牌，归属 `default/me`。v1.0 附带五个知识库工具，见 §6.4。v1.2 起按套餐构建每次请求的工具集合，并加入 [HTTP 工具](#61-模型-v10rerank-v11http-工具-v12)。
 
-  ```go
-  h := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
-      p := identity.FromContext(r.Context())   // gin 中间件已解析好 Principal
-      return buildServer(p)                    // 只注册这个套餐允许的工具
-  }, &mcp.StreamableHTTPOptions{
-      Stateless:                    true,      // 不读写 Mcp-Session-Id，每个 POST 一个临时会话；GET、DELETE 返回 405
-      JSONResponse:                 true,      // 响应用 application/json
-      PropagateRequestCancellation: true,      // HTTP 断开时取消工具 handler 的 context
-  })
-  ```
+- POST 需要 `Content-Type: application/json`，`Accept` 同时包含 `application/json` 与 `text/event-stream`。缺少前者返回 415，`Accept` 不完整返回 400。GET、DELETE 返回 405。SDK 保持默认的 DNS rebinding 防护，本机可通过 `127.0.0.1` 或 `localhost` 连接。
+- 接收中间件只为 `tools/call` 建账。SDK 协议错误和工具结果的 `isError` 均参与终态判定。参数与文档版本错误记为 `rejected`，服务故障或 RPC 超时记为 `upstream_failed`，客户端取消传播至工具时记为 `client_canceled`。发现工具的 `tools/list` 不创建账本记录。
+- `PropagateRequestCancellation` 自 MCP 协议 `2026-07-28` 起传播 HTTP 断连。旧版本的取消通知和在途调用各处于独立的临时会话，知识库调用依靠 15 秒 gRPC deadline 结束。
 
-- `tools/list`：`getServer` 每个请求构造一个只注册了允许工具的 `mcp.Server`，列表天然就是过滤后的。构造开销是几次 map 写入，可以按 `plan_id + version` 缓存。
-- `tools/call`：每个 POST 都重新解析身份和权益，套餐里没有的工具在这个 server 上不存在，SDK 直接返回未知工具错误。准入、记账、结算用 `server.AddReceivingMiddleware` 包住 `tools/call` 方法，所有工具共用一处（`kind=tool`，按次计价）。WeKnora 用 `mark3labs/mcp-go` 的 tool filter 加 handler middleware 做同样的两件事；官方 SDK 的工厂函数拿得到 `*http.Request`，按请求构造 server 更直接。
-- SDK 行为（`github.com/modelcontextprotocol/go-sdk` v1.8.0，按源码核对）：
-  - 无状态模式要求请求头 `Content-Type: application/json`，`Accept` 同时包含 `application/json` 和 `text/event-stream`，缺一个返回 400 或 415。curl 测试要带齐。
-  - 2026-07-28 之前协议版本的客户端每个 POST 拿到一个用默认初始化参数合成的临时会话，`initialize`、`tools/list`、`tools/call` 各发各的也能工作。
-  - `PropagateRequestCancellation` 只对 2026-07-28 及以后协议版本的请求生效。旧版本客户端取消调用时发的 `notifications/cancelled` 落在另一个 POST 的临时会话里，到不了正在执行的 handler，这类调用靠 gRPC deadline（10s）兜底结束。
-  - 默认开启 DNS rebinding 防护：经 127.0.0.1 到达、`Host` 却不是 localhost 的请求返回 403。自部署形态用 `localhost:8080` 访问即可；经 tailnet 域名访问时网关监听在 tailnet 地址上，不触发这条规则。
-- 工具分两类实现：
-  - **知识库工具**：见第 6.4 节，经 gRPC 调用 kb 服务。
-  - **HTTP 工具**：按配置里的请求模板调用第三方 API，结果原样作为工具输出。路径参数按单个路径段转义，拒绝 `.`、`..` 及其编码变体，防止通过参数改写目标路径（higress `mcp-server` 插件的 REST-to-MCP 有同样的处理）。
+pi 1.5.2 和 Codex CLI 0.171.0 使用独立配置及 Bearer 认证连接 go-sdk v1.8.0。两端的 `initialize`、`tools/list`、`tools/call` 均返回 200，`notifications/initialized` 返回 202。pi 探测 GET 时收到 405，随后继续使用 POST。
+
+| 客户端 | MCP 协议版本 | POST Accept |
+| --- | --- | --- |
+| pi 1.5.2 | `2025-11-25` | `application/json, text/event-stream` |
+| Codex CLI 0.171.0 | `2025-06-18` | `text/event-stream, application/json` |
 
 ### 6.3 知识库服务：边界与通信 [入库 0.4.0，检索 v1.0]
 
@@ -517,11 +508,19 @@ runbooks/redis/high-memory.md  （high-memory，redis，5 块）
 {"job_id": "7c36b8d5-48fa-4982-948c-da92153d0028"}
 ```
 
-每次工具调用按单次价格计费；它内部发起的 embedding、rerank 子调用通过委托令牌单独计费，在请求详情里显示为子请求。
+工具及其 embedding 子调用各自入账，在请求详情里按父子关系展示。rerank 子调用和按次计价分别随 v1.1 和 v1.2 引入。
 
 ### 6.5 入库 [0.4.0；MCP 写入 v1.0；写授权 v1.2]
 
-面板与 HTTP 上传共用网关文档接口。网关先记录上传请求，再把上传者和父请求 ID 一并发送给知识库。知识库持久化原件和入库任务后，网关返回 202 与 `job_id`。v1.0 增加 MCP `save_knowledge` 入口。v1.2 起，网关要求上传路径落在写授权内，并签发 24 小时入库令牌。
+面板与 HTTP 上传共用网关文档接口。网关在接收文档时记录请求，把上传者和父请求 ID 一并发送给知识库。v1.2 起，网关要求上传路径落在写授权内，并签发 24 小时入库令牌。知识库落盘并提交入库任务后，HTTP 上传返回 202 与 `job_id`，MCP 工具结果立即返回相同的 `job_id`。
+
+```text
+控制面板 ── POST /api/kb/documents ──▶ 网关：记录 requests(kind=ingest)
+Agent ── MCP save_knowledge ─────────▶ 网关：记录 requests(kind=tool)
+  网关 ──CreateDocument（client-streaming）──▶ 知识库：原文件落盘，同一事务插入 pending 版本与任务
+  ◀── job_id ── 网关返回 HTTP 上传响应或 MCP 工具结果
+入库 worker（知识库进程内）：领取任务 → 解析 → 切块 → 批量 embedding（回调网关）→ 发布版本
+```
 
 1. **上传与版本分配**。原文件以 SHA-256 寻址，临时文件写完后原子改名。上传事务通过文档行锁串行分配同一路径的新版本，并同时建立 `pending` 版本与任务。重新上传软删路径时恢复原文档并分配新版本。参见 [原文件存储](../kb/kb_service/blobs.py) 与 [文档 RPC](../kb/kb_service/documents.py)。
 2. **领取与重试**。worker 通过租约领取任务，领取次数标识每次尝试。续期、失败和发布都要求次数匹配且租约有效。失去租约的任务可以重新领取，可重试故障在预算内退避。任务执行可以重复，发布权由有效租约约束。参见 [任务状态](../kb/kb_service/jobs.py) 与 [worker](../kb/kb_service/worker.py)。
@@ -581,7 +580,7 @@ runbooks/redis/high-memory.md  （high-memory，redis，5 块）
 | v1.3 | 钱包与充值；用量 |
 | v1.4 | 对账与死信 |
 
-0.3.0 的 [请求详情页](../web/src/pages/RequestDetail.tsx) 按接口返回的顺序呈现全部尝试，单独显示入口协议和每次尝试的上游协议。
+0.3.0 的 [请求详情页](../web/src/pages/RequestDetail.tsx) 按接口返回的顺序呈现全部尝试，单独显示入口协议和每次尝试的上游协议。MCP 工具详情显示工具名和终态，通过已有的父子请求链接查看知识库代发的 embedding 调用。
 
 文档页展开目录时加载直接子项。文件选择和拖放均逐个提交文件，完整路径用于给既有文档上传新版本。页面轮询任务，分别展示生效版本与最新任务。切块预览读取生效正文，展示标题路径与可用页码。标签更新与向量计算独立。参见 [文档页](../web/src/pages/Documents.tsx)和 [文档行及预览](../web/src/pages/DocumentRow.tsx)。
 
@@ -945,7 +944,7 @@ Go 客户端用 `github.com/twmb/franz-go`，默认开启幂等 producer。
 
 ### 10.2 `/mcp`
 
-见第 6.2 节。
+`POST /mcp` 接收 MCP Streamable HTTP 的 JSON-RPC 请求。使用与文档管理接口相同的门锁认证，认证失败返回 401。每个响应带 `X-Request-Id`，单个 `tools/call` 用该 ID 查账本。传输、客户端兼容性和工具契约见 §6.2、§6.4。
 
 ### 10.3 知识库管理 [0.4.0；读写授权 v1.2]
 
@@ -987,7 +986,7 @@ v1.0 只有门锁令牌，面板用到的三个只读接口和其他接口一样
 | 迁移 | `github.com/pressly/goose/v3` + 纯 SQL | 两个 schema 各一个目录、各一张版本表，见第 7.2 节 |
 | Redis | `github.com/redis/go-redis/v9` | Lua 脚本用 `redis.NewScript`，EVALSHA 失败时自动回退 EVAL |
 | Kafka | `github.com/twmb/franz-go` | 幂等 producer；consumer group 手动提交 offset |
-| MCP | `github.com/modelcontextprotocol/go-sdk` v1.8.0 | 无状态模式 + JSON 响应，见第 6.2 节 |
+| MCP | [`github.com/modelcontextprotocol/go-sdk` v1.8.0](../go.mod) | 无状态 Streamable HTTP 与 JSON 响应，见 §6.2 |
 | gRPC | `google.golang.org/grpc`、Python `grpcio`，`buf` 生成两种语言的代码 | 网关 → 知识库，见第 6.3 节 |
 | 委托令牌 | `github.com/golang-jwt/jwt/v5`（EdDSA）、Python `PyJWT` | 网关签发，知识库验证 |
 | 知识库 | Python + uv、`psycopg`、`httpx` | 用 SQL 访问 ParadeDB，向量写入 `vector` 列。运行时与依赖版本见 [Python 依赖](../kb/pyproject.toml)与 [锁文件](../kb/uv.lock) |
@@ -1137,7 +1136,6 @@ v1.0 的验收见 MVP.md 第 2.4 节。
 
 ## 17. 待定事项
 
-- pi、Codex 内置 MCP 客户端的协议版本，以及它们的 `Accept` 请求头是否满足无状态模式的要求，实现 v1.0 时先连通再定。
 - 预留额估算的系数（字节数 / 3）用真实请求校准。
 - outbox 已发布行的清理方式：定时 `DELETE` 还是按天分区后整区删除。
 - v1.5 世界模型的规模、文档类型配比与题型配比。

@@ -1,0 +1,140 @@
+package server
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"log/slog"
+	"net/http"
+	"sync/atomic"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/tsukisic/gateway/internal/call"
+	"github.com/tsukisic/gateway/internal/identity"
+	"github.com/tsukisic/gateway/internal/ledger"
+	"github.com/tsukisic/gateway/internal/requestid"
+	"github.com/tsukisic/gateway/internal/tools/kb"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+type knowledgeTools struct {
+	client     *kb.Client
+	accounting *ledger.Ledger
+	log        *slog.Logger
+}
+
+func RegisterMCP(r *gin.RouterGroup, client *kb.Client, accounting *ledger.Ledger, log *slog.Logger) {
+	tools := knowledgeTools{client: client, accounting: accounting, log: log}
+	options := &mcp.ServerOptions{Logger: log, SchemaCache: &mcp.SchemaCache{}}
+	handler := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
+		server := mcp.NewServer(&mcp.Implementation{Name: "gateway"}, options)
+		tools.register(server)
+		server.AddReceivingMiddleware(tools.record(r))
+		return server
+	}, &mcp.StreamableHTTPOptions{
+		Stateless: true, JSONResponse: true, PropagateRequestCancellation: true, Logger: log,
+		// A Markdown byte may occupy six JSON bytes when Unicode-escaped.
+		MaxRequestBodyBytes: 6*kb.MaxUploadBytes + 1024*1024,
+	})
+	r.Any("", func(c *gin.Context) {
+		handler.ServeHTTP(c.Writer, c.Request)
+	})
+}
+
+// toolFailure lets the handler retain a gRPC failure's classification through
+// the SDK's conversion of a handler error to a CallToolResult.
+type toolFailure struct{ state call.RequestStatus }
+
+type toolFailureKey struct{}
+
+func (tools knowledgeTools) record(r *http.Request) mcp.Middleware {
+	return func(next mcp.MethodHandler) mcp.MethodHandler {
+		var firstCall atomic.Bool
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			if method != "tools/call" {
+				return next(ctx, method, req)
+			}
+			principal := identity.FromContext(r.Context())
+			id := requestid.FromContext(r.Context())
+			// Older protocol versions can batch several calls in one POST.
+			if !firstCall.CompareAndSwap(false, true) {
+				id = rand.Text()
+			}
+			invocation := call.Call{
+				ID: id, Capability: req.(*mcp.CallToolRequest).Params.Name,
+				StartedAt: time.Now(),
+			}
+			startCtx, cancel := context.WithTimeout(ctx, ledger.WriteTimeout)
+			err := tools.accounting.StartTool(startCtx, invocation, principal, r.Header.Get("X-Client"), r.Header.Get("X-Trace-Id"))
+			cancel()
+			if err != nil {
+				tools.log.Error("ledger start tool", "request_id", id, "error", err)
+				result := &mcp.CallToolResult{}
+				result.SetError(errors.New("tool accounting is unavailable, retry shortly"))
+				return result, nil
+			}
+
+			failure := &toolFailure{state: call.RequestRejected}
+			ctx = identity.WithContext(ctx, principal)
+			ctx = context.WithValue(ctx, toolFailureKey{}, failure)
+			ctx = requestid.WithContext(ctx, id)
+			result, err := next(ctx, method, req)
+			state := failure.state
+			if response, ok := result.(*mcp.CallToolResult); err == nil && ok && response != nil && !response.IsError {
+				state = call.RequestOK
+			}
+			if finishErr := tools.accounting.FinishWithoutAttempts(invocation, state, time.Now()); finishErr != nil {
+				tools.log.Error("ledger finish tool", "request_id", id, "error", finishErr)
+			}
+			return result, err
+		}
+	}
+}
+
+func addKnowledgeTool[In any](tools knowledgeTools, server *mcp.Server, tool *mcp.Tool, handle func(context.Context, In) (string, any, error)) {
+	mcp.AddTool(server, tool, func(ctx context.Context, _ *mcp.CallToolRequest, input In) (*mcp.CallToolResult, any, error) {
+		if tools.client == nil {
+			err := status.Error(codes.Unavailable, "knowledge service is disabled")
+			return nil, nil, tools.toolError(ctx, err)
+		}
+		text, output, err := handle(ctx, input)
+		if err != nil {
+			return nil, nil, tools.toolError(ctx, err)
+		}
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}}, output, nil
+	})
+}
+
+func (tools knowledgeTools) toolError(ctx context.Context, err error) error {
+	rpc := status.Convert(err)
+	var state call.RequestStatus
+	var message string
+	switch rpc.Code() {
+	case codes.InvalidArgument:
+		state, message = call.RequestRejected, "Check the tool arguments: "+rpc.Message()
+	case codes.ResourceExhausted:
+		state, message = call.RequestRejected, rpc.Message()
+	case codes.NotFound:
+		state, message = call.RequestRejected, "Document not found. Use list_knowledge to find an available path."
+	case codes.FailedPrecondition:
+		state, message = call.RequestRejected, rpc.Message()
+	case codes.Canceled:
+		state, message = call.RequestClientCanceled, "Knowledge tool call canceled. Invoke the tool again if needed."
+	case codes.DeadlineExceeded:
+		state, message = call.RequestUpstreamFailed, "Knowledge service timed out. Retry, or narrow the scope or input."
+	case codes.Unavailable:
+		state, message = call.RequestUpstreamFailed, "Knowledge service is unavailable. Retry shortly or check the gateway's knowledge service configuration."
+	case codes.Unimplemented:
+		state, message = call.RequestUpstreamFailed, "The knowledge service does not implement this tool's RPC. Check the deployed knowledge service version."
+	default:
+		state, message = call.RequestUpstreamFailed, "Knowledge tool failed. Check the gateway logs using X-Request-Id."
+	}
+	ctx.Value(toolFailureKey{}).(*toolFailure).state = state
+	if state == call.RequestUpstreamFailed {
+		tools.log.Warn("knowledge tool failed", "request_id", requestid.FromContext(ctx), "grpc_code", rpc.Code().String())
+	}
+	return errors.New(message)
+}

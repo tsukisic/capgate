@@ -10,6 +10,7 @@ import (
 	"github.com/tsukisic/gateway/internal/call"
 	"github.com/tsukisic/gateway/internal/config"
 	"github.com/tsukisic/gateway/internal/identity"
+	"github.com/tsukisic/gateway/internal/protocol"
 	"gorm.io/gorm"
 )
 
@@ -34,6 +35,11 @@ func (l *Ledger) Start(ctx context.Context, c call.Call, p identity.Principal, c
 
 func (l *Ledger) StartIngest(ctx context.Context, c call.Call, p identity.Principal, client, trace string) error {
 	return l.start(ctx, c, p, client, trace, "ingest")
+}
+
+func (l *Ledger) StartTool(ctx context.Context, c call.Call, p identity.Principal, client, trace string) error {
+	c.Protocol = protocol.ProtocolMCP
+	return l.start(ctx, c, p, client, trace, "tool")
 }
 
 func (l *Ledger) start(ctx context.Context, c call.Call, p identity.Principal, client, trace, kind string) error {
@@ -65,7 +71,8 @@ func (l *Ledger) Finish(c call.Call, out call.Outcome) error {
 	return l.finish(c, out, out.RequestStatus())
 }
 
-func (l *Ledger) FinishIngest(c call.Call, status call.RequestStatus, endedAt time.Time) error {
+// FinishWithoutAttempts records terminal state for a tool or upload.
+func (l *Ledger) FinishWithoutAttempts(c call.Call, status call.RequestStatus, endedAt time.Time) error {
 	return l.finish(c, call.Outcome{EndedAt: endedAt}, status)
 }
 

@@ -65,6 +65,22 @@ type kbChunk struct {
 	PageEnd     *uint32 `json:"page_end"`
 }
 
+func projectKBChunk(chunk *knowledgev1.DocumentChunk) kbChunk {
+	return kbChunk{
+		URI: chunk.Uri, HeadingPath: chunk.HeadingPath, Text: chunk.Text,
+		PageStart: chunk.PageStart, PageEnd: chunk.PageEnd,
+	}
+}
+
+func projectKBDocument(doc *knowledgev1.Document) kbDocument {
+	return kbDocument{
+		Path: doc.Path, Title: doc.Title, Tags: append([]string{}, doc.Tags...),
+		UpdatedAt: doc.UpdatedAt.AsTime(), ChunkCount: doc.ChunkCount,
+		ActiveVersionStatus: doc.ActiveVersionStatus, ActiveVersionSeq: doc.ActiveVersionSeq,
+		LatestJobState: kbJobState(doc.LatestJobState), LatestVersionSeq: doc.LatestVersionSeq,
+	}
+}
+
 func kbJobState(state knowledgev1.JobState) string {
 	switch state {
 	case knowledgev1.JobState_JOB_STATE_PENDING:
@@ -96,12 +112,7 @@ func (api kbAPI) list(c *gin.Context) {
 	}
 	documents := make([]kbDocument, 0, len(res.Documents))
 	for _, doc := range res.Documents {
-		documents = append(documents, kbDocument{
-			Path: doc.Path, Title: doc.Title, Tags: append([]string{}, doc.Tags...),
-			UpdatedAt: doc.UpdatedAt.AsTime(), ChunkCount: doc.ChunkCount,
-			ActiveVersionStatus: doc.ActiveVersionStatus, ActiveVersionSeq: doc.ActiveVersionSeq,
-			LatestJobState: kbJobState(doc.LatestJobState), LatestVersionSeq: doc.LatestVersionSeq,
-		})
+		documents = append(documents, projectKBDocument(doc))
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"directories": append([]string{}, res.Directories...),
@@ -161,7 +172,7 @@ func (api kbAPI) upload(c *gin.Context) {
 	default:
 		state = call.RequestUpstreamFailed
 	}
-	if finishErr := api.accounting.FinishIngest(invocation, state, time.Now()); finishErr != nil {
+	if finishErr := api.accounting.FinishWithoutAttempts(invocation, state, time.Now()); finishErr != nil {
 		api.log.Error("ledger finish", "request_id", invocation.ID, "error", finishErr)
 	}
 	if err != nil {
@@ -209,10 +220,7 @@ func (api kbAPI) preview(c *gin.Context) {
 	}
 	chunks := make([]kbChunk, 0, len(res.Chunks))
 	for _, chunk := range res.Chunks {
-		chunks = append(chunks, kbChunk{
-			URI: chunk.Uri, HeadingPath: chunk.HeadingPath, Text: chunk.Text,
-			PageStart: chunk.PageStart, PageEnd: chunk.PageEnd,
-		})
+		chunks = append(chunks, projectKBChunk(chunk))
 	}
 	c.JSON(http.StatusOK, gin.H{"chunks": chunks, "next_chunk": res.NextChunk})
 }

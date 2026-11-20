@@ -70,7 +70,7 @@ export GW_KB_SERVICE_TOKEN=local-kb-development
 mise exec -- go run ./cmd/gateway
 ```
 
-`GW_LISTEN`、`GW_DATABASE_URL`、`GW_AUTH_STATIC_TOKEN`、`GW_KB_ADDRESS` 覆盖 YAML 对应字段，空环境变量也参与覆盖。启动校验失败会退出并报告字段名。`auth.static_token` 保护 `/v1/*`、`/admin/*` 与 `/api/kb/*`，使用 `Authorization: Bearer <token>`；留空时放行并归属 default/me。`X-Client` 与 `X-Trace-Id` 写入请求记录。`/healthz` 检查进程存活，`/readyz` 在两秒内检查 PostgreSQL。响应头 `X-Request-Id` 与请求 context、JSON 请求日志共享新生成的 ID。
+`GW_LISTEN`、`GW_DATABASE_URL`、`GW_AUTH_STATIC_TOKEN`、`GW_KB_ADDRESS` 覆盖 YAML 对应字段，空环境变量也参与覆盖。启动校验失败会退出并报告字段名。`auth.static_token` 保护 `/v1/*`、`/mcp`、`/admin/*` 与 `/api/kb/*`，使用 `Authorization: Bearer <token>`；留空时放行并归属 default/me。`X-Client` 与 `X-Trace-Id` 写入请求记录。`/healthz` 检查进程存活，`/readyz` 在两秒内检查 PostgreSQL。响应头 `X-Request-Id` 与请求 context、JSON 请求日志共享新生成的 ID。
 
 执行上述命令后，在另一个终端启动本地知识库进程。知识库进程使用 `KB_DATABASE_URL`、`KB_SERVICE_TOKEN`、`KB_STORAGE_DIR` 和 `KB_GATEWAY_URL`。`KB_LISTEN` 默认是 `127.0.0.1:50051`。gRPC 请求（含健康检查）在 metadata 中发送 `authorization: Bearer <令牌>`。Compose 在未设置 `KB_SERVICE_TOKEN` 时使用开发令牌 `local-kb-development`，门锁启用时网关拒绝该值。配置门锁时，在运行 Compose 的环境中设置自选的 `KB_SERVICE_TOKEN`，Compose 把同一个值传给两端。直接运行网关时，`kb.address` 默认指向本地知识库，`GW_KB_SERVICE_TOKEN` 必须与知识库的 `KB_SERVICE_TOKEN` 相同。仅启用模型网关时，将 `kb.address` 与 `auth.kb_service_token_env` 留空。
 
@@ -127,7 +127,7 @@ curl -N localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 | `internal/pg` | 单个 GORM 连接池 |
 | `internal/pg/pgtest` | 测试启动真实 PostgreSQL 并执行迁移 |
 | `internal/ui` | 嵌入静态资源、SPA 深层路径回落与 /ui 挂载 |
-| `internal/server` | Gin 路由与认证中间件、/v1 与文档管理入口、请求日志与健康检查 |
+| `internal/server` | Gin 路由与认证中间件、/v1、/mcp 与文档管理入口、请求日志与健康检查 |
 | `internal/tools/kb` | 知识库 gRPC 连接、内部服务令牌、调用时限与上传分片 |
 | `web` | 控制面板请求列表、详情、能力页、文档页与令牌认证，Vite 开发与构建 |
 | `proto/knowledge/v1` | 网关与知识库的 gRPC 契约 |
@@ -140,6 +140,31 @@ curl -N localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 | `scripts` | CI 范围、迁移只追加、汇总判定及行为测试 |
 
 后续业务包与版本范围见 [目标目录](docs/DESIGN.md#12-目录结构) 与 [里程碑](docs/MVP.md#26-v10-的里程碑)。
+
+## 知识库 MCP 接入
+
+Agent 连接 `http://127.0.0.1:8080/mcp`，使用 Streamable HTTP。启用门锁时，将门锁令牌放入客户端进程的 `GW_MCP_TOKEN` 环境变量。五个知识库工具及其返回字段见 [工具契约](docs/DESIGN.md#64-工具设计-v10)。
+
+**pi 1.5.2** 在终端设置独立配置目录。已配置模型的 pi 实例可在自己的配置目录内执行同一个 `pi mcp add` 命令。
+
+```bash
+export PI_CODING_AGENT_DIR="$(mktemp -d)"
+pi mcp add gateway --url http://127.0.0.1:8080/mcp \
+  --bearer-token-env-var GW_MCP_TOKEN --exposure direct
+pi mcp list
+```
+
+**Codex CLI 0.171.0** 可在 Codex 配置目录创建 `gw-kb.config.toml`，按需加入已有的模型配置。
+
+```toml
+[mcp_servers.gateway]
+url = "http://127.0.0.1:8080/mcp"
+bearer_token_env_var = "GW_MCP_TOKEN"
+```
+
+运行 `codex --profile gw-kb mcp get gateway` 查看配置，随后用 `codex --profile gw-kb` 启动。仅测试 MCP 时也可先将 `CODEX_HOME` 指向一个独立目录，再将 profile 放在该目录。门锁留空时，pi 可省略 `--bearer-token-env-var`，Codex 可省略 `bearer_token_env_var`。
+
+让 Agent 调用 `list_knowledge` 浏览根目录。工具请求可在面板中按工具名查阅。调用 `save_knowledge` 后可用返回的 `job_id` 查询入库任务，任务完成后文档即可检索。
 
 ## Codex 接入
 

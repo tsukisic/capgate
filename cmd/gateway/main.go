@@ -56,6 +56,7 @@ func run(log *slog.Logger) error {
 		defer func() { _ = knowledge.Close() }()
 	}
 	server.RegisterKB(router.Group("/api/kb", auth), knowledge, accounting, log)
+	server.RegisterMCP(router.Group("/mcp", auth), knowledge, accounting, log)
 	v1 := router.Group("/v1", server.Authenticate(identity.DefaultResolver{
 		StaticToken: cfg.Auth.StaticToken, KBServiceToken: cfg.Auth.KBServiceToken,
 	}))
