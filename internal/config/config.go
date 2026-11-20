@@ -32,6 +32,9 @@ type Config struct {
 		KBServiceTokenEnv string `mapstructure:"kb_service_token_env"`
 		KBServiceToken    string `mapstructure:"-"`
 	} `mapstructure:"auth"`
+	KB struct {
+		Address string `mapstructure:"address"`
+	} `mapstructure:"kb"`
 }
 
 func Load(path string) (Config, error) {
@@ -45,7 +48,7 @@ func Load(path string) (Config, error) {
 	v.SetEnvPrefix("GW")
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
 	v.AllowEmptyEnv(true)
-	for _, key := range []string{"listen", "database.url", "auth.static_token"} {
+	for _, key := range []string{"listen", "database.url", "auth.static_token", "kb.address"} {
 		if err := v.BindEnv(key); err != nil {
 			return cfg, err
 		}
@@ -86,6 +89,16 @@ func (c Config) validate() error {
 	}
 	if err := c.validateRoutes(); err != nil {
 		return err
+	}
+	if address := c.KB.Address; address != "" {
+		host, port, err := net.SplitHostPort(address)
+		number, portErr := strconv.Atoi(port)
+		if err != nil || host == "" || strings.ContainsAny(host, "/?#@ \t\r\n") || portErr != nil || number < 1 || number > 65535 {
+			return fmt.Errorf("kb.address: expected host:port")
+		}
+		if c.Auth.KBServiceTokenEnv == "" {
+			return fmt.Errorf("auth.kb_service_token_env: required when kb.address is set")
+		}
 	}
 	if c.Lifecycle.MaxRequestDuration <= 0 || c.Lifecycle.MaxRequestDuration > 24*time.Hour {
 		return fmt.Errorf("lifecycle.max_request_duration: must be positive and <=24h")
@@ -136,9 +149,6 @@ func (c Config) validateRoutes() error {
 		kind := KindForProtocol(u.Protocol)
 		if kind == "" {
 			return fmt.Errorf("%s.protocol: must be chat, responses or embedding", field)
-		}
-		if u.APIKeyEnv == "" {
-			return fmt.Errorf("%s.api_key_env: required", field)
 		}
 		if u.MaxConcurrency < 1 {
 			return fmt.Errorf("%s.max_concurrency: must be positive", field)

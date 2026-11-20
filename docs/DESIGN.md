@@ -305,7 +305,7 @@ type IdentityResolver interface {
 
 ### 6.1 模型 [v1.0；rerank v1.1；HTTP 工具 v1.2]
 
-上游、候选顺序和并发配置以 [配置示例](../config.example.yaml) 为准。每项能力至少有一个候选。启动时校验引用、URL 和候选的协议种类。Chat 能力使用 Chat 或 Responses 上游，embedding 能力使用 embedding 上游。密钥通过 `api_key_env` 指向进程环境变量。候选并发行为见 §4.3。
+上游、候选顺序和并发配置以 [配置示例](../config.example.yaml) 为准。每项能力至少有一个候选。启动时校验引用、URL 和候选的协议种类。Chat 能力使用 Chat 或 Responses 上游，embedding 能力使用 embedding 上游。密钥通过 `api_key_env` 指向进程环境变量；不设 `api_key_env` 的上游（如未开启鉴权的自建服务）不发送 `Authorization`，设了但变量为空时该候选记为缺少密钥。候选并发行为见 §4.3。
 
 Embedding 与 rerank 部署在自建 GPU 机器上的 OpenAI 兼容服务中，作为网关上游配置。0.4.0 的 `embed-default` 使用 `BAAI/bge-m3`（1024 维），示例为该上游配置一个并发槽。BGE 服务单次接收最多 256 条输入、请求体最多 2 MiB，满载返回 429 与 `Retry-After`。检索与入库争用并发槽的退避随 1.0.0 引入。
 
@@ -477,7 +477,7 @@ v1.3 起上游的 `max_concurrency` 由所有网关实例共享的租约执行�
 
 | 版本 | 页面 |
 | --- | --- |
-| v1.0 | 0.1.0 提供请求列表、详情和能力页；0.3.0 请求详情按顺序展示多次尝试。文档：上传（含标签）、列表、标签编辑、入库任务状态、删除（0.4.0） |
+| v1.0 | 0.1.0 提供请求列表、详情和能力页；0.3.0 请求详情按顺序展示多次尝试。0.4.0 文档页提供目录树、批量上传、标签编辑、任务状态、删除与切块预览 |
 | v1.1 | trace 视图：一次 Agent 任务下的全部模型调用、工具调用和子调用 |
 | v1.2 | 项目、用户、API Key；文档授权（按路径前缀或标签授予读写）；能力与上游配置改为在页面编辑，保存后热加载 |
 | v1.3 | 钱包与充值；用量 |
@@ -485,7 +485,7 @@ v1.3 起上游的 `max_concurrency` 由所有网关实例共享的租约执行�
 
 0.3.0 的 [请求详情页](../web/src/pages/RequestDetail.tsx) 按接口返回的顺序呈现全部尝试，单独显示入口协议和每次尝试的上游协议。
 
-修改标签只更新 `kb.documents.tags`，不重新计算 embedding。
+[文档页](../web/src/pages/Documents.tsx) 展开目录时加载直接子项。文件选择器和拖放共用上传表单，每个文件提交一次，完整路径可用于给既有文档上传新版本。页面轮询本次上传的任务，并刷新含待处理文档的目录。表格分别展示生效版本与最新任务。切块预览逐页读取生效正文，显示标题路径和可用页码。修改标签只更新 `kb.documents.tags`，与向量计算独立。
 
 ## 7. 数据模型
 
@@ -847,13 +847,20 @@ Go 客户端用 `github.com/twmb/franz-go`，默认开启幂等 producer。
 
 ### 10.3 知识库管理
 
-| 接口 | 权限 | 行为 |
+0.4.0 的文档管理接口与 `/admin` 使用同一门锁认证。多用户的读写授权与上传者校验从 v1.2 起生效。
+
+| 接口 | 权限（v1.2 起） | 行为 |
 | --- | --- | --- |
-| `GET /api/kb/documents` | 读授权内（v1.2 起） | 按 `prefix`、`tag` 列出文档：路径、标题、标签、生效版本的状态、更新时间 |
-| `POST /api/kb/documents` | `path` 在写授权内（v1.2 起） | multipart 上传，字段 `path`、`file`、`tags`；返回 202 和 `job_id` |
-| `GET /api/kb/jobs/{id}` | 上传者本人 | 任务状态和错误 |
-| `PATCH /api/kb/documents/{path}` | 同上传 | 修改标签 |
-| `DELETE /api/kb/documents/{path}` | 同上传 | 标记删除 |
+| `GET /api/kb/documents` | 读授权内 | `prefix` 指定目录，根目录为空。可重复传 `tag`，匹配其中任一标签。返回 `directories` 和 `documents`，含直接子目录、文档元数据、生效版本与最新任务状态 |
+| `POST /api/kb/documents` | `path` 在写授权内 | `multipart/form-data`，传一个 `path`、一个 `file`（上限 10 MiB）及零个或多个 `tags` 字段，每个字段一个标签。返回 202 与 `{"job_id":"…"}` |
+| `GET /api/kb/jobs/{id}` | 上传者本人 | 返回 `job_id`、`state`、`version_seq` 和 `error` |
+| `GET /api/kb/documents/{path}` | 读授权内 | 经 Read 分页读取生效版本的切块。可传无符号 `from_chunk`，默认从 0 开始。返回 `chunks`（含 `uri`、`heading_path`、`text`、可空的 `page_start`、`page_end`）和可空的 `next_chunk` |
+| `PATCH /api/kb/documents/{path}` | 同上传 | 用 `{"tags":[…]}` 替换全部标签，空数组清空。返回 204 |
+| `DELETE /api/kb/documents/{path}` | 同上传 | 标记删除，返回 204 |
+
+URL 中每段文档路径分别做百分号编码，目录分隔符保留为 `/`，例如 `notes/hello%20world.md`。上传表单的 `path` 传原始相对路径。缺少生效版本时，预览返回 404。
+
+网关先持久化 `kind=ingest` 的父请求，再向 CreateDocument 传入其 ID 和当前消费者。父请求在提交成功时标为 `ok`，后续解析、切块与发布结果以任务状态为准。网关给各 gRPC 调用设置 15 秒时限。知识库不可用时返回 503，到达调用时限时返回 504。实现见 [HTTP handler](../internal/server/kb.go) 与 [gRPC 客户端](../internal/tools/kb/client.go)。
 
 ### 10.4 `/admin` [只读接口 v1.0，管理接口 v1.2 起]
 
@@ -919,7 +926,6 @@ v1.0 只有门锁令牌，面板用到的三个只读接口和其他接口一样
 
 | 版本 | 新增目录与职责 |
 | --- | --- |
-| 0.4.0 | `internal/tools/kb/`（网关对知识库服务的调用） |
 | 1.0.0 | `internal/mcpserver/`（MCP 工具注册、过滤与守卫） |
 | v1.1 | `eval/`（检索评测） |
 | v1.2 | `internal/entitlement/`、`internal/delegation/`、`internal/pricing/`、`internal/tools/httptool/`（权益、委托、价格与 HTTP 工具） |
