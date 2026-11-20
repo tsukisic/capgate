@@ -17,7 +17,8 @@ upstreams:
     api_key_env: COMMANDCODE_API_KEY
     max_concurrency: 10
   - id: bge
-    base_url: http://127.0.0.1:18080/v1
+    # Compose 中网关容器经 host.docker.internal 访问宿主机上的服务；直接在宿主机运行时改为 127.0.0.1。
+    base_url: http://host.docker.internal:18080/v1
     protocol: embedding
     api_key_env: BGE_API_KEY
     max_concurrency: 1

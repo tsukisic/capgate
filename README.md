@@ -42,7 +42,7 @@ mise run check
 
 [配置示例](config.example.yaml) 中的 `chat-default` 依次使用 Chat、Responses 两个候选，`responses-default` 使用单个 Responses 候选，均调用 Command Code 的 DeepSeek Flash。调用前将 `COMMANDCODE_API_KEY` 注入环境。Chat 和 Responses 入口支持流式和非流式，同协议校验后透传并替换模型，跨协议经 IR 转换。
 
-`embed-default` 经非流式 `POST /v1/embeddings` 调用 1024 维的 `BAAI/bge-m3`。使用前将 embedding 上游的 `base_url` 指向实际服务并注入 `BGE_API_KEY`。`GET /v1/models` 列出能力名，调用入口按能力种类校验模型。
+`embed-default` 经非流式 `POST /v1/embeddings` 调用 1024 维的 `BAAI/bge-m3`。示例的 `base_url` 面向 Compose：网关容器经 `host.docker.internal` 访问宿主机端口（Compose 为网关声明了 `host-gateway` 映射，Linux 上同样可用）；直接在宿主机运行网关时改为 `127.0.0.1`。服务开启鉴权时注入 `BGE_API_KEY`，未开启时该变量可以留空。`GET /v1/models` 列出能力名，调用入口按能力种类校验模型。
 
 启用知识库回调时，将 `auth.kb_service_token_env` 设为保存内部服务令牌的环境变量名，例如 `GW_KB_SERVICE_TOKEN`。网关启动时读取令牌，其值须非空且与门锁令牌不同。知识库回调时用该令牌做 Bearer 认证，并传入 `X-Parent-Request-Id`。请求详情可查看归属、调用方、尝试结果及子请求，父子请求 ID 均可点击跳转。
 
