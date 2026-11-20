@@ -150,6 +150,22 @@ async def test_upload_read_and_list(client, start_workers, gateway, settings):
     }
 
 
+async def test_same_bytes_with_another_parser_are_reprocessed(
+    client, start_workers, gateway, database_url
+):
+    start_workers()
+    path = "notes/page"
+    source = "<h1>Title</h1><p>body</p>"
+    first = await upload(client, path, source, content_type="text/plain")
+    assert (await terminal(client, first)).state == DONE
+    second = await upload(client, path, source, content_type="text/html")
+    assert (await terminal(client, second)).state == DONE
+    assert (await version(database_url, second))[0] == "ready"
+    chunk = (await client("Read", pb.ReadRequest(uri=f"kb://{path}"))).chunks[0]
+    assert chunk.heading_path == "Title"
+    assert "<h1>" not in chunk.text
+
+
 async def test_duplicate_tags_delete_and_restore(
     client, start_workers, gateway, database_url
 ):

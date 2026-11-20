@@ -90,8 +90,8 @@ class Jobs:
         ) as db:
             if not await lock_attempt(db, job):
                 return True
-            _, active_hash = await lock_document(db, job.document_id)
-            if active_hash != job.content_sha256:
+            _, active = await lock_document(db, job.document_id)
+            if active != (job.content_sha256, job.source_type):
                 return False
             await mark_skipped(db, job)
             return True
@@ -112,8 +112,8 @@ class Jobs:
                 return
             # Comparing under the document lock prevents a late worker
             # from publishing over a version that finished or was skipped first.
-            published_seq, active_hash = await lock_document(db, job.document_id)
-            if active_hash == job.content_sha256:
+            published_seq, active = await lock_document(db, job.document_id)
+            if active == (job.content_sha256, job.source_type):
                 await mark_skipped(db, job)
                 return
 
@@ -202,7 +202,10 @@ async def lock_attempt(db, job: Job) -> bool:
 
 
 async def lock_document(db, document_id: str):
-    """Lock the document and return its publication fence and active digest.
+    """Lock the document and return its publication fence and active source.
+
+    The active source is the digest and parser type of the active version:
+    identical bytes parsed by a different parser produce different content.
 
     The pointer is read from the locked row, then the immutable active version
     is fetched in a fresh snapshot in case the lock waited for a publisher.
@@ -215,11 +218,11 @@ async def lock_document(db, document_id: str):
     if active_id is None:
         return published_seq, None
     result = await db.execute(
-        "SELECT content_sha256 FROM kb.document_versions WHERE id = %s",
+        "SELECT content_sha256, source_type FROM kb.document_versions WHERE id = %s",
         (active_id,),
     )
-    (active_hash,) = await result.fetchone()
-    return published_seq, active_hash
+    digest, source_type = await result.fetchone()
+    return published_seq, (bytes(digest), source_type)
 
 
 async def mark_done(db, job: Job) -> None:
