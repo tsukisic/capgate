@@ -48,6 +48,8 @@ export KB_GATEWAY_URL=http://127.0.0.1:8080
 PYTHONPATH=kb:kb/generated mise exec -- uv run --project kb --locked python -m kb_service
 ```
 
+知识库进程同时运行 gRPC 服务与两个入库 worker。客户端应先提交上传元数据和父请求 ID，再以小于 gRPC 单帧限制的分片传输 UTF-8 Markdown 或纯文本。单文件上限为 10 MiB。`CreateDocument` 返回 `job_id` 后，用 `GetJob` 查询入库结果。`List` 返回生效版本和最新任务，`Read` 根据 `kb://<path>` 分块读取生效正文。worker 使用 `KB_GATEWAY_URL` 调用网关的 `embed-default`，原文件保存在 `KB_STORAGE_DIR`。
+
 `mise run proto:generate` 更新 Go 和 Python 绑定。`mise run check` 使用 Docker 跑 Go 和知识库的真实数据库集成测试，同时检查 lint、契约生成一致性与 CI 规则。
 
 前端开发在 `web/` 执行 `npm ci && npm run dev`，开发服务器将 JSON 请求代理到 `:8080`。`npm run typecheck && npm run build` 检查并生成嵌入产物，随后重新编译 Go。只有占位文件时 Go 仍可编译，`/ui` 返回 503 并提示构建命令。
@@ -93,7 +95,7 @@ curl -N localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 | `web` | 控制面板请求列表、详情、能力页与令牌认证，Vite 开发与构建 |
 | `proto/knowledge/v1` | 网关与知识库的 gRPC 契约 |
 | `internal/gen/knowledge/v1` | 生成的 Go Protobuf 类型和 gRPC 客户端绑定 |
-| `kb/kb_service` | Python gRPC 服务、令牌校验与就绪探测 |
+| `kb/kb_service` | Python gRPC 服务、异步入库 worker、Markdown 解析切块和版本切换 |
 | `kb/generated/knowledge/v1` | 生成的 Python Protobuf 类型和 gRPC 服务绑定 |
 | `kb/migrations` | 知识库 schema、扩展与检索索引 |
 | `migrations` | 网关纯 SQL 迁移与基础数据 |

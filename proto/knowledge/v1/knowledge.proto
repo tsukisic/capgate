@@ -81,6 +81,9 @@ message Document {
   google.protobuf.Timestamp updated_at = 4;
   uint32 chunk_count = 5;
   string active_version_status = 6;
+  optional uint32 active_version_seq = 7;
+  JobState latest_job_state = 8;
+  optional uint32 latest_version_seq = 9;
 }
 
 // Direct children of the requested prefix. Directory paths are relative to the
@@ -96,6 +99,8 @@ message CreateDocumentMetadata {
   optional string filename = 3;
   optional string content_type = 4;
   string parent_request_id = 5;
+  // Defaults to the single-user deployment identity ("me").
+  optional string consumer_id = 6;
 }
 
 message CreateDocumentRequest {
@@ -127,6 +132,7 @@ message GetJobResponse {
   string job_id = 1;
   JobState state = 2;
   string error = 3;
+  uint32 version_seq = 4;
 }
 
 message DeleteDocumentRequest {

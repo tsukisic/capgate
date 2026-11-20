@@ -34,7 +34,7 @@ async def test_empty_list_and_unimplemented_rpc(knowledge, authorization):
 
     with pytest.raises(grpc.aio.AioRpcError) as streaming:
         await knowledge.CreateDocument(iter(()), metadata=authorization, timeout=3)
-    assert streaming.value.code() == grpc.StatusCode.UNIMPLEMENTED
+    assert streaming.value.code() == grpc.StatusCode.INVALID_ARGUMENT
 
 
 async def test_health_checks_migrated_database(channel, authorization):

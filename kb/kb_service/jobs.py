@@ -1,0 +1,228 @@
+from dataclasses import dataclass, replace
+
+import psycopg
+from psycopg.rows import class_row
+
+from .chunks import Chunk
+
+LEASE_SECONDS = 120
+MAX_ATTEMPTS = 3
+
+
+@dataclass(frozen=True)
+class Job:
+    id: str
+    version_id: str
+    tries: int
+    parent_request_id: str
+    document_id: str
+    seq: int
+    content_sha256: bytes
+    blob_path: str
+    source_type: str
+    title: str | None
+    path: str
+
+
+class Jobs:
+    def __init__(self, database_url: str):
+        self.database_url = database_url
+
+    async def claim(self) -> Job | None:
+        async with await psycopg.AsyncConnection.connect(
+            self.database_url, connect_timeout=5
+        ) as db:
+            cursor = db.cursor(row_factory=class_row(Job))
+            await cursor.execute(
+                """
+                SELECT j.id, j.version_id, j.tries, j.parent_request_id,
+                       v.document_id, v.seq, v.content_sha256, v.blob_path, v.source_type,
+                       d.title, d.path
+                FROM kb.ingest_jobs AS j
+                JOIN kb.document_versions AS v ON v.id = j.version_id
+                JOIN kb.documents AS d ON d.id = v.document_id
+                WHERE (j.state = 'pending' AND j.next_run_at <= now())
+                   OR (j.state = 'running' AND j.lease_until <= now())
+                ORDER BY CASE WHEN j.state = 'pending' THEN j.next_run_at ELSE j.lease_until END,
+                         j.id
+                LIMIT 1 FOR UPDATE OF j SKIP LOCKED
+                """
+            )
+            job = await cursor.fetchone()
+            if job is None:
+                return None
+            if job.tries >= MAX_ATTEMPTS:
+                await mark_failed(db, job, "worker lease expired on final attempt")
+                return None
+
+            await db.execute(
+                """
+                UPDATE kb.ingest_jobs SET state = 'running', tries = tries + 1,
+                    lease_until = clock_timestamp() + make_interval(secs => %s), last_error = NULL
+                WHERE id = %s
+                """,
+                (LEASE_SECONDS, job.id),
+            )
+            await db.execute(
+                "UPDATE kb.document_versions SET status = 'indexing', error = NULL WHERE id = %s",
+                (job.version_id,),
+            )
+            return replace(job, tries=job.tries + 1)
+
+    async def renew(self, job: Job) -> bool:
+        async with await psycopg.AsyncConnection.connect(
+            self.database_url, connect_timeout=5
+        ) as db:
+            result = await db.execute(
+                """
+                UPDATE kb.ingest_jobs
+                SET lease_until = clock_timestamp() + make_interval(secs => %s)
+                WHERE id = %s AND tries = %s AND state = 'running'
+                  AND lease_until > clock_timestamp()
+                """,
+                (LEASE_SECONDS, job.id, job.tries),
+            )
+            return result.rowcount == 1
+
+    async def skip_duplicate(self, job: Job) -> bool:
+        async with await psycopg.AsyncConnection.connect(
+            self.database_url, connect_timeout=5
+        ) as db:
+            if not await lock_attempt(db, job):
+                return True
+            _, active_hash = await lock_document(db, job.document_id)
+            if active_hash != job.content_sha256:
+                return False
+            await mark_skipped(db, job)
+            return True
+
+    async def publish(
+        self, job: Job, chunks: list[Chunk], vectors: list[str], model: str
+    ) -> None:
+        async with await psycopg.AsyncConnection.connect(
+            self.database_url, connect_timeout=5
+        ) as db:
+            if not await lock_attempt(db, job):
+                return
+            # Comparing under the document lock prevents a late worker
+            # from publishing over a version that finished first.
+            active_seq, active_hash = await lock_document(db, job.document_id)
+            if active_hash == job.content_sha256:
+                await mark_skipped(db, job)
+                return
+
+            await db.cursor().executemany(
+                """
+                INSERT INTO kb.chunks (version_id, ord, heading_path, text, page_start, page_end, embedding)
+                VALUES (%s, %s, %s, %s, %s, %s, %s::vector)
+                """,
+                [
+                    (
+                        job.version_id,
+                        chunk.ord,
+                        chunk.heading_path,
+                        chunk.text,
+                        chunk.page_start,
+                        chunk.page_end,
+                        vector,
+                    )
+                    for chunk, vector in zip(chunks, vectors, strict=True)
+                ],
+            )
+            await db.execute(
+                """
+                UPDATE kb.document_versions
+                SET status = 'ready', embedding_model = %s, ready_at = now()
+                WHERE id = %s
+                """,
+                (model, job.version_id),
+            )
+            if active_seq is None or job.seq > active_seq:
+                await db.execute(
+                    "UPDATE kb.documents SET active_version_id = %s WHERE id = %s",
+                    (job.version_id, job.document_id),
+                )
+            await mark_done(db, job)
+
+    async def fail(
+        self, job: Job, error: str, *, retryable: bool, retry_after: float = 0
+    ) -> None:
+        async with await psycopg.AsyncConnection.connect(
+            self.database_url, connect_timeout=5
+        ) as db:
+            if not await lock_attempt(db, job):
+                return
+            if not retryable or job.tries >= MAX_ATTEMPTS:
+                await mark_failed(db, job, error)
+                return
+
+            delay = max(2 ** (job.tries - 1), retry_after)
+            await db.execute(
+                """
+                UPDATE kb.ingest_jobs SET state = 'pending', lease_until = NULL, last_error = %s,
+                    next_run_at = clock_timestamp() + make_interval(secs => %s)
+                WHERE id = %s
+                """,
+                (error, delay, job.id),
+            )
+            await db.execute(
+                "UPDATE kb.document_versions SET status = 'pending', error = %s WHERE id = %s",
+                (error, job.version_id),
+            )
+
+
+async def lock_attempt(db, job: Job) -> bool:
+    # tries is the attempt ID. An expired worker cannot write even before
+    # another worker takes over, and a reclaimed job gets a different ID.
+    result = await db.execute(
+        """
+        SELECT id FROM kb.ingest_jobs
+        WHERE id = %s AND tries = %s AND state = 'running' AND lease_until > clock_timestamp()
+        FOR UPDATE
+        """,
+        (job.id, job.tries),
+    )
+    return await result.fetchone() is not None
+
+
+async def lock_document(db, document_id: str):
+    # Read the pointer from the locked row, then fetch that immutable version
+    # in a fresh snapshot in case the lock waited for another publisher.
+    result = await db.execute(
+        "SELECT active_version_id FROM kb.documents WHERE id = %s FOR UPDATE",
+        (document_id,),
+    )
+    (active_id,) = await result.fetchone()
+    if active_id is None:
+        return None, None
+    result = await db.execute(
+        "SELECT seq, content_sha256 FROM kb.document_versions WHERE id = %s",
+        (active_id,),
+    )
+    return await result.fetchone()
+
+
+async def mark_done(db, job: Job) -> None:
+    await db.execute(
+        "UPDATE kb.ingest_jobs SET state = 'done', lease_until = NULL, last_error = NULL WHERE id = %s",
+        (job.id,),
+    )
+
+
+async def mark_skipped(db, job: Job) -> None:
+    await db.execute(
+        "UPDATE kb.document_versions SET status = 'skipped' WHERE id = %s",
+        (job.version_id,),
+    )
+    await mark_done(db, job)
+
+
+async def mark_failed(db, job: Job, error: str) -> None:
+    await db.execute(
+        "UPDATE kb.document_versions SET status = 'failed', error = %s WHERE id = %s",
+        (error, job.version_id),
+    )
+    await db.execute(
+        "UPDATE kb.ingest_jobs SET state = 'failed', lease_until = NULL, last_error = %s WHERE id = %s",
+        (error, job.id),
+    )
