@@ -18,7 +18,7 @@ async def test_authentication_rejects_unary_and_client_streaming(knowledge, meta
     assert streaming.value.code() == grpc.StatusCode.UNAUTHENTICATED
 
 
-async def test_empty_list_and_unimplemented_rpc(knowledge, authorization):
+async def test_empty_list_and_search(knowledge, authorization):
     response = await knowledge.List(
         knowledge_pb2.ListRequest(), metadata=authorization, timeout=3
     )
@@ -30,7 +30,7 @@ async def test_empty_list_and_unimplemented_rpc(knowledge, authorization):
             metadata=authorization,
             timeout=3,
         )
-    assert error.value.code() == grpc.StatusCode.UNIMPLEMENTED
+    assert error.value.code() == grpc.StatusCode.INVALID_ARGUMENT
 
     with pytest.raises(grpc.aio.AioRpcError) as streaming:
         await knowledge.CreateDocument(iter(()), metadata=authorization, timeout=3)

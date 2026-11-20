@@ -1,9 +1,12 @@
+import asyncio
 import logging
+import re
 from contextlib import asynccontextmanager
 from pathlib import PurePosixPath
 from uuid import uuid4
 
 import grpc
+import httpx
 import psycopg
 from knowledge.v1 import knowledge_pb2 as pb
 from knowledge.v1 import knowledge_pb2_grpc
@@ -11,12 +14,16 @@ from psycopg.rows import dict_row
 
 from .blobs import UploadTooLarge, blob_lock_key, publish_blob, stage_blob
 from .config import Settings
+from .embeddings import EmbeddingError, Embeddings, QueryTooLarge
 from .parsers import ParseError, source_type
+from .retrieval import OverlapUnavailable, grep, search
 
 logger = logging.getLogger(__name__)
 PROJECT = "default"
 DEFAULT_READ_CHARS = 4000
 MAX_READ_BYTES = 3 * 1024 * 1024
+RETRIEVAL_TIMEOUT_SECONDS = 15
+MAX_PATTERN_CHARS = 1000
 JOB_STATES = {
     "pending": pb.JOB_STATE_PENDING,
     "running": pb.JOB_STATE_RUNNING,
@@ -42,6 +49,50 @@ async def validate_tags(tags, context) -> list[str]:
     return list(tags)
 
 
+async def validate_parent_id(parent_id: str, context) -> None:
+    if not parent_id or not all(0x21 <= ord(char) <= 0x7E for char in parent_id):
+        await context.abort(
+            grpc.StatusCode.INVALID_ARGUMENT, "invalid parent request ID"
+        )
+
+
+async def retrieval_scope(request, context, tags=()) -> dict:
+    scope = request.scope
+    if request.HasField("scope"):
+        await validate_path(scope.removesuffix("/"), context)
+    return {
+        "project": PROJECT,
+        "scope": scope,
+        "directory": scope.endswith("/"),
+        "tags": await validate_tags(tags, context),
+    }
+
+
+@asynccontextmanager
+async def retrieval_deadline(context):
+    loop = asyncio.get_running_loop()
+    # Sample the clock before asking gRPC for its remaining time so rounding
+    # and the time spent reading the context cannot extend the client's limit.
+    now = loop.time()
+    remaining = context.time_remaining()
+    deadline = now + (RETRIEVAL_TIMEOUT_SECONDS if remaining is None else remaining)
+    try:
+        async with asyncio.timeout_at(deadline):
+            yield deadline
+    except (TimeoutError, psycopg.errors.QueryCanceled):
+        await context.abort(
+            grpc.StatusCode.DEADLINE_EXCEEDED, "knowledge retrieval deadline exceeded"
+        )
+    except OverlapUnavailable:
+        await context.abort(
+            grpc.StatusCode.UNAVAILABLE, "knowledge chunk offsets need recovery"
+        )
+    except psycopg.errors.InvalidRegularExpression:
+        await context.abort(
+            grpc.StatusCode.INVALID_ARGUMENT, "invalid regular expression"
+        )
+
+
 async def upload_bytes(requests, context):
     async for request in requests:
         if request.WhichOneof("part") != "data":
@@ -62,6 +113,8 @@ class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
                 self.settings.database_url, connect_timeout=2
             ) as db:
                 yield db
+        except psycopg.errors.QueryCanceled:
+            raise
         except psycopg.OperationalError as error:
             logger.warning(
                 "knowledge database operation failed (%s)", type(error).__name__
@@ -69,6 +122,68 @@ class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
             await context.abort(
                 grpc.StatusCode.UNAVAILABLE, "knowledge database unavailable"
             )
+
+    async def Search(self, request, context):
+        query = request.query
+        if not query.strip() or "\0" in query:
+            await context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT, "invalid search query"
+            )
+        top_k = request.top_k if request.HasField("top_k") else 8
+        if not 1 <= top_k <= 20:
+            await context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT, "top_k must be from 1 to 20"
+            )
+        scope = await retrieval_scope(request, context, request.tags)
+        await validate_parent_id(request.parent_request_id, context)
+        async with retrieval_deadline(context) as deadline:
+            try:
+                async with httpx.AsyncClient(trust_env=False, timeout=None) as client:
+                    model, vector = await Embeddings(client, self.settings).query(
+                        query, request.parent_request_id, deadline
+                    )
+            except QueryTooLarge as error:
+                await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(error))
+            except EmbeddingError as error:
+                if error.busy:
+                    await context.abort(
+                        grpc.StatusCode.RESOURCE_EXHAUSTED,
+                        "query embedding busy; retry the search",
+                    )
+                if error.retryable:
+                    await context.abort(
+                        grpc.StatusCode.UNAVAILABLE, "query embedding unavailable"
+                    )
+                await context.abort(grpc.StatusCode.INTERNAL, str(error))
+            async with self.database(context) as db:
+                return await search(
+                    db,
+                    scope,
+                    query,
+                    model,
+                    vector,
+                    top_k,
+                    self.settings.search_max_chars,
+                    deadline,
+                )
+
+    async def Grep(self, request, context):
+        pattern = request.pattern
+        if (
+            not pattern
+            or len(pattern) > MAX_PATTERN_CHARS
+            or any(c in pattern for c in "\0\r\n")
+        ):
+            await context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT, "invalid grep pattern"
+            )
+        pattern = "(?e)" + pattern if request.regex else re.escape(pattern)
+        scope = await retrieval_scope(request, context)
+        async with (
+            retrieval_deadline(context) as deadline,
+            self.database(context) as db,
+        ):
+            return await grep(db, scope, pattern, not request.regex, deadline)
 
     async def CreateDocument(self, request_iterator, context):
         first = await anext(request_iterator, None)
@@ -81,10 +196,7 @@ class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
         await validate_path(metadata.path, context)
         tags = await validate_tags(metadata.tags, context)
         parent_id = metadata.parent_request_id
-        if not parent_id or not all(0x21 <= ord(char) <= 0x7E for char in parent_id):
-            await context.abort(
-                grpc.StatusCode.INVALID_ARGUMENT, "invalid parent request ID"
-            )
+        await validate_parent_id(parent_id, context)
         consumer_id = metadata.consumer_id if metadata.HasField("consumer_id") else "me"
         if not consumer_id.strip() or "\0" in consumer_id:
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "invalid consumer ID")
