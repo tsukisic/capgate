@@ -94,7 +94,7 @@ export GW_KB_SERVICE_TOKEN=local-kb-development
 mise exec -- go run ./cmd/gateway
 ```
 
-`GW_LISTEN`、`GW_DATABASE_URL`、`GW_REDIS_URL`（以及 `GW_REDIS_*` 租约与缓存调优项）、`GW_AUTH_STATIC_TOKEN`、`GW_AUTH_MODE`、`GW_AUTH_ADMIN_TOKEN_ENV`、`GW_AUTH_DELEGATION_PRIVATE_KEY_ENV`、`GW_AUTH_DELEGATION_KEY_ID`、`GW_AUTH_DELEGATION_OLD_PUBLIC_KEYS_ENV`、`GW_KB_ADDRESS` 覆盖 YAML 对应字段，空环境变量也参与覆盖。启动校验失败会退出并报告字段名。默认 `auth.mode=single_user`，`auth.static_token` 保护 `/v1/*`、`/mcp`、`/admin/*` 与 `/api/kb/*`，使用 `Authorization: Bearer <token>`；留空时放行并归属 default/me。`X-Client` 与 `X-Trace-Id`（缺省兼容解析 W3C `traceparent`）写入请求记录。`/healthz` 检查进程存活，`/readyz` 在两秒内检查 PostgreSQL（配置 Redis 时同步检查 Redis），`/metrics` 暴露 Prometheus 指标。响应头 `X-Request-Id` 与请求 context、JSON 请求日志共享新生成的 ID。
+`GW_LISTEN`、`GW_INSTANCE_ID`（留空时运行时自动生成唯一实例 ID 用于 `entitlement.v1` 独立消费组 `gw-<instance_id>`）、`GW_DATABASE_URL`、`GW_REDIS_URL`（以及 `GW_REDIS_*` 租约与缓存调优项）、`GW_AUTH_STATIC_TOKEN`、`GW_AUTH_MODE`、`GW_AUTH_ADMIN_TOKEN_ENV`、`GW_AUTH_DELEGATION_PRIVATE_KEY_ENV`、`GW_AUTH_DELEGATION_KEY_ID`、`GW_AUTH_DELEGATION_OLD_PUBLIC_KEYS_ENV`、`GW_KB_ADDRESS` 覆盖 YAML 对应字段，空环境变量也参与覆盖。启动校验失败会退出并报告字段名。默认 `auth.mode=single_user`，`auth.static_token` 保护 `/v1/*`、`/mcp`、`/admin/*` 与 `/api/kb/*`，使用 `Authorization: Bearer <token>`；留空时放行并归属 default/me。`X-Client` 与 `X-Trace-Id`（缺省兼容解析 W3C `traceparent`）写入请求记录。`/healthz` 检查进程存活，`/readyz` 在两秒内检查 PostgreSQL（配置 Redis 时同步检查 Redis），`/metrics` 暴露 Prometheus 指标。响应头 `X-Request-Id` 与请求 context、JSON 请求日志共享新生成的 ID。
 
 多租户模式设置 `auth.mode: api_key`，将 `auth.admin_token_env` 指向保存管理员凭证的环境变量，并配置 `auth.delegation`（私钥环境变量 `private_key_env`、当前 `key_id` 与可选轮换期旧公钥映射环境变量 `old_public_keys_env`）。管理员凭证与知识库服务令牌分别配置。管理员通过 [`/admin` JSON API](docs/DESIGN.md#104-admin-只读接口-v10json-管理接口-v11-起) 创建项目、套餐和消费者，然后为消费者签发 API Key。
 
@@ -133,7 +133,7 @@ curl -N localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 
 | 路径 | 职责 |
 | --- | --- |
-| `cmd/gateway` | 配置、日志、连接池、HTTP 服务的显式组装、`-healthcheck-url` 探针子模式与停机 |
+| `cmd/gateway` | 配置、日志、连接池、`entitlement.v1` 广播订阅、HTTP 服务的显式组装、`-healthcheck-url` 探针子模式与停机 |
 | `cmd/worker` | Outbox Relay、分区串行批量 CTE 结算（Settler）与日汇总（Rollup）后台进程与优雅停机 |
 | `cmd/benchstub` | 仅标准库的本地可控压测桩（Chat/Responses SSE 与非流式、embedding、rerank、延迟覆盖与 `/stats` 并发统计） |
 | `internal/config` | YAML、环境变量覆盖、类型解析与边界校验 |
@@ -152,17 +152,17 @@ curl -N localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 | `internal/admission` | Redis Lua 原子准入、委托两步准入、务实冷加载、租约续期与失租取消、结算脚本（`lua/*.lua`） |
 | `internal/admission/redistest` | 测试启动启用 `noeviction` 策略的真实 Redis 容器 |
 | `internal/metrics` | 有限基数 Prometheus 指标注册与 `/metrics` 暴露 |
-| `internal/identity` | 默认用户、API Key（含 L1/L2 缓存与有界负缓存）与内部服务身份解析、Principal 的 context 存取 |
-| `internal/entitlement` | 多租户套餐、文档授权快照、L1/L2 权益缓存（继承 L2 剩余 TTL）与委托实时复核 |
+| `internal/identity` | 默认用户、API Key（含 L1/L2 缓存、有界负缓存、单调水位表与 `cache_set_if_fresh.lua` 防旧读回填）与内部服务身份解析、Principal 的 context 存取 |
+| `internal/entitlement` | 多租户套餐、文档授权快照、L1/L2 权益缓存（继承 L2 剩余 TTL）、`entitlement.v1` 独立消费组订阅与 `advance_watermark.lua` 单调水位推进、委托实时复核 |
 | `internal/delegation` | 单跳 EdDSA 委托令牌签发、验签、密钥轮换与三态 ACL 构造 |
 | `internal/pricing` | 微单位费率快照与计费计算 |
 | `internal/wallet` | 消费者钱包余额、幂等充值、同事务扣费与账实不变量校验 |
-| `internal/outbox` | 事务 Outbox 写入、`usage.v1` 事件契约、幂等 Kafka producer 与 `FOR UPDATE SKIP LOCKED` Relay |
+| `internal/outbox` | 事务 Outbox 写入、`usage.v1` 与 `entitlement.v1` 事件契约、幂等 Kafka producer 与 `FOR UPDATE SKIP LOCKED` Relay |
 | `internal/outbox/kafkatest` | 测试启动单节点 KRaft Kafka 容器与 topic 初始化助手 |
 | `internal/settle` | 按分区串行批量 CTE 钱包结算、`settle.lua` Redis 修复、连续前缀提交与确定性 DLQ |
 | `internal/rollup` | 独立消费组去重（`gw.processed_events`）累加 `gw.usage_daily` 与管理查询 |
 | `internal/requestid` | 请求 ID 的 context 存取 |
-| `internal/admin` | 请求列表、含子请求的详情、能力只读、日汇总查询与多租户管理（含幂等充值、单条 DLQ 精确重放）JSON 接口 |
+| `internal/admin` | 请求列表、含子请求的详情、能力只读、日汇总查询与多租户管理（含事务性 `entitlement.v1` 出站、幂等充值、单条 DLQ 精确重放）JSON 接口 |
 | `internal/ledger` | 请求与尝试持久化、两段态与终态乐观锁、事务内结算钩子与过期清扫 |
 | `internal/pg` | 单个 GORM 连接池 |
 | `internal/pg/pgtest` | 测试启动真实 PostgreSQL 并执行迁移 |

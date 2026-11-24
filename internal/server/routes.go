@@ -27,8 +27,10 @@ import (
 
 // Options configures optional distributed dependencies for RegisterRoutesWithOptions.
 type Options struct {
-	Redis   *redis.Client
-	Metrics *metrics.Metrics
+	Redis            *redis.Client
+	Metrics          *metrics.Metrics
+	APIKeyCache      *identity.APIKeyCache
+	EntitlementCache *entitlement.Cache
 }
 
 func RegisterRoutes(router *gin.Engine, cfg config.Config, db *gorm.DB, knowledge *kb.Client, accounting *ledger.Ledger, log *slog.Logger) {
@@ -55,20 +57,29 @@ func RegisterRoutesWithOptions(router *gin.Engine, cfg config.Config, db *gorm.D
 	if multiTenant {
 		if opts.Redis != nil {
 			redisCfg := cfg.Redis.WithDefaults()
-			keyCache := identity.NewAPIKeyCache(db, opts.Redis, identity.KeyCacheConfig{
-				L1TTL:                 redisCfg.EntitlementL1TTL,
-				NegativeKeyTTL:        redisCfg.NegativeKeyTTL,
-				NegativeKeyMaxEntries: redisCfg.NegativeKeyMaxEntries,
-				PGFallbackTimeout:     redisCfg.PGFallbackTimeout,
-			}, opts.Metrics)
+			wmTTL := entitlement.WatermarkTTL(redisCfg.EntitlementL2TTL, redisCfg.NegativeKeyTTL, redisCfg.PGFallbackTimeout)
+			keyCache := opts.APIKeyCache
+			if keyCache == nil {
+				keyCache = identity.NewAPIKeyCache(db, opts.Redis, identity.KeyCacheConfig{
+					L1TTL:                 redisCfg.EntitlementL1TTL,
+					NegativeKeyTTL:        redisCfg.NegativeKeyTTL,
+					NegativeKeyMaxEntries: redisCfg.NegativeKeyMaxEntries,
+					PGFallbackTimeout:     redisCfg.PGFallbackTimeout,
+					WatermarkTTL:          wmTTL,
+				}, opts.Metrics)
+			}
 			client = keyCache.Resolver("")
 			modelCaller = keyCache.Resolver(cfg.Auth.KBServiceToken)
-			entCache = entitlement.NewCache(db, opts.Redis, entitlement.CacheConfig{
-				L1TTL:             redisCfg.EntitlementL1TTL,
-				L1Size:            redisCfg.EntitlementL1Size,
-				L2TTL:             redisCfg.EntitlementL2TTL,
-				PGFallbackTimeout: redisCfg.PGFallbackTimeout,
-			}, opts.Metrics)
+			entCache = opts.EntitlementCache
+			if entCache == nil {
+				entCache = entitlement.NewCache(db, opts.Redis, entitlement.CacheConfig{
+					L1TTL:             redisCfg.EntitlementL1TTL,
+					L1Size:            redisCfg.EntitlementL1Size,
+					L2TTL:             redisCfg.EntitlementL2TTL,
+					PGFallbackTimeout: redisCfg.PGFallbackTimeout,
+					WatermarkTTL:      wmTTL,
+				}, opts.Metrics)
+			}
 			slots = admitter.ConsumerSlots()
 		} else {
 			client = identity.APIKeyResolver{DB: db}
@@ -134,7 +145,7 @@ func RegisterRoutesWithOptions(router *gin.Engine, cfg config.Config, db *gorm.D
 				}, nil
 			})
 		}
-		accessHandler := admin.NewAccess(db, log)
+		accessHandler := admin.NewAccess(db, log).WithEntitlementTopic(cfg.Kafka.WithDefaults().EntitlementTopic)
 		if admitter != nil {
 			accounting.SetPostSweepHook(func(ctx context.Context, event ledger.SettlementEvent, res ledger.SettlementResult) {
 				settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ledger.WriteTimeout)

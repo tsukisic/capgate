@@ -36,6 +36,9 @@ type Snapshot struct {
 	DelegatedCaps []string
 	SlotKey       string
 	SlotLimit     int
+	// EntitlementEpoch is the authoritative monotonic GREATEST(c.entitlement_epoch, p.entitlement_epoch)
+	// read from PostgreSQL, decoupled from wallet version.
+	EntitlementEpoch int64
 }
 
 func (s *Snapshot) AllowsCapability(name string) bool {
@@ -62,11 +65,12 @@ func (s *Snapshot) AllowsTool(name, mode string) bool {
 
 func Load(ctx context.Context, db *gorm.DB, principal identity.Principal) (*Snapshot, error) {
 	var row struct {
-		Capabilities   []byte
-		MaxConcurrency int32
-		TPM            *int32
-		EnforceBalance bool
-		Grants         []byte
+		Capabilities     []byte
+		MaxConcurrency   int32
+		TPM              *int32
+		EnforceBalance   bool
+		Grants           []byte
+		EntitlementEpoch int64
 	}
 	// Load the plan and grants from one database snapshot. A concurrent admin
 	// change invalidates the authenticated version and the request fails closed.
@@ -74,14 +78,15 @@ func Load(ctx context.Context, db *gorm.DB, principal identity.Principal) (*Snap
 		SELECT p.capabilities, p.max_concurrency, p.tpm, p.enforce_balance,
 		       COALESCE((SELECT jsonb_agg(jsonb_build_object('mode', g.mode, 'prefix', g.prefix, 'tag', g.tag))
 		                 FROM gw.kb_grants g WHERE g.consumer_id = c.id AND g.project_id = c.project_id),
-		                '[]'::jsonb) AS grants
+		                '[]'::jsonb) AS grants,
+		       GREATEST(c.entitlement_epoch, p.entitlement_epoch) AS entitlement_epoch
 		FROM gw.consumers c
 		JOIN gw.plans p ON p.id = c.plan_id AND p.project_id = c.project_id
 		WHERE c.id = ? AND c.project_id = ? AND c.version = ? AND p.id = ? AND p.version = ?
 		  AND c.disabled_at IS NULL`,
 		principal.ConsumerID, principal.ProjectID, principal.ConsumerVersion,
 		principal.PlanID, principal.PlanVersion).Row().Scan(
-		&row.Capabilities, &row.MaxConcurrency, &row.TPM, &row.EnforceBalance, &row.Grants)
+		&row.Capabilities, &row.MaxConcurrency, &row.TPM, &row.EnforceBalance, &row.Grants, &row.EntitlementEpoch)
 	if err != nil {
 		return nil, err
 	}
@@ -89,8 +94,9 @@ func Load(ctx context.Context, db *gorm.DB, principal identity.Principal) (*Snap
 		Plan: Plan{
 			MaxConcurrency: row.MaxConcurrency, TPM: row.TPM, EnforceBalance: row.EnforceBalance,
 		},
-		SlotKey:   principal.ConsumerID,
-		SlotLimit: int(row.MaxConcurrency),
+		SlotKey:          principal.ConsumerID,
+		SlotLimit:        int(row.MaxConcurrency),
+		EntitlementEpoch: row.EntitlementEpoch,
 	}
 	if err := json.Unmarshal(row.Capabilities, &snapshot.Plan.Capabilities); err != nil {
 		return nil, err

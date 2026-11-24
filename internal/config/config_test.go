@@ -517,6 +517,39 @@ func TestSettlementKafkaWorkerConfigValidationAndEnv(t *testing.T) {
 		}
 	})
 
+	t.Run("instance_id env override and automatic default", func(t *testing.T) {
+		file := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(file, []byte(base), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.InstanceID != "" {
+			t.Fatalf("expected empty instance_id by default, got %q", cfg.InstanceID)
+		}
+		id1 := cfg.EffectiveInstanceID()
+		id2 := cfg.EffectiveInstanceID()
+		if id1 == "" || id2 == "" || id1 == id2 || strings.ContainsAny(id1, " \t\r\n") {
+			t.Fatalf("unexpected generated EffectiveInstanceID values: %q, %q", id1, id2)
+		}
+
+		t.Setenv("GW_INSTANCE_ID", "gw-a")
+		cfg, err = Load(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.InstanceID != "gw-a" || cfg.EffectiveInstanceID() != "gw-a" {
+			t.Fatalf("GW_INSTANCE_ID override failed: instance_id=%q effective=%q", cfg.InstanceID, cfg.EffectiveInstanceID())
+		}
+
+		t.Setenv("GW_INSTANCE_ID", "bad instance")
+		if _, err := Load(file); err == nil || !strings.Contains(err.Error(), "instance_id") {
+			t.Fatalf("expected instance_id validation error, got %v", err)
+		}
+	})
+
 	for _, tc := range []struct {
 		name, yaml, want string
 	}{

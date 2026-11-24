@@ -251,12 +251,12 @@ v1.1 起：
 
 ### 5.2 权益缓存与版本水位 [v1.2]
 
-权益 = 套餐能力与配额 + consumer 状态（是否禁用）+ Key 状态 + 文档授权。配置 `redis.url` 且处于 `api_key` 模式时启用两级缓存（未配置时直查 PG）：读取顺序为进程内 L1 LRU（继承 L2 剩余 TTL，上限 30s ±10%）→ L2 Redis `ent:{consumer_id}`（TTL 10min ±10%）→ PG（设明确查询超时 `redis.pg_fallback_timeout` 以确保水位保留期覆盖在途回填），每实例每键经 `singleflight` 合并回源。实现见 [两级权益缓存](../internal/entitlement/cache.go)、[API Key 缓存与有界负缓存](../internal/identity/cache.go) 与 [负缓存淘汰脚本](../internal/identity/lua/neg_key_set.lua)（通过 `key:neg:lru` 在 `noeviction` 下维持严格容量上限）；单调版本水位检查已预留 `WatermarkGuard` 接缝供 `1.2b` 接入。
+权益 = 套餐能力与配额 + consumer 状态（是否禁用）+ Key 状态 + 文档授权。配置 `redis.url` 且处于 `api_key` 模式时启用两级缓存（未配置时直查 PG）：读取顺序为进程内 L1 LRU（继承 L2 剩余 TTL，上限 30s ±10%）→ L2 Redis `ent:{consumer_id}`（TTL 10min ±10%）→ PG（设明确查询超时 `redis.pg_fallback_timeout` 以确保水位保留期覆盖在途回填），每实例每键经 `singleflight` 合并回源。实现见 [两级权益缓存](../internal/entitlement/cache.go)、[API Key 缓存与有界负缓存](../internal/identity/cache.go)、[负缓存淘汰脚本](../internal/identity/lua/neg_key_set.lua)（通过 `key:neg:lru` 在 `noeviction` 下维持严格容量上限）、[本地水位与回写守卫](../internal/identity/watermark.go)及 [L2 守卫脚本](../internal/identity/lua/cache_set_if_fresh.lua)。
 
-管理员修改套餐、禁用消费者、撤销 Key 或变更 `kb_grants` 时，在同一 PG 事务里提升单调事务性 `entitlement_epoch`（权限版本）并写入 `entitlement.v1` outbox 事件。每个持有 L1 缓存的网关实例以独立 consumer group（`gw-<instance_id>`）消费该 topic。收到事件后，**不是单纯 `DEL` 删空缓存，而是原地推高保留期 `≥ L2 TTL` 的版本水位（watermark）并淘汰旧值**；L1 与 L2 的回写逻辑（Redis Lua）仅在 `incoming.version >= watermark` 时才允许写入，防止“删缓存后在途旧读携带旧版本回填复活已撤销 Key”。
+管理员在 [管理写入接口](../internal/admin/access.go) 修改套餐、禁用消费者、撤销 Key 或变更 `kb_grants` 时，在同一 PG 事务里从独立序列 `gw.entitlement_epoch_seq` 递增单调 `entitlement_epoch`（与钱包 `gw.wallets.version` 严格分离）并写入 `entitlement.v1` outbox 事件。每个持有 L1 缓存的网关实例由 [cmd/gateway](../cmd/gateway/main.go) 启动 [权益广播订阅器](../internal/entitlement/subscriber.go)，以独立 consumer group（`gw-<instance_id>`，可通过 `instance_id` / `GW_INSTANCE_ID` 指定或自动生成唯一标识）消费该 topic。收到事件后，**不裸 `DEL` 删空缓存，而是经 [水位推进脚本](../internal/entitlement/lua/advance_watermark.lua) 原子推高保留期 `≥ L2 TTL`（且覆盖 `+10%` 抖动与在途 PG 回源超时）的 `ent:wm:{scope}` 水位、淘汰低于水位的 L2/L1 旧缓存并推进进程内本地水位**；L1 与 L2 的回写逻辑（`cache_set_if_fresh.lua` + 锁内本地水位校验）仅在全部关联水位 `<= incoming_epoch` 时才允许写入，防止“删缓存后在途旧读携带旧版本回填复活已撤销 Key”。
 
 - 正常撤权生效延迟 = outbox relay 延迟 + Kafka 消费延迟，跨双实例均在 1 秒内生效。
-- Kafka 不可用时，撤权上界按从禁用提交起算的 L1/L2 真实剩余 TTL 如实界定（L1 继承 L2 剩余 TTL，不额外延长有效期）；强安全边界的委托回调直查权威状态，不依赖异步广播。
+- Kafka 不可用时，撤权上界按从禁用提交起算的 L1/L2 真实剩余 TTL 如实界定（L1 继承 L2 剩余 TTL，不额外延长有效期）；强安全边界的委托回调（[LoadDelegated](../internal/entitlement/entitlement.go)）直查 PG 权威状态，不依赖异步广播。
 
 缓存保护边界如下：
 
@@ -511,8 +511,8 @@ wal:{cid}            HASH   balance, version, pending,                      钱�
 lease:up:{uid}       ZSET   member=lease_id  score=到期时间(ms)             上游账户并发租约
 rl:{cid}             HASH   tokens, ts                                      TPM 令牌桶
 ent:{cid}            STRING 权益 JSON（带 version），TTL 10min ± 抖动
-ent:wm:{scope}       STRING 单调版本水位（1.2b，保留期 ≥ L2 TTL，防删空后旧读回填）
-key:{sha256}         STRING 鉴权摘要或 none（不存在），TTL 60s（配合 key:neg:lru 容量有界）
+ent:wm:{scope}       STRING 单调版本水位（consumer:{cid} / plan:{pid} / key:{sha256}，保留期 ≥ L2 TTL，防删空后旧读回填）
+key:{sha256}         STRING 鉴权摘要（含 entitlement_epoch）或 none（不存在），TTL 60s（配合 key:neg:lru 容量有界）
 ```
 
 `{cid}` 是 hash tag：同一消费者的租约、TPM 和钱包落在同一个 slot，准入脚本可以原子操作三者，迁到 Redis Cluster 同样成立。上游租约按另一个 slot 单独获取。钱包 `version` 与权益版本水位独立定义，互不混淆。
@@ -570,7 +570,7 @@ key:{sha256}         STRING 鉴权摘要或 none（不存在），TTL 60s（配�
 | `usage.v1` | `consumer_id` | 请求结束事务、清扫事务 | `settler`、`rollup` |
 | `entitlement.v1` | `consumer_id` 或 `plan_id` | 管理接口修改套餐、消费者、Key、授权的事务 | 每个网关实例（独立 consumer group `gw-<instance_id>`） |
 
-`usage.v1` 事件体携带 `event_id`、`request_id`、`consumer_id`、`capability`、`kind`、`input_tokens`、`cached_tokens`、`reasoning_tokens`、`output_tokens`、`usage_status`、`cost`、`finished_at`。
+`usage.v1` 事件体携带 `event_id`、`request_id`、`consumer_id`、`capability`、`kind`、`input_tokens`、`cached_tokens`、`reasoning_tokens`、`output_tokens`、`usage_status`、`cost`、`finished_at`。`entitlement.v1` 事件体（定义见 [outbox.go](../internal/outbox/outbox.go) 与 [subscriber.go](../internal/entitlement/subscriber.go)）携带 `event_id`、`scope_kind`（`consumer`/`plan`）、`scope_id`、`consumer_id`、`plan_id`、`key_hash`（撤销 Key 时）、`action`（`plan_updated`/`consumer_disabled`/`key_revoked`/`grant_added`/`grant_deleted`）、`epoch` 与 `occurred_at`。
 
 ### 9.2 为什么结算走异步
 

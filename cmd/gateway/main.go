@@ -10,12 +10,15 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 	"github.com/tsukisic/gateway/internal/admission"
 	"github.com/tsukisic/gateway/internal/config"
+	"github.com/tsukisic/gateway/internal/entitlement"
+	"github.com/tsukisic/gateway/internal/identity"
 	"github.com/tsukisic/gateway/internal/ledger"
 	"github.com/tsukisic/gateway/internal/metrics"
 	"github.com/tsukisic/gateway/internal/pg"
@@ -67,9 +70,66 @@ func run(log *slog.Logger) error {
 		}
 		defer func() { _ = knowledge.Close() }()
 	}
+	var (
+		keyCache *identity.APIKeyCache
+		entCache *entitlement.Cache
+	)
+	if cfg.Auth.Mode == config.AuthAPIKey && rdb != nil {
+		redisCfg := cfg.Redis.WithDefaults()
+		wmTTL := entitlement.WatermarkTTL(redisCfg.EntitlementL2TTL, redisCfg.NegativeKeyTTL, redisCfg.PGFallbackTimeout)
+		keyCache = identity.NewAPIKeyCache(db, rdb, identity.KeyCacheConfig{
+			L1TTL:                 redisCfg.EntitlementL1TTL,
+			NegativeKeyTTL:        redisCfg.NegativeKeyTTL,
+			NegativeKeyMaxEntries: redisCfg.NegativeKeyMaxEntries,
+			PGFallbackTimeout:     redisCfg.PGFallbackTimeout,
+			WatermarkTTL:          wmTTL,
+		}, m)
+		entCache = entitlement.NewCache(db, rdb, entitlement.CacheConfig{
+			L1TTL:             redisCfg.EntitlementL1TTL,
+			L1Size:            redisCfg.EntitlementL1Size,
+			L2TTL:             redisCfg.EntitlementL2TTL,
+			PGFallbackTimeout: redisCfg.PGFallbackTimeout,
+			WatermarkTTL:      wmTTL,
+		}, m)
+		if len(cfg.Kafka.Brokers) > 0 {
+			kafkaCfg := cfg.Kafka.WithDefaults()
+			sub, err := entitlement.NewSubscriber(rdb, entCache, keyCache, m, entitlement.SubscriberConfig{
+				Brokers:      kafkaCfg.Brokers,
+				Topic:        kafkaCfg.EntitlementTopic,
+				ClientID:     kafkaCfg.ClientID,
+				InstanceID:   cfg.EffectiveInstanceID(),
+				WatermarkTTL: wmTTL,
+				RedisTimeout: redisCfg.PGFallbackTimeout,
+			}, log)
+			if err != nil {
+				return err
+			}
+			subCtx, subCancel := context.WithCancel(context.Background())
+			subDone := make(chan struct{})
+			go func() {
+				defer close(subDone)
+				sub.Run(subCtx)
+			}()
+			var stopOnce sync.Once
+			defer func() {
+				stopOnce.Do(func() {
+					subCancel()
+					<-subDone
+					sub.Close()
+				})
+			}()
+			log.Info("entitlement subscriber started",
+				"group", sub.Group(),
+				"topic", kafkaCfg.EntitlementTopic,
+			)
+		}
+	}
+
 	server.RegisterRoutesWithOptions(router, cfg, db, knowledge, accounting, log, server.Options{
-		Redis:   rdb,
-		Metrics: m,
+		Redis:            rdb,
+		Metrics:          m,
+		APIKeyCache:      keyCache,
+		EntitlementCache: entCache,
 	})
 	stopSweep := startSweeper(accounting, cfg, log)
 	defer stopSweep()

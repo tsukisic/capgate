@@ -10,6 +10,7 @@ import (
 	"math/rand/v2"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -19,12 +20,14 @@ import (
 	"gorm.io/gorm"
 )
 
-// CacheConfig configures L1/L2 entitlement caching bounds and fallback timeout.
+// CacheConfig configures L1/L2 entitlement caching bounds, watermark retention,
+// and fallback timeout.
 type CacheConfig struct {
 	L1TTL             time.Duration
 	L1Size            int
 	L2TTL             time.Duration
 	PGFallbackTimeout time.Duration
+	WatermarkTTL      time.Duration
 }
 
 func (cfg CacheConfig) withDefaults() CacheConfig {
@@ -40,18 +43,27 @@ func (cfg CacheConfig) withDefaults() CacheConfig {
 	if cfg.PGFallbackTimeout == 0 {
 		cfg.PGFallbackTimeout = 2 * time.Second
 	}
+	if cfg.WatermarkTTL == 0 {
+		cfg.WatermarkTTL = identity.WatermarkTTL(cfg.L2TTL, 60*time.Second, cfg.PGFallbackTimeout)
+	}
 	return cfg
 }
 
 // CacheKey returns the L2 Redis key for a consumer's entitlement snapshot.
 func CacheKey(consumerID string) string { return "ent:" + consumerID }
 
-// WatermarkKey returns the Redis key reserved for monotonic entitlement watermarks
-// (consumed by v1.2b entitlement.v1 broadcasts).
-func WatermarkKey(scope string) string { return "ent:wm:" + scope }
+// WatermarkKey returns the Redis key for monotonic entitlement watermarks
+// (ent:wm:{scope}).
+func WatermarkKey(scope string) string { return identity.WatermarkKey(scope) }
+
+// WatermarkTTL computes the minimum safe retention duration for monotonic
+// watermarks (>= L2 TTL with jitter + in-flight PG fallback timeout).
+func WatermarkTTL(l2TTL, keyTTL, pgFallbackTimeout time.Duration) time.Duration {
+	return identity.WatermarkTTL(l2TTL, keyTTL, pgFallbackTimeout)
+}
 
 // CachedRecord is the JSON payload persisted in Redis ent:{cid}. It retains
-// permission versions and a monotonic Version seam for v1.2b watermark checks.
+// permission versions and the monotonic entitlement_epoch in Version.
 type CachedRecord struct {
 	ProjectID       string  `json:"project_id"`
 	ConsumerID      string  `json:"consumer_id"`
@@ -79,15 +91,14 @@ func (r CachedRecord) toSnapshot() *Snapshot {
 			TPM:            tpm,
 			EnforceBalance: r.Plan.EnforceBalance,
 		},
-		Grants:    grants,
-		SlotKey:   r.ConsumerID,
-		SlotLimit: int(r.Plan.MaxConcurrency),
+		Grants:           grants,
+		SlotKey:          r.ConsumerID,
+		SlotLimit:        int(r.Plan.MaxConcurrency),
+		EntitlementEpoch: r.Version,
 	}
 }
 
-// WatermarkGuard is the optional seam plugged in by v1.2b entitlement.v1
-// broadcast consumers to reject stale backfills whose version is below the
-// monotonic watermark.
+// WatermarkGuard is an optional additional guard checked before cache write-back.
 type WatermarkGuard interface {
 	AllowWrite(ctx context.Context, consumerID string, version int64) (bool, error)
 }
@@ -102,6 +113,8 @@ type entLRU struct {
 	maxSize int
 	list    *list.List
 	items   map[string]*list.Element
+	wm      *identity.WatermarkMap
+	wmTTL   time.Duration
 }
 
 type entLRUItem struct {
@@ -109,7 +122,7 @@ type entLRUItem struct {
 	entry l1Entry
 }
 
-func newEntLRU(maxSize int) *entLRU {
+func newEntLRU(maxSize int, wmTTL time.Duration) *entLRU {
 	if maxSize < 1 {
 		maxSize = 1
 	}
@@ -117,6 +130,8 @@ func newEntLRU(maxSize int) *entLRU {
 		maxSize: maxSize,
 		list:    list.New(),
 		items:   make(map[string]*list.Element),
+		wm:      identity.NewWatermarkMap(),
+		wmTTL:   wmTTL,
 	}
 }
 
@@ -133,17 +148,31 @@ func (l *entLRU) get(key string, now time.Time) (l1Entry, bool) {
 		delete(l.items, key)
 		return l1Entry{}, false
 	}
+	if l.wm.IsStale(item.entry.record.Version, now,
+		[2]string{identity.WatermarkScopeConsumer, key},
+		[2]string{identity.WatermarkScopePlan, item.entry.record.PlanID},
+	) {
+		l.list.Remove(elem)
+		delete(l.items, key)
+		return l1Entry{}, false
+	}
 	l.list.MoveToFront(elem)
 	return item.entry, true
 }
 
-func (l *entLRU) set(key string, entry l1Entry) {
+func (l *entLRU) setIfFresh(key string, entry l1Entry, now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.wm.IsStale(entry.record.Version, now,
+		[2]string{identity.WatermarkScopeConsumer, key},
+		[2]string{identity.WatermarkScopePlan, entry.record.PlanID},
+	) {
+		return false
+	}
 	if elem, ok := l.items[key]; ok {
 		elem.Value.(*entLRUItem).entry = entry
 		l.list.MoveToFront(elem)
-		return
+		return true
 	}
 	elem := l.list.PushFront(&entLRUItem{key: key, entry: entry})
 	l.items[key] = elem
@@ -155,6 +184,7 @@ func (l *entLRU) set(key string, entry l1Entry) {
 		l.list.Remove(back)
 		delete(l.items, back.Value.(*entLRUItem).key)
 	}
+	return true
 }
 
 func (l *entLRU) delete(key string) {
@@ -166,21 +196,50 @@ func (l *entLRU) delete(key string) {
 	}
 }
 
+func (l *entLRU) advanceWatermark(kind, id string, epoch int64, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	advanced := l.wm.Advance(kind, id, epoch, now, l.wmTTL)
+	switch kind {
+	case identity.WatermarkScopeConsumer:
+		if elem, ok := l.items[id]; ok {
+			item := elem.Value.(*entLRUItem)
+			if item.entry.record.Version < epoch {
+				l.list.Remove(elem)
+				delete(l.items, id)
+			}
+		}
+	case identity.WatermarkScopePlan:
+		for elem := l.list.Front(); elem != nil; {
+			next := elem.Next()
+			item := elem.Value.(*entLRUItem)
+			if item.entry.record.PlanID == id && item.entry.record.Version < epoch {
+				l.list.Remove(elem)
+				delete(l.items, item.key)
+			}
+			elem = next
+		}
+	}
+	return advanced
+}
+
 // Cache implements the two-level entitlement cache:
 // L1 bounded in-process LRU (inheriting L2 remaining TTL, capped at l1TTL ± 10%)
-// -> L2 Redis ent:{cid} (TTL l2TTL ± 10%)
+// -> L2 Redis ent:{cid} (TTL l2TTL ± 10%) guarded by monotonic watermarks
 // -> PostgreSQL (with explicit pgFallbackTimeout), coalesced per consumer via singleflight.
 type Cache struct {
-	db                *gorm.DB
-	redis             *redis.Client
-	metrics           *metrics.Metrics
-	l1                *entLRU
-	l1TTL             time.Duration
-	l2TTL             time.Duration
-	pgFallbackTimeout time.Duration
-	watermark         WatermarkGuard
-	sf                singleflight.Group
-	now               func() time.Time
+	db                   *gorm.DB
+	redis                *redis.Client
+	metrics              *metrics.Metrics
+	l1                   *entLRU
+	l1TTL                time.Duration
+	l2TTL                time.Duration
+	pgFallbackTimeout    time.Duration
+	watermark            WatermarkGuard
+	sf                   singleflight.Group
+	now                  func() time.Time
+	beforeWriteBack      func(ctx context.Context, epoch int64)
+	staleWriteRejections atomic.Int64
 }
 
 func NewCache(db *gorm.DB, rdb *redis.Client, cfg CacheConfig, m *metrics.Metrics) *Cache {
@@ -189,7 +248,7 @@ func NewCache(db *gorm.DB, rdb *redis.Client, cfg CacheConfig, m *metrics.Metric
 		db:                db,
 		redis:             rdb,
 		metrics:           m,
-		l1:                newEntLRU(cfg.L1Size),
+		l1:                newEntLRU(cfg.L1Size, cfg.WatermarkTTL),
 		l1TTL:             cfg.L1TTL,
 		l2TTL:             cfg.L2TTL,
 		pgFallbackTimeout: cfg.PGFallbackTimeout,
@@ -197,15 +256,35 @@ func NewCache(db *gorm.DB, rdb *redis.Client, cfg CacheConfig, m *metrics.Metric
 	}
 }
 
-// WithWatermarkGuard attaches a monotonic version watermark guard (seam for v1.2b).
+// WithWatermarkGuard attaches an optional additional watermark guard checked before write-back.
 func (c *Cache) WithWatermarkGuard(guard WatermarkGuard) *Cache {
 	c.watermark = guard
+	return c
+}
+
+// WithBeforeWriteBackHook registers a synchronization hook invoked after a
+// PostgreSQL fallback read succeeds and before L2/L1 write-back (for deterministic
+// anti-resurrection tests).
+func (c *Cache) WithBeforeWriteBackHook(fn func(ctx context.Context, epoch int64)) *Cache {
+	c.beforeWriteBack = fn
 	return c
 }
 
 // InvalidateLocal removes consumerID from the in-process L1 LRU.
 func (c *Cache) InvalidateLocal(consumerID string) {
 	c.l1.delete(consumerID)
+}
+
+// AdvanceLocalWatermark raises the in-process watermark for (scopeKind, scopeID)
+// and immediately evicts any L1 entries whose entitlement epoch is below epoch.
+func (c *Cache) AdvanceLocalWatermark(scopeKind, scopeID string, epoch int64) bool {
+	return c.l1.advanceWatermark(scopeKind, scopeID, epoch, c.now())
+}
+
+// StaleWriteRejections returns the number of stale PG write-backs rejected by
+// Redis or local monotonic watermarks.
+func (c *Cache) StaleWriteRejections() int64 {
+	return c.staleWriteRejections.Load()
 }
 
 // L1Expiry returns the L1 expiration timestamp for consumerID when present (for tests).
@@ -249,39 +328,52 @@ func (c *Cache) Load(ctx context.Context, principal identity.Principal) (*Snapsh
 			}
 		}
 
-		// L2 Redis check: GET + PTTL in one pipeline so L1 inherits L2 remaining TTL.
+		// L2 Redis check: GET + PTTL + consumer/plan watermarks in one pipeline so L1
+		// inherits L2 remaining TTL and stale entries are never promoted to L1.
 		if c.redis != nil {
 			l2Ctx, l2Cancel := context.WithTimeout(context.Background(), c.pgFallbackTimeout)
 			key := CacheKey(cid)
 			pipe := c.redis.Pipeline()
 			getCmd := pipe.Get(l2Ctx, key)
 			ttlCmd := pipe.PTTL(l2Ctx, key)
-			_, pipeErr := pipe.Exec(l2Ctx)
+			wmConsCmd := pipe.Get(l2Ctx, identity.ConsumerWatermarkKey(cid))
+			wmPlanCmd := pipe.Get(l2Ctx, identity.PlanWatermarkKey(principal.PlanID))
+			_, _ = pipe.Exec(l2Ctx)
 			l2Cancel()
 
-			if pipeErr == nil {
-				raw, getErr := getCmd.Bytes()
+			getErr := getCmd.Err()
+			wmCons, wmConsErr := identity.ParseOptionalWatermark(wmConsCmd)
+			wmPlan, wmPlanErr := identity.ParseOptionalWatermark(wmPlanCmd)
+
+			if getErr == nil && ttlCmd.Err() == nil && wmConsErr == nil && wmPlanErr == nil {
+				raw, rawErr := getCmd.Bytes()
 				remTTL := ttlCmd.Val()
-				if getErr == nil && remTTL > 0 {
+				if rawErr == nil && remTTL > 0 {
 					var rec CachedRecord
 					if json.Unmarshal(raw, &rec) == nil {
-						snap, action := matchCachedRecord(rec, principal)
-						switch action {
-						case recordMatch:
-							c.metrics.IncEntitlementCache("l2", "hit")
-							l1TTL := min(remTTL, jitterDuration(c.l1TTL))
-							c.l1.set(cid, l1Entry{record: rec, expiresAt: c.now().Add(l1TTL)})
-							return snap, nil
-						case recordInvalidated:
-							c.metrics.IncEntitlementCache("l2", "hit")
-							l1TTL := min(remTTL, jitterDuration(c.l1TTL))
-							c.l1.set(cid, l1Entry{record: rec, expiresAt: c.now().Add(l1TTL)})
-							return nil, sql.ErrNoRows
+						if wmCons <= rec.Version && wmPlan <= rec.Version {
+							snap, action := matchCachedRecord(rec, principal)
+							switch action {
+							case recordMatch:
+								l1TTL := min(remTTL, jitterDuration(c.l1TTL))
+								nowWrite := c.now()
+								if c.l1.setIfFresh(cid, l1Entry{record: rec, expiresAt: nowWrite.Add(l1TTL)}, nowWrite) {
+									c.metrics.IncEntitlementCache("l2", "hit")
+									return snap, nil
+								}
+							case recordInvalidated:
+								l1TTL := min(remTTL, jitterDuration(c.l1TTL))
+								nowWrite := c.now()
+								if c.l1.setIfFresh(cid, l1Entry{record: rec, expiresAt: nowWrite.Add(l1TTL)}, nowWrite) {
+									c.metrics.IncEntitlementCache("l2", "hit")
+									return nil, sql.ErrNoRows
+								}
+							}
 						}
 					}
 				}
 				c.metrics.IncEntitlementCache("l2", "miss")
-			} else if errors.Is(pipeErr, redis.Nil) {
+			} else if errors.Is(getErr, redis.Nil) {
 				c.metrics.IncEntitlementCache("l2", "miss")
 			} else {
 				c.metrics.IncEntitlementCache("l2", "error")
@@ -309,28 +401,54 @@ func (c *Cache) Load(ctx context.Context, principal identity.Principal) (*Snapsh
 			PlanID:          principal.PlanID,
 			ConsumerVersion: principal.ConsumerVersion,
 			PlanVersion:     principal.PlanVersion,
-			Version:         max(principal.ConsumerVersion, principal.PlanVersion),
+			Version:         snap.EntitlementEpoch,
 			Plan:            snap.Plan,
 			Grants:          snap.Grants,
 		}
 
+		if c.beforeWriteBack != nil {
+			c.beforeWriteBack(ctx, rec.Version)
+		}
+
+		wCtx, wCancel := context.WithTimeout(context.Background(), c.pgFallbackTimeout)
+		defer wCancel()
+
 		allowWrite := true
 		if c.watermark != nil {
-			if ok, wmErr := c.watermark.AllowWrite(pgCtx, cid, rec.Version); wmErr != nil || !ok {
+			if ok, wmErr := c.watermark.AllowWrite(wCtx, cid, rec.Version); wmErr != nil || !ok {
 				allowWrite = false
+				c.staleWriteRejections.Add(1)
+				c.metrics.IncEntitlementWatermark("rejected_stale")
 			}
 		}
 		if allowWrite {
 			l2TTL := jitterDuration(c.l2TTL)
+			allowL1 := true
 			if c.redis != nil {
 				if data, err := json.Marshal(rec); err == nil {
-					wCtx, wCancel := context.WithTimeout(context.Background(), c.pgFallbackTimeout)
-					_ = c.redis.Set(wCtx, CacheKey(cid), data, l2TTL).Err()
-					wCancel()
+					written, wmErr := identity.CacheSetIfFresh(
+						wCtx, c.redis,
+						CacheKey(cid), data, l2TTL, rec.Version,
+						identity.ConsumerWatermarkKey(cid),
+						identity.PlanWatermarkKey(rec.PlanID),
+					)
+					if wmErr != nil {
+						c.metrics.IncEntitlementWatermark("error")
+					} else if !written {
+						allowL1 = false
+						c.staleWriteRejections.Add(1)
+						c.metrics.IncEntitlementWatermark("rejected_stale")
+					}
 				}
 			}
-			l1TTL := min(l2TTL, jitterDuration(c.l1TTL))
-			c.l1.set(cid, l1Entry{record: rec, expiresAt: c.now().Add(l1TTL)})
+			if allowL1 {
+				l1TTL := min(l2TTL, jitterDuration(c.l1TTL))
+				nowWrite := c.now()
+				if !c.l1.setIfFresh(cid, l1Entry{record: rec, expiresAt: nowWrite.Add(l1TTL)}, nowWrite) {
+					c.staleWriteRejections.Add(1)
+					c.metrics.IncEntitlementWatermark("rejected_stale")
+				}
+			}
 		}
 		return snap, nil
 	})
@@ -361,7 +479,7 @@ func matchCachedRecord(rec CachedRecord, principal identity.Principal) (*Snapsho
 	if rec.ProjectID != principal.ProjectID || rec.PlanID != principal.PlanID {
 		return nil, recordStale
 	}
-	if principal.ConsumerVersion > rec.ConsumerVersion || principal.PlanVersion > rec.PlanVersion {
+	if principal.ConsumerVersion > rec.ConsumerVersion || principal.PlanVersion > rec.PlanVersion || principal.EntitlementEpoch > rec.Version {
 		return nil, recordStale
 	}
 	if principal.ConsumerVersion < rec.ConsumerVersion || principal.PlanVersion < rec.PlanVersion {
