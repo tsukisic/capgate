@@ -59,6 +59,9 @@ func (l *Ledger) start(ctx context.Context, c call.Call, p identity.Principal, c
 		CallerID:        p.CallerID,
 		Kind:            kind,
 	}
+	if c.ToolCallID != "" {
+		row.ToolCallID = &c.ToolCallID
+	}
 	if kind != "ingest" {
 		row.ProtocolIn = &c.Protocol
 	}

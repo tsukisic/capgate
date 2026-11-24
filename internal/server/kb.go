@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -14,6 +15,9 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/tsukisic/gateway/internal/call"
+	"github.com/tsukisic/gateway/internal/consumerslots"
+	"github.com/tsukisic/gateway/internal/delegation"
+	"github.com/tsukisic/gateway/internal/entitlement"
 	knowledgev1 "github.com/tsukisic/gateway/internal/gen/knowledge/v1"
 	"github.com/tsukisic/gateway/internal/identity"
 	"github.com/tsukisic/gateway/internal/ledger"
@@ -28,13 +32,35 @@ type kbAPI struct {
 	client     *kb.Client
 	accounting *ledger.Ledger
 	log        *slog.Logger
+	signer     *delegation.Signer
 }
 
 func RegisterKB(r *gin.RouterGroup, client *kb.Client, accounting *ledger.Ledger, log *slog.Logger) {
-	api := kbAPI{client: client, accounting: accounting, log: log}
+	registerKB(r, client, accounting, log, nil, nil)
+}
+
+func registerKB(r *gin.RouterGroup, client *kb.Client, accounting *ledger.Ledger, log *slog.Logger, signer *delegation.Signer, slots consumerslots.ConsumerSlots) {
+	api := kbAPI{client: client, accounting: accounting, log: log, signer: signer}
 	if client == nil {
 		r.Use(func(c *gin.Context) {
 			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "knowledge service is disabled"})
+		})
+	}
+	if slots != nil {
+		r.Use(func(c *gin.Context) {
+			ctx := c.Request.Context()
+			access := entitlement.FromContext(ctx)
+			if access == nil {
+				c.Next()
+				return
+			}
+			release, ok := slots.TryAcquire(ctx, access.SlotKey, access.SlotLimit)
+			if !ok {
+				c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"error": "consumer concurrency limit exceeded"})
+				return
+			}
+			defer release()
+			c.Next()
 		})
 	}
 	r.GET("/documents", api.list)
@@ -43,6 +69,40 @@ func RegisterKB(r *gin.RouterGroup, client *kb.Client, accounting *ledger.Ledger
 	r.GET("/documents/*path", api.preview)
 	r.PATCH("/documents/*path", api.updateTags)
 	r.DELETE("/documents/*path", api.delete)
+}
+
+func (api kbAPI) delegateContext(c *gin.Context, caps []string, ingest bool) (context.Context, bool) {
+	ctx := c.Request.Context()
+	access := entitlement.FromContext(ctx)
+	if access == nil {
+		return ctx, true
+	}
+	if api.signer == nil {
+		kbError(c, http.StatusInternalServerError, "delegation signer is not configured")
+		return nil, false
+	}
+	now := time.Now()
+	expiresAt := api.client.DeadlineFor(ctx, now).Add(delegation.SearchGrace)
+	if ingest {
+		expiresAt = now.Add(delegation.IngestTTL)
+	}
+	principal := identity.FromContext(ctx)
+	token, err := api.signer.Sign(delegation.IssueParams{
+		ConsumerID:  principal.ConsumerID,
+		ProjectID:   principal.ProjectID,
+		RequestID:   requestid.FromContext(ctx),
+		TraceID:     resolveTraceID(c.Request),
+		ACL:         delegation.ACLFromGrants(access.Grants),
+		Caps:        caps,
+		PermVersion: delegation.PermVersion{Consumer: principal.ConsumerVersion, Plan: principal.PlanVersion},
+		ExpiresAt:   expiresAt,
+	})
+	if err != nil {
+		api.log.Error("sign delegation token", "request_id", requestid.FromContext(ctx), "error", err)
+		kbError(c, http.StatusInternalServerError, "failed to sign delegation token")
+		return nil, false
+	}
+	return delegation.WithToken(ctx, token), true
 }
 
 type kbDocument struct {
@@ -105,7 +165,11 @@ func (api kbAPI) list(c *gin.Context) {
 		kbError(c, http.StatusBadRequest, "invalid prefix or tag")
 		return
 	}
-	res, err := api.client.List(c.Request.Context(), query)
+	ctx, ok := api.delegateContext(c, delegation.CapsNone(), false)
+	if !ok {
+		return
+	}
+	res, err := api.client.List(ctx, query)
 	if err != nil {
 		api.rpcError(c, err)
 		return
@@ -149,10 +213,13 @@ func (api kbAPI) upload(c *gin.Context) {
 	}
 	defer func() { _ = file.Close() }()
 
-	ctx := req.Context()
+	ctx, ok := api.delegateContext(c, delegation.CapsForIngest(), true)
+	if !ok {
+		return
+	}
 	principal := identity.FromContext(ctx)
 	invocation := call.Call{ID: requestid.FromContext(ctx), Capability: "kb-ingest", StartedAt: started}
-	if err := api.accounting.StartIngest(ctx, invocation, principal, c.GetHeader("X-Client"), c.GetHeader("X-Trace-Id")); err != nil {
+	if err := api.accounting.StartIngest(ctx, invocation, principal, c.GetHeader("X-Client"), resolveTraceID(req)); err != nil {
 		api.log.Error("ledger start", "request_id", invocation.ID, "error", err)
 		kbError(c, http.StatusServiceUnavailable, "ledger unavailable")
 		return
@@ -188,7 +255,11 @@ func (api kbAPI) job(c *gin.Context) {
 		kbError(c, http.StatusBadRequest, "invalid job ID")
 		return
 	}
-	res, err := api.client.GetJob(c.Request.Context(), &knowledgev1.GetJobRequest{JobId: id})
+	ctx, ok := api.delegateContext(c, delegation.CapsNone(), false)
+	if !ok {
+		return
+	}
+	res, err := api.client.GetJob(ctx, &knowledgev1.GetJobRequest{JobId: id})
 	if err != nil {
 		api.rpcError(c, err)
 		return
@@ -213,7 +284,11 @@ func (api kbAPI) preview(c *gin.Context) {
 		}
 		query.FromChunk = new(uint32(offset))
 	}
-	res, err := api.client.Read(c.Request.Context(), query, grpc.MaxCallRecvMsgSize(kb.MaxUploadBytes+1024*1024))
+	ctx, ok := api.delegateContext(c, delegation.CapsNone(), false)
+	if !ok {
+		return
+	}
+	res, err := api.client.Read(ctx, query, grpc.MaxCallRecvMsgSize(kb.MaxUploadBytes+1024*1024))
 	if err != nil {
 		api.rpcError(c, err)
 		return
@@ -247,7 +322,11 @@ func (api kbAPI) updateTags(c *gin.Context) {
 		kbError(c, http.StatusBadRequest, "expected a tags array of strings")
 		return
 	}
-	if _, err := api.client.UpdateTags(c.Request.Context(), &knowledgev1.UpdateTagsRequest{Path: path, Tags: body.Tags}); err != nil {
+	ctx, ok := api.delegateContext(c, delegation.CapsNone(), false)
+	if !ok {
+		return
+	}
+	if _, err := api.client.UpdateTags(ctx, &knowledgev1.UpdateTagsRequest{Path: path, Tags: body.Tags}); err != nil {
 		api.rpcError(c, err)
 		return
 	}
@@ -259,7 +338,11 @@ func (api kbAPI) delete(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if _, err := api.client.DeleteDocument(c.Request.Context(), &knowledgev1.DeleteDocumentRequest{Path: path}); err != nil {
+	ctx, ok := api.delegateContext(c, delegation.CapsNone(), false)
+	if !ok {
+		return
+	}
+	if _, err := api.client.DeleteDocument(ctx, &knowledgev1.DeleteDocumentRequest{Path: path}); err != nil {
 		api.rpcError(c, err)
 		return
 	}

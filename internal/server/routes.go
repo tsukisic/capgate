@@ -1,11 +1,14 @@
 package server
 
 import (
+	"crypto/ed25519"
 	"log/slog"
 
 	"github.com/gin-gonic/gin"
 	"github.com/tsukisic/gateway/internal/admin"
 	"github.com/tsukisic/gateway/internal/config"
+	"github.com/tsukisic/gateway/internal/consumerslots"
+	"github.com/tsukisic/gateway/internal/delegation"
 	"github.com/tsukisic/gateway/internal/identity"
 	"github.com/tsukisic/gateway/internal/ledger"
 	"github.com/tsukisic/gateway/internal/proxy"
@@ -22,10 +25,28 @@ func RegisterRoutes(router *gin.Engine, cfg config.Config, db *gorm.DB, knowledg
 	}
 	adminAuth := Authenticate(client)
 	multiTenant := cfg.Auth.Mode == config.AuthAPIKey
+	var signer *delegation.Signer
+	var verifier *delegation.Verifier
+	var slots consumerslots.ConsumerSlots
 	if multiTenant {
 		client = identity.APIKeyResolver{DB: db}
 		modelCaller = identity.APIKeyResolver{DB: db, KBServiceToken: cfg.Auth.KBServiceToken}
 		adminAuth = authenticateAdmin(cfg.Auth.AdminToken)
+		slots = consumerslots.New()
+		if len(cfg.Auth.Delegation.PrivateKey) == ed25519.PrivateKeySize {
+			var err error
+			signer, err = delegation.NewSigner(cfg.Auth.Delegation.KeyID, cfg.Auth.Delegation.PrivateKey)
+			if err != nil {
+				log.Error("initialize delegation signer", "error", err)
+			}
+			pub, ok := cfg.Auth.Delegation.PrivateKey.Public().(ed25519.PublicKey)
+			if ok {
+				verifier, err = delegation.NewVerifier(cfg.Auth.Delegation.KeyID, pub, cfg.Auth.Delegation.OldPublicKeys)
+				if err != nil {
+					log.Error("initialize delegation verifier", "error", err)
+				}
+			}
+		}
 	}
 
 	management := router.Group("/admin", adminAuth)
@@ -35,12 +56,12 @@ func RegisterRoutes(router *gin.Engine, cfg config.Config, db *gorm.DB, knowledg
 	v1Routes := router.Group("/v1", Authenticate(modelCaller))
 	if multiTenant {
 		RegisterAdminAccess(management, admin.NewAccess(db, log))
-		kbRoutes.Use(blockTenantKB)
 		load := loadEntitlement(db, log)
+		kbRoutes.Use(blockTenantKB, load)
 		mcpRoutes.Use(load)
-		v1Routes.Use(requireServiceDelegation, load)
+		v1Routes.Use(verifyServiceDelegation(verifier, db, accounting, log), load)
 	}
-	RegisterKB(kbRoutes, knowledge, accounting, log)
-	RegisterMCP(mcpRoutes, knowledge, accounting, log)
-	NewV1(log, route.New(cfg), proxy.New(upstreamslots.New(cfg.Upstreams)), accounting).Register(v1Routes)
+	registerKB(kbRoutes, knowledge, accounting, log, signer, slots)
+	registerMCP(mcpRoutes, knowledge, accounting, log, signer, slots, true)
+	NewV1(log, route.New(cfg), proxy.New(upstreamslots.New(cfg.Upstreams)), accounting).WithConsumerSlots(slots).Register(v1Routes)
 }

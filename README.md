@@ -76,9 +76,9 @@ export GW_KB_SERVICE_TOKEN=local-kb-development
 mise exec -- go run ./cmd/gateway
 ```
 
-`GW_LISTEN`、`GW_DATABASE_URL`、`GW_AUTH_STATIC_TOKEN`、`GW_AUTH_MODE`、`GW_AUTH_ADMIN_TOKEN_ENV`、`GW_KB_ADDRESS` 覆盖 YAML 对应字段，空环境变量也参与覆盖。启动校验失败会退出并报告字段名。默认 `auth.mode=single_user`，`auth.static_token` 保护 `/v1/*`、`/mcp`、`/admin/*` 与 `/api/kb/*`，使用 `Authorization: Bearer <token>`；留空时放行并归属 default/me。`X-Client` 与 `X-Trace-Id` 写入请求记录。`/healthz` 检查进程存活，`/readyz` 在两秒内检查 PostgreSQL。响应头 `X-Request-Id` 与请求 context、JSON 请求日志共享新生成的 ID。
+`GW_LISTEN`、`GW_DATABASE_URL`、`GW_AUTH_STATIC_TOKEN`、`GW_AUTH_MODE`、`GW_AUTH_ADMIN_TOKEN_ENV`、`GW_AUTH_DELEGATION_PRIVATE_KEY_ENV`、`GW_AUTH_DELEGATION_KEY_ID`、`GW_AUTH_DELEGATION_OLD_PUBLIC_KEYS_ENV`、`GW_KB_ADDRESS` 覆盖 YAML 对应字段，空环境变量也参与覆盖。启动校验失败会退出并报告字段名。默认 `auth.mode=single_user`，`auth.static_token` 保护 `/v1/*`、`/mcp`、`/admin/*` 与 `/api/kb/*`，使用 `Authorization: Bearer <token>`；留空时放行并归属 default/me。`X-Client` 与 `X-Trace-Id`（缺省兼容解析 W3C `traceparent`）写入请求记录。`/healthz` 检查进程存活，`/readyz` 在两秒内检查 PostgreSQL。响应头 `X-Request-Id` 与请求 context、JSON 请求日志共享新生成的 ID。
 
-多租户模式设置 `auth.mode: api_key`，并将 `auth.admin_token_env` 指向保存管理员凭证的环境变量。管理员凭证与知识库服务令牌分别配置。管理员通过 [`/admin` JSON API](docs/DESIGN.md#104-admin-只读接口-v10json-管理接口-v11-起) 创建项目、套餐和消费者，然后为消费者签发 API Key。
+多租户模式设置 `auth.mode: api_key`，将 `auth.admin_token_env` 指向保存管理员凭证的环境变量，并配置 `auth.delegation`（私钥环境变量 `private_key_env`、当前 `key_id` 与可选轮换期旧公钥映射环境变量 `old_public_keys_env`）。管理员凭证与知识库服务令牌分别配置。管理员通过 [`/admin` JSON API](docs/DESIGN.md#104-admin-只读接口-v10json-管理接口-v11-起) 创建项目、套餐和消费者，然后为消费者签发 API Key。
 
 执行上述命令后，在另一个终端启动本地知识库进程。知识库进程使用 `KB_DATABASE_URL`、`KB_SERVICE_TOKEN`、`KB_STORAGE_DIR` 和 `KB_GATEWAY_URL`。`KB_LISTEN` 默认是 `127.0.0.1:50051`。gRPC 请求（含健康检查）在 metadata 中发送 `authorization: Bearer <令牌>`。Compose 在未设置 `KB_SERVICE_TOKEN` 时使用开发令牌 `local-kb-development`，门锁启用时网关拒绝该值。配置门锁时，在运行 Compose 的环境中设置自选的 `KB_SERVICE_TOKEN`，Compose 把同一个值传给两端。直接运行网关时，`kb.address` 默认指向本地知识库，`GW_KB_SERVICE_TOKEN` 必须与知识库的 `KB_SERVICE_TOKEN` 相同。仅启用模型网关时，将 `kb.address` 与 `auth.kb_service_token_env` 留空。
 
@@ -128,15 +128,19 @@ curl -N localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 | `internal/protocol/responses/testdata` | 五组 Responses 上游真实请求、SSE 与 Result golden |
 | `internal/proxy` | `dispatch.go` 组织候选与最终交付，`buffer.go` 暂存输出直至提交，`proxy.go` 与 `cross.go` 负责共用尝试生命周期、同协议透传和 IR 跨协议转换 |
 | `internal/upstreamslots` | 按上游 ID 获取和释放进程内并发槽 |
-| `internal/identity` | 默认用户与内部服务身份解析、Principal 的 context 存取 |
+| `internal/consumerslots` | 按消费者或服务槽位键限制并发（防委托嵌套死锁） |
+| `internal/identity` | 默认用户、API Key 与内部服务身份解析、Principal 的 context 存取 |
+| `internal/entitlement` | 多租户套餐、文档授权快照与委托实时复核 |
+| `internal/delegation` | 单跳 EdDSA 委托令牌签发、验签、密钥轮换与三态 ACL 构造 |
+| `internal/pricing` | 微单位费率快照与计费计算 |
 | `internal/requestid` | 请求 ID 的 context 存取 |
-| `internal/admin` | 请求列表、含子请求的详情与能力配置只读 JSON 接口 |
+| `internal/admin` | 请求列表、含子请求的详情、能力只读与多租户管理 JSON 接口 |
 | `internal/ledger` | 请求与尝试持久化、过期 running 清扫 |
 | `internal/pg` | 单个 GORM 连接池 |
 | `internal/pg/pgtest` | 测试启动真实 PostgreSQL 并执行迁移 |
 | `internal/ui` | 嵌入静态资源、SPA 深层路径回落与 /ui 挂载 |
-| `internal/server` | Gin 路由与认证中间件、/v1、/mcp 与文档管理入口、请求日志与健康检查 |
-| `internal/tools/kb` | 知识库 gRPC 连接、内部服务令牌、调用时限与上传分片 |
+| `internal/server` | Gin 路由与认证/委托中间件、/v1、/mcp 与文档管理入口、Trace 解析、请求日志与健康检查 |
+| `internal/tools/kb` | 知识库 gRPC 连接、内部服务令牌、委托 metadata 透传、调用时限与上传分片 |
 | `web` | 控制面板请求列表、详情、能力页、文档页与令牌认证，Vite 开发与构建 |
 | `proto/knowledge/v1` | 网关与知识库的 gRPC 契约 |
 | `internal/gen/knowledge/v1` | 生成的 Go Protobuf 类型和 gRPC 客户端绑定 |

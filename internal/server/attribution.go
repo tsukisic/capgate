@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+	"github.com/tsukisic/gateway/internal/delegation"
 	"github.com/tsukisic/gateway/internal/identity"
 	"github.com/tsukisic/gateway/internal/ledger"
 	"github.com/tsukisic/gateway/internal/protocol"
@@ -14,8 +15,16 @@ import (
 func (v *V1) attributeCaller(c *gin.Context) {
 	ctx := c.Request.Context()
 	principal := identity.FromContext(ctx)
+	if principal.ParentRequestID != nil {
+		return
+	}
 	parents := c.Request.Header.Values("X-Parent-Request-Id")
 	if principal.CallerID != identity.KBCallerID {
+		if len(c.Request.Header.Values(delegation.HeaderOnBehalfOf)) != 0 {
+			protocol.WriteError(c.Writer, http.StatusUnauthorized, "invalid_delegation", "X-On-Behalf-Of requires a service identity")
+			c.Abort()
+			return
+		}
 		if len(parents) != 0 {
 			protocol.WriteError(c.Writer, http.StatusBadRequest, "invalid_parent_request", "X-Parent-Request-Id requires a service identity")
 			c.Abort()

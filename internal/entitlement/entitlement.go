@@ -4,6 +4,7 @@ package entitlement
 import (
 	"context"
 	"encoding/json"
+	"slices"
 
 	"github.com/tsukisic/gateway/internal/identity"
 	"gorm.io/gorm"
@@ -30,11 +31,21 @@ type Grant struct {
 type Snapshot struct {
 	Plan   Plan
 	Grants []Grant
+	// DelegatedCaps is non-nil only for delegated service callbacks; allowed
+	// capabilities are the intersection of Plan.Capabilities and DelegatedCaps.
+	DelegatedCaps []string
+	SlotKey       string
+	SlotLimit     int
 }
 
 func (s *Snapshot) AllowsCapability(name string) bool {
-	_, allowed := s.Plan.Capabilities[name]
-	return allowed
+	if _, allowed := s.Plan.Capabilities[name]; !allowed {
+		return false
+	}
+	if s.DelegatedCaps != nil {
+		return slices.Contains(s.DelegatedCaps, name)
+	}
+	return true
 }
 
 func (s *Snapshot) AllowsTool(name, mode string) bool {
@@ -74,9 +85,13 @@ func Load(ctx context.Context, db *gorm.DB, principal identity.Principal) (*Snap
 	if err != nil {
 		return nil, err
 	}
-	snapshot := &Snapshot{Plan: Plan{
-		MaxConcurrency: row.MaxConcurrency, TPM: row.TPM, EnforceBalance: row.EnforceBalance,
-	}}
+	snapshot := &Snapshot{
+		Plan: Plan{
+			MaxConcurrency: row.MaxConcurrency, TPM: row.TPM, EnforceBalance: row.EnforceBalance,
+		},
+		SlotKey:   principal.ConsumerID,
+		SlotLimit: int(row.MaxConcurrency),
+	}
 	if err := json.Unmarshal(row.Capabilities, &snapshot.Plan.Capabilities); err != nil {
 		return nil, err
 	}
@@ -84,6 +99,55 @@ func Load(ctx context.Context, db *gorm.DB, principal identity.Principal) (*Snap
 		return nil, err
 	}
 	return snapshot, nil
+}
+
+// LoadDelegated verifies a delegated consumer's active status and permission
+// versions against PostgreSQL in real time, and loads the service slot limit.
+func LoadDelegated(ctx context.Context, db *gorm.DB, projectID, consumerID string, consumerVersion, planVersion int64, serviceID string, caps []string) (string, *Snapshot, error) {
+	var row struct {
+		PlanID                string
+		Capabilities          []byte
+		MaxConcurrency        int32
+		TPM                   *int32
+		EnforceBalance        bool
+		Grants                []byte
+		ServiceMaxConcurrency int32
+	}
+	err := db.WithContext(ctx).Raw(`
+		SELECT c.plan_id, p.capabilities, p.max_concurrency, p.tpm, p.enforce_balance,
+		       COALESCE((SELECT jsonb_agg(jsonb_build_object('mode', g.mode, 'prefix', g.prefix, 'tag', g.tag))
+		                 FROM gw.kb_grants g WHERE g.consumer_id = c.id AND g.project_id = c.project_id),
+		                '[]'::jsonb) AS grants,
+		       sp.max_concurrency AS service_max_concurrency
+		FROM gw.consumers c
+		JOIN gw.plans p ON p.id = c.plan_id AND p.project_id = c.project_id
+		JOIN gw.consumers sc ON sc.id = ? AND sc.disabled_at IS NULL AND sc.kind = 'service'
+		JOIN gw.plans sp ON sp.id = sc.plan_id AND sp.project_id = sc.project_id
+		WHERE c.id = ? AND c.project_id = ? AND c.version = ? AND p.version = ?
+		  AND c.disabled_at IS NULL AND c.kind IN ('client', 'end_user')`,
+		serviceID, consumerID, projectID, consumerVersion, planVersion).Row().Scan(
+		&row.PlanID, &row.Capabilities, &row.MaxConcurrency, &row.TPM, &row.EnforceBalance,
+		&row.Grants, &row.ServiceMaxConcurrency)
+	if err != nil {
+		return "", nil, err
+	}
+	delegatedCaps := make([]string, len(caps))
+	copy(delegatedCaps, caps)
+	snapshot := &Snapshot{
+		Plan: Plan{
+			MaxConcurrency: row.MaxConcurrency, TPM: row.TPM, EnforceBalance: row.EnforceBalance,
+		},
+		DelegatedCaps: delegatedCaps,
+		SlotKey:       serviceID,
+		SlotLimit:     int(row.ServiceMaxConcurrency),
+	}
+	if err := json.Unmarshal(row.Capabilities, &snapshot.Plan.Capabilities); err != nil {
+		return "", nil, err
+	}
+	if err := json.Unmarshal(row.Grants, &snapshot.Grants); err != nil {
+		return "", nil, err
+	}
+	return row.PlanID, snapshot, nil
 }
 
 type contextKey struct{}

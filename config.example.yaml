@@ -5,6 +5,11 @@ auth:
   mode: single_user
   # api_key 模式下，填写保存管理员凭证的环境变量名。
   # admin_token_env: GW_ADMIN_TOKEN
+  # api_key 模式下，配置单跳 EdDSA 委托密钥（私钥 env、当前 kid 与可选轮换期旧公钥 JSON 映射 env）。
+  # delegation:
+  #   private_key_env: GW_DELEGATION_PRIVATE_KEY
+  #   key_id: k1
+  #   old_public_keys_env: GW_DELEGATION_OLD_PUBLIC_KEYS
   static_token: ""
   kb_service_token_env: GW_KB_SERVICE_TOKEN
 kb:

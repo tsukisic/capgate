@@ -1,6 +1,7 @@
 package config
 
 import (
+	"crypto/ed25519"
 	"fmt"
 	"net"
 	"net/url"
@@ -12,6 +13,7 @@ import (
 	"github.com/go-viper/mapstructure/v2"
 	"github.com/spf13/viper"
 
+	"github.com/tsukisic/gateway/internal/delegation"
 	"github.com/tsukisic/gateway/internal/protocol"
 )
 
@@ -45,6 +47,13 @@ type Config struct {
 		StaticToken       string `mapstructure:"static_token"`
 		KBServiceTokenEnv string `mapstructure:"kb_service_token_env"`
 		KBServiceToken    string `mapstructure:"-"`
+		Delegation        struct {
+			PrivateKeyEnv    string                       `mapstructure:"private_key_env"`
+			KeyID            string                       `mapstructure:"key_id"`
+			OldPublicKeysEnv string                       `mapstructure:"old_public_keys_env"`
+			PrivateKey       ed25519.PrivateKey           `mapstructure:"-"`
+			OldPublicKeys    map[string]ed25519.PublicKey `mapstructure:"-"`
+		} `mapstructure:"delegation"`
 	} `mapstructure:"auth"`
 	KB struct {
 		Address string `mapstructure:"address"`
@@ -63,7 +72,11 @@ func Load(path string) (Config, error) {
 	v.SetEnvPrefix("GW")
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
 	v.AllowEmptyEnv(true)
-	for _, key := range []string{"listen", "database.url", "auth.static_token", "auth.mode", "auth.admin_token_env", "kb.address"} {
+	for _, key := range []string{
+		"listen", "database.url", "auth.static_token", "auth.mode", "auth.admin_token_env",
+		"auth.delegation.private_key_env", "auth.delegation.key_id", "auth.delegation.old_public_keys_env",
+		"kb.address",
+	} {
 		if err := v.BindEnv(key); err != nil {
 			return cfg, err
 		}
@@ -107,8 +120,44 @@ func Load(path string) (Config, error) {
 		if cfg.Auth.AdminToken == cfg.Auth.KBServiceToken {
 			return cfg, fmt.Errorf("auth.admin_token_env: token must differ from the KB service token")
 		}
+		if err := loadDelegationKeys(&cfg); err != nil {
+			return cfg, err
+		}
 	}
 	return cfg, nil
+}
+
+func loadDelegationKeys(cfg *Config) error {
+	d := &cfg.Auth.Delegation
+	if d.KeyID == "" || strings.TrimSpace(d.KeyID) != d.KeyID {
+		return fmt.Errorf("auth.delegation.key_id: must be non-empty without surrounding whitespace in api_key mode")
+	}
+	if d.PrivateKeyEnv == "" {
+		return fmt.Errorf("auth.delegation.private_key_env: must name a non-empty environment variable in api_key mode")
+	}
+	rawPrivate := os.Getenv(d.PrivateKeyEnv)
+	if strings.TrimSpace(rawPrivate) == "" {
+		return fmt.Errorf("auth.delegation.private_key_env: %q must name a non-empty environment variable", d.PrivateKeyEnv)
+	}
+	privateKey, err := delegation.ParsePrivateKey(rawPrivate)
+	if err != nil {
+		return fmt.Errorf("auth.delegation.private_key_env: %w", err)
+	}
+	d.PrivateKey = privateKey
+
+	if d.OldPublicKeysEnv != "" {
+		if rawOld := strings.TrimSpace(os.Getenv(d.OldPublicKeysEnv)); rawOld != "" {
+			oldKeys, err := delegation.ParsePublicKeyMap(rawOld)
+			if err != nil {
+				return fmt.Errorf("auth.delegation.old_public_keys_env: %w", err)
+			}
+			if _, dup := oldKeys[d.KeyID]; dup {
+				return fmt.Errorf("auth.delegation.old_public_keys_env: kid %q duplicates auth.delegation.key_id", d.KeyID)
+			}
+			d.OldPublicKeys = oldKeys
+		}
+	}
+	return nil
 }
 
 func (c Config) validate() error {

@@ -13,6 +13,7 @@ var ErrShutdown = errors.New("gateway shutdown")
 type Call struct {
 	Protocol   protocol.Protocol
 	ID         string
+	ToolCallID string
 	Capability string
 	Stream     bool
 	StartedAt  time.Time
