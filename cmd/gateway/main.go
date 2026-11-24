@@ -10,17 +10,12 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/tsukisic/gateway/internal/admin"
 	"github.com/tsukisic/gateway/internal/config"
-	"github.com/tsukisic/gateway/internal/identity"
 	"github.com/tsukisic/gateway/internal/ledger"
 	"github.com/tsukisic/gateway/internal/pg"
-	"github.com/tsukisic/gateway/internal/proxy"
-	"github.com/tsukisic/gateway/internal/route"
 	"github.com/tsukisic/gateway/internal/server"
 	"github.com/tsukisic/gateway/internal/tools/kb"
 	"github.com/tsukisic/gateway/internal/ui"
-	"github.com/tsukisic/gateway/internal/upstreamslots"
 )
 
 func run(log *slog.Logger) error {
@@ -45,8 +40,6 @@ func run(log *slog.Logger) error {
 	stopSweep := startSweeper(accounting, cfg, log)
 	defer stopSweep()
 	ui.Mount(router)
-	auth := server.Authenticate(identity.DefaultResolver{StaticToken: cfg.Auth.StaticToken})
-	server.RegisterAdmin(router.Group("/admin", auth), admin.New(accounting, cfg, log))
 	var knowledge *kb.Client
 	if cfg.KB.Address != "" {
 		knowledge, err = kb.New(cfg.KB.Address, cfg.Auth.KBServiceToken, kb.DefaultTimeout)
@@ -55,13 +48,7 @@ func run(log *slog.Logger) error {
 		}
 		defer func() { _ = knowledge.Close() }()
 	}
-	server.RegisterKB(router.Group("/api/kb", auth), knowledge, accounting, log)
-	server.RegisterMCP(router.Group("/mcp", auth), knowledge, accounting, log)
-	v1 := router.Group("/v1", server.Authenticate(identity.DefaultResolver{
-		StaticToken: cfg.Auth.StaticToken, KBServiceToken: cfg.Auth.KBServiceToken,
-	}))
-	entries := server.NewV1(log, route.New(cfg), proxy.New(upstreamslots.New(cfg.Upstreams)), accounting)
-	entries.Register(v1)
+	server.RegisterRoutes(router, cfg, db, knowledge, accounting, log)
 	srv := &http.Server{
 		Addr:              cfg.Listen,
 		BaseContext:       lifecycle.BaseContext,

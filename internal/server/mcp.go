@@ -12,6 +12,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/tsukisic/gateway/internal/call"
+	"github.com/tsukisic/gateway/internal/entitlement"
 	"github.com/tsukisic/gateway/internal/identity"
 	"github.com/tsukisic/gateway/internal/ledger"
 	"github.com/tsukisic/gateway/internal/requestid"
@@ -24,12 +25,16 @@ type knowledgeTools struct {
 	client     *kb.Client
 	accounting *ledger.Ledger
 	log        *slog.Logger
+	access     *entitlement.Snapshot
 }
 
 func RegisterMCP(r *gin.RouterGroup, client *kb.Client, accounting *ledger.Ledger, log *slog.Logger) {
-	tools := knowledgeTools{client: client, accounting: accounting, log: log}
 	options := &mcp.ServerOptions{Logger: log, SchemaCache: &mcp.SchemaCache{}}
 	handler := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
+		tools := knowledgeTools{
+			client: client, accounting: accounting, log: log,
+			access: entitlement.FromContext(r.Context()),
+		}
 		server := mcp.NewServer(&mcp.Implementation{Name: "gateway"}, options)
 		tools.register(server)
 		server.AddReceivingMiddleware(tools.record(r))
@@ -57,6 +62,13 @@ func (tools knowledgeTools) record(r *http.Request) mcp.Middleware {
 			if method != "tools/call" {
 				return next(ctx, method, req)
 			}
+			name := req.(*mcp.CallToolRequest).Params.Name
+			if !tools.allows(name) {
+				return toolRejection("knowledge tool is not allowed by the consumer plan and grants"), nil
+			}
+			if reason := tenantKBRestriction(tools.access != nil); reason != "" {
+				return toolRejection(reason), nil
+			}
 			principal := identity.FromContext(r.Context())
 			id := requestid.FromContext(r.Context())
 			// Older protocol versions can batch several calls in one POST.
@@ -64,7 +76,7 @@ func (tools knowledgeTools) record(r *http.Request) mcp.Middleware {
 				id = rand.Text()
 			}
 			invocation := call.Call{
-				ID: id, Capability: req.(*mcp.CallToolRequest).Params.Name,
+				ID: id, Capability: name,
 				StartedAt: time.Now(),
 			}
 			startCtx, cancel := context.WithTimeout(ctx, ledger.WriteTimeout)
@@ -94,7 +106,16 @@ func (tools knowledgeTools) record(r *http.Request) mcp.Middleware {
 	}
 }
 
+func toolRejection(message string) *mcp.CallToolResult {
+	result := &mcp.CallToolResult{}
+	result.SetError(errors.New(message))
+	return result
+}
+
 func addKnowledgeTool[In any](tools knowledgeTools, server *mcp.Server, tool *mcp.Tool, handle func(context.Context, In) (string, any, error)) {
+	if !tools.allows(tool.Name) {
+		return
+	}
 	mcp.AddTool(server, tool, func(ctx context.Context, _ *mcp.CallToolRequest, input In) (*mcp.CallToolResult, any, error) {
 		if tools.client == nil {
 			err := status.Error(codes.Unavailable, "knowledge service is disabled")

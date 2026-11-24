@@ -234,21 +234,7 @@ Command Code 的 deepseek/deepseek-v4-flash 接受任意名称 custom 工具：e
 
 ### 5.1 IdentityResolver
 
-0.1.0 实现见 [internal/identity](../internal/identity/identity.go)：Principal 持有 ProjectID、ConsumerID、CallerID，Resolver 返回身份与认证结果。DefaultResolver 以 SHA-256 定长摘要做常量时间比较；/v1、/mcp、/api/kb 与 /admin 挂载[认证中间件](../internal/server/auth.go)，验证通过后将 Principal 写入 request context，健康检查与 /ui 公开。v1.1 新增多租户 `api_key` 模式，并保留 `auth.mode=single_user` 向后兼容（含旧配置下面板单 token 访问 `/admin` 与 `/api/kb` 的登录行为）。
-
-```go
-type Principal struct {
-    ProjectID  string
-    ConsumerID string
-    CallerID   string
-    Kind       string // client | end_user | service
-    PlanID     string
-}
-
-type IdentityResolver interface {
-    Resolve(r *http.Request) (Principal, error)
-}
-```
+[身份解析器](../internal/identity/identity.go)将通过认证的 Principal 写入请求上下文。Principal 记录项目、计费消费者、调用方与身份类型。多租户 API Key 另携带套餐 ID、消费者权限版本和套餐版本。默认 `auth.mode=single_user`，旧配置的门锁令牌继续覆盖面板请求、模型、MCP 与知识库管理。健康检查与 `/ui` 公开。
 
 | 实现 | 读取 | 找不到或失效时 |
 | --- | --- | --- |
@@ -258,8 +244,9 @@ type IdentityResolver interface {
 
 v1.1 起：
 - `/admin/*` 在多租户模式下拆出独立的 `admin_token_env` 管理员凭证，与消费者身份分离；
-- 发现与执行统一鉴权：`GET /v1/models`、所有 `/v1` 模型执行入口（chat、responses、embeddings、rerank）与 MCP `tools/list` / `tools/call` 共用同一份 `Plan + kb_grants` 判定，禁止绕过模型列表按已知模型名直接调用；
-- 服务身份（`kind=service`，例如知识库的 `svc:kb`）仅通过服务凭证解析，代用户发起调用时必须同时携带委托令牌（第 5.3 节）。
+- 发现与执行统一鉴权：`GET /v1/models`、所有 `/v1` 模型执行入口（chat、responses、embeddings、rerank）共用套餐能力判定，MCP `tools/list` / `tools/call` 进一步要求匹配的授权模式，禁止绕过模型列表按已知模型名直接调用；
+- [权益加载](../internal/entitlement/entitlement.go)按身份中的项目、消费者与两个版本，从 PostgreSQL 同一次读取取得套餐和文档授权。认证到权益加载之间若发生权限变更，本次请求返回 401，客户端可重试。
+- `svc:kb` 凭证仅在 `/v1` 识别为服务身份。双凭据委托接入前，多租户服务回调返回 401 `invalid_delegation`（第 5.3 节）。
 
 ### 5.2 权益缓存与版本水位 [v1.2]
 
@@ -280,7 +267,7 @@ v1.1 起：
 
 ### 5.3 代理调用 [内部服务令牌 0.4.0，单跳委托令牌 v1.1]
 
-0.4.0 起，知识库通过 `Authorization: Bearer <内部服务令牌>` 和 `X-Parent-Request-Id` 回调网关的 `/v1`。网关用 [配置](../config.example.yaml) 指定的环境变量读取令牌，识别调用方 `svc:kb`。归属校验见 [服务身份中间件](../internal/server/attribution.go)。门锁启用时，网关启动校验要求内部服务令牌与门锁及开发默认值 [DevelopmentKBServiceToken](../internal/config/config.go) 均不同。
+`single_user` 模式下，知识库通过 `Authorization: Bearer <内部服务令牌>` 和 `X-Parent-Request-Id` 回调网关的 `/v1`。网关用 [配置](../config.example.yaml) 指定的环境变量读取令牌，识别调用方 `svc:kb`。归属校验见 [服务身份中间件](../internal/server/attribution.go)。门锁启用时，网关启动校验要求内部服务令牌与门锁及开发默认值 [DevelopmentKBServiceToken](../internal/config/config.go) 均不同。
 
 v1.1 在多租户模式下关闭“仅服务凭据 + `X-Parent-Request-Id`”的无令牌回退，强制实行**单跳委托（仅 `Gateway → kb_service → Gateway` 一跳，不支持多跳递归）**：网关在每次向知识库发起 RPC（含 `/mcp` 与 `/api/kb/*` 的 unary 调用和流式上传）时，签发 EdDSA JWT 委托令牌放入 gRPC metadata `x-delegation`：
 
@@ -447,7 +434,9 @@ requests.protocol_in 记录客户端入口协议，attempts.protocol_out 记录�
 
 各表的引入版本：v1.0 有 `projects`、`consumers`（只有默认行和 `svc:kb`）、`requests`、`attempts`，以及全部 `kb` 表；v1.1 加 `plans`、`api_keys`、`kb_grants` 及 `requests` 的 `cached_tokens`/`reasoning_tokens`/`tool_call_id`；v1.2 加 `wallets`、`wallet_entries`、`outbox`、`usage_daily`、`processed_events`；v1.3 加独立旁路表 `request_observations`。归属列（`project_id`、`consumer_id`）从 v1.0 起就在，加身份时不需要改表。
 
-基础表 `projects`、`consumers` 与默认行定义见 [初始化迁移](../migrations/00001_init.sql)。`plan_id` 在 v1.0 为可空文本；v1.1 创建 `plans` 后追加迁移建立外键与必填约束。
+基础表 `projects`、`consumers` 与默认行定义见 [初始化迁移](../migrations/00001_init.sql)。[多租户迁移](../migrations/00004_auth_plans_grants.sql)创建套餐、API Key 和文档授权表，回填默认消费者套餐并为 `plan_id` 建立外键与必填约束，同时预留请求计费与工具调用列。默认套餐覆盖示例配置的模型能力和内置 MCP 工具，服务套餐包含默认 embedding。文档授权由管理员显式签发。
+
+API Key 明文仅在签发时返回，数据库保存 SHA-256 摘要和供识别的前缀。文档授权每行保留 `(prefix, tag)` 配对语义，读授权多条取 OR 再与用户筛选取 AND，写授权只使用路径前缀。计划中的全 RPC 权检消费这些授权（§10.3）。
 
 请求与尝试表见 [请求迁移](../migrations/00002_requests.sql)。0.4.0 的上传账本以 `kind=ingest` 记录任务提交结果。知识库的 embedding 子请求通过 `parent_request_id` 关联上传请求，`caller_id` 写 `svc:kb`，项目与消费者继承父请求。普通请求的 `caller_id` 取消费者 ID。按父请求读取直接子请求使用 [父请求索引](../migrations/00003_requests_parent_index.sql)。`reserved_amount`、`cost` 为 v1.1/v1.2 计费与结算预留。`trace_id` 优先取 `X-Trace-Id`，缺省时兼容解析 W3C `traceparent`。
 
@@ -456,38 +445,6 @@ requests.protocol_in 记录客户端入口协议，attempts.protocol_out 记录�
 以下为后续版本的数据模型：
 
 ```sql
--- v1.1
-CREATE TABLE gw.plans (
-  id                 text PRIMARY KEY,
-  project_id         text NOT NULL REFERENCES gw.projects(id),
-  name               text NOT NULL,
-  capabilities       jsonb NOT NULL,          -- {"chat-default":{"max_concurrency":4}, "search_knowledge":{}}
-  max_concurrency    int NOT NULL,            -- 消费者整体并发上限
-  tpm                int,                     -- 每分钟 token 上限，空为不限
-  enforce_balance    bool NOT NULL DEFAULT true,
-  version            bigint NOT NULL DEFAULT 1
-);
-
-CREATE TABLE gw.api_keys (
-  id                 text PRIMARY KEY,
-  consumer_id        text NOT NULL REFERENCES gw.consumers(id),
-  key_hash           bytea NOT NULL UNIQUE,   -- sha256(明文)，明文只在签发时返回一次
-  key_prefix         text NOT NULL,
-  revoked_at         timestamptz,
-  created_at         timestamptz NOT NULL DEFAULT now()
-);
-
--- 文档授权：每行保留 (prefix, tag) 配对语义，读授权多条取 OR 再与用户筛选取 AND
-CREATE TABLE gw.kb_grants (
-  id                 bigserial PRIMARY KEY,
-  project_id         text NOT NULL REFERENCES gw.projects(id),
-  consumer_id        text NOT NULL REFERENCES gw.consumers(id),
-  mode               text NOT NULL,           -- read | write
-  prefix             text,                    -- 'runbooks/redis/'；空表示不限前缀（仅配合 tag 或显式通配）
-  tag                text,                    -- 'team-sre'，仅用于读授权
-  CHECK (prefix IS NOT NULL OR tag IS NOT NULL)
-);
-
 -- v1.2a
 CREATE TABLE gw.wallets (
   consumer_id        text PRIMARY KEY REFERENCES gw.consumers(id),
@@ -784,11 +741,11 @@ COMMIT;
 
 ### 10.2 `/mcp`
 
-`POST /mcp` 接收 MCP Streamable HTTP 的 JSON-RPC 请求。v1.1 起与 `/v1` 共用多租户 `IdentityResolver` 并按 `Plan + kb_grants` 过滤工具发现与执行，单 POST 批处理中每个 `tools/call` 拥有独立请求 ID 与 `tool_call_id`。传输、客户端兼容性和工具契约见 §6.2、§6.4。
+`POST /mcp` 接收 MCP Streamable HTTP 的 JSON-RPC 请求。v1.1 起与 `/v1` 共用多租户 `IdentityResolver` 并按 `Plan + kb_grants` 过滤工具发现与执行，授权工具需要套餐包含该工具名，并至少有一条相应模式的文档授权（读工具要求读授权，保存要求写授权）。全 RPC 权检接入前，符合权益的工具仍可发现，所有实际调用均返回工具错误，且网关在建账及发出 RPC 前拒绝。处理已放行的工具时，单 POST 批处理中每个 `tools/call` 拥有独立请求 ID，`tool_call_id` 由后续账本接入。传输、客户端兼容性和工具契约见 §6.2、§6.4。
 
 ### 10.3 知识库管理 [0.4.0；读写授权 v1.1]
 
-文档管理接口（`/api/kb/documents`、`/api/kb/jobs/:id`）见 [HTTP handler](../internal/server/kb.go)、[前端 API 类型](../web/src/api/index.ts) 与 [gRPC 客户端](../internal/tools/kb/client.go)。`single_user` 模式沿用原门锁认证；v1.1 多租户模式经单跳委托传递到知识库，对列表、切块预览、上传、标签更新、删除与任务查询全部执行项目与读写授权校验，覆写上传不提前修改旧生效版本的标签与软删状态。
+文档管理接口（`/api/kb/documents`、`/api/kb/jobs/:id`）见 [HTTP handler](../internal/server/kb.go)、[前端 API 类型](../web/src/api/index.ts) 与 [gRPC 客户端](../internal/tools/kb/client.go)。`single_user` 模式沿用原门锁认证。全 RPC 权检接入前，`api_key` 模式的知识库管理请求通过身份认证后返回 403，网关拦截全部业务 RPC。完整的 v1.1 多租户模式经单跳委托传递到知识库，对列表、切块预览、上传、标签更新、删除与任务查询全部执行项目与读写授权校验，覆写上传不提前修改旧生效版本的标签与软删状态。
 
 ### 10.4 `/admin` [只读接口 v1.0，JSON 管理接口 v1.1 起]
 
@@ -799,17 +756,18 @@ COMMIT;
 | `GET /admin/requests?consumer_id=&trace_id=&since=&client=&limit=&cursor=` | v1.0 | 请求列表，按 `started_at DESC, id DESC` keyset 分页 |
 | `GET /admin/requests/{id}` | v1.0 | 请求详情、全部 `attempts` 与直接子请求 `children` |
 | `GET /admin/capabilities` | v1.0 | 当前生效的上游与能力配置（不含密钥） |
-| `POST /admin/plans`、`PUT /admin/plans/{id}` | v1.1 | 创建、修改套餐；v1.2 起同事务提升权限版本并写 `entitlement.v1` |
+| `POST /admin/projects` | v1.1 | 创建项目 |
+| `POST /admin/plans`、`PUT /admin/plans/{id}` | v1.1 | 创建、替换套餐，项目归属固定，更新时提升套餐版本；v1.2 起同事务写 `entitlement.v1` |
 | `POST /admin/consumers`、`POST /admin/consumers/{id}/disable` | v1.1 | 创建消费者（v1.2 起同事务建 0 余额钱包）；禁用并推高权限版本 |
-| `POST /admin/consumers/{id}/keys`、`DELETE /admin/keys/{id}` | v1.1 | 签发 Key（明文仅返回一次）、撤销 |
-| `POST /admin/consumers/{id}/grants`、`DELETE /admin/grants/{id}` | v1.1 | 授予、收回文档读写权限 |
+| `POST /admin/consumers/{id}/keys`、`DELETE /admin/keys/{id}` | v1.1 | 签发 Key（明文仅返回一次）、撤销并提升消费者权限版本 |
+| `POST /admin/consumers/{id}/grants`、`DELETE /admin/grants/{id}` | v1.1 | 授予、收回文档读写权限，同语句提升消费者权限版本 |
 | `POST /admin/consumers/{id}/topup` | v1.2 | 带调用方可重用 `Idempotency-Key` 充值流水并更新钱包，随后刷 Redis |
 | `GET /admin/usage?consumer_id=&day=` | v1.2 | 读取 `usage_daily` |
 | `GET /admin/reconcile` | v1.2 | 暴露余额差、已终态未扣费请求数、outbox 积压数、死信数与 Redis 残留挂起项清理 |
 | `POST /admin/dlq/{topic}/messages/{id}/replay` | v1.2 | 按原消息身份精确重放单条死信并留审计记录 |
 | `GET /admin/traces/{trace_id}` | v1.3 | 按项目隔离聚合一次 Trace 的调用树、检索漏斗、缓存命中与引用可追溯指标 |
 
-只读接口实现见 [internal/admin](../internal/admin/admin.go)，契约夹具与前端 `satisfies` 校验说明同前。
+管理写接口仅在 `api_key` 模式注册。创建消费者时必须使用同项目的套餐。签发响应包含 `key`、`id` 和 `prefix`，并使用 `Cache-Control: no-store`。接口与字段见 [管理写入](../internal/admin/access.go)。[只读接口](../internal/admin/admin.go)沿用原有 JSON 契约和前端 `satisfies` 夹具。
 
 ## 11. 技术栈
 

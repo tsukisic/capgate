@@ -12,6 +12,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/tsukisic/gateway/internal/call"
 	"github.com/tsukisic/gateway/internal/config"
+	"github.com/tsukisic/gateway/internal/entitlement"
 	"github.com/tsukisic/gateway/internal/identity"
 	"github.com/tsukisic/gateway/internal/ledger"
 	"github.com/tsukisic/gateway/internal/protocol"
@@ -43,8 +44,12 @@ func (v *V1) Register(r *gin.RouterGroup) {
 
 func (v *V1) registerModels(r *gin.RouterGroup) {
 	r.GET("/models", func(c *gin.Context) {
+		access := entitlement.FromContext(c.Request.Context())
 		models := make([]map[string]string, 0)
 		for _, name := range v.routes.Names() {
+			if access != nil && !access.AllowsCapability(name) {
+				continue
+			}
 			models = append(models, map[string]string{"id": name, "object": "model", "owned_by": "gateway"})
 		}
 		c.JSON(http.StatusOK, gin.H{"object": "list", "data": models})
@@ -72,12 +77,16 @@ func (v *V1) handleCall(parse func([]byte) (proxy.Request, string, error)) gin.H
 			protocol.WriteError(c.Writer, http.StatusNotFound, "model_not_found", "model_not_found")
 			return
 		}
+		ctx := c.Request.Context()
+		if access := entitlement.FromContext(ctx); access != nil && !access.AllowsCapability(request.IR.Model) {
+			protocol.WriteError(c.Writer, http.StatusForbidden, "forbidden", "capability is not allowed by the consumer plan")
+			return
+		}
 		if kind := config.KindForProtocol(request.Protocol); capability.Kind != kind {
 			message := fmt.Sprintf("capability %q has kind %q, this endpoint requires %q", request.IR.Model, capability.Kind, kind)
 			protocol.WriteError(c.Writer, http.StatusBadRequest, "capability_kind_mismatch", message)
 			return
 		}
-		ctx := c.Request.Context()
 		invocation := call.Call{
 			ID: requestid.FromContext(ctx), Protocol: request.Protocol,
 			Capability: request.IR.Model, Stream: request.IR.Stream, StartedAt: time.Now(),

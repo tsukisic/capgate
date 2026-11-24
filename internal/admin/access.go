@@ -1,0 +1,290 @@
+package admin
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/tsukisic/gateway/internal/entitlement"
+	"github.com/tsukisic/gateway/internal/identity"
+	"github.com/tsukisic/gateway/internal/requestid"
+	"gorm.io/gorm"
+)
+
+type AccessHandler struct {
+	db  *gorm.DB
+	log *slog.Logger
+}
+
+func NewAccess(db *gorm.DB, log *slog.Logger) *AccessHandler {
+	return &AccessHandler{db: db, log: log}
+}
+
+type projectInput struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+type planInput struct {
+	ID             string                     `json:"id"`
+	ProjectID      string                     `json:"project_id"`
+	Name           string                     `json:"name"`
+	Capabilities   map[string]json.RawMessage `json:"capabilities"`
+	MaxConcurrency int32                      `json:"max_concurrency"`
+	TPM            *int32                     `json:"tpm"`
+	EnforceBalance *bool                      `json:"enforce_balance"`
+}
+
+type consumerInput struct {
+	ID        string `json:"id"`
+	ProjectID string `json:"project_id"`
+	PlanID    string `json:"plan_id"`
+	Name      string `json:"name"`
+	Kind      string `json:"kind"`
+}
+
+var resourceID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`)
+
+func validName(s string) bool {
+	return strings.TrimSpace(s) != "" && len(s) <= 1024 && !strings.ContainsRune(s, 0)
+}
+
+func accessError(w http.ResponseWriter, code int, message string) {
+	writeJSON(w, code, map[string]string{"error": message})
+}
+
+func decodeAccess(w http.ResponseWriter, r *http.Request, input any) bool {
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024*1024))
+	decoder.DisallowUnknownFields()
+	err := decoder.Decode(input)
+	if err == nil {
+		err = decoder.Decode(new(any))
+		if errors.Is(err, io.EOF) {
+			return true
+		}
+	}
+	if _, tooLarge := errors.AsType[*http.MaxBytesError](err); tooLarge {
+		accessError(w, http.StatusRequestEntityTooLarge, "request body too large")
+	} else {
+		accessError(w, http.StatusBadRequest, "expected a single JSON object")
+	}
+	return false
+}
+
+func (h *AccessHandler) databaseError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, sql.ErrNoRows) {
+		accessError(w, http.StatusNotFound, "active resource or matching project plan not found")
+		return
+	}
+	if pg, ok := errors.AsType[*pgconn.PgError](err); ok {
+		switch pg.Code {
+		case "23505":
+			accessError(w, http.StatusConflict, "resource already exists")
+			return
+		case "23503":
+			accessError(w, http.StatusNotFound, "referenced resource not found")
+			return
+		}
+	}
+	h.log.Error("admin access mutation failed", "request_id", requestid.FromContext(r.Context()), "error", err)
+	accessError(w, http.StatusInternalServerError, "access mutation failed")
+}
+
+func (h *AccessHandler) exec(w http.ResponseWriter, r *http.Request, query string, args ...any) bool {
+	result := h.db.WithContext(r.Context()).Exec(query, args...)
+	if result.Error != nil {
+		h.databaseError(w, r, result.Error)
+		return false
+	}
+	if result.RowsAffected == 0 {
+		h.databaseError(w, r, sql.ErrNoRows)
+		return false
+	}
+	return true
+}
+
+func (h *AccessHandler) CreateProject(w http.ResponseWriter, r *http.Request) {
+	var input projectInput
+	if !decodeAccess(w, r, &input) {
+		return
+	}
+	if !resourceID.MatchString(input.ID) || !validName(input.Name) {
+		accessError(w, http.StatusBadRequest, "valid id and name are required")
+		return
+	}
+	if h.exec(w, r, `INSERT INTO gw.projects (id, name) VALUES (?, ?)`, input.ID, input.Name) {
+		writeJSON(w, http.StatusCreated, input)
+	}
+}
+
+func (input planInput) valid() bool {
+	if !validName(input.Name) || input.Capabilities == nil || input.MaxConcurrency <= 0 || (input.TPM != nil && *input.TPM <= 0) {
+		return false
+	}
+	for name, settings := range input.Capabilities {
+		if !validName(name) || !strings.HasPrefix(string(settings), "{") {
+			return false
+		}
+	}
+	return true
+}
+
+func (input planInput) settings() []any {
+	// Values were decoded as JSON objects and validated before this call.
+	capabilities, _ := json.Marshal(input.Capabilities)
+	enforceBalance := input.EnforceBalance == nil || *input.EnforceBalance
+	return []any{input.Name, string(capabilities), input.MaxConcurrency, input.TPM, enforceBalance}
+}
+
+func (h *AccessHandler) CreatePlan(w http.ResponseWriter, r *http.Request) {
+	var input planInput
+	if !decodeAccess(w, r, &input) {
+		return
+	}
+	if !resourceID.MatchString(input.ID) || !resourceID.MatchString(input.ProjectID) || !input.valid() {
+		accessError(w, http.StatusBadRequest, "valid id, project_id, name, capabilities and limits are required")
+		return
+	}
+	args := append([]any{input.ID, input.ProjectID}, input.settings()...)
+	if h.exec(w, r, `
+		INSERT INTO gw.plans (id, project_id, name, capabilities, max_concurrency, tpm, enforce_balance)
+		VALUES (?, ?, ?, ?::jsonb, ?, ?, ?)`, args...) {
+		writeJSON(w, http.StatusCreated, map[string]string{"id": input.ID})
+	}
+}
+
+func (h *AccessHandler) UpdatePlan(w http.ResponseWriter, r *http.Request, id string) {
+	var input planInput
+	if !decodeAccess(w, r, &input) {
+		return
+	}
+	if (input.ID != "" && input.ID != id) || !input.valid() {
+		accessError(w, http.StatusBadRequest, "valid name, capabilities and limits are required")
+		return
+	}
+	args := append(input.settings(), id, input.ProjectID, input.ProjectID)
+	if h.exec(w, r, `
+		UPDATE gw.plans SET name = ?, capabilities = ?::jsonb, max_concurrency = ?, tpm = ?,
+		                    enforce_balance = ?, version = version + 1
+		WHERE id = ? AND (? = '' OR project_id = ?)`, args...) {
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func (h *AccessHandler) CreateConsumer(w http.ResponseWriter, r *http.Request) {
+	var input consumerInput
+	if !decodeAccess(w, r, &input) {
+		return
+	}
+	if input.Kind == "" {
+		input.Kind = identity.KindClient
+	}
+	if !resourceID.MatchString(input.ID) || !resourceID.MatchString(input.ProjectID) ||
+		!resourceID.MatchString(input.PlanID) || !validName(input.Name) ||
+		(input.Kind != identity.KindClient && input.Kind != identity.KindEndUser) {
+		accessError(w, http.StatusBadRequest, "valid id, project_id, plan_id, name and consumer kind are required")
+		return
+	}
+	if h.exec(w, r, `
+		INSERT INTO gw.consumers (id, project_id, plan_id, kind, name)
+		SELECT ?, project_id, id, ?, ? FROM gw.plans WHERE id = ? AND project_id = ?`,
+		input.ID, input.Kind, input.Name, input.PlanID, input.ProjectID) {
+		writeJSON(w, http.StatusCreated, input)
+	}
+}
+
+func (h *AccessHandler) DisableConsumer(w http.ResponseWriter, r *http.Request, id string) {
+	if h.exec(w, r, `
+		UPDATE gw.consumers SET disabled_at = now(), version = version + 1
+		WHERE id = ? AND disabled_at IS NULL AND kind IN ('client', 'end_user')`, id) {
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func (h *AccessHandler) IssueKey(w http.ResponseWriter, r *http.Request, consumerID string) {
+	key := "gw_" + rand.Text()
+	id, prefix := rand.Text(), key[:11]
+	digest := sha256.Sum256([]byte(key))
+	if h.exec(w, r, `
+		INSERT INTO gw.api_keys (id, consumer_id, key_hash, key_prefix)
+		SELECT ?, id, ?, ? FROM gw.consumers
+		WHERE id = ? AND disabled_at IS NULL AND kind IN ('client', 'end_user')`, id, digest[:], prefix, consumerID) {
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusCreated, map[string]string{"key": key, "id": id, "prefix": prefix})
+	}
+}
+
+func (h *AccessHandler) RevokeKey(w http.ResponseWriter, r *http.Request, id string) {
+	if h.exec(w, r, `
+		WITH revoked AS (
+			UPDATE gw.api_keys SET revoked_at = now()
+			WHERE id = ? AND revoked_at IS NULL RETURNING consumer_id
+		)
+		UPDATE gw.consumers c SET version = c.version + 1 FROM revoked WHERE c.id = revoked.consumer_id`, id) {
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func (h *AccessHandler) AddGrant(w http.ResponseWriter, r *http.Request, consumerID string) {
+	var input entitlement.Grant
+	if !decodeAccess(w, r, &input) {
+		return
+	}
+	if !validGrant(input) {
+		accessError(w, http.StatusBadRequest, "grants require read or write mode and a prefix or read-only tag")
+		return
+	}
+	var id int64
+	err := h.db.WithContext(r.Context()).Raw(`
+		WITH added AS (
+			INSERT INTO gw.kb_grants (project_id, consumer_id, mode, prefix, tag)
+			SELECT project_id, id, ?, ?, ? FROM gw.consumers
+			WHERE id = ? AND disabled_at IS NULL AND kind IN ('client', 'end_user')
+			RETURNING id, consumer_id
+		)
+		UPDATE gw.consumers c SET version = c.version + 1
+		FROM added WHERE c.id = added.consumer_id RETURNING added.id`,
+		input.Mode, input.Prefix, input.Tag, consumerID).Row().Scan(&id)
+	if err != nil {
+		h.databaseError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]int64{"id": id})
+}
+
+func validGrant(grant entitlement.Grant) bool {
+	if grant.Mode != entitlement.Read && grant.Mode != entitlement.Write {
+		return false
+	}
+	if grant.Prefix == nil && grant.Tag == nil {
+		return false
+	}
+	if grant.Prefix != nil && *grant.Prefix != "" && !validName(*grant.Prefix) {
+		return false
+	}
+	return grant.Tag == nil || (grant.Mode == entitlement.Read && validName(*grant.Tag))
+}
+
+func (h *AccessHandler) DeleteGrant(w http.ResponseWriter, r *http.Request, rawID string) {
+	id, err := strconv.ParseInt(rawID, 10, 64)
+	if err != nil || id <= 0 {
+		accessError(w, http.StatusBadRequest, "invalid grant id")
+		return
+	}
+	if h.exec(w, r, `
+		WITH removed AS (
+			DELETE FROM gw.kb_grants WHERE id = ? RETURNING consumer_id
+		)
+		UPDATE gw.consumers c SET version = c.version + 1 FROM removed WHERE c.id = removed.consumer_id`, id) {
+		w.WriteHeader(http.StatusNoContent)
+	}
+}

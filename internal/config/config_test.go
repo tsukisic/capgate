@@ -23,7 +23,7 @@ func TestLoad(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Listen != ":9090" || cfg.Database.URL != "postgres://env:5432/db" || cfg.Auth.StaticToken != "local-test-token" {
+	if cfg.Auth.Mode != AuthSingleUser || cfg.Listen != ":9090" || cfg.Database.URL != "postgres://env:5432/db" || cfg.Auth.StaticToken != "local-test-token" {
 		t.Fatalf("environment override missing")
 	}
 	if cfg.Lifecycle.MaxRequestDuration != 20*time.Minute || cfg.Lifecycle.DrainTimeout != 120*time.Second {
@@ -151,5 +151,39 @@ func TestComposeUsesDevelopmentKBServiceToken(t *testing.T) {
 	fallback := "${KB_SERVICE_TOKEN:-" + DevelopmentKBServiceToken + "}"
 	if got := strings.Count(string(compose), fallback); got != 2 {
 		t.Fatalf("deploy/docker-compose.yml should give kb and gateway the fallback %s, found %d", fallback, got)
+	}
+}
+
+func TestLoadAPIKeyAuth(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "config.yaml")
+	body := "listen: ':8080'\ndatabase:\n  url: postgres://localhost/gw\nauth:\n  static_token: door\n  kb_service_token_env: TEST_SERVICE_TOKEN\n"
+	if err := os.WriteFile(file, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TEST_SERVICE_TOKEN", "internal-only")
+	t.Setenv("TEST_ADMIN_TOKEN", "management-only")
+	for _, tc := range []struct{ mode, env, want string }{
+		{"single_user", "UNSET_TEST_ADMIN_TOKEN", ""},
+		{"invalid", "", "auth.mode"},
+		{"api_key", "", "auth.admin_token_env"},
+		{"api_key", "UNSET_TEST_ADMIN_TOKEN", "auth.admin_token_env"},
+		{"api_key", "TEST_SERVICE_TOKEN", "must differ"},
+		{"api_key", "TEST_ADMIN_TOKEN", ""},
+	} {
+		t.Run(tc.mode+"/"+tc.env, func(t *testing.T) {
+			t.Setenv("GW_AUTH_MODE", tc.mode)
+			t.Setenv("GW_AUTH_ADMIN_TOKEN_ENV", tc.env)
+			cfg, err := Load(file)
+			if tc.want != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("expected %q, got %v", tc.want, err)
+				}
+				return
+			}
+			if err != nil || cfg.Auth.Mode != tc.mode || (tc.mode == AuthAPIKey && cfg.Auth.AdminToken != "management-only") ||
+				(tc.mode == AuthSingleUser && (cfg.Auth.AdminToken != "" || cfg.Auth.StaticToken != "door")) {
+				t.Fatalf("could not load %s auth: %v", tc.mode, err)
+			}
+		})
 	}
 }

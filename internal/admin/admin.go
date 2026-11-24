@@ -1,4 +1,4 @@
-// Package admin exposes read-only management JSON endpoints.
+// Package admin exposes management JSON endpoints.
 package admin
 
 import (
