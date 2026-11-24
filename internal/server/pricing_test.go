@@ -79,21 +79,25 @@ func TestModelPricingPersistence(t *testing.T) {
 			if w.Code != 200 || !strings.Contains(w.Body.String(), "hello") {
 				t.Fatalf("response: %d %s", w.Code, w.Body)
 			}
-			var cost, input, output sql.NullInt64
+			var cost, input, output, cached, reasoning sql.NullInt64
 			var status call.RequestStatus
 			var usageStatus string
 			err := pool.QueryRowContext(t.Context(), `
-				SELECT status, cost, input_tokens, output_tokens, usage_status
+				SELECT status, cost, input_tokens, output_tokens, cached_tokens, reasoning_tokens, usage_status
 				FROM gw.requests WHERE id = $1
-			`, w.Header().Get("X-Request-Id")).Scan(&status, &cost, &input, &output, &usageStatus)
+			`, w.Header().Get("X-Request-Id")).Scan(&status, &cost, &input, &output, &cached, &reasoning, &usageStatus)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if cost != tc.cost || status != tc.status || usageStatus != tc.usageStatus {
 				t.Fatalf("ledger status=%s cost=%+v usage=%s", status, cost, usageStatus)
 			}
-			if usageStatus == "reported" && (input != (sql.NullInt64{Int64: 12, Valid: true}) || output != (sql.NullInt64{Int64: 4, Valid: true})) {
-				t.Fatalf("ledger tokens: input=%+v output=%+v", input, output)
+			if usageStatus == "reported" && (input != (sql.NullInt64{Int64: 12, Valid: true}) || output != (sql.NullInt64{Int64: 4, Valid: true}) ||
+				cached != (sql.NullInt64{Int64: 3, Valid: true}) || reasoning != (sql.NullInt64{Int64: 2, Valid: true})) {
+				t.Fatalf("ledger tokens: input=%+v output=%+v cached=%+v reasoning=%+v", input, output, cached, reasoning)
+			}
+			if usageStatus == "unknown" && (cached.Valid || reasoning.Valid) {
+				t.Fatalf("expected NULL detail tokens on unknown usage: cached=%+v reasoning=%+v", cached, reasoning)
 			}
 		})
 	}

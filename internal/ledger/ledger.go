@@ -118,13 +118,13 @@ func (l *Ledger) finish(c call.Call, out call.Outcome, status call.RequestStatus
 		if out.Usage != nil {
 			terminal.InputTokens = &out.Usage.PromptTokens
 			terminal.OutputTokens = &out.Usage.CompletionTokens
+			terminal.CachedTokens = out.Usage.CachedTokens
+			terminal.ReasoningTokens = out.Usage.ReasoningTokens
 			terminal.UsageStatus = new("reported")
-			// The cached and reasoning counts are in out.Usage. Map them here
-			// alongside the totals once their nullable columns are available.
 		}
 		// Select the terminal columns so Updates also writes NULL and zero values.
 		return tx.Model(&requestRow{}).Where("id = ?", c.ID).
-			Select("status", "input_tokens", "output_tokens", "usage_status", "cost", "first_output_ms", "duration_ms", "finished_at").
+			Select("status", "input_tokens", "output_tokens", "cached_tokens", "reasoning_tokens", "usage_status", "cost", "first_output_ms", "duration_ms", "finished_at").
 			Updates(&terminal).Error
 	})
 }

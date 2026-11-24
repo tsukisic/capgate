@@ -65,7 +65,7 @@ func (s Snapshot) Cost(out call.Outcome) (*int64, error) {
 	if u.CachedTokens != nil {
 		cached = *u.CachedTokens
 	}
-	if u.PromptTokens < 0 || cached < 0 || u.CompletionTokens < 0 {
+	if u.PromptTokens < 0 || cached < 0 || u.CompletionTokens < 0 || (u.ReasoningTokens != nil && *u.ReasoningTokens < 0) {
 		return nil, errors.New("negative token count")
 	}
 	input := max(u.PromptTokens-cached, 0)

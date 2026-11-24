@@ -38,6 +38,7 @@ func TestCost(t *testing.T) {
 		{"missing usage", rates, []call.Attempt{success(nil)}, nil, false},
 		{"unpriced", Rates{}, []call.Attempt{reported}, nil, false},
 		{"negative tokens", rates, []call.Attempt{success(&call.Usage{PromptTokens: -1})}, nil, true},
+		{"negative reasoning tokens", rates, []call.Attempt{success(&call.Usage{PromptTokens: 1, ReasoningTokens: new(int64(-1))})}, nil, true},
 		{"128 bit numerator", Rates{Currency: "CNY", InputPerMTok: 1_000_000}, []call.Attempt{success(&call.Usage{PromptTokens: MaxSafeAmount})}, new(int64(MaxSafeAmount)), false},
 		{"rounding over the bound", Rates{Currency: "CNY", InputPerMTok: 1_000_000, OutputPerMTok: 1}, []call.Attempt{success(&call.Usage{PromptTokens: MaxSafeAmount, CompletionTokens: 1})}, nil, true},
 		{"oversized output", Rates{Currency: "CNY", InputPerMTok: MaxSafeAmount, OutputPerMTok: MaxSafeAmount}, []call.Attempt{success(&call.Usage{PromptTokens: math.MaxInt64, CompletionTokens: math.MaxInt64})}, nil, true},

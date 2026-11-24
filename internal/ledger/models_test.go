@@ -84,8 +84,8 @@ func TestPersistenceColumns(t *testing.T) {
 		}
 		// Seed values so the assertions detect a skipped NULL or zero update.
 		if _, err := pool.ExecContext(ctx, `
-			UPDATE gw.requests SET input_tokens = 3, output_tokens = 7, usage_status = 'reported',
-			  first_output_ms = 12, duration_ms = 50
+			UPDATE gw.requests SET input_tokens = 3, output_tokens = 7, cached_tokens = 2, reasoning_tokens = 5,
+			  usage_status = 'reported', first_output_ms = 12, duration_ms = 50
 			WHERE id = $1
 		`, c.ID); err != nil {
 			t.Fatal(err)
