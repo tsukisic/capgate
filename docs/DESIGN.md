@@ -114,7 +114,7 @@ gw 实例                                 Redis                    PostgreSQL   
 
 - `cmd/gateway`：对外入口，v1.2 起部署两个实例 `gw-a` 和 `gw-b`。控制面板静态资源打包在这个二进制里。
 - `cmd/worker`（v1.2）：outbox relay、settler、rollup、请求清扫与每分钟对账，支持多实例（清扫与对账由 `pg_try_advisory_lock` 防重扫）。v1.2 之前清扫在网关进程内定时执行。
-- `cmd/benchstub`（v1.2）：约百行本地可控 SSE 压测桩，用于压测中剥离外网抖动与上游限流，测量网关附加延迟与同步/异步结算对照；日常功能验收与 Agentic RAG 评测使用真实上游。
+- [`cmd/benchstub`](../cmd/benchstub/main.go)（v1.2）：仅标准库的本地可控 SSE 压测桩，支持 Chat/Responses、embedding、rerank、延迟覆盖与 `/stats` 峰值并发计数，用于压测中剥离外网抖动与上游限流，测量网关附加延迟与同步/异步结算对照；日常功能验收与 Agentic RAG 评测使用真实上游。
 - `kb/`（Python）：知识库服务，包含 gRPC 服务端和入库 worker，经网关 `/v1` 调用 embedding 与 rerank。
 
 两个网关实例是 Redis 租约存在的理由：滚动升级时旧实例还在跑长时间的流式请求，新实例已经开始接新请求，两边必须看到同一个消费者与上游账户的在途占用。单实例时进程内信号量就够用。
@@ -134,7 +134,7 @@ HTTP 生命周期由 [server.Lifecycle](../internal/server/lifecycle.go) 持有�
 3. 超过排空上限（默认 120s）后取消剩余请求的 `context`，已输出的请求按断流记为 `broken_after_output`，尚未输出的记为 `upstream_failed`。
 4. 0.1.0 等待 handler 完成独立限时记账后关闭 PG；清扫任务随停机取消并等待退出。0.3.0 的上游槽由候选循环随尝试退出释放。v1.2 由 Redis 租约接替，worker 停机另需停止拉取、处理完当前批次并按分区连续完成前缀提交 offset。
 
-[配置示例](../config.example.yaml) 维护生命周期默认值，[配置校验](../internal/config/) 维护允许范围。v1.2 起清扫年龄须留出 `max_request_duration + 落账宽限`，避免与正常结束的写库窗口冲突。Compose 的停机宽限覆盖就绪等待和排空时限；自定义这两个时限时同步调整 [Compose](../deploy/docker-compose.yml) 的宽限。
+[配置示例](../config.example.yaml) 维护生命周期默认值，[配置校验](../internal/config/) 维护允许范围。v1.2 起清扫年龄须留出 `max_request_duration + 落账宽限`，避免与正常结束的写库窗口冲突。Compose 的停机宽限覆盖就绪等待和排空时限；自定义这两个时限时同步调整 [单机 Compose](../deploy/docker-compose.yml) 与 [双实例分布式 Compose](../deploy/docker-compose.distributed.yml) 的宽限。distroless 网关容器通过 [网关入口](../cmd/gateway/main.go) 的 `-healthcheck-url` 探针子模式探测 `/readyz`，配合 [Nginx 配置](../deploy/nginx.conf)（关闭流式缓冲、仅在连接失败时切换实例）完成双实例负载均衡与排空。
 
 ## 4. 协议层 [v1.0]
 
@@ -755,7 +755,7 @@ COMMIT;
 
 | 版本 | 新增目录与职责 |
 | --- | --- |
-| v1.2 | `internal/admission/`、`internal/wallet/`、`cmd/worker/`、`internal/outbox/`、`internal/settle/`、`internal/rollup/`、`internal/reconcile/`、`cmd/benchstub/`（Redis 原子准入与水位缓存、Outbox + Kafka 异步结算与对账、极简本地压测桩） |
+| v1.2 | `cmd/worker/`、`internal/outbox/`、`internal/settle/`、`internal/rollup/`、`internal/reconcile/`（Outbox + Kafka 异步结算、水位广播与对账） |
 | v1.3 | `kb/kb_service/pipelines/`、`internal/observe/`、`web/src/pages/TraceDetail.tsx`（可版本化多域检索配置、旁路观测与引用可追溯闭环） |
 | v1.4 | `eval/`、`demo/`（固定集双基线评测、端到端对照与压测/混沌脚本，核心代码不变） |
 
@@ -767,7 +767,7 @@ v1.0 的里程碑见 [MVP.md](MVP.md) 第 2.6 节；v1.1–v1.4 版本划分、�
 
 ### 14.1 分布式压测与混沌验证 [v1.2 / v1.4]
 
-v1.0 的验收见 [MVP.md](MVP.md) 第 2.4 节；压测中仅用 ~100 行本地可控 SSE `cmd/benchstub` 剥离外网抖动，日常与 Agentic RAG 验收均走真实上游。全部数字注明机器、并发、模型、提交 SHA 与负载参数。
+v1.0 的验收见 [MVP.md](MVP.md) 第 2.4 节；压测中仅用本地可控 SSE 压测桩 [`cmd/benchstub`](../cmd/benchstub/main.go) 配合 [双实例分布式 Compose](../deploy/docker-compose.distributed.yml) 与 [Nginx 配置](../deploy/nginx.conf) 剥离外网抖动，日常与 Agentic RAG 验收均走真实上游。全部数字注明机器、并发、模型、提交 SHA 与负载参数。
 
 - **网关附加延迟**：同一客户端直连 `cmd/benchstub` 与经网关对比**首个有效文本**延迟（P50/P99），分同协议/跨协议、热连接与并发档位。
 - **稳态准入与崩溃回收**：双实例 `gw-a`/`gw-b` 并发压测在 Redis 稳态下在途不超过上限；`kill -9 gw-a` 后 30s 内租约回收；滚动重启不断流。

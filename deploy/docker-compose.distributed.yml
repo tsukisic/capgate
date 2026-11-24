@@ -1,0 +1,119 @@
+x-gateway-common: &gateway-common
+  stop_grace_period: 135s
+  build:
+    context: ..
+    dockerfile: deploy/Dockerfile
+  env_file:
+    - path: .env
+      required: false
+  environment:
+    - GW_DATABASE_URL=postgres://gw:gw@postgres:5432/gw?sslmode=disable
+    - GW_REDIS_URL=redis://redis:6379/0
+    - GIN_MODE=release
+    - GW_KB_ADDRESS=${GW_KB_ADDRESS:-}
+    - GW_KB_SERVICE_TOKEN=${KB_SERVICE_TOKEN:-local-kb-development}
+    - GW_AUTH_MODE
+    - GW_ADMIN_TOKEN
+    - GW_DELEGATION_PRIVATE_KEY
+    - GW_DELEGATION_OLD_PUBLIC_KEYS
+    - GW_REDIS_LEASE_TTL
+    - GW_REDIS_RENEW_INTERVAL
+  volumes:
+    - ${GW_CONFIG_PATH:-../config.example.yaml}:/app/config.yaml:ro
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+    migrate:
+      condition: service_completed_successfully
+  healthcheck:
+    test: ["CMD", "/app/gateway", "-healthcheck-url=http://127.0.0.1:8080/readyz"]
+    interval: 2s
+    timeout: 3s
+    retries: 30
+
+services:
+  postgres:
+    image: paradedb/paradedb:v0.26.0-pg17
+    environment:
+      POSTGRES_USER: gw
+      POSTGRES_PASSWORD: gw
+      POSTGRES_DB: gw
+    ports:
+      - "127.0.0.1:${GW_PG_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U gw -d gw"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--maxmemory-policy", "noeviction"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  migrate:
+    build:
+      context: ..
+      dockerfile: deploy/migrate.Dockerfile
+    environment:
+      GW_DATABASE_URL: postgres://gw:gw@postgres:5432/gw?sslmode=disable
+      KB_DATABASE_URL: postgres://gw:gw@postgres:5432/gw?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  gw-a:
+    <<: *gateway-common
+
+  gw-b:
+    <<: *gateway-common
+
+  nginx:
+    image: nginx:1.27-alpine
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+    ports:
+      - "127.0.0.1:${GW_DISTRIBUTED_PORT:-8080}:8080"
+    depends_on:
+      gw-a:
+        condition: service_healthy
+      gw-b:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/nginx-health"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  benchstub:
+    profiles: ["bench"]
+    build:
+      context: ..
+      dockerfile: deploy/benchstub.Dockerfile
+    environment:
+      - BENCHSTUB_LISTEN=:19090
+      - BENCHSTUB_FIRST_BYTE_DELAY
+      - BENCHSTUB_CHUNK_INTERVAL
+      - BENCHSTUB_CHUNKS
+      - BENCHSTUB_PROMPT_TOKENS
+      - BENCHSTUB_COMPLETION_TOKENS
+    ports:
+      - "127.0.0.1:${GW_BENCHSTUB_PORT:-19090}:19090"
+    healthcheck:
+      test: ["CMD", "/app/benchstub", "-healthcheck-url=http://127.0.0.1:19090/healthz"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+volumes:
+  pgdata:

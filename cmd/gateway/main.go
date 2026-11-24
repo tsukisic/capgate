@@ -3,6 +3,9 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
+	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -123,7 +126,36 @@ func shutdown(srv *http.Server, lifecycle *server.Lifecycle, readinessWait, drai
 	lifecycle.WaitHandlers()
 }
 
+func probeHealth(ctx context.Context, rawURL string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return err
+	}
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("healthcheck returned status %d", resp.StatusCode)
+	}
+	return nil
+}
+
 func main() {
+	healthcheckURL := flag.String("healthcheck-url", "", "probe HTTP URL and exit 0 on 200")
+	flag.Parse()
+	if *healthcheckURL != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		err := probeHealth(ctx, *healthcheckURL)
+		cancel()
+		if err != nil {
+			os.Exit(1)
+		}
+		return
+	}
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	if err := run(log); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Error("startup or shutdown failed", "error", err)

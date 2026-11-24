@@ -25,6 +25,18 @@ docker compose -f deploy/docker-compose.yml exec postgres psql -U gw -d gw -c 't
 
 Compose 等 ParadeDB（PG 17）健康，依次执行 `gw` 与 `kb` 迁移，再启动网关和知识库。数据库保存在 `pgdata` 卷中，知识库原文件存储目录挂载 `kbdata` 卷。网关经 Compose 网络连接 `kb:50051`，知识库 gRPC 端口只在该网络内监听。网关管理调用与知识库回调使用同一个内部服务令牌。网关与知识库就绪后，打开面板的「文档」上传 Markdown、纯文本、HTML 或带文字层的 PDF。任务进入 `done` 后，可以预览生效版本的切块、标题路径与可用页码。容器内使用镜像附带的 `config.example.yaml`，运行配置可挂载到 `/app/config.yaml`；`deploy/.env` 可选，供运行时环境变量使用。开发库用户名和密码均为 `gw`，数据库端口只绑定本机。
 
+### 双实例分布式运行（Redis + Nginx）
+
+需要验证多实例共享准入与负载均衡排空时，使用独立的 [deploy/docker-compose.distributed.yml](deploy/docker-compose.distributed.yml)（保持单机 `deploy/docker-compose.yml` 零改动），启动 `postgres`、`redis`（`--maxmemory-policy noeviction`）、`migrate`、`gw-a`、`gw-b` 与 `nginx`（关闭流式缓冲、通过 `/app/gateway -healthcheck-url=http://127.0.0.1:8080/readyz` 就绪探针摘除）：
+
+```bash
+docker compose -f deploy/docker-compose.distributed.yml up --build -d
+curl -i http://127.0.0.1:8080/nginx-health
+curl -i http://127.0.0.1:8080/readyz
+```
+
+可选环境变量：`GW_CONFIG_PATH` 覆盖挂载到 `/app/config.yaml` 的配置文件路径，`GW_DISTRIBUTED_PORT`（默认 `8080`）、`GW_PG_PORT`（默认 `5432`）、`GW_BENCHSTUB_PORT`（默认 `19090`）调整宿主机监听端口。附加 `--profile bench` 可同步拉起本地可控压测桩 `benchstub`（`cmd/benchstub`）以在压测中剥离外网抖动。
+
 ### 从 0.3.0 升级到 0.4.0
 
 ParadeDB 需要用自己的镜像初始化新卷，以安装扩展并使用新镜像的排序规则。0.3.0 的 pgvector 数据卷仅由旧镜像打开。需要保留历史请求时，在 0.4.0 仓库根目录执行以下步骤。将旧 Compose 文件路径、旧项目名和新项目名换成实际值。新项目须使用尚未初始化的 `pgdata` 卷。
@@ -121,7 +133,8 @@ curl -N localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 
 | 路径 | 职责 |
 | --- | --- |
-| `cmd/gateway` | 配置、日志、连接池、HTTP 服务的显式组装与停机 |
+| `cmd/gateway` | 配置、日志、连接池、HTTP 服务的显式组装、`-healthcheck-url` 探针子模式与停机 |
+| `cmd/benchstub` | 仅标准库的本地可控压测桩（Chat/Responses SSE 与非流式、embedding、rerank、延迟覆盖与 `/stats` 并发统计） |
 | `internal/config` | YAML、环境变量覆盖、类型解析与边界校验 |
 | `internal/call` | 调用、尝试与结构化 Outcome 契约 |
 | `internal/route` | 能力名到候选列表的静态路由 |
@@ -158,7 +171,7 @@ curl -N localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 | `kb/generated/knowledge/v1` | 生成的 Python Protobuf 类型和 gRPC 服务绑定 |
 | `kb/migrations` | 知识库 schema、扩展与检索索引 |
 | `migrations` | 网关纯 SQL 迁移与基础数据 |
-| `deploy` | 网关、知识库和迁移镜像、Compose 编排 |
+| `deploy` | 网关、知识库、迁移与压测桩镜像、单机与双实例分布式 Compose 及 Nginx 编排 |
 | `scripts` | CI 范围、迁移只追加、汇总判定及行为测试 |
 
 后续业务包与版本范围见 [目标目录](docs/DESIGN.md#12-目录结构) 与 [演进路线](docs/MVP.md#4-演进路线)。
