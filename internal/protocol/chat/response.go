@@ -11,9 +11,30 @@ import (
 )
 
 type usage struct {
-	Prompt     int64 `json:"prompt_tokens"`
-	Completion int64 `json:"completion_tokens"`
-	Total      int64 `json:"total_tokens"`
+	Prompt            *int64             `json:"prompt_tokens"`
+	Completion        *int64             `json:"completion_tokens"`
+	Total             int64              `json:"total_tokens"`
+	PromptDetails     *promptDetails     `json:"prompt_tokens_details,omitempty"`
+	CompletionDetails *completionDetails `json:"completion_tokens_details,omitempty"`
+}
+
+type promptDetails struct {
+	CachedTokens *int64 `json:"cached_tokens"`
+}
+
+type completionDetails struct {
+	ReasoningTokens *int64 `json:"reasoning_tokens"`
+}
+
+func encodeUsage(u ir.Usage) *usage {
+	w := &usage{Prompt: &u.InputTokens, Completion: &u.OutputTokens, Total: u.TotalTokens}
+	if u.CachedTokens != nil {
+		w.PromptDetails = &promptDetails{CachedTokens: u.CachedTokens}
+	}
+	if u.ReasoningTokens != nil {
+		w.CompletionDetails = &completionDetails{ReasoningTokens: u.ReasoningTokens}
+	}
+	return w
 }
 
 type choice struct {
@@ -118,8 +139,15 @@ func (d *Decoder) decode(w response, emit func(ir.Event)) error {
 			emit(ir.Event{Kind: ir.EventStop, Stop: *c.Finish})
 		}
 	}
-	if w.Usage != nil {
-		emit(ir.Event{Kind: ir.EventUsage, Usage: ir.Usage{InputTokens: w.Usage.Prompt, OutputTokens: w.Usage.Completion, TotalTokens: w.Usage.Total}})
+	if u := w.Usage; u != nil && u.Prompt != nil && u.Completion != nil {
+		tokens := ir.Usage{InputTokens: *u.Prompt, OutputTokens: *u.Completion, TotalTokens: u.Total}
+		if u.PromptDetails != nil {
+			tokens.CachedTokens = u.PromptDetails.CachedTokens
+		}
+		if u.CompletionDetails != nil {
+			tokens.ReasoningTokens = u.CompletionDetails.ReasoningTokens
+		}
+		emit(ir.Event{Kind: ir.EventUsage, Usage: tokens})
 	}
 	return nil
 }
@@ -177,7 +205,7 @@ func (e *Encoder) Encode(event ir.Event) error {
 	case ir.EventStop:
 		c.Finish = &event.Stop
 	case ir.EventUsage:
-		w.Usage = &usage{event.Usage.InputTokens, event.Usage.OutputTokens, event.Usage.TotalTokens}
+		w.Usage = encodeUsage(event.Usage)
 	case ir.EventError:
 		return fmt.Errorf("upstream: %s", event.Text)
 	default:
@@ -217,8 +245,7 @@ func EncodeResult(result ir.Result, id, model string, created int64) ([]byte, er
 	m.Content, _ = json.Marshal(text.String())
 	w := response{ID: id, Model: model, Created: created, Object: "chat.completion", Choices: []choice{{Index: 0, Message: &m, Finish: &result.Stop}}}
 	if result.Usage != nil {
-		u := result.Usage
-		w.Usage = &usage{u.InputTokens, u.OutputTokens, u.TotalTokens}
+		w.Usage = encodeUsage(*result.Usage)
 	}
 	return json.Marshal(w)
 }

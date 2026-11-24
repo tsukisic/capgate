@@ -10,6 +10,7 @@ import (
 	"github.com/tsukisic/gateway/internal/call"
 	"github.com/tsukisic/gateway/internal/identity"
 	"github.com/tsukisic/gateway/internal/pg/pgtest"
+	"github.com/tsukisic/gateway/internal/pricing"
 	"github.com/tsukisic/gateway/internal/protocol"
 )
 
@@ -56,7 +57,7 @@ func TestPersistenceColumns(t *testing.T) {
 				},
 			},
 		}
-		if err := l.Finish(c, out); err != nil {
+		if err := l.Finish(c, out, pricing.Snapshot{}); err != nil {
 			t.Fatal(err)
 		}
 		maps.Copy(request, databaseJSON(t, `{
@@ -83,13 +84,13 @@ func TestPersistenceColumns(t *testing.T) {
 		}
 		// Seed values so the assertions detect a skipped NULL or zero update.
 		if _, err := pool.ExecContext(ctx, `
-			UPDATE gw.requests SET input_tokens = 3, output_tokens = 7, usage_status = 'reported',
-			  first_output_ms = 12, duration_ms = 50
+			UPDATE gw.requests SET input_tokens = 3, output_tokens = 7, cached_tokens = 2, reasoning_tokens = 5,
+			  usage_status = 'reported', first_output_ms = 12, duration_ms = 50
 			WHERE id = $1
 		`, c.ID); err != nil {
 			t.Fatal(err)
 		}
-		if err := l.Finish(c, call.Outcome{Status: call.StatusRejected, EndedAt: start}); err != nil {
+		if err := l.Finish(c, call.Outcome{Status: call.StatusRejected, EndedAt: start}, pricing.Snapshot{}); err != nil {
 			t.Fatal(err)
 		}
 		assertDatabaseRow(t, pool.QueryRowContext(ctx, requestSQL, c.ID), databaseJSON(t, `{
@@ -97,7 +98,7 @@ func TestPersistenceColumns(t *testing.T) {
 			"project_id":"project", "consumer_id":"consumer", "caller_id":"consumer", "client":"pi",
 			"kind":"chat", "capability":"chat-default", "protocol_in":"responses", "stream":true,
 			"status":"rejected", "reject_reason":null, "reserved_amount":0,
-			"input_tokens":null, "output_tokens":null, "usage_status":"unknown", "cost":null,
+			"input_tokens":null, "output_tokens":null, "usage_status":"unknown", "cost":0,
 			"cached_tokens":null, "reasoning_tokens":null, "tool_call_id":null,
 			"first_output_ms":null, "duration_ms":0, "started_at":"2026-01-01T00:00:00+00:00",
 			"finished_at":"2026-01-01T00:00:00+00:00"

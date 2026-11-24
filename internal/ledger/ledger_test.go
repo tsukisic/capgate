@@ -14,6 +14,7 @@ import (
 	"github.com/tsukisic/gateway/internal/config"
 	"github.com/tsukisic/gateway/internal/identity"
 	"github.com/tsukisic/gateway/internal/pg/pgtest"
+	"github.com/tsukisic/gateway/internal/pricing"
 	"github.com/tsukisic/gateway/internal/protocol"
 	"github.com/tsukisic/gateway/internal/protocol/chat"
 	"github.com/tsukisic/gateway/internal/protocol/ir"
@@ -34,7 +35,7 @@ func TestPersistenceAndSweep(t *testing.T) {
 	firstByte := now.Add(10 * time.Millisecond)
 	firstOutput := now.Add(50 * time.Millisecond)
 	out := call.Outcome{Usage: &call.Usage{PromptTokens: 3, CompletionTokens: 7}, FirstOutputAt: &firstOutput, EndedAt: now.Add(time.Second), Attempts: []call.Attempt{{Status: call.StatusSucceeded, StartedAt: now, EndedAt: now.Add(time.Second), FirstByteAt: &firstByte, Upstream: "test"}}}
-	if err := l.Finish(c, out); err != nil {
+	if err := l.Finish(c, out, pricing.Snapshot{}); err != nil {
 		t.Fatal(err)
 	}
 	var row struct {
@@ -68,7 +69,7 @@ func TestPersistenceAndSweep(t *testing.T) {
 	}
 	c.ID = "cancel"
 	out.Attempts[0].Status = call.StatusClientCanceled
-	if err := l.Finish(c, out); err != nil {
+	if err := l.Finish(c, out, pricing.Snapshot{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := l.Sweep(t.Context(), now.Add(-time.Minute)); err != nil {
@@ -101,7 +102,7 @@ func TestRoleFrameTiming(t *testing.T) {
 	if outcome.Status != call.StatusSucceeded || outcome.FirstOutputAt != nil || outcome.Attempts[0].FirstByteAt == nil {
 		t.Fatalf("observation: %+v %+v", outcome, outcome.Attempts[0])
 	}
-	if err := ledger.Finish(invocation, outcome); err != nil {
+	if err := ledger.Finish(invocation, outcome, pricing.Snapshot{}); err != nil {
 		t.Fatal(err)
 	}
 	var timing struct {
@@ -129,7 +130,7 @@ func TestBuildRejectionPersistence(t *testing.T) {
 	if writer.Code != 400 || outcome.Status != call.StatusRejected || len(outcome.Attempts) != 0 || outcome.EndedAt.Before(invocation.StartedAt) {
 		t.Fatalf("%d %+v", writer.Code, outcome)
 	}
-	if err := ledger.Finish(invocation, outcome); err != nil {
+	if err := ledger.Finish(invocation, outcome, pricing.Snapshot{}); err != nil {
 		t.Fatal(err)
 	}
 	var row struct {
@@ -187,7 +188,7 @@ func TestCancellationBeforeFirstAttemptPersistence(t *testing.T) {
 			}
 			r := httptest.NewRequest(http.MethodPost, "/", nil).WithContext(ctx)
 			out := testProxy(candidates).DispatchCandidates(httptest.NewRecorder(), r, invocation, candidates, request)
-			if err := accounting.Finish(invocation, out); err != nil {
+			if err := accounting.Finish(invocation, out, pricing.Snapshot{}); err != nil {
 				t.Fatal(err)
 			}
 			var row struct {
@@ -236,7 +237,7 @@ func TestFallbackAttemptsPersistence(t *testing.T) {
 		candidates = append(candidates, route.Candidate{Model: "m", Upstream: config.Upstream{ID: "fixture", BaseURL: url, Protocol: protocol.ProtocolChat, APIKeyEnv: "TEST_FALLBACK_KEY"}})
 	}
 	out := testProxy(candidates).DispatchCandidates(httptest.NewRecorder(), httptest.NewRequest("POST", "/", nil), invocation, candidates, proxy.Request{Protocol: protocol.ProtocolChat, Raw: raw, IR: parsed})
-	if err := accounting.Finish(invocation, out); err != nil {
+	if err := accounting.Finish(invocation, out, pricing.Snapshot{}); err != nil {
 		t.Fatal(err)
 	}
 	var rows []struct {

@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"time"
@@ -21,6 +22,7 @@ type Request struct {
 	Raw      []byte
 	IR       ir.Request
 	Custom   map[string]bool
+	Rerank   RerankLimits
 }
 
 type candidateResult struct {
@@ -174,6 +176,9 @@ func (p *Proxy) dispatchCandidate(delivery *bufferedResponse, r *http.Request, c
 	if err != nil {
 		return candidateResult{Status: call.StatusRejected, ErrorMessage: err.Error(), EndedAt: time.Now()}
 	}
+	if request.Protocol == protocol.ProtocolRerank {
+		return candidateResult{Outcome: p.forwardRerank(delivery, r, candidate, body, request.Rerank)}
+	}
 	if request.Protocol == candidate.Upstream.Protocol {
 		var failure protocol.StreamFailureWriter
 		var observeFrame func(sse.Frame)
@@ -205,8 +210,8 @@ func (p *Proxy) dispatchCandidate(delivery *bufferedResponse, r *http.Request, c
 func (request Request) bodyFor(candidate route.Candidate) ([]byte, eventReader, error) {
 	if request.Protocol == candidate.Upstream.Protocol {
 		switch request.Protocol {
-		case protocol.ProtocolEmbedding:
-			body, err := rewriteEmbedding(request.Raw, candidate.Model)
+		case protocol.ProtocolEmbedding, protocol.ProtocolRerank:
+			body, err := rewriteModel(request.Raw, candidate.Model)
 			return body, nil, err
 		case protocol.ProtocolChat:
 			body, err := chat.Rewrite(request.Raw, candidate.Model)
@@ -225,6 +230,15 @@ func (request Request) bodyFor(candidate route.Candidate) ([]byte, eventReader, 
 	}
 	body, err := chat.Build(irRequest)
 	return body, chat.EventReader{}, err
+}
+
+func rewriteModel(body []byte, model string) ([]byte, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil {
+		return nil, err
+	}
+	fields["model"], _ = json.Marshal(model)
+	return json.Marshal(fields)
 }
 
 func streamFailureCode(out call.Outcome, shutdown bool) protocol.StreamErrorCode {

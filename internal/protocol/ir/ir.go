@@ -100,9 +100,11 @@ const (
 )
 
 type Usage struct {
-	InputTokens  int64
-	OutputTokens int64
-	TotalTokens  int64
+	InputTokens     int64
+	OutputTokens    int64
+	TotalTokens     int64
+	CachedTokens    *int64
+	ReasoningTokens *int64
 }
 
 type Event struct {

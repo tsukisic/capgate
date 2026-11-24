@@ -2,6 +2,9 @@ package ledger
 
 type requestRow struct {
 	Request
+	Cost            *int64
+	CachedTokens    *int64
+	ReasoningTokens *int64
 }
 
 func (requestRow) TableName() string { return "gw.requests" }

@@ -54,7 +54,7 @@ func TestRouteValidationFields(t *testing.T) {
 		change func(*Config)
 		want   string
 	}{
-		{"protocol", func(c *Config) { c.Upstreams[0].Protocol = "invalid" }, `upstreams[0].protocol: must be chat, responses or embedding`},
+		{"protocol", func(c *Config) { c.Upstreams[0].Protocol = "invalid" }, `upstreams[0].protocol: must be chat, responses, embedding or rerank`},
 		{"duplicate upstream", func(c *Config) { c.Upstreams = append(c.Upstreams, c.Upstreams[0]) }, `upstreams[1].id: duplicate "up"`},
 		{"embedding candidate on chat", func(c *Config) { c.Upstreams[0].Protocol = protocol.ProtocolEmbedding }, `capabilities[0].candidates[0].upstream: "up" serves embedding, capability kind is chat`},
 		{"chat candidate on embedding", func(c *Config) { c.Capabilities[0].Kind = CapabilityEmbedding }, `capabilities[0].candidates[0].upstream: "up" serves chat, capability kind is embedding`},
@@ -73,7 +73,7 @@ func TestRouteValidationFields(t *testing.T) {
 }
 
 func TestUpstreamProtocols(t *testing.T) {
-	for _, name := range []string{"chat", "responses", "embedding"} {
+	for _, name := range []string{"chat", "responses", "embedding", "rerank"} {
 		t.Run(name, func(t *testing.T) {
 			c := Config{Upstreams: []Upstream{{ID: "up", BaseURL: "https://example.test/v1", Protocol: protocol.Protocol(name), APIKeyEnv: "KEY", MaxConcurrency: 1}}}
 			if err := c.validateRoutes(); err != nil {
@@ -194,4 +194,69 @@ func TestLoadAPIKeyAuth(t *testing.T) {
 			t.Fatalf("expected development KB service token rejection, got %v", err)
 		}
 	})
+}
+
+func TestLoadCapabilityPrice(t *testing.T) {
+	const configPrefix = `
+listen: ":8080"
+database:
+  url: postgres://localhost/db
+upstreams:
+  - {id: up, base_url: "http://localhost/v1", protocol: rerank, max_concurrency: 1}
+capabilities:
+  - name: rank
+    kind: rerank
+    candidates: [{upstream: up, model: actual}]
+    price: `
+	for _, tc := range []struct {
+		name, yaml, wantError string
+	}{
+		{"optional", "null", ""},
+		{"per call", "{currency: CNY, per_call: 1000}", ""},
+		{"token rates", "{currency: USD, input_per_mtok: 9007199254740991, cached_input_per_mtok: 0}", ""},
+		{"empty", "{}", "currency"},
+		{"missing rates", "{currency: CNY}", "at least one"},
+		{"invalid currency", "{currency: ZZZ, per_call: 1}", "currency"},
+		{"no currency code", "{currency: XXX, per_call: 1}", "currency"},
+		{"negative", "{currency: CNY, input_per_mtok: -1}", "input_per_mtok"},
+		{"too large", "{currency: CNY, per_call: 9007199254740992}", "per_call"},
+		{"overflowing int64", "{currency: CNY, per_call: 9223372036854775808}", "per_call"},
+		{"fractional", "{currency: CNY, per_call: 1.5}", "per_call"},
+		{"boolean", "{currency: CNY, per_call: true}", "per_call"},
+		{"quoted number", "{currency: CNY, per_call: '1000'}", "per_call"},
+		{"zero per call", "{currency: CNY, per_call: 0}", "per_call"},
+		{"mixed modes", "{currency: CNY, per_call: 1, output_per_mtok: 0}", "per_call"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(file, []byte(configPrefix+tc.yaml+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := Load(file)
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("want %q, got %v", tc.wantError, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			price := cfg.Capabilities[0].Price
+			switch tc.name {
+			case "optional":
+				if price != nil {
+					t.Fatalf("expected absent price, got %+v", price)
+				}
+			case "per call":
+				if price == nil || price.PerCall == nil || *price.PerCall != 1000 {
+					t.Fatalf("expected per-call price, got %+v", price)
+				}
+			case "token rates":
+				if price == nil || price.CachedInputPerMTok == nil || *price.CachedInputPerMTok != 0 || price.PerCall != nil {
+					t.Fatalf("expected token rates with explicit free cache, got %+v", price)
+				}
+			}
+		})
+	}
 }

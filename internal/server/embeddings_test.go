@@ -17,6 +17,7 @@ import (
 	"github.com/tsukisic/gateway/internal/identity"
 	"github.com/tsukisic/gateway/internal/ledger"
 	"github.com/tsukisic/gateway/internal/pg/pgtest"
+	"github.com/tsukisic/gateway/internal/pricing"
 	"github.com/tsukisic/gateway/internal/protocol"
 	"github.com/tsukisic/gateway/internal/proxy"
 	"github.com/tsukisic/gateway/internal/route"
@@ -132,7 +133,7 @@ func TestEmbeddings(t *testing.T) {
 	if err := accounting.Start(t.Context(), parent, parentOwner, "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := accounting.Finish(parent, call.Outcome{Status: call.StatusSucceeded, EndedAt: parent.StartedAt.Add(time.Second)}); err != nil {
+	if err := accounting.Finish(parent, call.Outcome{Status: call.StatusSucceeded, EndedAt: parent.StartedAt.Add(time.Second)}, pricing.Snapshot{}); err != nil {
 		t.Fatal(err)
 	}
 	t.Run("service attribution", func(t *testing.T) {

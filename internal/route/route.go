@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/tsukisic/gateway/internal/config"
+	"github.com/tsukisic/gateway/internal/pricing"
 )
 
 type Candidate struct {
@@ -13,6 +14,7 @@ type Candidate struct {
 }
 type Capability struct {
 	Kind       config.CapabilityKind
+	Price      pricing.Snapshot
 	Candidates []Candidate
 }
 type Router struct {
@@ -28,7 +30,7 @@ func New(cfg config.Config) *Router {
 	}
 	for _, cap := range cfg.Capabilities {
 		r.names = append(r.names, cap.Name)
-		capability := Capability{Kind: cap.Kind}
+		capability := Capability{Kind: cap.Kind, Price: cap.Price.Snapshot()}
 		for _, c := range cap.Candidates {
 			capability.Candidates = append(capability.Candidates, Candidate{Upstream: upstreams[c.Upstream], Model: c.Model})
 		}

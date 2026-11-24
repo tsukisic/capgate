@@ -55,13 +55,9 @@ func New(slots upstreamSlots) *Proxy {
 func (p *Proxy) forwardSameProtocol(w http.ResponseWriter, r *http.Request, c call.Call, candidate route.Candidate, body []byte, observeFrame func(sse.Frame)) call.Outcome {
 	var message string
 	out := p.attemptUpstream(r, candidate, body, func(resp *http.Response, reader io.Reader, cancel context.CancelFunc, a *call.Attempt) call.Status {
-		w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
-		if delay := resp.Header.Get("Retry-After"); c.Protocol == protocol.ProtocolEmbedding && resp.StatusCode == http.StatusTooManyRequests && delay != "" {
-			w.Header().Set("Retry-After", delay)
-		}
-		w.WriteHeader(resp.StatusCode)
+		writeUpstreamHeaders(w, resp, c.Protocol == protocol.ProtocolEmbedding)
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 || !c.Stream {
-			return copyBody(w, reader, resp.StatusCode, a)
+			return copyBody(w, reader, resp.StatusCode, a, observeModelBody)
 		}
 		status, failureMessage := copyStream(w, reader, cancel, a, p.idleTimeout, observeFrame)
 		message = failureMessage
@@ -112,6 +108,8 @@ func newUpstreamRequest(ctx context.Context, candidate route.Candidate, body []b
 		path = "/responses"
 	case protocol.ProtocolEmbedding:
 		path = "/embeddings"
+	case protocol.ProtocolRerank:
+		path = "/rerank"
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(candidate.Upstream.BaseURL, "/")+path, bytes.NewReader(body))
 	if err != nil {
@@ -131,7 +129,15 @@ func newUpstreamRequest(ctx context.Context, candidate route.Candidate, body []b
 	return req, ""
 }
 
-func copyBody(w http.ResponseWriter, reader io.Reader, status int, a *call.Attempt) call.Status {
+func writeUpstreamHeaders(w http.ResponseWriter, resp *http.Response, forwardRetryAfter bool) {
+	w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
+	if delay := resp.Header.Get("Retry-After"); forwardRetryAfter && resp.StatusCode == http.StatusTooManyRequests && delay != "" {
+		w.Header().Set("Retry-After", delay)
+	}
+	w.WriteHeader(resp.StatusCode)
+}
+
+func copyBody(w http.ResponseWriter, reader io.Reader, status int, a *call.Attempt, observe func([]byte, *call.Attempt) bool) call.Status {
 	data, readErr := io.ReadAll(reader)
 	if status < 200 || status >= 300 {
 		if _, err := w.Write(data); err != nil {
@@ -140,21 +146,8 @@ func copyBody(w http.ResponseWriter, reader io.Reader, status int, a *call.Attem
 		return call.StatusUpstreamError
 	}
 	// Read and decode the complete response before committing the client response.
-	if readErr != nil {
+	if readErr != nil || !observe(data, a) {
 		return call.StatusUpstreamError
-	}
-	if a.Protocol == protocol.ProtocolEmbedding {
-		if !observeEmbedding(data, a) {
-			return call.StatusUpstreamError
-		}
-	} else if !json.Valid(data) {
-		return call.StatusUpstreamError
-	} else {
-		decoder := newResponseObserver(a.Protocol)
-		_ = decoder.DecodeResponse(data, func(ev ir.Event) { observeEvent(a, ev) })
-		if decoder.Failed() {
-			return call.StatusUpstreamError
-		}
 	}
 
 	if err := commitResponse(w); err != nil {
@@ -164,6 +157,18 @@ func copyBody(w http.ResponseWriter, reader io.Reader, status int, a *call.Attem
 		return call.StatusClientWriteError
 	}
 	return call.StatusSucceeded
+}
+
+func observeModelBody(data []byte, a *call.Attempt) bool {
+	if a.Protocol == protocol.ProtocolEmbedding {
+		return observeEmbedding(data, a)
+	}
+	if !json.Valid(data) {
+		return false
+	}
+	decoder := newResponseObserver(a.Protocol)
+	_ = decoder.DecodeResponse(data, func(ev ir.Event) { observeEvent(a, ev) })
+	return !decoder.Failed()
 }
 
 func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelFunc, a *call.Attempt, timeout time.Duration, observeFrame func(sse.Frame)) (status call.Status, message string) {
@@ -271,7 +276,10 @@ func newResponseObserver(proto protocol.Protocol) responseObserver {
 
 func observeEvent(a *call.Attempt, ev ir.Event) {
 	if ev.Kind == ir.EventUsage {
-		a.Usage = &call.Usage{PromptTokens: ev.Usage.InputTokens, CompletionTokens: ev.Usage.OutputTokens, TotalTokens: ev.Usage.TotalTokens}
+		a.Usage = &call.Usage{
+			PromptTokens: ev.Usage.InputTokens, CompletionTokens: ev.Usage.OutputTokens, TotalTokens: ev.Usage.TotalTokens,
+			CachedTokens: ev.Usage.CachedTokens, ReasoningTokens: ev.Usage.ReasoningTokens,
+		}
 	}
 	if ev.StartsOutput() && a.FirstOutputAt == nil {
 		a.FirstOutputAt = new(time.Now())
