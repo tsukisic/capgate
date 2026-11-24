@@ -2,7 +2,7 @@
 
 用 Go 写的 AI 能力网关。Agent 循环留在客户端，循环要调用的、有成本的能力挂在网关后面：模型经 OpenAI Chat Completions 与 Responses 两种协议入口调用，可以互相转换；知识库等工具经 MCP 暴露。每次调用都留下记录，可以在控制面板查看。
 
-默认 `auth.mode=single_user` 面向单人自部署：pi、Codex 等客户端把 base URL 指向网关即可使用；v1.1 起支持 `auth.mode=api_key` 多租户模式、单跳 EdDSA 委托与全 RPC 显式文档 ACL、微单位计费与 `POST /v1/rerank`。
+默认 `auth.mode=single_user` 面向单人自部署：pi、Codex 等客户端把 base URL 指向网关即可使用；v1.1 起支持 `auth.mode=api_key` 多租户模式、单跳 EdDSA 委托与全 RPC 显式文档 ACL、微单位计费与 `POST /v1/rerank`；v1.2 起支持 Redis 原子准入与两级水位缓存、Outbox + Kafka 异步批量结算、定时对账与双实例分布式部署。
 
 ## 文档
 
@@ -84,6 +84,12 @@ docker compose -p "$new_project" -f deploy/docker-compose.yml exec kb python -m 
 
 默认 `auth.mode=single_user` 下既有配置无需修改即可继续运行；如需启用多租户模式，在配置中设置 `auth.mode: api_key`、独立 `auth.admin_token_env`、非默认 `KB_SERVICE_TOKEN` 与 `auth.delegation` Ed25519 私钥/当前 `key_id`，并在知识库侧设置 `KB_AUTH_MODE=api_key` 与 `KB_DELEGATION_PUBLIC_KEYS`。回退时直接启动 1.0.0 服务即可，保留已追加的向后兼容表与可空列。
 
+### 从 1.1.0 升级到 1.2.0
+
+沿用 1.1.0 的 Compose 项目名、`pgdata` 和 `kbdata` 两个卷，执行 `docker compose -f deploy/docker-compose.yml up -d --build` 即可。`migrate` 依次追加 `migrations/00005_wallets.sql`（创建 `gw.wallets`、`gw.wallet_entries`，为存量消费者回填 `0` 余额钱包并建立两段态清扫部分索引）与 `migrations/00006_outbox_rollup.sql`（创建 `gw.outbox`、`gw.usage_daily`、`gw.processed_events`、`gw.dlq_messages`、`gw.entitlement_epoch_seq` 及 `consumers`/`plans` 的 `entitlement_epoch` 列）。
+
+默认 `auth.mode=single_user` 与 `settlement.mode=sync`（未配置 `redis.url` / `kafka.brokers`）下既有单机配置无需改动即可继续运行；如需启用 Redis 分布式准入与 Kafka 异步批量结算，按 [config.example.yaml](config.example.yaml) 或 [deploy/docker-compose.distributed.yml](deploy/docker-compose.distributed.yml) 配置 Redis（须启用 `--maxmemory-policy noeviction`）、Kafka 与 `cmd/worker`。回退时直接启动 1.1.0 服务即可，保留已追加的向后兼容表与列。
+
 ### 本地开发
 
 ```bash
@@ -95,7 +101,7 @@ export GW_KB_SERVICE_TOKEN=local-kb-development
 mise exec -- go run ./cmd/gateway
 ```
 
-`GW_LISTEN`、`GW_INSTANCE_ID`（留空时运行时自动生成唯一实例 ID 用于 `entitlement.v1` 独立消费组 `gw-<instance_id>`）、`GW_DATABASE_URL`、`GW_REDIS_URL`（以及 `GW_REDIS_*` 租约与缓存调优项）、`GW_AUTH_STATIC_TOKEN`、`GW_AUTH_MODE`、`GW_AUTH_ADMIN_TOKEN_ENV`、`GW_AUTH_DELEGATION_PRIVATE_KEY_ENV`、`GW_AUTH_DELEGATION_KEY_ID`、`GW_AUTH_DELEGATION_OLD_PUBLIC_KEYS_ENV`、`GW_KB_ADDRESS` 覆盖 YAML 对应字段，空环境变量也参与覆盖。启动校验失败会退出并报告字段名。默认 `auth.mode=single_user`，`auth.static_token` 保护 `/v1/*`、`/mcp`、`/admin/*` 与 `/api/kb/*`，使用 `Authorization: Bearer <token>`；留空时放行并归属 default/me。`X-Client` 与 `X-Trace-Id`（缺省兼容解析 W3C `traceparent`）写入请求记录。`/healthz` 检查进程存活，`/readyz` 在两秒内检查 PostgreSQL（配置 Redis 时同步检查 Redis），`/metrics` 暴露 Prometheus 指标。响应头 `X-Request-Id` 与请求 context、JSON 请求日志共享新生成的 ID。
+`GW_LISTEN`、`GW_INSTANCE_ID`（留空时运行时自动生成唯一实例 ID 用于 `entitlement.v1` 独立消费组 `gw-<instance_id>`）、`GW_DATABASE_URL`、`GW_REDIS_URL`（以及 `GW_REDIS_*` 租约与缓存调优项）、`GW_SETTLEMENT_MODE`、`GW_KAFKA_BROKERS`（以及 `GW_KAFKA_*` / `GW_WORKER_*` 异步结算与 worker 调优项）、`GW_AUTH_STATIC_TOKEN`、`GW_AUTH_MODE`、`GW_AUTH_ADMIN_TOKEN_ENV`、`GW_AUTH_DELEGATION_PRIVATE_KEY_ENV`、`GW_AUTH_DELEGATION_KEY_ID`、`GW_AUTH_DELEGATION_OLD_PUBLIC_KEYS_ENV`、`GW_KB_ADDRESS` 覆盖 YAML 对应字段，空环境变量也参与覆盖。启动校验失败会退出并报告字段名。默认 `auth.mode=single_user`，`auth.static_token` 保护 `/v1/*`、`/mcp`、`/admin/*` 与 `/api/kb/*`，使用 `Authorization: Bearer <token>`；留空时放行并归属 default/me。`X-Client` 与 `X-Trace-Id`（缺省兼容解析 W3C `traceparent`）写入请求记录。`/healthz` 检查进程存活，`/readyz` 在两秒内检查 PostgreSQL（配置 Redis 时同步检查 Redis），`/metrics` 暴露 Prometheus 指标。响应头 `X-Request-Id` 与请求 context、JSON 请求日志共享新生成的 ID。
 
 多租户模式设置 `auth.mode: api_key`，将 `auth.admin_token_env` 指向保存管理员凭证的环境变量，并配置 `auth.delegation`（私钥环境变量 `private_key_env`、当前 `key_id` 与可选轮换期旧公钥映射环境变量 `old_public_keys_env`）。管理员凭证与知识库服务令牌分别配置。管理员通过 [`/admin` JSON API](docs/DESIGN.md#104-admin-只读接口-v10json-管理接口-v11-起) 创建项目、套餐和消费者，然后为消费者签发 API Key。
 
@@ -178,7 +184,7 @@ curl -N localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 | `kb/generated/knowledge/v1` | 生成的 Python Protobuf 类型和 gRPC 服务绑定 |
 | `kb/migrations` | 知识库 schema、扩展与检索索引 |
 | `migrations` | 网关纯 SQL 迁移与基础数据 |
-| `deploy` | 网关、知识库、迁移与压测桩镜像、单机与双实例分布式 Compose 及 Nginx 编排 |
+| `deploy` | 网关、Worker、知识库、迁移与压测桩镜像、单机与双实例分布式 Compose 及 Nginx 编排 |
 | `scripts` | CI 范围、迁移只追加、汇总判定及行为测试 |
 
 后续业务包与版本范围见 [目标目录](docs/DESIGN.md#12-目录结构) 与 [演进路线](docs/MVP.md#4-演进路线)。
