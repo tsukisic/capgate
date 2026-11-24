@@ -232,7 +232,7 @@ func (api kbAPI) upload(c *gin.Context) {
 	state := call.RequestOK
 	switch status.Code(err) {
 	case codes.OK:
-	case codes.InvalidArgument, codes.ResourceExhausted:
+	case codes.InvalidArgument, codes.ResourceExhausted, codes.PermissionDenied, codes.Unauthenticated:
 		state = call.RequestRejected
 	case codes.Canceled:
 		state = call.RequestClientCanceled
@@ -381,6 +381,10 @@ func (api kbAPI) rpcError(c *gin.Context, err error) {
 	switch rpc.Code() {
 	case codes.InvalidArgument:
 		code, message = http.StatusBadRequest, rpc.Message()
+	case codes.Unauthenticated:
+		code, message = http.StatusUnauthorized, rpc.Message()
+	case codes.PermissionDenied:
+		code, message = http.StatusForbidden, rpc.Message()
 	case codes.NotFound:
 		code, message = http.StatusNotFound, rpc.Message()
 	case codes.ResourceExhausted:

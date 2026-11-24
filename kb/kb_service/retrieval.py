@@ -5,7 +5,10 @@ from fractions import Fraction
 from itertools import accumulate
 
 from knowledge.v1 import knowledge_pb2 as pb
+from psycopg import sql
 from psycopg.rows import class_row
+
+from .auth import ReadACL, read_acl_sql
 
 RECALL_LIMIT = 50
 FUSION_LIMIT = 30
@@ -13,26 +16,26 @@ RRF_K = 60
 GREP_LIMIT = 50
 GREP_LINE_CHARS = 1000
 
-VISIBLE_VERSIONS = """
-    SELECT v.id, v.seq, d.path, v.embedding_model
-    FROM kb.documents AS d
-    JOIN kb.document_versions AS v ON v.id = d.active_version_id
-    WHERE d.project_id = %(project)s AND d.deleted_at IS NULL
-      AND (%(scope)s::text = ''
-           OR CASE WHEN %(directory)s THEN starts_with(d.path, %(scope)s)
-                   ELSE d.path = %(scope)s END)
-      AND (cardinality(%(tags)s::text[]) = 0 OR d.tags && %(tags)s::text[])
-"""
 
-KEYWORD_RECALL = f"""
-    WITH visible AS ({VISIBLE_VERSIONS})
-    SELECT c.id
-    FROM kb.chunks AS c
-    WHERE c.text &&& %(terms)s::text[]
-      AND c.version_id = ANY (ARRAY(SELECT id FROM visible))
-    ORDER BY pdb.score(c.id) DESC, c.id
-    LIMIT {RECALL_LIMIT}
-"""
+def visible_versions_sql(
+    read_acl: ReadACL,
+) -> tuple[sql.Composed, dict[str, object]]:
+    acl_expr, acl_params = read_acl_sql(read_acl, alias="d")
+    query = sql.SQL(
+        """
+        SELECT v.id, v.seq, d.path, v.embedding_model
+        FROM kb.documents AS d
+        JOIN kb.document_versions AS v ON v.id = d.active_version_id
+        WHERE d.project_id = %(project)s AND d.deleted_at IS NULL
+          AND (%(scope)s::text = ''
+               OR CASE WHEN %(directory)s THEN starts_with(d.path, %(scope)s)
+                       ELSE d.path = %(scope)s END)
+          AND (cardinality(%(tags)s::text[]) = 0 OR d.tags && %(tags)s::text[])
+          AND ({acl})
+        """
+    ).format(acl=acl_expr)
+    return query, acl_params
+
 
 VECTOR_RECALL = f"""
     WITH nearest AS MATERIALIZED (
@@ -78,24 +81,6 @@ MATCHING_LINES = f"""
     WHERE (line.parts[1] <> '' OR line.parts[2] <> '') AND pos.first_char > 0
 """
 
-# Match literals against the assembled document before splitting lines. A
-# literal can straddle a boundary even though neither chunk contains it.
-GREP_SOURCES = f"""
-    SELECT v.path, v.seq, source.text, source.ordinals, source.widths, source.legacy
-    FROM ({VISIBLE_VERSIONS}) AS v
-    CROSS JOIN LATERAL (
-        SELECT string_agg(substring(c.text FROM c.overlap_chars + 1), '' ORDER BY c.ord) AS text,
-               array_agg(c.ord ORDER BY c.ord) AS ordinals,
-               array_agg(length(c.text) - c.overlap_chars ORDER BY c.ord) AS widths,
-               bool_or(c.overlap_chars IS NULL) AS legacy
-        FROM kb.chunks AS c
-        WHERE c.version_id = v.id
-    ) AS source
-    WHERE source.legacy
-       OR (source.text IS NOT NULL AND (NOT %(literal)s OR source.text ~* %(pattern)s))
-    ORDER BY v.path
-"""
-
 GREP_MATCHES = f"""
     SELECT hit.match_start, hit.excerpt
     FROM (SELECT %(text)s::text AS text) AS source
@@ -136,24 +121,41 @@ async def set_statement_timeout(db, deadline: float) -> None:
     )
 
 
-async def search(db, scope, query, model, vector, top_k, budget, deadline):
+async def search(db, scope, read_acl, query, model, vector, top_k, budget, deadline):
     await db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
     await set_statement_timeout(db, deadline)
     cursor = await db.execute("SELECT pdb.tokenize_jieba(%s::pdb.jieba)", (query,))
     (tokens,) = await cursor.fetchone()
     terms = [token for token in tokens if any(char.isalnum() for char in token)]
+    visible_sql, acl_params = visible_versions_sql(read_acl)
+
     keywords = []
     if terms:
+        keyword_sql = sql.SQL(
+            """
+            WITH visible AS ({visible})
+            SELECT c.id
+            FROM kb.chunks AS c
+            WHERE c.text &&& %(terms)s::text[]
+              AND c.version_id = ANY (ARRAY(SELECT id FROM visible))
+            ORDER BY pdb.score(c.id) DESC, c.id
+            LIMIT {limit}
+            """
+        ).format(visible=visible_sql, limit=sql.Literal(RECALL_LIMIT))
         await set_statement_timeout(db, deadline)
-        cursor = await db.execute(KEYWORD_RECALL, {**scope, "terms": terms})
+        cursor = await db.execute(
+            keyword_sql, {**scope, **acl_params, "terms": terms}
+        )
         keywords = [chunk_id async for (chunk_id,) in cursor]
 
     vectors = []
     if vector is not None:
+        vector_versions_sql = sql.SQL(
+            "SELECT id FROM ({visible}) AS v WHERE embedding_model = %(model)s"
+        ).format(visible=visible_sql)
         await set_statement_timeout(db, deadline)
         cursor = await db.execute(
-            f"SELECT id FROM ({VISIBLE_VERSIONS}) AS v WHERE embedding_model = %(model)s",
-            {**scope, "model": model},
+            vector_versions_sql, {**scope, **acl_params, "model": model}
         )
         versions = [version_id async for (version_id,) in cursor]
         if versions:
@@ -286,16 +288,37 @@ def passage_result(span, hit, scores, text, *, truncated=False):
     )
 
 
-async def grep(db, scope, pattern, literal, deadline):
+async def grep(db, scope, read_acl, pattern, literal, deadline):
     await db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
     await set_statement_timeout(db, deadline)
     # Validate even if the scope contains no rows.
     await db.execute("SELECT '' ~* %s", (pattern,))
+    visible_sql, acl_params = visible_versions_sql(read_acl)
+    # Match literals against the assembled document before splitting lines. A
+    # literal can straddle a boundary even though neither chunk contains it.
+    grep_sources_sql = sql.SQL(
+        """
+        SELECT v.path, v.seq, source.text, source.ordinals, source.widths, source.legacy
+        FROM ({visible}) AS v
+        CROSS JOIN LATERAL (
+            SELECT string_agg(substring(c.text FROM c.overlap_chars + 1), '' ORDER BY c.ord) AS text,
+                   array_agg(c.ord ORDER BY c.ord) AS ordinals,
+                   array_agg(length(c.text) - c.overlap_chars ORDER BY c.ord) AS widths,
+                   bool_or(c.overlap_chars IS NULL) AS legacy
+            FROM kb.chunks AS c
+            WHERE c.version_id = v.id
+        ) AS source
+        WHERE source.legacy
+           OR (source.text IS NOT NULL AND (NOT %(literal)s OR source.text ~* %(pattern)s))
+        ORDER BY v.path
+        """
+    ).format(visible=visible_sql)
     response = pb.GrepResponse()
     async with db.cursor(name="grep_sources") as sources:
         await set_statement_timeout(db, deadline)
         await sources.execute(
-            GREP_SOURCES, {**scope, "pattern": pattern, "literal": literal}
+            grep_sources_sql,
+            {**scope, **acl_params, "pattern": pattern, "literal": literal},
         )
         while len(response.matches) < GREP_LIMIT:
             # Fetch one document at a time to bound transfer and memory for

@@ -134,18 +134,3 @@ func loadEntitlement(db *gorm.DB, log *slog.Logger) gin.HandlerFunc {
 		c.Request = c.Request.WithContext(entitlement.WithContext(ctx, snapshot))
 	}
 }
-
-// Both KB surfaces share the rollout gate until every KB RPC checks project
-// and document ACLs. Keep the plan and grant checks when removing this gate.
-func tenantKBRestriction(multiTenant bool) string {
-	if multiTenant {
-		return "knowledge operations in api_key mode require KB RPC access controls"
-	}
-	return ""
-}
-
-func blockTenantKB(c *gin.Context) {
-	if reason := tenantKBRestriction(true); reason != "" {
-		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": reason})
-	}
-}

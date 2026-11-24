@@ -10,8 +10,16 @@ import httpx
 import psycopg
 from knowledge.v1 import knowledge_pb2 as pb
 from knowledge.v1 import knowledge_pb2_grpc
+from psycopg import sql
 from psycopg.rows import dict_row
 
+from .auth import (
+    ACL_DENY_ALL,
+    can_read_document,
+    can_write_path,
+    current_auth,
+    read_acl_sql,
+)
 from .blobs import UploadTooLarge, blob_lock_key, publish_blob, stage_blob
 from .config import Settings
 from .embeddings import EmbeddingError, Embeddings, QueryTooLarge
@@ -19,7 +27,6 @@ from .parsers import ParseError, source_type
 from .retrieval import OverlapUnavailable, grep, search
 
 logger = logging.getLogger(__name__)
-PROJECT = "default"
 DEFAULT_READ_CHARS = 4000
 MAX_READ_BYTES = 3 * 1024 * 1024
 RETRIEVAL_TIMEOUT_SECONDS = 15
@@ -56,12 +63,12 @@ async def validate_parent_id(parent_id: str, context) -> None:
         )
 
 
-async def retrieval_scope(request, context, tags=()) -> dict:
+async def retrieval_scope(request, context, project_id: str, tags=()) -> dict:
     scope = request.scope
     if request.HasField("scope"):
         await validate_path(scope.removesuffix("/"), context)
     return {
-        "project": PROJECT,
+        "project": project_id,
         "scope": scope,
         "directory": scope.endswith("/"),
         "tags": await validate_tags(tags, context),
@@ -124,6 +131,7 @@ class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
             )
 
     async def Search(self, request, context):
+        auth = current_auth()
         query = request.query
         if not query.strip() or "\0" in query:
             await context.abort(
@@ -134,17 +142,32 @@ class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
             await context.abort(
                 grpc.StatusCode.INVALID_ARGUMENT, "top_k must be from 1 to 20"
             )
-        scope = await retrieval_scope(request, context, request.tags)
+        scope = await retrieval_scope(request, context, auth.project_id, request.tags)
         await validate_parent_id(request.parent_request_id, context)
+        if auth.acl.read.mode == ACL_DENY_ALL:
+            return pb.SearchResponse()
         async with retrieval_deadline(context) as deadline:
             try:
                 async with httpx.AsyncClient(trust_env=False, timeout=None) as client:
                     model, vector = await Embeddings(client, self.settings).query(
-                        query, request.parent_request_id, deadline
+                        query,
+                        request.parent_request_id,
+                        deadline,
+                        delegation_token=auth.raw_token,
                     )
             except QueryTooLarge as error:
                 await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(error))
             except EmbeddingError as error:
+                if error.status_code == 401:
+                    await context.abort(
+                        grpc.StatusCode.UNAUTHENTICATED,
+                        "delegated query embedding authentication failed",
+                    )
+                if error.status_code == 403:
+                    await context.abort(
+                        grpc.StatusCode.PERMISSION_DENIED,
+                        "delegated query embedding permission denied",
+                    )
                 if error.busy:
                     await context.abort(
                         grpc.StatusCode.RESOURCE_EXHAUSTED,
@@ -159,6 +182,7 @@ class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
                 return await search(
                     db,
                     scope,
+                    auth.acl.read,
                     query,
                     model,
                     vector,
@@ -168,6 +192,7 @@ class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
                 )
 
     async def Grep(self, request, context):
+        auth = current_auth()
         pattern = request.pattern
         if (
             not pattern
@@ -178,14 +203,17 @@ class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
                 grpc.StatusCode.INVALID_ARGUMENT, "invalid grep pattern"
             )
         pattern = "(?e)" + pattern if request.regex else re.escape(pattern)
-        scope = await retrieval_scope(request, context)
+        scope = await retrieval_scope(request, context, auth.project_id)
         async with (
             retrieval_deadline(context) as deadline,
             self.database(context) as db,
         ):
-            return await grep(db, scope, pattern, not request.regex, deadline)
+            return await grep(
+                db, scope, auth.acl.read, pattern, not request.regex, deadline
+            )
 
     async def CreateDocument(self, request_iterator, context):
+        auth = current_auth()
         first = await anext(request_iterator, None)
         if first is None or first.WhichOneof("part") != "metadata":
             await context.abort(
@@ -197,9 +225,20 @@ class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
         tags = await validate_tags(metadata.tags, context)
         parent_id = metadata.parent_request_id
         await validate_parent_id(parent_id, context)
-        consumer_id = metadata.consumer_id if metadata.HasField("consumer_id") else "me"
+        if auth.is_delegated:
+            consumer_id = auth.consumer_id
+        else:
+            consumer_id = (
+                metadata.consumer_id
+                if metadata.HasField("consumer_id")
+                else auth.consumer_id
+            )
         if not consumer_id.strip() or "\0" in consumer_id:
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "invalid consumer ID")
+        if not can_write_path(auth.acl.write, metadata.path):
+            await context.abort(
+                grpc.StatusCode.PERMISSION_DENIED, "write access denied"
+            )
         try:
             kind = source_type(metadata.path, metadata.filename, metadata.content_type)
         except ParseError as error:
@@ -221,24 +260,32 @@ class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
                 )
                 publish_blob(self.settings.storage_dir, temp_name, filename)
                 # The upsert holds the document row lock until the version and job
-                # commit. Read MAX(seq) in a new statement after acquiring the lock.
+                # commit without mutating existing tags or deleted_at before publish.
                 document = await db.execute(
                     """
                     INSERT INTO kb.documents (id, project_id, path, title, tags, created_by)
                     VALUES (%s, %s, %s, %s, %s, %s)
                     ON CONFLICT (project_id, path) DO UPDATE
-                    SET deleted_at = NULL, tags = EXCLUDED.tags
-                    RETURNING id
+                    SET id = kb.documents.id
+                    RETURNING id, (xmax = 0)
                     """,
-                    (str(uuid4()), PROJECT, metadata.path, title, tags, consumer_id),
+                    (
+                        str(uuid4()),
+                        auth.project_id,
+                        metadata.path,
+                        title,
+                        tags,
+                        consumer_id,
+                    ),
                 )
-                (document_id,) = await document.fetchone()
+                document_id, inserted = await document.fetchone()
+                pending_tags = None if inserted else (tags if tags else None)
                 await db.execute(
                     """
                     INSERT INTO kb.document_versions
                         (id, document_id, seq, content_sha256, blob_path,
-                         source_type, embedding_model, status, created_by)
-                    SELECT %s, %s, COALESCE(MAX(seq), 0) + 1, %s, %s, %s, '', 'pending', %s
+                         source_type, embedding_model, status, created_by, pending_tags)
+                    SELECT %s, %s, COALESCE(MAX(seq), 0) + 1, %s, %s, %s, '', 'pending', %s, %s
                     FROM kb.document_versions WHERE document_id = %s
                     """,
                     (
@@ -248,15 +295,17 @@ class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
                         filename,
                         kind,
                         consumer_id,
+                        pending_tags,
                         document_id,
                     ),
                 )
                 await db.execute(
                     """
-                    INSERT INTO kb.ingest_jobs (id, version_id, state, parent_request_id)
-                    VALUES (%s, %s, 'pending', %s)
+                    INSERT INTO kb.ingest_jobs
+                        (id, version_id, state, parent_request_id, delegation)
+                    VALUES (%s, %s, 'pending', %s, %s)
                     """,
-                    (job_id, version_id, parent_id),
+                    (job_id, version_id, parent_id, auth.raw_token),
                 )
         except UploadTooLarge:
             await context.abort(
@@ -268,21 +317,32 @@ class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
         return pb.CreateDocumentResponse(job_id=job_id)
 
     async def GetJob(self, request, context):
+        auth = current_auth()
         if not request.job_id or "\0" in request.job_id:
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "invalid job ID")
         async with self.database(context) as db:
             cursor = await db.execute(
                 """
-                SELECT j.state, j.last_error, v.seq, v.scanned_page_count
+                SELECT j.state, j.last_error, v.seq, v.scanned_page_count,
+                       d.path, d.tags, d.deleted_at
                 FROM kb.ingest_jobs AS j
-                JOIN kb.document_versions AS v ON v.id = j.version_id WHERE j.id = %s
+                JOIN kb.document_versions AS v ON v.id = j.version_id
+                JOIN kb.documents AS d ON d.id = v.document_id
+                WHERE j.id = %s AND d.project_id = %s
                 """,
-                (request.job_id,),
+                (request.job_id, auth.project_id),
             )
             job = await cursor.fetchone()
         if job is None:
             await context.abort(grpc.StatusCode.NOT_FOUND, "job not found")
-        state, error, seq, scanned_page_count = job
+        state, error, seq, scanned_page_count, path, doc_tags, deleted_at = job
+        allowed = can_write_path(auth.acl.write, path) or (
+            deleted_at is None and can_read_document(auth.acl.read, path, doc_tags)
+        )
+        if not allowed:
+            await context.abort(
+                grpc.StatusCode.PERMISSION_DENIED, "job access denied"
+            )
         return pb.GetJobResponse(
             job_id=request.job_id,
             state=JOB_STATES[state],
@@ -292,6 +352,7 @@ class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
         )
 
     async def Read(self, request, context):
+        auth = current_auth()
         scheme, separator, path = request.uri.partition("://")
         if scheme != "kb" or not separator:
             await context.abort(
@@ -314,7 +375,7 @@ class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
         ):
             await cursor.execute(
                 """
-                SELECT v.seq, c.ord, c.heading_path, c.text, c.page_start, c.page_end
+                SELECT d.tags, v.seq, c.ord, c.heading_path, c.text, c.page_start, c.page_end
                 FROM kb.documents AS d
                 JOIN kb.document_versions AS v ON v.id = d.active_version_id
                 LEFT JOIN kb.chunks AS c
@@ -323,13 +384,25 @@ class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
                   AND d.active_version_id IS NOT NULL
                 ORDER BY c.ord
                 """,
-                (request.from_chunk, PROJECT, path),
+                (request.from_chunk, auth.project_id, path),
             )
             cursor.itersize = 8
             found_document = False
-            async for seq, ord_, heading, content, page_start, page_end in cursor:
+            async for (
+                doc_tags,
+                seq,
+                ord_,
+                heading,
+                content,
+                page_start,
+                page_end,
+            ) in cursor:
                 if not found_document:
                     found_document = True
+                    if not can_read_document(auth.acl.read, path, doc_tags):
+                        await context.abort(
+                            grpc.StatusCode.PERMISSION_DENIED, "read access denied"
+                        )
                     # The pointer and chunks come from one snapshot, so every
                     # chunk in this response belongs to this version.
                     if request.HasField("version_seq") and request.version_seq != seq:
@@ -365,6 +438,7 @@ class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
         return response
 
     async def List(self, request, context):
+        auth = current_auth()
         prefix = request.prefix
         if prefix:
             prefix = prefix.removesuffix("/")
@@ -374,35 +448,49 @@ class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
         directories = set()
         response = pb.ListResponse()
 
+        acl_expr, acl_params = read_acl_sql(auth.acl.read, alias="d")
+        list_sql = sql.SQL(
+            """
+            WITH matching AS (
+                SELECT d.*, SUBSTRING(d.path FROM %(offset)s) AS relative_path
+                FROM kb.documents AS d
+                WHERE d.project_id = %(project)s
+                  AND d.deleted_at IS NULL
+                  AND starts_with(d.path, %(prefix)s)
+                  AND (cardinality(%(tags)s::text[]) = 0 OR d.tags && %(tags)s::text[])
+                  AND ({acl})
+            )
+            SELECT d.path, d.title, d.tags, d.relative_path,
+                   active.status AS active_version_status, active.seq AS active_version_seq,
+                   active.scanned_page_count AS active_scanned_page_count,
+                   latest.seq AS latest_version_seq, latest.state AS latest_job_state,
+                   COALESCE(latest.created_at, active.created_at, d.created_at) AS updated_at,
+                   (SELECT COUNT(*) FROM kb.chunks WHERE version_id = active.id) AS chunk_count
+            FROM matching AS d
+            LEFT JOIN kb.document_versions AS active
+                ON active.id = d.active_version_id AND strpos(d.relative_path, '/') = 0
+            LEFT JOIN LATERAL (
+                SELECT v.seq, v.created_at, j.state
+                FROM kb.document_versions AS v
+                LEFT JOIN kb.ingest_jobs AS j ON j.version_id = v.id
+                WHERE v.document_id = d.id AND strpos(d.relative_path, '/') = 0
+                ORDER BY v.seq DESC LIMIT 1
+            ) AS latest ON true
+            ORDER BY d.path
+            """
+        ).format(acl=acl_expr)
+
         async with self.database(context) as db:
             cursor = db.cursor(row_factory=dict_row)
             await cursor.execute(
-                """
-                WITH matching AS (
-                    SELECT d.*, SUBSTRING(path FROM %s) AS relative_path
-                    FROM kb.documents AS d
-                    WHERE project_id = %s AND deleted_at IS NULL AND starts_with(path, %s)
-                      AND (cardinality(%s::text[]) = 0 OR tags && %s::text[])
-                )
-                SELECT d.path, d.title, d.tags, d.relative_path,
-                       active.status AS active_version_status, active.seq AS active_version_seq,
-                       active.scanned_page_count AS active_scanned_page_count,
-                       latest.seq AS latest_version_seq, latest.state AS latest_job_state,
-                       COALESCE(latest.created_at, active.created_at, d.created_at) AS updated_at,
-                       (SELECT COUNT(*) FROM kb.chunks WHERE version_id = active.id) AS chunk_count
-                FROM matching AS d
-                LEFT JOIN kb.document_versions AS active
-                    ON active.id = d.active_version_id AND strpos(d.relative_path, '/') = 0
-                LEFT JOIN LATERAL (
-                    SELECT v.seq, v.created_at, j.state
-                    FROM kb.document_versions AS v
-                    LEFT JOIN kb.ingest_jobs AS j ON j.version_id = v.id
-                    WHERE v.document_id = d.id AND strpos(d.relative_path, '/') = 0
-                    ORDER BY v.seq DESC LIMIT 1
-                ) AS latest ON true
-                ORDER BY d.path
-                """,
-                (len(prefix) + 1, PROJECT, prefix, tags, tags),
+                list_sql,
+                {
+                    "offset": len(prefix) + 1,
+                    "project": auth.project_id,
+                    "prefix": prefix,
+                    "tags": tags,
+                    **acl_params,
+                },
             )
             async for row in cursor:
                 directory, separator, _ = row["relative_path"].partition("/")
@@ -425,29 +513,39 @@ class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
         return response
 
     async def DeleteDocument(self, request, context):
+        auth = current_auth()
         await validate_path(request.path, context)
+        if not can_write_path(auth.acl.write, request.path):
+            await context.abort(
+                grpc.StatusCode.PERMISSION_DENIED, "write access denied"
+            )
         async with self.database(context) as db:
             result = await db.execute(
                 """
                 UPDATE kb.documents SET deleted_at = now()
                 WHERE project_id = %s AND path = %s AND deleted_at IS NULL
                 """,
-                (PROJECT, request.path),
+                (auth.project_id, request.path),
             )
         if result.rowcount == 0:
             await context.abort(grpc.StatusCode.NOT_FOUND, "document not found")
         return pb.DeleteDocumentResponse()
 
     async def UpdateTags(self, request, context):
+        auth = current_auth()
         await validate_path(request.path, context)
         tags = await validate_tags(request.tags, context)
+        if not can_write_path(auth.acl.write, request.path):
+            await context.abort(
+                grpc.StatusCode.PERMISSION_DENIED, "write access denied"
+            )
         async with self.database(context) as db:
             result = await db.execute(
                 """
                 UPDATE kb.documents SET tags = %s
                 WHERE project_id = %s AND path = %s AND deleted_at IS NULL
                 """,
-                (tags, PROJECT, request.path),
+                (tags, auth.project_id, request.path),
             )
         if result.rowcount == 0:
             await context.abort(grpc.StatusCode.NOT_FOUND, "document not found")

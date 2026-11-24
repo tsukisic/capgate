@@ -35,6 +35,8 @@ services:
       KB_STORAGE_DIR: /data
       KB_GATEWAY_URL: http://gateway:8080
       KB_LISTEN: 0.0.0.0:50051
+      KB_AUTH_MODE: ${KB_AUTH_MODE:-single_user}
+      KB_DELEGATION_PUBLIC_KEYS: ${KB_DELEGATION_PUBLIC_KEYS:-}
     volumes:
       - kbdata:/data
     depends_on:

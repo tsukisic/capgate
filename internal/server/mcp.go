@@ -24,28 +24,26 @@ import (
 )
 
 type knowledgeTools struct {
-	client         *kb.Client
-	accounting     *ledger.Ledger
-	log            *slog.Logger
-	access         *entitlement.Snapshot
-	signer         *delegation.Signer
-	slots          consumerslots.ConsumerSlots
-	restrictTenant bool
+	client     *kb.Client
+	accounting *ledger.Ledger
+	log        *slog.Logger
+	access     *entitlement.Snapshot
+	signer     *delegation.Signer
+	slots      consumerslots.ConsumerSlots
 }
 
 func RegisterMCP(r *gin.RouterGroup, client *kb.Client, accounting *ledger.Ledger, log *slog.Logger) {
-	registerMCP(r, client, accounting, log, nil, nil, true)
+	registerMCP(r, client, accounting, log, nil, nil)
 }
 
-func registerMCP(r *gin.RouterGroup, client *kb.Client, accounting *ledger.Ledger, log *slog.Logger, signer *delegation.Signer, slots consumerslots.ConsumerSlots, restrictTenant bool) {
+func registerMCP(r *gin.RouterGroup, client *kb.Client, accounting *ledger.Ledger, log *slog.Logger, signer *delegation.Signer, slots consumerslots.ConsumerSlots) {
 	options := &mcp.ServerOptions{Logger: log, SchemaCache: &mcp.SchemaCache{}}
 	handler := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
 		tools := knowledgeTools{
 			client: client, accounting: accounting, log: log,
-			access:         entitlement.FromContext(r.Context()),
-			signer:         signer,
-			slots:          slots,
-			restrictTenant: restrictTenant,
+			access: entitlement.FromContext(r.Context()),
+			signer: signer,
+			slots:  slots,
 		}
 		server := mcp.NewServer(&mcp.Implementation{Name: "gateway"}, options)
 		tools.register(server)
@@ -77,11 +75,6 @@ func (tools knowledgeTools) record(r *http.Request) mcp.Middleware {
 			name := req.(*mcp.CallToolRequest).Params.Name
 			if !tools.allows(name) {
 				return toolRejection("knowledge tool is not allowed by the consumer plan and grants"), nil
-			}
-			if tools.restrictTenant {
-				if reason := tenantKBRestriction(tools.access != nil); reason != "" {
-					return toolRejection(reason), nil
-				}
 			}
 			if tools.access != nil && tools.slots != nil {
 				release, ok := tools.slots.TryAcquire(ctx, tools.access.SlotKey, tools.access.SlotLimit)
@@ -159,6 +152,10 @@ func (tools knowledgeTools) toolError(ctx context.Context, err error) error {
 	switch rpc.Code() {
 	case codes.InvalidArgument:
 		state, message = call.RequestRejected, "Check the tool arguments: "+rpc.Message()
+	case codes.Unauthenticated:
+		state, message = call.RequestRejected, "Authentication failed: "+rpc.Message()
+	case codes.PermissionDenied:
+		state, message = call.RequestRejected, "Permission denied: "+rpc.Message()
 	case codes.ResourceExhausted:
 		state, message = call.RequestRejected, rpc.Message()
 	case codes.NotFound:

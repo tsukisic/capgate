@@ -1,4 +1,5 @@
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from datetime import datetime
 
 import psycopg
 from psycopg.rows import class_row
@@ -22,6 +23,9 @@ class Job:
     source_type: str
     title: str | None
     path: str
+    delegation: str | None = field(default=None, repr=False)
+    pending_tags: list[str] | None = None
+    version_created_at: datetime | None = None
 
 
 class Jobs:
@@ -35,8 +39,9 @@ class Jobs:
             cursor = db.cursor(row_factory=class_row(Job))
             await cursor.execute(
                 """
-                SELECT j.id, j.version_id, j.tries, j.parent_request_id,
+                SELECT j.id, j.version_id, j.tries, j.parent_request_id, j.delegation,
                        v.document_id, v.seq, v.content_sha256, v.blob_path, v.source_type,
+                       v.pending_tags, v.created_at AS version_created_at,
                        d.title, d.path
                 FROM kb.ingest_jobs AS j
                 JOIN kb.document_versions AS v ON v.id = j.version_id
@@ -90,10 +95,10 @@ class Jobs:
         ) as db:
             if not await lock_attempt(db, job):
                 return True
-            _, active = await lock_document(db, job.document_id)
+            published_seq, active = await lock_document(db, job.document_id)
             if active != (job.content_sha256, job.source_type):
                 return False
-            await mark_skipped(db, job)
+            await mark_skipped(db, job, published_seq)
             return True
 
     async def publish(
@@ -114,7 +119,7 @@ class Jobs:
             # from publishing over a version that finished or was skipped first.
             published_seq, active = await lock_document(db, job.document_id)
             if active == (job.content_sha256, job.source_type):
-                await mark_skipped(db, job)
+                await mark_skipped(db, job, published_seq)
                 return
 
             await db.cursor().executemany(
@@ -149,10 +154,26 @@ class Jobs:
             if job.seq > published_seq:
                 await db.execute(
                     """
-                    UPDATE kb.documents SET active_version_id = %s, published_seq = %s
+                    UPDATE kb.documents
+                    SET active_version_id = %s,
+                        published_seq = %s,
+                        tags = COALESCE(%s::text[], tags),
+                        deleted_at = CASE
+                            WHEN deleted_at IS NOT NULL
+                                 AND (%s::timestamptz IS NULL OR deleted_at <= %s::timestamptz)
+                            THEN NULL
+                            ELSE deleted_at
+                        END
                     WHERE id = %s
                     """,
-                    (job.version_id, job.seq, job.document_id),
+                    (
+                        job.version_id,
+                        job.seq,
+                        job.pending_tags,
+                        job.version_created_at,
+                        job.version_created_at,
+                        job.document_id,
+                    ),
                 )
             await mark_done(db, job)
 
@@ -234,17 +255,36 @@ async def mark_done(db, job: Job) -> None:
     )
 
 
-async def mark_skipped(db, job: Job) -> None:
+async def mark_skipped(db, job: Job, published_seq: int) -> None:
     # A skipped duplicate asks for the active content, so it fences every
-    # older job the same way a published version does.
+    # older job the same way a published version does and atomically applies
+    # deferred tag updates or soft-delete restoration when it advances the fence.
     await db.execute(
         "UPDATE kb.document_versions SET status = 'skipped' WHERE id = %s",
         (job.version_id,),
     )
-    await db.execute(
-        "UPDATE kb.documents SET published_seq = GREATEST(published_seq, %s) WHERE id = %s",
-        (job.seq, job.document_id),
-    )
+    if job.seq > published_seq:
+        await db.execute(
+            """
+            UPDATE kb.documents
+            SET published_seq = %s,
+                tags = COALESCE(%s::text[], tags),
+                deleted_at = CASE
+                    WHEN deleted_at IS NOT NULL
+                         AND (%s::timestamptz IS NULL OR deleted_at <= %s::timestamptz)
+                    THEN NULL
+                    ELSE deleted_at
+                END
+            WHERE id = %s
+            """,
+            (
+                job.seq,
+                job.pending_tags,
+                job.version_created_at,
+                job.version_created_at,
+                job.document_id,
+            ),
+        )
     await mark_done(db, job)
 
 
