@@ -307,24 +307,7 @@ v1.1 在多租户模式下关闭“仅服务凭据 + `X-Parent-Request-Id`”的
 
 `embed-default` 与 `rerank-default` 均访问自建 BGE 服务（默认同一宿主机端口 `18080/v1`，分别对应 `BAAI/bge-m3` 与 `BAAI/bge-reranker-v2-m3`）。`/v1/rerank` 复用候选回退、上游并发槽与账本。上游成功响应必须包含非空 `results` 数组，长度受文档数和可选的 `top_n` 限制。每个 `index` 在文档范围内且唯一，每个 `relevance_score` 为有限数值。网关完成校验后才提交响应。损坏响应触发回退，最后一次尝试仍收到损坏响应时返回 502 `upstream_error`。
 
-v1.1 引入微单位计费（`int64`，1 元 = `1,000,000` 微单位，避免浮点误差）：
-
-```yaml
-capabilities:
-  - name: chat-default
-    kind: chat
-    price:
-      currency: CNY
-      input_per_mtok: 2000000
-      cached_input_per_mtok: 500000
-      output_per_mtok: 8000000
-    candidates: [...]
-  - name: rerank-default       # v1.1
-    kind: rerank
-    price: { currency: CNY, per_call: 1000 }
-    candidates:
-      - { upstream: bge-rerank, model: BAAI/bge-reranker-v2-m3 }
-```
+v1.1 引入微单位计费（`int64`，1 主单位 = `1,000,000` 微单位，避免浮点误差），配置形状见 [配置示例](../config.example.yaml)，计费与校验逻辑见 [费率计算](../internal/pricing/pricing.go)。
 
 计费契约
 

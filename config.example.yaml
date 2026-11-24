@@ -34,6 +34,12 @@ upstreams:
 capabilities:
   - name: chat-default
     kind: chat
+    # 可选微单位计费（1 货币主单位 = 1,000,000 微单位）；未配置时不计费。
+    # price:
+    #   currency: CNY
+    #   input_per_mtok: 2000000
+    #   cached_input_per_mtok: 500000
+    #   output_per_mtok: 8000000
     candidates:
       - upstream: commandcode
         model: deepseek/deepseek-v4-flash
@@ -54,6 +60,10 @@ capabilities:
 
   - name: rerank-default
     kind: rerank
+    # 按次计费示例（per_call 与 token 费率互斥）：
+    # price:
+    #   currency: CNY
+    #   per_call: 1000
     candidates:
       - upstream: bge-rerank
         model: BAAI/bge-reranker-v2-m3
