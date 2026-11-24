@@ -557,6 +557,12 @@ func (s *Settler) persistDLQ(ctx context.Context, rec *kgo.Record, reason string
 	return nil
 }
 
+func (s *Settler) hasPending() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.pending) > 0
+}
+
 // PollOnce retries any pending partitions and polls one batch of records from Kafka,
 // committing only the contiguous completed prefix for each partition.
 func (s *Settler) PollOnce(ctx context.Context) (processed int, err error) {
@@ -568,7 +574,16 @@ func (s *Settler) PollOnce(ctx context.Context) (processed int, err error) {
 		processed += n
 	}
 
-	fetches := s.consumer.PollRecords(ctx, s.cfg.BatchSize)
+	// Bound PollRecords when any partition is paused awaiting retry so a topic
+	// where all assigned partitions are paused cannot block retryPending forever.
+	pollCtx := ctx
+	if s.hasPending() {
+		var pollCancel context.CancelFunc
+		pollCtx, pollCancel = context.WithTimeout(ctx, s.cfg.RetryBackoff)
+		defer pollCancel()
+	}
+
+	fetches := s.consumer.PollRecords(pollCtx, s.cfg.BatchSize)
 	if fetches.IsClientClosed() {
 		return processed, errors.Join(errs...)
 	}

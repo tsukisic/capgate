@@ -301,6 +301,12 @@ func (r *Rollup) ProcessPartition(ctx context.Context, records []*kgo.Record) (p
 	return prefix, pending, batchErr
 }
 
+func (r *Rollup) hasPending() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.pending) > 0
+}
+
 // PollOnce retries pending partitions and polls one batch from Kafka.
 func (r *Rollup) PollOnce(ctx context.Context) (int, error) {
 	var errs []error
@@ -312,7 +318,16 @@ func (r *Rollup) PollOnce(ctx context.Context) (int, error) {
 		processed += n
 	}
 
-	fetches := r.consumer.PollRecords(ctx, r.cfg.BatchSize)
+	// Bound PollRecords when any partition is paused awaiting retry so a topic
+	// where all assigned partitions are paused cannot block retryPending forever.
+	pollCtx := ctx
+	if r.hasPending() {
+		var pollCancel context.CancelFunc
+		pollCtx, pollCancel = context.WithTimeout(ctx, r.cfg.RetryBackoff)
+		defer pollCancel()
+	}
+
+	fetches := r.consumer.PollRecords(pollCtx, r.cfg.BatchSize)
 	if fetches.IsClientClosed() {
 		return processed, errors.Join(errs...)
 	}
