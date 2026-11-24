@@ -65,8 +65,15 @@ func (d *Decoder) emitArguments(outputIndex int, args string, emit func(ir.Event
 }
 
 func (d *Decoder) finish(r decodedResponse, emit func(ir.Event)) {
-	if r.Usage != nil {
-		emit(ir.Event{Kind: ir.EventUsage, Usage: ir.Usage{InputTokens: r.Usage.Input, OutputTokens: r.Usage.Output, TotalTokens: r.Usage.Total}})
+	if u := r.Usage; u != nil && u.Input != nil && u.Output != nil {
+		tokens := ir.Usage{InputTokens: *u.Input, OutputTokens: *u.Output, TotalTokens: u.Total}
+		if u.InputDetails != nil {
+			tokens.CachedTokens = u.InputDetails.CachedTokens
+		}
+		if u.OutputDetails != nil {
+			tokens.ReasoningTokens = u.OutputDetails.ReasoningTokens
+		}
+		emit(ir.Event{Kind: ir.EventUsage, Usage: tokens})
 	}
 	stop := ir.StopReasonStop
 	if len(d.toolIndexes) > 0 {

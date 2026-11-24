@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-viper/mapstructure/v2"
 	"github.com/spf13/viper"
 
 	"github.com/tsukisic/gateway/internal/protocol"
@@ -70,7 +71,9 @@ func Load(path string) (Config, error) {
 	if err := v.ReadInConfig(); err != nil {
 		return cfg, fmt.Errorf("config: %w", err)
 	}
-	if err := v.UnmarshalExact(&cfg); err != nil {
+	if err := v.UnmarshalExact(&cfg, func(decoder *mapstructure.DecoderConfig) {
+		decoder.DecodeHook = mapstructure.ComposeDecodeHookFunc(decodePriceInput, decoder.DecodeHook)
+	}); err != nil {
 		return cfg, fmt.Errorf("config: %w", err)
 	}
 	if err := cfg.validate(); err != nil {
@@ -164,6 +167,7 @@ type Capability struct {
 	Name       string         `mapstructure:"name"`
 	Kind       CapabilityKind `mapstructure:"kind"`
 	Candidates []Candidate    `mapstructure:"candidates"`
+	Price      *PriceConfig   `mapstructure:"price"`
 }
 
 func (c Config) validateRoutes() error {
@@ -182,7 +186,7 @@ func (c Config) validateRoutes() error {
 		}
 		kind := KindForProtocol(u.Protocol)
 		if kind == "" {
-			return fmt.Errorf("%s.protocol: must be chat, responses or embedding", field)
+			return fmt.Errorf("%s.protocol: must be chat, responses, embedding or rerank", field)
 		}
 		if u.MaxConcurrency < 1 {
 			return fmt.Errorf("%s.max_concurrency: must be positive", field)
@@ -198,11 +202,16 @@ func (c Config) validateRoutes() error {
 		if names[cap.Name] {
 			return fmt.Errorf("%s.name: duplicate %q", field, cap.Name)
 		}
-		if cap.Kind != CapabilityChat && cap.Kind != CapabilityEmbedding {
-			return fmt.Errorf("%s.kind: must be chat or embedding", field)
+		if cap.Kind != CapabilityChat && cap.Kind != CapabilityEmbedding && cap.Kind != CapabilityRerank {
+			return fmt.Errorf("%s.kind: must be chat, embedding or rerank", field)
 		}
 		if len(cap.Candidates) == 0 {
 			return fmt.Errorf("%s.candidates: at least one candidate required", field)
+		}
+		if cap.Price != nil {
+			if err := cap.Price.validate(); err != nil {
+				return fmt.Errorf("%s.price: %w", field, err)
+			}
 		}
 		names[cap.Name] = true
 		for j, candidate := range cap.Candidates {
@@ -226,6 +235,7 @@ type CapabilityKind string
 const (
 	CapabilityChat      CapabilityKind = "chat"
 	CapabilityEmbedding CapabilityKind = "embedding"
+	CapabilityRerank    CapabilityKind = "rerank"
 )
 
 func KindForProtocol(p protocol.Protocol) CapabilityKind {
@@ -234,6 +244,8 @@ func KindForProtocol(p protocol.Protocol) CapabilityKind {
 		return CapabilityChat
 	case protocol.ProtocolEmbedding:
 		return CapabilityEmbedding
+	case protocol.ProtocolRerank:
+		return CapabilityRerank
 	default:
 		return ""
 	}

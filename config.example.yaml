@@ -27,6 +27,10 @@ upstreams:
     protocol: embedding
     # 自建服务未开启鉴权时不设 api_key_env，网关不发送 Authorization；开启后设为保存密钥的环境变量名。
     max_concurrency: 1
+  - id: bge-rerank
+    base_url: http://host.docker.internal:18080/v1
+    protocol: rerank
+    max_concurrency: 1
 capabilities:
   - name: chat-default
     kind: chat
@@ -47,6 +51,12 @@ capabilities:
     candidates:
       - upstream: bge
         model: BAAI/bge-m3 # 1024 维
+
+  - name: rerank-default
+    kind: rerank
+    candidates:
+      - upstream: bge-rerank
+        model: BAAI/bge-reranker-v2-m3
 
 # 请求上限与进程生命周期
 lifecycle:

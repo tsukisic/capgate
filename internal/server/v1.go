@@ -40,6 +40,7 @@ func (v *V1) Register(r *gin.RouterGroup) {
 	v.registerChat(r)
 	v.registerResponses(r)
 	v.registerEmbeddings(r)
+	v.registerRerank(r)
 }
 
 func (v *V1) registerModels(r *gin.RouterGroup) {
@@ -87,6 +88,7 @@ func (v *V1) handleCall(parse func([]byte) (proxy.Request, string, error)) gin.H
 			protocol.WriteError(c.Writer, http.StatusBadRequest, "capability_kind_mismatch", message)
 			return
 		}
+		price := capability.Price
 		invocation := call.Call{
 			ID: requestid.FromContext(ctx), Protocol: request.Protocol,
 			Capability: request.IR.Model, Stream: request.IR.Stream, StartedAt: time.Now(),
@@ -97,7 +99,7 @@ func (v *V1) handleCall(parse func([]byte) (proxy.Request, string, error)) gin.H
 			return
 		}
 		outcome := v.forwarder.DispatchCandidates(c.Writer, c.Request, invocation, capability.Candidates, request)
-		if err := v.accounting.Finish(invocation, outcome); err != nil {
+		if err := v.accounting.Finish(invocation, outcome, price); err != nil {
 			v.log.Error("ledger finish", "request_id", invocation.ID, "error", err)
 		}
 		v.log.InfoContext(context.WithoutCancel(ctx), "call", "request_id", invocation.ID, "capability", invocation.Capability, "status", outcome.RequestStatus())

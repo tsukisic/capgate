@@ -10,6 +10,7 @@ import (
 	"github.com/tsukisic/gateway/internal/call"
 	"github.com/tsukisic/gateway/internal/config"
 	"github.com/tsukisic/gateway/internal/identity"
+	"github.com/tsukisic/gateway/internal/pricing"
 	"github.com/tsukisic/gateway/internal/protocol"
 	"gorm.io/gorm"
 )
@@ -67,16 +68,19 @@ func (l *Ledger) start(ctx context.Context, c call.Call, p identity.Principal, c
 	return l.db.WithContext(ctx).Create(&row).Error
 }
 
-func (l *Ledger) Finish(c call.Call, out call.Outcome) error {
-	return l.finish(c, out, out.RequestStatus())
+func (l *Ledger) Finish(c call.Call, out call.Outcome, price pricing.Snapshot) error {
+	cost, pricingErr := price.Cost(out)
+	// Invalid upstream usage or an out-of-range charge still leaves a terminal
+	// record and attempts. The NULL cost can be investigated separately.
+	return errors.Join(l.finish(c, out, out.RequestStatus(), cost), pricingErr)
 }
 
 // FinishWithoutAttempts records terminal state for a tool or upload.
 func (l *Ledger) FinishWithoutAttempts(c call.Call, status call.RequestStatus, endedAt time.Time) error {
-	return l.finish(c, call.Outcome{EndedAt: endedAt}, status)
+	return l.finish(c, call.Outcome{EndedAt: endedAt}, status, nil)
 }
 
-func (l *Ledger) finish(c call.Call, out call.Outcome, status call.RequestStatus) error {
+func (l *Ledger) finish(c call.Call, out call.Outcome, status call.RequestStatus, cost *int64) error {
 	ctx, cancel := context.WithTimeout(context.Background(), WriteTimeout)
 	defer cancel()
 	return l.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -105,6 +109,7 @@ func (l *Ledger) finish(c call.Call, out call.Outcome, status call.RequestStatus
 
 		terminal := requestRow{
 			Status:        status,
+			Cost:          cost,
 			UsageStatus:   new("unknown"),
 			FirstOutputMs: milliseconds(c.StartedAt, out.FirstOutputAt),
 			DurationMs:    new(out.EndedAt.Sub(c.StartedAt).Milliseconds()),
@@ -114,10 +119,12 @@ func (l *Ledger) finish(c call.Call, out call.Outcome, status call.RequestStatus
 			terminal.InputTokens = &out.Usage.PromptTokens
 			terminal.OutputTokens = &out.Usage.CompletionTokens
 			terminal.UsageStatus = new("reported")
+			// The cached and reasoning counts are in out.Usage. Map them here
+			// alongside the totals once their nullable columns are available.
 		}
 		// Select the terminal columns so Updates also writes NULL and zero values.
 		return tx.Model(&requestRow{}).Where("id = ?", c.ID).
-			Select("status", "input_tokens", "output_tokens", "usage_status", "first_output_ms", "duration_ms", "finished_at").
+			Select("status", "input_tokens", "output_tokens", "usage_status", "cost", "first_output_ms", "duration_ms", "finished_at").
 			Updates(&terminal).Error
 	})
 }

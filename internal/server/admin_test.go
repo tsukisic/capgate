@@ -19,6 +19,7 @@ import (
 	"github.com/tsukisic/gateway/internal/identity"
 	"github.com/tsukisic/gateway/internal/ledger"
 	"github.com/tsukisic/gateway/internal/pg/pgtest"
+	"github.com/tsukisic/gateway/internal/pricing"
 	"github.com/tsukisic/gateway/internal/protocol"
 )
 
@@ -41,7 +42,7 @@ func TestReadAPI(t *testing.T) {
 		if id == "c" {
 			out.Attempts = append(out.Attempts, out.Attempts[0])
 		}
-		if err := l.Finish(c, out); err != nil {
+		if err := l.Finish(c, out, pricing.Snapshot{}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -115,7 +116,7 @@ func TestReadAPI(t *testing.T) {
 	if err := l.Start(t.Context(), child, caller, "kb", "trace"); err != nil {
 		t.Fatal(err)
 	}
-	if err := l.Finish(child, call.Outcome{Status: call.StatusSucceeded, Usage: &call.Usage{PromptTokens: 4}, EndedAt: now.Add(3 * time.Second)}); err != nil {
+	if err := l.Finish(child, call.Outcome{Status: call.StatusSucceeded, Usage: &call.Usage{PromptTokens: 4}, EndedAt: now.Add(3 * time.Second)}, pricing.Snapshot{}); err != nil {
 		t.Fatal(err)
 	}
 	var detail admin.RequestDetail

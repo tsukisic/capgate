@@ -305,7 +305,7 @@ v1.1 在多租户模式下关闭“仅服务凭据 + `X-Parent-Request-Id`”的
 
 上游、候选顺序和并发配置以 [配置示例](../config.example.yaml) 为准。每项能力至少有一个候选，配置保留在 YAML 中不迁入 PG。启动时校验引用、URL 和候选的协议种类。Chat 能力使用 `chat` 或 `responses` 上游，embedding 能力使用 `embedding` 上游，rerank 能力使用 `rerank` 上游。声明 `api_key_env` 时，网关从环境变量读取密钥；自建无鉴权服务不设 `api_key_env`，网关不发 `Authorization`。
 
-`embed-default` 与 `rerank-default` 均访问自建 BGE 服务（默认同一宿主机端口 `18080/v1`，分别对应 `BAAI/bge-m3` 与 `BAAI/bge-reranker-v2-m3`）。`/v1/rerank` 具备独立的上游请求构造与响应校验：复用候选回退、上游并发槽与账本，校验返回结果中每个 `index` 唯一且落在本次候选范围内、`relevance_score` 为有限浮点数，不符合时按上游失败触发回退或报错。
+`embed-default` 与 `rerank-default` 均访问自建 BGE 服务（默认同一宿主机端口 `18080/v1`，分别对应 `BAAI/bge-m3` 与 `BAAI/bge-reranker-v2-m3`）。`/v1/rerank` 复用候选回退、上游并发槽与账本。上游成功响应必须包含非空 `results` 数组，长度受文档数和可选的 `top_n` 限制。每个 `index` 在文档范围内且唯一，每个 `relevance_score` 为有限数值。网关完成校验后才提交响应。损坏响应触发回退，最后一次尝试仍收到损坏响应时返回 502 `upstream_error`。
 
 v1.1 引入微单位计费（`int64`，1 元 = `1,000,000` 微单位，避免浮点误差）：
 
@@ -326,11 +326,13 @@ capabilities:
       - { upstream: bge-rerank, model: BAAI/bge-reranker-v2-m3 }
 ```
 
-计费契约：
-- **Token 包含关系**：供应商报告 `input`、`cached`、`output`、`reasoning` 且后两项各自包含在总数内时，计费公式为 `billable_input = max(input - cached, 0)`，按 `billable_input × input_per_mtok + cached × cached_input_per_mtok + output × output_per_mtok` 以整数向下/向上确定规则除 `1,000,000` 取整；`reasoning_tokens` 单独记录与展示，不重复计费；
-- **价格版本锁定**：准入时锁定本次请求的费率快照，避免配置滚动更新期间预留与结算使用不同价格；
-- **异常收费政策**：未发出任何上游尝试（`admitting` 拒绝或超时）收费 `0`；有回退最终成功按成功尝试的 usage 计费；已发上游但断流或 usage 缺失时按明确约定的未知用量政策结算（可配置按估算/预留额或 `0`），同时注明上游已收请求而网关崩溃时本地无法还原供应商精确账单；
-- **安全数值上限**：对加乘结果做溢出检查，并为 Redis Lua（IEEE-754 双精度整数上限 `2^53 - 1`）设定可精确表示的金额上界校验。
+计费契约
+
+- **费率配置**。能力可配置 `price`。币种使用大写 ISO 4217 代码，金额为 `0..2^53 - 1` 的整数微单位。按次计费要求 `per_call` 为正且独立配置，成功时计一次。按 token 计费至少声明一项费率，缓存输入费率缺省时沿用普通输入费率，其余未配置的 token 费率按 0 处理。
+- **Token 计量**。普通输入量为 `max(input - cached, 0)`。普通输入、缓存输入和总输出分别乘以对应的每百万 token 费率，累加后除以 `1,000,000`，整笔向上取整至微单位。`reasoning_tokens` 单独计量，已包含在总输出中。
+- **价格版本锁定**。请求开始时锁定同一能力的费率快照，所有候选和请求结束时的计费沿用这份快照。
+- **终态费用**。零次尝试记 `cost = 0`。发生回退时，以最终成功的尝试计费。尝试失败或断流、缺少计算所需的用量、能力未配置费率时，`cost` 留空。已报告的用量可随终态记录。v1.2 通过预留额接入未知费用的结算。
+- **金额边界**。乘积与总和使用 128 位整数，最终费用须在 Redis Lua 的安全整数范围 `0..2^53 - 1` 内。超限时保留请求和尝试终态，`cost` 留空并记录计算错误。
 
 ### 6.2 MCP [v1.0；按套餐过滤 v1.1；诊断与新增工具 v1.3]
 
@@ -438,7 +440,7 @@ requests.protocol_in 记录客户端入口协议，attempts.protocol_out 记录�
 
 API Key 明文仅在签发时返回，数据库保存 SHA-256 摘要和供识别的前缀。文档授权每行保留 `(prefix, tag)` 配对语义，读授权多条取 OR 再与用户筛选取 AND，写授权只使用路径前缀。计划中的全 RPC 权检消费这些授权（§10.3）。
 
-请求与尝试表见 [请求迁移](../migrations/00002_requests.sql)。0.4.0 的上传账本以 `kind=ingest` 记录任务提交结果。知识库的 embedding 子请求通过 `parent_request_id` 关联上传请求，`caller_id` 写 `svc:kb`，项目与消费者继承父请求。普通请求的 `caller_id` 取消费者 ID。按父请求读取直接子请求使用 [父请求索引](../migrations/00003_requests_parent_index.sql)。`reserved_amount`、`cost` 为 v1.1/v1.2 计费与结算预留。`trace_id` 优先取 `X-Trace-Id`，缺省时兼容解析 W3C `traceparent`。
+请求与尝试表见 [请求迁移](../migrations/00002_requests.sql)。0.4.0 的上传账本以 `kind=ingest` 记录任务提交结果。知识库的 embedding 子请求通过 `parent_request_id` 关联上传请求，`caller_id` 写 `svc:kb`，项目与消费者继承父请求。普通请求的 `caller_id` 取消费者 ID。按父请求读取直接子请求使用 [父请求索引](../migrations/00003_requests_parent_index.sql)。`cost` 随请求终态写入，计费契约见 [模型](#61-模型-v10rerank-与微单位计费-v11)。`reserved_amount` 供 v1.2 预留与结算使用。`trace_id` 优先取 `X-Trace-Id`，缺省时兼容解析 W3C `traceparent`。
 
 `requests.status` 在 v1.0 使用 `running | ok | rejected | upstream_failed | broken_after_output | client_canceled | abandoned`，v1.2 起新增 `admitting` 区分“正在申请准入”与“已获准发上游”；`attempts.outcome` 使用 `ok | retryable_error | fatal_error | timeout | broken_after_output | canceled`。v1.2 起 `Finish` 与 `Sweep` 事务首句均须按预期前态执行 `UPDATE gw.requests ... WHERE id = $1 AND status = <预期前态> RETURNING ...`，仅赢家继续写入 `attempts` 与扣费/outbox 事件，输家回滚，杜绝双算与脏尝试。
 
@@ -733,7 +735,7 @@ COMMIT;
 | `POST /v1/chat/completions` | Chat Completions 入口，`stream: true/false`；v1.1 起校验套餐能力 |
 | `POST /v1/responses` | [0.2.0] Responses 入口，`stream: true/false`；v1.1 起校验套餐能力 |
 | [`POST /v1/embeddings`](../internal/server/embeddings.go) | [0.4.0] 非流式，复用候选回退与并发槽。账本记录 `kind=embedding`，v1.1 起校验套餐能力并支持双凭据委托回调 |
-| `POST /v1/rerank` | [v1.1] 请求体 `{model, query, documents, top_n}`，独立上游路径转发并严格校验返回 `index` 与 `relevance_score` |
+| [`POST /v1/rerank`](../internal/server/rerank.go) | [v1.1] 非流式。请求体包含非空 `model`、`query`、非空字符串列表 `documents` 与可选的正整数 `top_n`。网关改写上游 `model`，账本记录 `kind=rerank`。 |
 
 [共用入口流程](../internal/server/v1.go) 定义正文读取、路由和账本错误码。Chat 和 Responses 入口接收 `kind: chat`，embeddings 入口接收 `kind: embedding`，rerank 入口接收 `kind: rerank`。能力种类不匹配返回 400 `capability_kind_mismatch`。身份校验失败返回 401，未授权能力返回 403 `forbidden`，委托验签失败返回 401 `invalid_delegation`。上游候选全部因容量满跳过返回 429 `upstream_capacity`。后续准入错误使用 OpenAI 错误格式：`consumer_concurrency`、`tpm_exceeded`、`insufficient_balance`、`admission_unavailable`。每个响应带 `X-Request-Id`，请求 ID 也存入 [request context](../internal/requestid/requestid.go)。
 

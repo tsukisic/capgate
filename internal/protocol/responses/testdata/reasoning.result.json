@@ -13,6 +13,8 @@
   "Usage": {
     "InputTokens": 43,
     "OutputTokens": 24,
-    "TotalTokens": 67
+    "TotalTokens": 67,
+    "CachedTokens": 0,
+    "ReasoningTokens": 22
   }
 }

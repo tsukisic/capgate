@@ -7,15 +7,6 @@ import (
 	"github.com/tsukisic/gateway/internal/call"
 )
 
-func rewriteEmbedding(body []byte, model string) ([]byte, error) {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(body, &fields); err != nil {
-		return nil, err
-	}
-	fields["model"], _ = json.Marshal(model)
-	return json.Marshal(fields)
-}
-
 func observeEmbedding(body []byte, attempt *call.Attempt) bool {
 	var response struct {
 		// Decode the list shape and leave vectors in the passthrough body.

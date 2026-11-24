@@ -32,9 +32,19 @@ type incompleteDetails struct {
 }
 
 type responseUsage struct {
-	Input  int64 `json:"input_tokens"`
-	Output int64 `json:"output_tokens"`
-	Total  int64 `json:"total_tokens"`
+	Input         *int64         `json:"input_tokens"`
+	Output        *int64         `json:"output_tokens"`
+	Total         int64          `json:"total_tokens"`
+	InputDetails  *inputDetails  `json:"input_tokens_details,omitempty"`
+	OutputDetails *outputDetails `json:"output_tokens_details,omitempty"`
+}
+
+type inputDetails struct {
+	CachedTokens *int64 `json:"cached_tokens"`
+}
+
+type outputDetails struct {
+	ReasoningTokens *int64 `json:"reasoning_tokens"`
 }
 
 type responseWire struct {
@@ -264,7 +274,13 @@ func (e *Encoder) send(kind string, event wireEvent) {
 func makeResponse(id, model string, created int64, output []outputWire, status responseStatus, usage *ir.Usage) responseWire {
 	r := responseWire{ID: id, Object: "response", Created: created, Model: model, Output: output, Status: status}
 	if usage != nil {
-		r.Usage = &responseUsage{Input: usage.InputTokens, Output: usage.OutputTokens, Total: usage.TotalTokens}
+		r.Usage = &responseUsage{Input: &usage.InputTokens, Output: &usage.OutputTokens, Total: usage.TotalTokens}
+		if usage.CachedTokens != nil {
+			r.Usage.InputDetails = &inputDetails{CachedTokens: usage.CachedTokens}
+		}
+		if usage.ReasoningTokens != nil {
+			r.Usage.OutputDetails = &outputDetails{ReasoningTokens: usage.ReasoningTokens}
+		}
 	}
 	return r
 }
