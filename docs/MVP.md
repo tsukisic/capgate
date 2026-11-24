@@ -1,15 +1,15 @@
 # MVP 与演进路线
 
-这份文档回答三个问题：MVP 做到哪里为止、分几个里程碑交付；MVP 为后续版本预留了什么；之后每个版本加什么、改动哪些代码。
+这份文档回答三个问题：MVP 做到哪里为止、分几个里程碑交付；MVP 与 v1.1 为后续版本预留了哪些接缝；之后每个版本加什么、改动哪些代码。
 
 全部版本完成后的目标设计见 [DESIGN.md](DESIGN.md)，每节标注了落地版本。
 
 ## 1. 原则
 
 - **每个版本结束时都能真实使用**：pi、Codex 接上就能干活。
-- **先能用，再评测和压测**：评测的对象必须是一个已经在日常使用的系统。
+- **先立底座，再双轨演进，最后统一评测与压测**：评测的对象必须是一个已经在日常使用的系统，避免在底座未定前重复返工。
 - **地基一次搭好，之后每个版本只引入一组新依赖**：第一个里程碑一次搭好 Go、Gin、GORM、PostgreSQL、迁移、Docker、React 面板骨架和 CI；之后每次新引入的依赖，理由都来自上一个版本暴露出的具体问题。
-- **后加功能时改动面小**：MVP 预留了几个接缝（第 3 节），后续版本的改动集中在少数几个包里。
+- **后加功能时改动面小**：MVP 与 v1.1 锁定核心接缝（第 3 节），后续版本的改动集中在少数几个包里。
 
 ## 2. MVP（v1.0）：单人自部署的模型网关 + 知识库
 
@@ -24,7 +24,7 @@ v1.0 的每个部分都是真实实现，接真实上游、存真实文档，pi 
 | 控制面板 | 真实实现 |
 | 协议与故障测试 | Go 测试内回放真实录制的流并注入故障；整体验收使用真实上游 |
 
-v1.0 简化的是用户和权限这一层：系统里只有一个默认用户，所以不做权限，检索范围就是全部文档；知识库用内部服务令牌回调网关，并通过父请求 ID 继承归属。v1.2 引入按用户授权的委托令牌。检索链路里只少了重排，v1.1 加上。
+v1.0 简化的是用户和权限这一层：系统里只有一个默认用户，所以不做权限，检索范围就是全部文档；知识库用内部服务令牌回调网关，并通过父请求 ID 继承归属。v1.1 引入多租户、显式文档授权、单跳委托令牌与 `/v1/rerank` 出口；v1.3 在知识库侧接入可版本化多域策略重排与联合观测。
 
 ### 2.1 使用形态
 
@@ -93,11 +93,10 @@ Compose 的常驻服务为 `postgres`、`gateway` 和 `kb`。`postgres` 健康�
 
 | 功能 | 加入版本 |
 | --- | --- |
-| 重排、评测基线、trace 视图、工具返回调优 | v1.1 |
-| 多项目多用户、API Key、文档授权、委托令牌、在面板里配置能力、HTTP 工具、成本计算 | v1.2 |
-| Redis、多个网关实例、跨实例并发上限、TPM、余额、权益缓存、指标 | v1.3 |
-| outbox、Kafka、异步结算、死信、配置变更广播 | v1.4 |
-| 虚构公司语料、联合评测、压测 | v1.5 |
+| 精简多租户、API Key、显式文档授权、单跳 EdDSA 委托、防死锁消费者槽、微单位计费与 `/v1/rerank` 出口 | v1.1 |
+| Redis 分布式准入与续租、两级水位缓存、多实例排空、Outbox + Kafka 异步批量结算、对账与精确死信重放、指标 | v1.2 |
+| 可版本化多域 RAG 策略（含三段式重排）、`get_job_status` / `outline_document`、`/v1 × /mcp` 联合观测闭环与 Trace 视图 | v1.3 |
+| 固定集双基线 RAG 消融、Agent 工具组 `A0–A3` 端到端对照、三时间线压测与确定性断点混沌战报 | v1.4 |
 
 ### 2.6 v1.0 的里程碑
 
@@ -111,101 +110,94 @@ v1.0 分五个里程碑交付。第一个里程碑一次搭好地基，之后每
 | 0.4.0 知识库入库 | Compose 部署知识库，网关经 gRPC 提交任务；支持 Markdown、纯文本、HTML 与带文字层的 PDF；异步解析、切块、经 `/v1/embeddings` 生成向量、写入 BM25 索引、原子切换生效版本与延后清理 | 文档页（目录、上传、任务、切块预览、标签、删除），请求详情显示入库的 embedding 子调用 | Python + uv、gRPC + buf、psycopg、httpx、ParadeDB（PG 17，pg_search、pgvector、pg_trgm）、markdown-it-py、pymupdf4llm / PyMuPDF、Beautiful Soup、markdownify |
 | 1.0.0 检索与 MCP | 混合检索与装载；`/mcp` 与五个工具；第 2.4 节全部验收通过 | 无新页面 | MCP go-sdk |
 
-Milestone 以版本号命名，该里程碑最后一个 PR 提升 `VERSION`，合并后打 `v<版本>` tag。v1.1 起每个版本一个里程碑：1.1.0 到 1.5.0。
+Milestone 以版本号命名，该里程碑最后一个 PR 提升 `VERSION`，合并后打 `v<版本>` tag。v1.1 起每个版本一个里程碑：1.1.0 到 1.4.0。
 
 ## 3. 预留的接缝：后加功能时侵入性有多大
 
-认证方式、计费、限流都可以后加：它们要么是管线上新插入的一个阶段，要么是新增的几张表。
+认证方式、计费、限流、检索策略都可以后加：它们要么是管线上新插入的一个阶段，要么是新增的几张表。真正有侵入性的是已经落盘的数据形状，以及被大量调用点依赖的数据结构。
 
-真正有侵入性的是已经落盘的数据形状，以及被大量调用点依赖的数据结构。最典型的是**数据归属**：如果一张表一开始没有 `project_id`，后面补上就要改表结构、迁移旧数据，还要逐条修改涉及它的查询。所以 MVP 只做下面几件小事，后面加身份、权限、计费和界面时就全是增量修改：
+v1.0 预留的基础接缝：
 
-| 接缝 | MVP 里的样子 | 后续版本 |
+| 接缝 | v1.0 里的样子 | 后续版本 |
 | --- | --- | --- |
-| Principal 解析中间件 | `DefaultResolver`：校验可选的 static token，然后返回 `{project: default, consumer: me}` | 换成 `api_key` 或 `jwt` 实现，下游代码不变 |
-| 归属列 | `requests`、`kb.documents` 等表从第一版起就有 `project_id` 和 `consumer_id`（或 `created_by`），文档路径按 `(project_id, path)` 保证唯一 | 不需要改表 |
-| 查询过滤与授权 | 查询使用默认项目。`Search` 按 `scope` 和 `tags` 过滤，`Grep` 按 `scope` 过滤，见 [检索与装载](DESIGN.md#66-检索与装载-v10重排-v11)。`List` 按 `prefix` 和 `tags` 过滤，`Read` 按 URI 和块分页参数读取 | v1.2 通过 gRPC metadata 传入委托令牌，将授权的项目、前缀和标签应用到各查询，并与请求自带的过滤条件取交集 |
-| 子调用归属 | 知识库回调时携带内部服务令牌与 `X-Parent-Request-Id`，网关认证 `svc:kb` 后按父请求归属记账 | v1.2 用服务 API Key 与签名的委托令牌 |
-| 调用结果 | 代理层返回结构化的 `Outcome`（状态、用量、首包时间），而不只是往响应里写字节 | 账本、计费、结算都读 `Outcome`，代理层不改 |
-| 上游候选 | 静态路由返回有序候选；代理逐个尝试，使用进程内上游槽 | v1.3 为同一候选循环接入跨实例共享租约 |
-| 面板与接口 | 面板是 JSON 接口的一个调用方，和 pi、脚本使用同一套接口 | 每个版本只加接口和页面，已有接口与页面保持不变 |
-| 表结构演进 | 合并后的迁移文件只追加，CI 检查；基础数据由迁移插入 | 新表、新列都是新迁移；有数据后按 DESIGN.md 第 7.2 节的步骤改表 |
+| Principal 解析中间件 | `DefaultResolver`：校验可选的 static token，返回 `{project: default, consumer: me}` | v1.1 增加 `APIKeyResolver` 并保留 `auth.mode=single_user` 兼容，下游代码不变 |
+| 归属列 | `requests`、`kb.documents` 从第一版起就有 `project_id` 和 `consumer_id`（或 `created_by`），文档路径按 `(project_id, path)` 唯一 | 不需要重做归属结构 |
+| 查询过滤与授权 | 查询使用默认项目，按 `scope`、`tags` 过滤 | v1.1 通过 gRPC metadata 传入单跳委托令牌，构造显式可见文档谓词覆盖全部 KB RPC |
+| 子调用归属 | 知识库回调携带内部服务令牌与 `X-Parent-Request-Id`，按父请求归属记账 | v1.1 在多租户模式关闭无令牌回退，改用服务 API Key 与 `X-On-Behalf-Of` EdDSA 委托令牌 |
+| 调用结果 | 代理层返回结构化的 `Outcome`（状态、用量、首包时间） | v1.1 计费、v1.2 结算、v1.3 观测均读 `Outcome`，代理层主循环稳定 |
+| 上游候选与并发槽 | 静态路由返回有序候选；进程内信号量管上游槽 | v1.1 抽象 `ConsumerSlots`；v1.2 整体换为 Redis 共享租约 |
+| 面板与接口 | 面板是 JSON 接口的一个调用方 | v1.1 管理能力只提供 JSON API；v1.3 仅新增 Trace 联合观测页 |
+| 表结构演进 | 合并后的迁移文件只追加，CI 检查；基础数据由迁移插入 | 新表、新列一律追加迁移；v1.2 与 v1.3 共享 `public.goose_version_gw`，合入与发版按版本号顺序排列 |
 
-后面几个版本的改动方式也都是增量的：
+v1.1 额外锁定 **3 道正交接缝**，使 **v1.2（Track A 分布式管控与账务）** 与 **v1.3（Track B 多域 RAG 与联合观测）** 彻底解耦：
 
-- v1.3 的余额预留是准入阶段里新增的一步。
-- v1.3 的 Redis 租约替换的是进程内信号量。
-- v1.4 的 outbox 替换的是请求结束事务里的一条写入。
+1. **接缝 1 · 单跳委托与显式可见文档谓词**：`kb_service` 内部只依赖 `AuthContext` 的显式可见性谓词（区分无限制、显式允许集、拒绝全部，多条 grant 保留 `(prefix, tags)` 配对取并集后再与用户过滤相与），无论运行在单人模式还是多租户模式，检索引擎内部逻辑不变。
+2. **接缝 2 · `/v1/rerank` 出口 + 旁路观测摘要表**：`/v1/rerank` 与 `/v1/embeddings` 同构复用回退、槽位与账本；v1.3 的检索漏斗、缓存命中与引用可追溯摘要在请求结束时最佳努力单次写入独立旁路表 `gw.request_observations(request_id PK)`，不污染高频更新的 `gw.requests` 热表。
+3. **接缝 3 · 跨服务 Trace 与逐调用工具关联**：透传 `X-Trace-Id`（缺省兼容解析 W3C `traceparent`），并为每次 MCP `tools/call`（含单 POST 批处理）分配并记录独立 `tool_call_id`，外部 Agent Harness 可在不侵入网关核心的前提下把模型轮次与工具证据焊成因果树。
 
 ## 4. 演进路线
 
 | 版本 | 一句话 | 新增依赖 |
 | --- | --- | --- |
-| **v1.0 MVP** | 一个人能用：协议中转 + 知识库 + 面板；分五个里程碑（第 2.6 节） | Go、ParadeDB、React + TypeScript、Python |
-| v1.1 检索质量 | 知道检索链路每一步值不值 | 无（rerank 是一个新的上游能力） |
-| v1.2 项目与用户 | 一个产品方管理多个用户、配置权限 | 无（JWT 签名库） |
-| v1.3 多实例与准入 | 两个网关实例共享并发与额度 | Redis、Prometheus |
-| v1.4 异步结算 | 扣费移出热路径，事件驱动 | Kafka |
-| v1.5 联合评测与压测 | 用数字说明质量、成本和性能 | 无（只新增 `eval/`、`demo/`） |
+| **v1.0 MVP** | 单人可用：跨协议中转 + 知识库 + MCP + 控制面板（分五个里程碑，见第 2.6 节） | Go、ParadeDB、React + TypeScript、Python |
+| **v1.1 共享底座** | 精简多租户、单跳 EdDSA 委托与全入口 ACL、防死锁槽、微单位计费与 `/v1/rerank` | 无（Go/Python JWT EdDSA 库） |
+| **v1.2 分布式管控与异步结算**（Track A） | `1.2a` Redis 原子准入与同步基线 → `1.2b` Outbox + Kafka 异步批量结算、水位广播与混沌对账 | Redis、Prometheus、Kafka（单节点 KRaft） |
+| **v1.3 多域 RAG 与联合观测**（Track B） | 1 条引擎 + 3 份可版本化域路由策略、MCP 原语补齐、`/v1 × /mcp` 联合观测闭环与 Trace 页 | 无 |
+| **v1.4 联合评测与压测收口** | 固定集双基线 RAG 消融、`A0–A3` 真实上游对照、三时间线压测与混沌战报、全仓对账 | 无（只新增 `eval/`、`demo/`） |
 
-### v1.1 检索质量
+### v1.1 共享底座：多租户、单跳委托、防死锁槽与统一计费出口
 
-- **目标**：在自己真实使用的文档上，知道检索链路的每一步值不值得。
+- **目标**：在不破坏 `auth.mode=single_user` 单人自部署兼容的前提下，立住多租户隔离、单跳 EdDSA 委托鉴权、防死锁并发槽、微单位计费与 `/v1/rerank` 出口，并锁定 Track A / Track B 的全部契约接缝。
 - **新增**：
-  - rerank 能力：网关新增 `/v1/rerank`，知识库在 RRF 之后调用它。
-  - 30–50 题的评测集：来自自己上传的文档和自己真实问过的问题，标注 gold chunk。
-  - trace：`/admin/traces/{trace_id}` 接口和面板里的 trace 视图。
-  - 工具返回的旋钮：`top_k`、片段长度、邻块扩展。
-- **改动面**：网关多一种能力类型；`kb/search` 多一层重排；其余部分不动。
-- **验收**：产出一张小表，列出纯向量、混合、混合 + 重排三种配置的 Recall@5、MRR@10，以及每题的 embedding 和 rerank 成本。
-
-### v1.2 项目与用户
-
-- **目标**：一个产品方在一个项目里管理多个用户；管理员配置每个用户能用哪些能力、能读写哪些文档。
-- **新增**：
-  - 表：`projects` 的增删改、`plans`、`api_keys`、`kb_grants`。
-  - 身份与授权：`api_key` 身份；管理员凭证（admin token）；委托令牌（EdDSA）。
-  - 能力配置从 YAML 移到 PG，在面板里编辑，单实例内热加载。
-  - HTTP 工具（按次计价）；价格与成本计算。
-- **改动面**：新增 `identity`、`entitlement`、`delegation` 三个包。知识库拦截器校验 gRPC metadata 中的委托令牌，从授权计算查询的可读范围。面板新增管理页面。
-- **验收**：同一项目里的两个用户看到不同的文档和工具；撤销 Key 后返回 401；知识库的子调用记在发起检索的用户名下；用户的并发上限设为 1 时，工具调用不会死锁。
-
-### v1.3 多实例与准入
-
-- **目标**：两个网关实例共享同一份并发上限和额度；滚动重启时对话不中断。
-- **新增**：
-  - Redis 准入：上游租约和用户租约（ZSET + Lua，带续期）；TPM 令牌桶。
-  - 钱包与余额预留，这一版先做同步扣费。
-  - 权益缓存：两级缓存，处理穿透、击穿、雪崩三个问题。
-  - 运维：请求清扫；就绪探针配合负载均衡排空；Prometheus 指标。
-- **改动面**：准入阶段从进程内信号量换成 Redis 脚本；请求结束事务里多一条扣余额；新增 `admission`、`wallet` 两个包。
+  - 表与列（`00004`）：`gw.plans`、`gw.api_keys`、`gw.kb_grants`、`consumers.plan_id` 外键；`gw.requests` 补可空列 `cached_tokens`、`reasoning_tokens`、`tool_call_id`。
+  - 身份与极简 `/admin` JSON API：`APIKeyResolver` 按 `sha256(key)` 查库拒撤销 Key；`/admin/*` 拆出独立 `admin_token_env`（保留 `single_user` 旧配置下面板单 token 兼容）；提供 `plans`、`consumers`、`disable`、`keys`、`grants` 的 JSON CRUD API（不建后台前端表单，能力与上游配置继续留在 YAML）。
+  - 全入口统一鉴权：`GET /v1/models`、所有 `/v1` 模型执行入口（chat/responses/embeddings/rerank）与 MCP `tools/list` / `tools/call` 共用同一份 `Plan + kb_grants` 判定。
+  - 单跳 EdDSA 委托与全 RPC 权检：仅 `Gateway → kb_service → Gateway` 一跳；多租户模式关闭无令牌 `X-Parent-Request-Id` 回退，强制服务凭据 + EdDSA 双验；`kb_service` 对全部业务 RPC（`Search`/`Grep`/`Read`/`List`/`GetJob`/`CreateDocument`/`UpdateTags`/`DeleteDocument`，同步覆盖 `/mcp` 与 `/api/kb/*`）执行显式可见文档谓词与写路径隔离；覆写上传不提前修改旧生效版本的 `tags` 与 `deleted_at`。
+  - 防死锁 `ConsumerSlots`：v1.1 以进程内信号量实现（v1.2 无缝换 Redis ZSET），普通请求占 `consumer_id` 槽，委托回调占 `svc:kb` 槽。
+  - 微单位计费契约与 `/v1/rerank`：YAML 能力增加可选 `price`（int64 微单位），`ir.Usage` 与解码器提取 `cached_tokens`、`reasoning_tokens` 并在结束时落库 `cost`；新增 `POST /v1/rerank`（复用候选回退、上游槽与账本，严格校验返回 index 与 score），示例配置指向宿主机 `BAAI/bge-reranker-v2-m3`。
+- **改动面**：新增 `internal/entitlement`、`internal/delegation`、`internal/pricing`；扩展 `internal/identity`、`internal/admin`、`internal/proxy`、`internal/tools/kb` 与 `kb/kb_service/auth.py`；仅在全部 KB RPC 权检验收后开放多租户 KB 流量。
 - **验收**：
-  - 双实例压测时，在途请求数始终不超过上限；`kill -9` 一个实例后 30s 内租约回收。
-  - 余额耗尽时返回 402。
-  - 滚动重启期间 pi 的对话不中断。
-  - 记录同步扣费时钱包行的锁等待，作为 v1.4 的对照数据。
+  - 两项目同路径的读、改标签、删除与查任务严格隔离，越权拒绝且数据库最终态不变；授权标签与请求标签空交集时拒绝放行（不退化为全库可见）；
+  - 直接调用套餐外 `/v1` 模型返回 403；伪造/篡改 `X-On-Behalf-Of` 返回 401；越权 capability 返回 403；禁用用户立即阻断其 24h 入库任务的后续收费回调；
+  - 消费者 `max_concurrency=1` 调 `search_knowledge` 触发 embedding/rerank 回调时不死锁，子调用计费归属 `sub`；
+  - `auth.mode=single_user` 旧配置跑通面板、MCP、上传与 embedding 回调零回归。
 
-### v1.4 异步结算
+### v1.2 分布式管控与异步结算（Track A）
 
-- **目标**：扣费移出请求热路径；Kafka 停机期间请求照常完成；配置和权限变更跨实例秒级生效。
-- **新增**：
-  - Kafka 和 `cmd/worker` 进程。
-  - 结算链路：outbox、relay、settler、rollup。
-  - 可靠性：对账、死信。
-  - `entitlement.v1` 广播，覆盖权限变更和能力配置变更。
-- **改动面**：请求结束事务里的"扣余额"换成"写 outbox"；配置变更从实例内热加载换成事件广播。
+分连续两段 `1.2a → 1.2b` 推进，共用同一套钱包表、双实例 Compose 拓扑与 ~100 行本地可控 SSE 压测桩 `cmd/benchstub`（仅用于剥离外网抖动）。
+
+- **1.2a · Redis 原子准入、两段终态乐观锁与同步扣费基线**：
+  - 迁移（`00005`）：`gw.wallets`、`gw.wallet_entries(request_id UNIQUE)`、`POST /admin/consumers/{id}/topup`（带调用方可重用 `Idempotency-Key`）。
+  - 两段态与终态乐观锁：`requests` 引入 `admitting → running` 边界（拒绝/崩溃由 `admitting` 抢终态收 0，仅 `admitting → running` 赢家可发上游）；`Finish` 与 `Sweep` 事务首句均按预期前态执行 `UPDATE ... RETURNING`，仅赢家写 `attempts`/扣费/出站；清扫阈值留出 `max_timeout + 落账宽限`。
+  - Redis + Lua 准入与续租：`{cid}` hash tag 原子 `admit.lua`（`redis.call('TIME')`、微单位安全整数上限校验、消费者并发 + TPM + 余额预留）；委托子调用两步准入（`svc:kb` 槽 + `sub` TPM/余额）；专用 Lua 续租脚本校验 `ZSCORE > redis_now` 才续期，慢速非流式请求同样续租，失租由网关 `cancel()` 取消本地上游调用并进入终态竞争。
+  - 务实冷加载与两级缓存：部署禁止钱包键淘汰（`noeviction`），Redis 不可用 fail-closed 返回 503；冷加载按 `consumer_id` 经 `singleflight` 在同一 PG 快照读余额、`running` 预留额及 `1.2b` 已终态未扣款应扣额，原子“仍缺失才安装”（不覆盖现存挂起项）。两级权益缓存 L1（继承 L2 剩余 TTL）→ L2（±10% 抖动）→ PG（设查询超时），配短 TTL 容量有界负缓存与每实例每键 `singleflight`。
+  - 双实例运维与同步基线：Compose 增加 `redis`、拆 `gw-a`/`gw-b` + `nginx`；`/readyz` 增加 Redis 探针；暴露 `/metrics`；记录同步扣费下热点钱包与分散钱包的三条时间线基线及可重跑参数。
+- **1.2b · Outbox + Kafka 异步批量结算、单调水位广播与三断点混沌对账**：
+  - 迁移（`00006`）：`gw.outbox`、`gw.usage_daily`、`gw.processed_events`。
+  - 热路径切换：`Finish` 与 `Sweep` 将同步扣钱包替换为同事务 `INSERT gw.outbox(topic='usage.v1', key=consumer_id)`。
+  - 单向预留状态机：`p:<rid>` 仅单向流转 `reserved → finalized → deleted`，补差 Lua 仅更新仍存在且为 `reserved` 的项（已删 noop），settler 与 reconcile 共用 `settle.lua`（原子删本项 + 单调版本刷余额，重复消费亦按输入批次修复 Redis）。
+  - `cmd/worker` + 单节点 KRaft Kafka（`franz-go`）：relay 用 `FOR UPDATE SKIP LOCKED` + 幂等 producer（`acks=all` + ack 超时）；settler 按 `consumer_id` 分区消费，批量 CTE 去重插入流水后按钱包汇总（校验更新钱包数等于涉及不同钱包数、扣款总额等于新流水和，缺钱包回滚），按每分区连续完成前缀提交 offset；确定性坏数据直进 DLQ（确认持久化后再推进源分区 offset），支持按原消息身份精确重放与审计；`rollup` 去重累加日汇总，`reconcile` 用 `pg_try_advisory_lock` 防重扫并暴露 `/admin/reconcile`。
+  - 双实例单调水位广播：权限变更同事务写 `entitlement.v1`，各网关实例以独立 consumer group `gw-<instance_id>` 消费并推高保留期 `≥ L2 TTL` 的单调水位（L1/L2 拒写低版本回填），委托回调直查权威态。
 - **验收**：
-  - 在 relay、settler 的每个崩溃点注入故障后，对账结果为零。
-  - 钱包行锁等待与 v1.3 的对照数据比较。
-  - 撤销 Key 1 秒内生效。
+  - `1.2a` 门禁：`admitting/running` 与 `Finish/Sweep` 终态竞争确定性单测通过；Redis 稳态双实例并发不超上限、`kill -9` 后 30s 内回收；同步基线可重跑落档；
+  - `1.2b` 门禁：热点钱包批量 CTE 单测（同钱包 2 新 + 1 重复）通过；挂起旧读 v7 撞禁用广播 v8 拒写通过；双实例预热后禁用 `<1s` 两端同时拒绝；3 个确定性断点（准入后发上游前、PG 扣费后 Redis 修复前、DLQ 确认后源 offset 提交前）与 Kafka 停机 5 分钟恢复后 4 项核对归零（积压清零、流水无重、余额与流水一致、Redis 无残留挂起项），滚动重启不断流。
 
-### v1.5 联合评测与压测
+### v1.3 多域 RAG 与联合观测闭环（Track B）
 
-- **目标**：用数字说明质量、成本和性能。
+架构上正交于 v1.2，可并行开展分词实测、语料封存与策略引擎开发；共享 `public.goose_version_gw` 的 `00007` 迁移合入与 `v1.3.0` 发版排在 `v1.2.0` 之后。
+
+- **前置门禁**：在固定 ParadeDB `v0.26.0-pg17` 镜像实测中文、驼峰、点号与错误码分词及执行计划；写优化代码前先封存评测语料快照、按文档族切分的调参集/盲测集、gold 标注、评测时钟、模型版本及双基线（历史 `&&&` `baseline@v1` + 仅修 `|||` OR 的强基线），固定路径并记录 SHA-256。
 - **新增**：
-  - 评测语料：虚构公司的世界模型，以及由它渲染出的语料和小代码仓库。
-  - 任务：问答、文档生成、代码改进三类。
-  - 对比维度：工具组对照 A0–A3、检索配置、工具返回的旋钮。
-  - 运行方式：pi 无交互运行，每个任务带一个 trace。
-  - 网关压测：经网关与直连上游的首包延迟对比；双实例下准入的正确性。
-- **改动面**：只新增 `eval/` 和 `demo/` 目录，系统代码不变。
-- **验收**：产出质量–token–成本–延迟表和压测数字（DESIGN.md 第 14.2、14.3 节）。
+  - **1 条检索引擎 + 3 份不可变域路由配置**：将 `kb/kb_service/retrieval.py` 拆为短事务 1（ACL 召回 + 融合取 top30）→ 事务外带总 deadline 调 `/v1/rerank` → 短事务 2（按 `version_id` 复核 active 与 ACL 后装配）。保留 `baseline@v1`，新增 `research-broad@v2`（`docs/`、`runbooks/`、默认）、`policy-strict@v1`（`policies/`、`specs/`，抬高 BM25 权重 + 校准集标定的 reranker 阈值，降级不混用 RRF 分）与 `memory-recency@v1`（`memory/{consumer}/`、`notes/`，基于版本 `ready_at/created_at` 的有界半衰期衰减），记录请求策略、实际策略与降级原因；索引端确需子词支持时再加规范化索引列。
+  - **MCP 原语与双通道诊断**：新增 `get_job_status(job_id)`（带租户 ACL）与 `outline_document(uri)`（按同版本 `ord` 合并连续标题段，保留同名标题不同位置并定义无标题 PDF 行为）；`SearchDiagnostics` 在文本层仅异常/降级附 ≤1 行行动提示，完整漏斗写入 `structuredContent` 与旁路观测表。
+  - **`/v1 × /mcp` 联合观测闭环与 `TraceDetail`**：迁移（`00007`）建旁路表 `gw.request_observations(request_id PK)`，请求结束最佳努力一次写入（失败只记缺失率不阻塞业务）；每次 MCP 工具调用独立记录交付区间与 `tool_call_id`；复用 Chat/Responses 可见文本解码按 candidate 独立提取 `kb://` 引用（兼容空格路径，只发布最终交付候选），优先匹配本次 Trace 此前已交付句柄，计算**引用可追溯率 / 未交付引用率**、重复检索率与首证据成本；按实际 `candidate/model` 统计 `cached_tokens` 命中率与缺失率（输入桶标为估算）；控制面板新增唯一页面 `TraceDetail`。
+- **验收**：三段短事务重排与超时降级正确；含空格路径 `kb://` 引用与单 POST 多工具关联准确；Trace 视图完整展示调用树、检索漏斗、缓存命中与引用可追溯闭环；从 `v1.1.0` 存量库顺序升级至 `v1.3.0` 通过。
+
+### v1.4 联合评测、压测战报与全仓对账
+
+- **目标**：在不新增系统核心代码的前提下，用可复跑、防偏差的固定实验交付三张量化战报，并完成全仓文档对账。
+- **改动面**：只新增 `eval/` 与 `demo/`，系统核心代码不变；收尾 PR 附实际执行命令与结果产出。
+- **验收（全部标注机器、并发、模型、提交 SHA 与上游条件）**：
+  1. **表 1 · RAG 双基线盲测消融**：`baseline@v1` vs 纯向量 vs OR 强基线 vs `research-broad@v2`（+重排）及 `policy-strict@v1`、`memory-recency@v1`，在盲测集报 `Recall@5`、`MRR@10`、交付区间覆盖、逐题配对胜负平、各域分母、延迟与微单位成本。
+  2. **表 2 · Agentic RAG `A0–A3` 端到端对照**：真实上游下同模型、同预算、独立会话交错跑，报成功率、总成本、每成功任务成本、证据覆盖、引用可追溯率、未交付引用率、首证据成本，并单列无工具答对题。
+  3. **表 3 · 网关与分布式压测 / 混沌战报**：`cmd/benchstub` 同/跨协议首个有效文本附加 TTFT；同负载对比 `1.2a` 同步 vs `1.2b` 异步在热点与分散钱包上的三条时间线、批大小与停流排空时间；3 断点与 Kafka 停机 5 分钟混沌战报（含故障期最大超放/误拒、恢复时间与 4 项核对归零）；重复无效 Key 负缓存命中率与跨实例撤销耗时；1 条固定路由前缀缓存配对实验。
