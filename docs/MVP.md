@@ -149,13 +149,13 @@ v1.1 额外锁定 **3 道正交接缝**，使 **v1.2（Track A 分布式管控�
 
 - **目标**：在不破坏 `auth.mode=single_user` 单人自部署兼容的前提下，立住多租户隔离、单跳 EdDSA 委托鉴权、防死锁并发槽、微单位计费与 `/v1/rerank` 出口，并锁定 Track A / Track B 的全部契约接缝。
 - **新增**：
-  - 表与列（`00004`）：`gw.plans`、`gw.api_keys`、`gw.kb_grants`、`consumers.plan_id` 外键；`gw.requests` 补可空列 `cached_tokens`、`reasoning_tokens`、`tool_call_id`。
+  - 表与列（`migrations/00004`、`kb/migrations/00005`）：`gw.plans`、`gw.api_keys`、`gw.kb_grants`、`consumers.plan_id` 外键；`gw.requests` 补可空列 `cached_tokens`、`reasoning_tokens`、`tool_call_id`；`kb.document_versions` 补可空列 `pending_tags`。
   - 身份与极简 `/admin` JSON API：`APIKeyResolver` 按 `sha256(key)` 查库拒撤销 Key；`/admin/*` 拆出独立 `admin_token_env`（保留 `single_user` 旧配置下面板单 token 兼容）；提供 `projects`、`plans`、`consumers`、`disable`、`keys`、`grants` 的 JSON CRUD API（不建后台前端表单，能力与上游配置继续留在 YAML）。
   - 全入口统一鉴权：`GET /v1/models`、所有 `/v1` 模型执行入口（chat/responses/embeddings/rerank）与 MCP `tools/list` / `tools/call` 共用同一份 `Plan + kb_grants` 判定。
   - 单跳 EdDSA 委托与全 RPC 权检：仅 `Gateway → kb_service → Gateway` 一跳；多租户模式关闭无令牌 `X-Parent-Request-Id` 回退，强制服务凭据 + EdDSA 双验；`kb_service` 对全部业务 RPC（`Search`/`Grep`/`Read`/`List`/`GetJob`/`CreateDocument`/`UpdateTags`/`DeleteDocument`，同步覆盖 `/mcp` 与 `/api/kb/*`）执行显式可见文档谓词与写路径隔离；覆写上传不提前修改旧生效版本的 `tags` 与 `deleted_at`。
   - 防死锁 `ConsumerSlots`：v1.1 以进程内信号量实现（v1.2 无缝换 Redis ZSET），普通请求占 `consumer_id` 槽，委托回调占 `svc:kb` 槽。
   - 微单位计费契约与 `/v1/rerank`：YAML 能力增加可选 `price`（int64 微单位），`ir.Usage` 与解码器提取 `cached_tokens`、`reasoning_tokens` 并在结束时落库 `cost`；新增 `POST /v1/rerank`（复用候选回退、上游槽与账本，严格校验返回 index 与 score），示例配置指向宿主机 `BAAI/bge-reranker-v2-m3`。
-- **改动面**：新增 `internal/entitlement`、`internal/delegation`、`internal/pricing`；扩展 `internal/identity`、`internal/admin`、`internal/proxy`、`internal/tools/kb` 与 `kb/kb_service/auth.py`；仅在全部 KB RPC 权检验收后开放多租户 KB 流量。
+- **改动面**：新增 `internal/entitlement`、`internal/delegation`、`internal/consumerslots`、`internal/pricing`；扩展 `internal/identity`、`internal/admin`、`internal/proxy`、`internal/tools/kb` 与 `kb/kb_service/auth.py`；全部 KB RPC 权检验收通过后开放多租户 KB 流量。
 - **验收**：
   - 两项目同路径的读、改标签、删除与查任务严格隔离，越权拒绝且数据库最终态不变；授权标签与请求标签空交集时拒绝放行（不退化为全库可见）；
   - 直接调用套餐外 `/v1` 模型返回 403；伪造/篡改 `X-On-Behalf-Of` 返回 401；越权 capability 返回 403；禁用用户立即阻断其 24h 入库任务的后续收费回调；
