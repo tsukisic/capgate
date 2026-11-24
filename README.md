@@ -134,6 +134,7 @@ curl -N localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 | 路径 | 职责 |
 | --- | --- |
 | `cmd/gateway` | 配置、日志、连接池、HTTP 服务的显式组装、`-healthcheck-url` 探针子模式与停机 |
+| `cmd/worker` | Outbox Relay、分区串行批量 CTE 结算（Settler）与日汇总（Rollup）后台进程与优雅停机 |
 | `cmd/benchstub` | 仅标准库的本地可控压测桩（Chat/Responses SSE 与非流式、embedding、rerank、延迟覆盖与 `/stats` 并发统计） |
 | `internal/config` | YAML、环境变量覆盖、类型解析与边界校验 |
 | `internal/call` | 调用、尝试与结构化 Outcome 契约 |
@@ -156,8 +157,12 @@ curl -N localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 | `internal/delegation` | 单跳 EdDSA 委托令牌签发、验签、密钥轮换与三态 ACL 构造 |
 | `internal/pricing` | 微单位费率快照与计费计算 |
 | `internal/wallet` | 消费者钱包余额、幂等充值、同事务扣费与账实不变量校验 |
+| `internal/outbox` | 事务 Outbox 写入、`usage.v1` 事件契约、幂等 Kafka producer 与 `FOR UPDATE SKIP LOCKED` Relay |
+| `internal/outbox/kafkatest` | 测试启动单节点 KRaft Kafka 容器与 topic 初始化助手 |
+| `internal/settle` | 按分区串行批量 CTE 钱包结算、`settle.lua` Redis 修复、连续前缀提交与确定性 DLQ |
+| `internal/rollup` | 独立消费组去重（`gw.processed_events`）累加 `gw.usage_daily` 与管理查询 |
 | `internal/requestid` | 请求 ID 的 context 存取 |
-| `internal/admin` | 请求列表、含子请求的详情、能力只读与多租户管理（含幂等充值）JSON 接口 |
+| `internal/admin` | 请求列表、含子请求的详情、能力只读、日汇总查询与多租户管理（含幂等充值、单条 DLQ 精确重放）JSON 接口 |
 | `internal/ledger` | 请求与尝试持久化、两段态与终态乐观锁、事务内结算钩子与过期清扫 |
 | `internal/pg` | 单个 GORM 连接池 |
 | `internal/pg/pgtest` | 测试启动真实 PostgreSQL 并执行迁移 |

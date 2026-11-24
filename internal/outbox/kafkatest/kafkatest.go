@@ -1,0 +1,109 @@
+// Package kafkatest starts a real single-node KRaft Kafka container for integration tests.
+package kafkatest
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/wait"
+	"github.com/tsukisic/gateway/internal/outbox"
+)
+
+const kafkaImage = "apache/kafka:3.9.1"
+
+// Start launches a single-node KRaft Kafka container and returns its broker addresses.
+func Start(t *testing.T) []string {
+	t.Helper()
+	brokers, _ := StartControllable(t)
+	return brokers
+}
+
+// StartControllable launches a single-node KRaft Kafka container and returns its broker
+// addresses along with an explicit stop function for fault-injection tests.
+func StartControllable(t *testing.T) ([]string, func()) {
+	t.Helper()
+	ctx := context.Background()
+
+	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
+		Image:        kafkaImage,
+		ExposedPorts: []string{"9092/tcp"},
+		Entrypoint:   []string{"sh"},
+		Cmd:          []string{"-c", "while [ ! -f /tmp/testcontainers_start.sh ]; do sleep 0.1; done; sh /tmp/testcontainers_start.sh"},
+		Env: map[string]string{
+			"KAFKA_NODE_ID":                                "1",
+			"KAFKA_PROCESS_ROLES":                          "broker,controller",
+			"KAFKA_CONTROLLER_QUORUM_VOTERS":               "1@localhost:9093",
+			"KAFKA_CONTROLLER_LISTENER_NAMES":              "CONTROLLER",
+			"KAFKA_LISTENERS":                              "PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093",
+			"KAFKA_LISTENER_SECURITY_PROTOCOL_MAP":         "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT",
+			"KAFKA_INTER_BROKER_LISTENER_NAME":             "PLAINTEXT",
+			"KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR":       "1",
+			"KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR": "1",
+			"KAFKA_TRANSACTION_STATE_LOG_MIN_ISR":          "1",
+			"KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS":       "0",
+			"KAFKA_AUTO_CREATE_TOPICS_ENABLE":              "false",
+			"CLUSTER_ID":                                   "MkU3OEVBNTcwNTJENDM2Qk",
+		},
+		LifecycleHooks: []testcontainers.ContainerLifecycleHooks{{
+			PostStarts: []testcontainers.ContainerHook{
+				func(ctx context.Context, c testcontainers.Container) error {
+					host, err := c.Host(ctx)
+					if err != nil {
+						return err
+					}
+					port, err := c.MappedPort(ctx, "9092/tcp")
+					if err != nil {
+						return err
+					}
+					script := fmt.Sprintf("#!/bin/sh\nexport KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://%s:%s\nexec /etc/kafka/docker/run\n", host, port.Port())
+					return c.CopyToContainer(ctx, []byte(script), "/tmp/testcontainers_start.sh", 0o755)
+				},
+			},
+		}},
+		WaitingFor: wait.ForLog("Kafka Server started").WithStartupTimeout(60 * time.Second),
+		Started:    true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stopped := false
+	stop := func() {
+		if stopped {
+			return
+		}
+		stopped = true
+		if err := container.Terminate(ctx); err != nil {
+			t.Logf("terminate kafka container: %v", err)
+		}
+	}
+	t.Cleanup(stop)
+
+	host, err := container.Host(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := container.MappedPort(ctx, "9092/tcp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	broker := fmt.Sprintf("%s:%s", host, port.Port())
+	if strings.TrimSpace(broker) == "" {
+		t.Fatal("empty kafka broker address")
+	}
+	return []string{broker}, stop
+}
+
+// EnsureTopics creates topics with the given partition counts on the test broker.
+func EnsureTopics(t *testing.T, brokers []string, topics map[string]int32) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := outbox.EnsureTopics(ctx, brokers, topics); err != nil {
+		t.Fatal(err)
+	}
+}

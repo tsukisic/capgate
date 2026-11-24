@@ -1,0 +1,51 @@
+package rollup_test
+
+import (
+	"testing"
+	"time"
+
+	"github.com/tsukisic/gateway/internal/outbox"
+	"github.com/tsukisic/gateway/internal/pg/pgtest"
+	"github.com/tsukisic/gateway/internal/rollup"
+)
+
+func TestRollupApplyBatchDeduplicationAndQuery(t *testing.T) {
+	db := pgtest.Open(t)
+	ctx := t.Context()
+
+	day1 := time.Date(2026, 11, 25, 10, 0, 0, 0, time.UTC)
+	day2 := time.Date(2026, 11, 26, 1, 0, 0, 0, time.UTC)
+
+	batch := []outbox.UsageEvent{
+		{EventID: "ev-1", RequestID: "req-1", ConsumerID: "alice", Capability: "chat-default", InputTokens: 100, OutputTokens: 50, Cost: 300, FinishedAt: day1},
+		{EventID: "ev-1", RequestID: "req-1", ConsumerID: "alice", Capability: "chat-default", InputTokens: 100, OutputTokens: 50, Cost: 300, FinishedAt: day1}, // intra-batch dup
+		{EventID: "ev-2", RequestID: "req-2", ConsumerID: "alice", Capability: "chat-default", InputTokens: 40, OutputTokens: 10, Cost: 0, FinishedAt: day1},    // zero-cost call
+		{EventID: "ev-3", RequestID: "req-3", ConsumerID: "alice", Capability: "embed-default", InputTokens: 20, OutputTokens: 0, Cost: 10, FinishedAt: day2},
+	}
+
+	applied, err := rollup.ApplyBatch(ctx, db, "gw-rollup", batch)
+	if err != nil || applied != 3 {
+		t.Fatalf("first ApplyBatch: applied=%d (want 3) err=%v", applied, err)
+	}
+
+	// Replaying the same batch must deduplicate via gw.processed_events and apply 0 new rows.
+	applied2, err := rollup.ApplyBatch(ctx, db, "gw-rollup", batch)
+	if err != nil || applied2 != 0 {
+		t.Fatalf("duplicate ApplyBatch: applied=%d (want 0) err=%v", applied2, err)
+	}
+
+	items, err := rollup.QueryDaily(ctx, db, "alice", "2026-11-25")
+	if err != nil || len(items) != 1 {
+		t.Fatalf("QueryDaily day1: items=%+v err=%v", items, err)
+	}
+	got := items[0]
+	if got.ConsumerID != "alice" || got.Day != "2026-11-25" || got.Capability != "chat-default" ||
+		got.Calls != 2 || got.InputTokens != 140 || got.OutputTokens != 60 || got.Cost != 300 {
+		t.Fatalf("unexpected day1 usage: %+v", got)
+	}
+
+	allItems, err := rollup.QueryDaily(ctx, db, "alice", "")
+	if err != nil || len(allItems) != 2 {
+		t.Fatalf("QueryDaily all days: items=%+v err=%v", allItems, err)
+	}
+}

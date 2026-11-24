@@ -15,7 +15,12 @@ import (
 	"github.com/tsukisic/gateway/internal/ledger"
 	"github.com/tsukisic/gateway/internal/protocol"
 	"github.com/tsukisic/gateway/internal/requestid"
+	"github.com/tsukisic/gateway/internal/rollup"
 )
+
+type UsageDailyList struct {
+	Items []rollup.DailyUsage `json:"items"`
+}
 
 type RequestList struct {
 	Items      []ledger.Request `json:"items"`
@@ -150,6 +155,42 @@ func (h *Handler) GetRequest(w http.ResponseWriter, r *http.Request, id string) 
 }
 func (h *Handler) GetCapabilities(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, h.capabilities)
+}
+
+func (h *Handler) GetUsage(w http.ResponseWriter, r *http.Request) {
+	var consumerID, day string
+	for field, values := range r.URL.Query() {
+		if len(values) != 1 || values[0] == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid query parameter", "field": field})
+			return
+		}
+		switch field {
+		case "consumer_id":
+			if !parseText(values[0], &consumerID) {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid query parameter", "field": field})
+				return
+			}
+		case "day":
+			if len(values[0]) != 10 {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid query parameter", "field": field})
+				return
+			}
+			if _, err := time.Parse("2006-01-02", values[0]); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid query parameter", "field": field})
+				return
+			}
+			day = values[0]
+		default:
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid query parameter", "field": field})
+			return
+		}
+	}
+	items, err := rollup.QueryDaily(r.Context(), h.ledger.DB(), consumerID, day)
+	if err != nil {
+		h.queryFailed(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, UsageDailyList{Items: items})
 }
 func capabilitiesFrom(cfg config.Config) Capabilities {
 	result := Capabilities{Upstreams: []Upstream{}, Capabilities: []Capability{}}
