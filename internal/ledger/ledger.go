@@ -18,8 +18,9 @@ import (
 )
 
 const (
-	WriteTimeout   = 5 * time.Second
-	sweepBatchSize = 200
+	WriteTimeout          = 5 * time.Second
+	sweepBatchSize        = 200
+	sweepAdvisoryLockKey  = int64(0x67775f7377656570) // "gw_sweep"
 )
 
 // SettlementEvent carries the finalized usage and charge written inside the
@@ -69,6 +70,7 @@ type FinishResult struct {
 type SweepResult struct {
 	AdmittingAbandoned int
 	RunningAbandoned   int
+	Skipped            bool
 }
 
 type Ledger struct {
@@ -374,6 +376,36 @@ func (l *Ledger) Sweep(ctx context.Context, runningCutoff time.Time) error {
 	return err
 }
 
+// SweepWithAdvisoryLock acquires a session-level PostgreSQL advisory lock on a
+// dedicated connection from the underlying *sql.DB before running SweepWithCutoffs,
+// preventing concurrent worker instances from scanning the same overdue rows.
+// When another instance already holds the lock, it returns Skipped: true without error.
+func (l *Ledger) SweepWithAdvisoryLock(ctx context.Context, admittingCutoff, runningCutoff time.Time) (SweepResult, error) {
+	sqlDB, err := l.db.DB()
+	if err != nil {
+		return SweepResult{}, err
+	}
+	conn, err := sqlDB.Conn(ctx)
+	if err != nil {
+		return SweepResult{}, err
+	}
+	defer func() { _ = conn.Close() }()
+
+	var locked bool
+	if err := conn.QueryRowContext(ctx, tryAdvisoryLockSQL, sweepAdvisoryLockKey).Scan(&locked); err != nil {
+		return SweepResult{}, err
+	}
+	if !locked {
+		return SweepResult{Skipped: true}, nil
+	}
+	defer func() {
+		unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), WriteTimeout)
+		defer cancel()
+		_, _ = conn.ExecContext(unlockCtx, advisoryUnlockSQL, sweepAdvisoryLockKey)
+	}()
+	return l.SweepWithCutoffs(ctx, admittingCutoff, runningCutoff)
+}
+
 // SweepWithCutoffs abandons overdue admitting rows (at zero cost) and overdue
 // running rows (settling reserved_amount when positive). A zero cutoff skips
 // that state.
@@ -524,6 +556,16 @@ func (l *Ledger) Run(ctx context.Context, interval, maxAge time.Duration, log *s
 }
 
 func (l *Ledger) RunWithCutoffs(ctx context.Context, interval, admittingMaxAge, runningMaxAge time.Duration, log *slog.Logger) {
+	l.runLoop(ctx, interval, admittingMaxAge, runningMaxAge, false, log)
+}
+
+// RunWithAdvisoryLock runs the periodic request sweeper guarded by a session-level
+// PostgreSQL advisory lock so multiple worker instances do not duplicate scans.
+func (l *Ledger) RunWithAdvisoryLock(ctx context.Context, interval, admittingMaxAge, runningMaxAge time.Duration, log *slog.Logger) {
+	l.runLoop(ctx, interval, admittingMaxAge, runningMaxAge, true, log)
+}
+
+func (l *Ledger) runLoop(ctx context.Context, interval, admittingMaxAge, runningMaxAge time.Duration, useAdvisoryLock bool, log *slog.Logger) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -539,7 +581,13 @@ func (l *Ledger) RunWithCutoffs(ctx context.Context, interval, admittingMaxAge, 
 			if runningMaxAge > 0 {
 				runningCutoff = now.Add(-runningMaxAge)
 			}
-			if _, err := l.SweepWithCutoffs(sweepCtx, admittingCutoff, runningCutoff); err != nil && ctx.Err() == nil {
+			var err error
+			if useAdvisoryLock {
+				_, err = l.SweepWithAdvisoryLock(sweepCtx, admittingCutoff, runningCutoff)
+			} else {
+				_, err = l.SweepWithCutoffs(sweepCtx, admittingCutoff, runningCutoff)
+			}
+			if err != nil && ctx.Err() == nil {
 				log.Error("ledger sweep", "error", err)
 			}
 			cancel()

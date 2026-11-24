@@ -342,7 +342,9 @@ func (r *Rollup) PollOnce(ctx context.Context) (int, error) {
 			return
 		}
 		tp := topicPartition{topic: p.Topic, partition: p.Partition}
-		prefix, pending, pErr := r.ProcessPartition(ctx, p.Records)
+		batchCtx, batchCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*r.cfg.CommitTimeout)
+		prefix, pending, pErr := r.ProcessPartition(batchCtx, p.Records)
+		batchCancel()
 		if prefix != nil {
 			commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.cfg.CommitTimeout)
 			if cErr := r.consumer.CommitRecords(commitCtx, prefix); cErr != nil {

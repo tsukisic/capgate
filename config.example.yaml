@@ -119,3 +119,6 @@ lifecycle:
 #   settle_group: gw-settler
 #   rollup_group: gw-rollup
 #   settle_batch_size: 200
+#   reconcile_interval: 1m
+#   health_listen: ":8081" # 设为空字符串时禁用 worker 健康检查 HTTP 监听
+#   topic_partitions: 3

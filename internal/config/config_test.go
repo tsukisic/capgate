@@ -465,7 +465,10 @@ func TestSettlementKafkaWorkerConfigValidationAndEnv(t *testing.T) {
 			cfg.Worker.OutboxRetention != 168*time.Hour ||
 			cfg.Worker.SettleGroup != "gw-settler" ||
 			cfg.Worker.RollupGroup != "gw-rollup" ||
-			cfg.Worker.SettleBatchSize != 200 {
+			cfg.Worker.SettleBatchSize != 200 ||
+			cfg.Worker.ReconcileInterval != time.Minute ||
+			cfg.Worker.HealthListen != ":8081" ||
+			cfg.Worker.TopicPartitions != 3 {
 			t.Fatalf("unexpected defaults: settlement=%+v kafka=%+v worker=%+v", cfg.Settlement, cfg.Kafka, cfg.Worker)
 		}
 	})
@@ -486,6 +489,9 @@ func TestSettlementKafkaWorkerConfigValidationAndEnv(t *testing.T) {
 		t.Setenv("GW_WORKER_SETTLE_GROUP", "custom-settler")
 		t.Setenv("GW_WORKER_ROLLUP_GROUP", "custom-rollup")
 		t.Setenv("GW_WORKER_SETTLE_BATCH_SIZE", "100")
+		t.Setenv("GW_WORKER_RECONCILE_INTERVAL", "30s")
+		t.Setenv("GW_WORKER_HEALTH_LISTEN", "127.0.0.1:18081")
+		t.Setenv("GW_WORKER_TOPIC_PARTITIONS", "6")
 
 		cfg, err := Load(file)
 		if err != nil {
@@ -503,8 +509,17 @@ func TestSettlementKafkaWorkerConfigValidationAndEnv(t *testing.T) {
 			cfg.Worker.OutboxRetention != 24*time.Hour ||
 			cfg.Worker.SettleGroup != "custom-settler" ||
 			cfg.Worker.RollupGroup != "custom-rollup" ||
-			cfg.Worker.SettleBatchSize != 100 {
+			cfg.Worker.SettleBatchSize != 100 ||
+			cfg.Worker.ReconcileInterval != 30*time.Second ||
+			cfg.Worker.HealthListen != "127.0.0.1:18081" ||
+			cfg.Worker.TopicPartitions != 6 {
 			t.Fatalf("env override mismatch: settlement=%+v kafka=%+v worker=%+v", cfg.Settlement, cfg.Kafka, cfg.Worker)
+		}
+
+		t.Setenv("GW_WORKER_HEALTH_LISTEN", "")
+		cfg, err = Load(file)
+		if err != nil || cfg.Worker.HealthListen != "" {
+			t.Fatalf("empty GW_WORKER_HEALTH_LISTEN should disable health server, got %q err=%v", cfg.Worker.HealthListen, err)
 		}
 
 		t.Setenv("GW_KAFKA_BROKERS", "")
@@ -563,6 +578,11 @@ func TestSettlementKafkaWorkerConfigValidationAndEnv(t *testing.T) {
 		{"negative retention", "worker:\n  outbox_retention: -1h\n", "worker.outbox_retention"},
 		{"empty settle group", "worker:\n  settle_group: ''\n", "worker.settle_group"},
 		{"zero settle batch", "worker:\n  settle_batch_size: 0\n", "worker.settle_batch_size"},
+		{"zero reconcile interval", "worker:\n  reconcile_interval: 0s\n", "worker.reconcile_interval"},
+		{"overlong reconcile interval", "worker:\n  reconcile_interval: 2h\n", "worker.reconcile_interval"},
+		{"bad health listen", "worker:\n  health_listen: 'bad'\n", "worker.health_listen"},
+		{"bad health listen port", "worker:\n  health_listen: ':70000'\n", "worker.health_listen"},
+		{"zero topic partitions", "worker:\n  topic_partitions: 0\n", "worker.topic_partitions"},
 	} {
 		t.Run("invalid/"+tc.name, func(t *testing.T) {
 			file := filepath.Join(t.TempDir(), "config.yaml")

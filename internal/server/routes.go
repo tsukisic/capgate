@@ -18,6 +18,7 @@ import (
 	"github.com/tsukisic/gateway/internal/metrics"
 	"github.com/tsukisic/gateway/internal/outbox"
 	"github.com/tsukisic/gateway/internal/proxy"
+	"github.com/tsukisic/gateway/internal/reconcile"
 	"github.com/tsukisic/gateway/internal/route"
 	"github.com/tsukisic/gateway/internal/tools/kb"
 	"github.com/tsukisic/gateway/internal/upstreamslots"
@@ -104,7 +105,8 @@ func RegisterRoutesWithOptions(router *gin.Engine, cfg config.Config, db *gorm.D
 	}
 
 	management := router.Group("/admin", adminAuth)
-	RegisterAdmin(management, admin.New(accounting, cfg, log))
+	reconciler := reconcile.New(db, opts.Redis, admitter, reconcile.Config{}, log)
+	RegisterAdmin(management, admin.New(accounting, cfg, log).WithReconciler(reconciler))
 	kbRoutes := router.Group("/api/kb", Authenticate(client))
 	mcpRoutes := router.Group("/mcp", Authenticate(client))
 	v1Routes := router.Group("/v1", Authenticate(modelCaller))
