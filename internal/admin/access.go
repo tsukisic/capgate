@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
@@ -22,12 +23,19 @@ import (
 )
 
 type AccessHandler struct {
-	db  *gorm.DB
-	log *slog.Logger
+	db      *gorm.DB
+	log     *slog.Logger
+	onTopUp func(ctx context.Context, res wallet.TopUpResult)
 }
 
 func NewAccess(db *gorm.DB, log *slog.Logger) *AccessHandler {
 	return &AccessHandler{db: db, log: log}
+}
+
+// WithTopUpHook installs a post-commit callback invoked after wallet.TopUp succeeds.
+func (h *AccessHandler) WithTopUpHook(fn func(ctx context.Context, res wallet.TopUpResult)) *AccessHandler {
+	h.onTopUp = fn
+	return h
 }
 
 type projectInput struct {
@@ -246,6 +254,9 @@ func (h *AccessHandler) TopUpConsumer(w http.ResponseWriter, r *http.Request, co
 			h.databaseError(w, r, err)
 		}
 		return
+	}
+	if h.onTopUp != nil {
+		h.onTopUp(r.Context(), result)
 	}
 	status := http.StatusCreated
 	if result.Replayed {

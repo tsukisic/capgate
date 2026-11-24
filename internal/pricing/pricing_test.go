@@ -68,3 +68,51 @@ func TestSnapshotCopiesRates(t *testing.T) {
 		t.Fatalf("snapshot cost=%v, error=%v", cost, err)
 	}
 }
+
+func TestEstimateReserve(t *testing.T) {
+	tokenRates := NewSnapshot(Rates{
+		Currency:     "CNY",
+		InputPerMTok: 2_000_000,
+		OutputPerMTok: 8_000_000,
+	})
+	perCallRates := NewSnapshot(Rates{Currency: "CNY", PerCall: 1000})
+	unpriced := NewSnapshot(Rates{})
+
+	if unpriced.IsPriced() || unpriced.IsPerCall() {
+		t.Fatal("unpriced snapshot flags")
+	}
+	if !tokenRates.IsPriced() || tokenRates.IsPerCall() {
+		t.Fatal("token snapshot flags")
+	}
+	if !perCallRates.IsPriced() || !perCallRates.IsPerCall() {
+		t.Fatal("per-call snapshot flags")
+	}
+
+	for _, tc := range []struct {
+		name    string
+		snap    Snapshot
+		in, out int64
+		want    int64
+		wantErr bool
+	}{
+		{"unpriced", unpriced, 100, 4096, 0, false},
+		{"per call", perCallRates, 500, 0, 1000, false},
+		{"token exact", tokenRates, 10, 4, 52, false},
+		{"token ceil once", NewSnapshot(Rates{Currency: "CNY", InputPerMTok: 1, OutputPerMTok: 1}), 1, 1, 1, false},
+		{"negative input", tokenRates, -1, 10, 0, true},
+		{"negative output", tokenRates, 10, -1, 0, true},
+		{"max safe boundary", NewSnapshot(Rates{Currency: "CNY", InputPerMTok: 1_000_000}), MaxSafeAmount, 0, MaxSafeAmount, false},
+		{"overflow max safe", NewSnapshot(Rates{Currency: "CNY", InputPerMTok: 1_000_000, OutputPerMTok: 1}), MaxSafeAmount, 1, 0, true},
+		{"oversized per call", NewSnapshot(Rates{Currency: "CNY", PerCall: MaxSafeAmount + 1}), 0, 0, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := tc.snap.EstimateReserve(tc.in, tc.out)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err=%v wantErr=%t", err, tc.wantErr)
+			}
+			if got != tc.want {
+				t.Fatalf("got=%d want=%d", got, tc.want)
+			}
+		})
+	}
+}

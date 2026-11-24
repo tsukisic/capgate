@@ -1,16 +1,21 @@
 package server
 
 import (
+	"context"
 	"crypto/ed25519"
 	"log/slog"
 
 	"github.com/gin-gonic/gin"
+	"github.com/redis/go-redis/v9"
 	"github.com/tsukisic/gateway/internal/admin"
+	"github.com/tsukisic/gateway/internal/admission"
 	"github.com/tsukisic/gateway/internal/config"
 	"github.com/tsukisic/gateway/internal/consumerslots"
 	"github.com/tsukisic/gateway/internal/delegation"
+	"github.com/tsukisic/gateway/internal/entitlement"
 	"github.com/tsukisic/gateway/internal/identity"
 	"github.com/tsukisic/gateway/internal/ledger"
+	"github.com/tsukisic/gateway/internal/metrics"
 	"github.com/tsukisic/gateway/internal/proxy"
 	"github.com/tsukisic/gateway/internal/route"
 	"github.com/tsukisic/gateway/internal/tools/kb"
@@ -19,7 +24,17 @@ import (
 	"gorm.io/gorm"
 )
 
+// Options configures optional distributed dependencies for RegisterRoutesWithOptions.
+type Options struct {
+	Redis   *redis.Client
+	Metrics *metrics.Metrics
+}
+
 func RegisterRoutes(router *gin.Engine, cfg config.Config, db *gorm.DB, knowledge *kb.Client, accounting *ledger.Ledger, log *slog.Logger) {
+	RegisterRoutesWithOptions(router, cfg, db, knowledge, accounting, log, Options{})
+}
+
+func RegisterRoutesWithOptions(router *gin.Engine, cfg config.Config, db *gorm.DB, knowledge *kb.Client, accounting *ledger.Ledger, log *slog.Logger, opts Options) {
 	var client identity.Resolver = identity.DefaultResolver{StaticToken: cfg.Auth.StaticToken}
 	var modelCaller identity.Resolver = identity.DefaultResolver{
 		StaticToken: cfg.Auth.StaticToken, KBServiceToken: cfg.Auth.KBServiceToken,
@@ -29,11 +44,37 @@ func RegisterRoutes(router *gin.Engine, cfg config.Config, db *gorm.DB, knowledg
 	var signer *delegation.Signer
 	var verifier *delegation.Verifier
 	var slots consumerslots.ConsumerSlots
+	var admitter *admission.Admission
+	var entCache *entitlement.Cache
+
+	if opts.Redis != nil {
+		admitter = admission.New(opts.Redis, db, cfg.Redis, opts.Metrics, log)
+	}
+
 	if multiTenant {
-		client = identity.APIKeyResolver{DB: db}
-		modelCaller = identity.APIKeyResolver{DB: db, KBServiceToken: cfg.Auth.KBServiceToken}
+		if opts.Redis != nil {
+			redisCfg := cfg.Redis.WithDefaults()
+			keyCache := identity.NewAPIKeyCache(db, opts.Redis, identity.KeyCacheConfig{
+				L1TTL:                 redisCfg.EntitlementL1TTL,
+				NegativeKeyTTL:        redisCfg.NegativeKeyTTL,
+				NegativeKeyMaxEntries: redisCfg.NegativeKeyMaxEntries,
+				PGFallbackTimeout:     redisCfg.PGFallbackTimeout,
+			}, opts.Metrics)
+			client = keyCache.Resolver("")
+			modelCaller = keyCache.Resolver(cfg.Auth.KBServiceToken)
+			entCache = entitlement.NewCache(db, opts.Redis, entitlement.CacheConfig{
+				L1TTL:             redisCfg.EntitlementL1TTL,
+				L1Size:            redisCfg.EntitlementL1Size,
+				L2TTL:             redisCfg.EntitlementL2TTL,
+				PGFallbackTimeout: redisCfg.PGFallbackTimeout,
+			}, opts.Metrics)
+			slots = admitter.ConsumerSlots()
+		} else {
+			client = identity.APIKeyResolver{DB: db}
+			modelCaller = identity.APIKeyResolver{DB: db, KBServiceToken: cfg.Auth.KBServiceToken}
+			slots = consumerslots.New()
+		}
 		adminAuth = authenticateAdmin(cfg.Auth.AdminToken)
-		slots = consumerslots.New()
 		if len(cfg.Auth.Delegation.PrivateKey) == ed25519.PrivateKeySize {
 			var err error
 			signer, err = delegation.NewSigner(cfg.Auth.Delegation.KeyID, cfg.Auth.Delegation.PrivateKey)
@@ -56,17 +97,54 @@ func RegisterRoutes(router *gin.Engine, cfg config.Config, db *gorm.DB, knowledg
 	mcpRoutes := router.Group("/mcp", Authenticate(client))
 	v1Routes := router.Group("/v1", Authenticate(modelCaller))
 	if multiTenant {
-		accounting.SetSettlementHook(func(tx *gorm.DB, event ledger.SettlementEvent) error {
-			_, err := wallet.ChargeTx(tx, event.ConsumerID, event.RequestID, event.Cost)
-			return err
+		accounting.SetTransactionalSettlementHook(func(tx *gorm.DB, event ledger.SettlementEvent) (ledger.SettlementResult, error) {
+			res, err := wallet.ChargeTx(tx, event.ConsumerID, event.RequestID, event.Cost)
+			if err != nil {
+				return ledger.SettlementResult{}, err
+			}
+			return ledger.SettlementResult{
+				Balance: res.Balance,
+				Version: res.Version,
+				Applied: res.Applied,
+			}, nil
 		})
-		RegisterAdminAccess(management, admin.NewAccess(db, log))
-		load := loadEntitlement(db, log)
+		accessHandler := admin.NewAccess(db, log)
+		if admitter != nil {
+			accounting.SetPostSweepHook(func(ctx context.Context, event ledger.SettlementEvent, res ledger.SettlementResult) {
+				var bal, ver int64
+				if res.Applied {
+					bal, ver = res.Balance, res.Version
+				}
+				settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ledger.WriteTimeout)
+				defer cancel()
+				if err := admitter.Settle(settleCtx, event.ConsumerID, []string{event.RequestID}, bal, ver); err != nil {
+					log.Warn("redis post-sweep settle failed", "request_id", event.RequestID, "consumer_id", event.ConsumerID, "error", err)
+				}
+			})
+			accessHandler.WithTopUpHook(func(ctx context.Context, res wallet.TopUpResult) {
+				refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ledger.WriteTimeout)
+				defer cancel()
+				if err := admitter.RefreshBalance(refreshCtx, res.ConsumerID, res.Balance, res.Version); err != nil {
+					log.Warn("redis topup balance refresh failed", "consumer_id", res.ConsumerID, "error", err)
+				}
+			})
+		}
+		RegisterAdminAccess(management, accessHandler)
+		load := loadEntitlementWithCache(db, entCache, log)
 		kbRoutes.Use(load)
 		mcpRoutes.Use(load)
 		v1Routes.Use(verifyServiceDelegation(verifier, db, accounting, log), load)
 	}
 	registerKB(kbRoutes, knowledge, accounting, log, signer, slots)
 	registerMCP(mcpRoutes, knowledge, accounting, log, signer, slots)
-	NewV1(log, route.New(cfg), proxy.New(upstreamslots.New(cfg.Upstreams)), accounting).WithConsumerSlots(slots).Register(v1Routes)
+
+	forwarder := proxy.New(upstreamslots.New(cfg.Upstreams))
+	if admitter != nil {
+		forwarder.WithLeaseSlots(admitter.UpstreamSlots(cfg.Upstreams))
+	}
+	v1 := NewV1(log, route.New(cfg), forwarder, accounting).WithConsumerSlots(slots)
+	if multiTenant && admitter != nil {
+		v1.WithAdmission(admitter)
+	}
+	v1.Register(v1Routes)
 }

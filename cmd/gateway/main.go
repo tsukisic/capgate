@@ -10,8 +10,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/redis/go-redis/v9"
+	"github.com/tsukisic/gateway/internal/admission"
 	"github.com/tsukisic/gateway/internal/config"
 	"github.com/tsukisic/gateway/internal/ledger"
+	"github.com/tsukisic/gateway/internal/metrics"
 	"github.com/tsukisic/gateway/internal/pg"
 	"github.com/tsukisic/gateway/internal/server"
 	"github.com/tsukisic/gateway/internal/tools/kb"
@@ -32,9 +35,24 @@ func run(log *slog.Logger) error {
 		return err
 	}
 	defer func() { _ = pool.Close() }()
+
+	var rdb *redis.Client
+	readinessChecks := []func(context.Context) error{pool.PingContext}
+	if cfg.Redis.URL != "" {
+		rdb, err = admission.NewRedisClient(cfg.Redis)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rdb.Close() }()
+		readinessChecks = append(readinessChecks, func(ctx context.Context) error {
+			return rdb.Ping(ctx).Err()
+		})
+	}
+
 	lifecycle := server.NewLifecycle(cfg.Lifecycle.MaxRequestDuration)
 	defer lifecycle.CancelRequests()
-	router := server.New(log, lifecycle.Readiness(pool.PingContext))
+	m := metrics.New()
+	router := server.NewWithMetrics(log, lifecycle.Readiness(server.CompositePing(readinessChecks...)), m)
 	router.Use(lifecycle.Middleware())
 	accounting := ledger.New(db)
 	ui.Mount(router)
@@ -46,7 +64,10 @@ func run(log *slog.Logger) error {
 		}
 		defer func() { _ = knowledge.Close() }()
 	}
-	server.RegisterRoutes(router, cfg, db, knowledge, accounting, log)
+	server.RegisterRoutesWithOptions(router, cfg, db, knowledge, accounting, log, server.Options{
+		Redis:   rdb,
+		Metrics: m,
+	})
 	stopSweep := startSweeper(accounting, cfg, log)
 	defer stopSweep()
 	srv := &http.Server{

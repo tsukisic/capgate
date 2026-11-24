@@ -116,12 +116,24 @@ func verifyServiceDelegation(verifier *delegation.Verifier, db *gorm.DB, account
 }
 
 func loadEntitlement(db *gorm.DB, log *slog.Logger) gin.HandlerFunc {
+	return loadEntitlementWithCache(db, nil, log)
+}
+
+func loadEntitlementWithCache(db *gorm.DB, cache *entitlement.Cache, log *slog.Logger) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		ctx := c.Request.Context()
 		if entitlement.FromContext(ctx) != nil {
 			return
 		}
-		snapshot, err := entitlement.Load(ctx, db, identity.FromContext(ctx))
+		var (
+			snapshot *entitlement.Snapshot
+			err      error
+		)
+		if cache != nil {
+			snapshot, err = cache.Load(ctx, identity.FromContext(ctx))
+		} else {
+			snapshot, err = entitlement.Load(ctx, db, identity.FromContext(ctx))
+		}
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				c.AbortWithStatus(http.StatusUnauthorized)

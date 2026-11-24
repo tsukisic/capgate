@@ -12,6 +12,23 @@ type ConsumerSlots interface {
 	TryAcquire(ctx context.Context, key string, limit int) (release func(), ok bool)
 }
 
+// LeaseSlots extends ConsumerSlots for distributed lease backends that return a
+// lease-bound context and distinguish infrastructure errors (fail-closed 503)
+// from capacity rejections (429).
+type LeaseSlots interface {
+	AcquireLease(ctx context.Context, key string, limit int, scope string) (leaseCtx context.Context, release func(), ok bool, err error)
+}
+
+// Acquire obtains a slot using LeaseSlots when supported, falling back to
+// in-process TryAcquire otherwise.
+func Acquire(ctx context.Context, slots ConsumerSlots, key string, limit int, scope string) (context.Context, func(), bool, error) {
+	if ls, ok := slots.(LeaseSlots); ok {
+		return ls.AcquireLease(ctx, key, limit, scope)
+	}
+	release, ok := slots.TryAcquire(ctx, key, limit)
+	return ctx, release, ok, nil
+}
+
 // InMemory tracks in-flight slots within a single gateway process.
 type InMemory struct {
 	mu     sync.Mutex

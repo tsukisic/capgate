@@ -32,8 +32,16 @@ type upstreamSlots interface {
 	TryAcquire(upstream string) (release func(), acquired bool)
 }
 
+// UpstreamLeaseSlots extends upstream concurrency control for distributed lease
+// backends (e.g. Redis lease:up:{uid}) that bind attempt cancellation to lease
+// liveness and fail closed on backend errors.
+type UpstreamLeaseSlots interface {
+	AcquireUpstream(ctx context.Context, upstream string) (leaseCtx context.Context, release func(), acquired bool, err error)
+}
+
 type Proxy struct {
 	slots       upstreamSlots
+	leaseSlots  UpstreamLeaseSlots
 	client      *http.Client
 	idleTimeout time.Duration
 }
@@ -51,6 +59,20 @@ func New(slots upstreamSlots) *Proxy {
 	return &Proxy{slots: slots, client: client, idleTimeout: streamIdleTimeout}
 }
 
+// WithLeaseSlots configures a distributed lease-backed upstream slot limiter.
+func (p *Proxy) WithLeaseSlots(slots UpstreamLeaseSlots) *Proxy {
+	p.leaseSlots = slots
+	return p
+}
+
+func (p *Proxy) acquireUpstream(ctx context.Context, upstream string) (context.Context, func(), bool, error) {
+	if p.leaseSlots != nil {
+		return p.leaseSlots.AcquireUpstream(ctx, upstream)
+	}
+	release, acquired := p.slots.TryAcquire(upstream)
+	return ctx, release, acquired, nil
+}
+
 // forwardSameProtocol copies the upstream status and body and observes usage and timing.
 func (p *Proxy) forwardSameProtocol(w http.ResponseWriter, r *http.Request, c call.Call, candidate route.Candidate, body []byte, observeFrame func(sse.Frame)) call.Outcome {
 	var message string
@@ -63,7 +85,9 @@ func (p *Proxy) forwardSameProtocol(w http.ResponseWriter, r *http.Request, c ca
 		message = failureMessage
 		return status
 	})
-	out.ErrorMessage = message
+	if message != "" {
+		out.ErrorMessage = message
+	}
 	return out
 }
 
@@ -90,15 +114,24 @@ func (p *Proxy) attemptUpstream(r *http.Request, candidate route.Candidate, body
 }
 
 func finishAttempt(ctx context.Context, a call.Attempt) call.Outcome {
-	if errors.Is(context.Cause(ctx), call.ErrShutdown) {
+	cause := context.Cause(ctx)
+	var errMsg string
+	if errors.Is(cause, call.ErrShutdown) {
 		a.Status = call.StatusBrokenStream
+	} else if errors.Is(cause, call.ErrLeaseLost) {
+		if a.FirstOutputAt != nil {
+			a.Status = call.StatusBrokenStream
+		} else {
+			a.Status = call.StatusUpstreamError
+		}
+		errMsg = call.ErrLeaseLost.Error()
 	} else if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		a.Status = call.StatusRequestTimeout
 	} else if ctx.Err() != nil {
 		a.Status = call.StatusClientCanceled
 	}
 	a.EndedAt = time.Now()
-	return call.Outcome{Status: a.Status, Usage: a.Usage, FirstOutputAt: a.FirstOutputAt, EndedAt: a.EndedAt, Attempts: []call.Attempt{a}}
+	return call.Outcome{ErrorMessage: errMsg, Status: a.Status, Usage: a.Usage, FirstOutputAt: a.FirstOutputAt, EndedAt: a.EndedAt, Attempts: []call.Attempt{a}}
 }
 
 func newUpstreamRequest(ctx context.Context, candidate route.Candidate, body []byte) (*http.Request, call.Status) {
