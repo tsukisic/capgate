@@ -25,17 +25,18 @@ docker compose -f deploy/docker-compose.yml exec postgres psql -U gw -d gw -c 't
 
 Compose 等 ParadeDB（PG 17）健康，依次执行 `gw` 与 `kb` 迁移，再启动网关和知识库。数据库保存在 `pgdata` 卷中，知识库原文件存储目录挂载 `kbdata` 卷。网关经 Compose 网络连接 `kb:50051`，知识库 gRPC 端口只在该网络内监听。网关管理调用与知识库回调使用同一个内部服务令牌。网关与知识库就绪后，打开面板的「文档」上传 Markdown、纯文本、HTML 或带文字层的 PDF。任务进入 `done` 后，可以预览生效版本的切块、标题路径与可用页码。容器内使用镜像附带的 `config.example.yaml`，运行配置可挂载到 `/app/config.yaml`；`deploy/.env` 可选，供运行时环境变量使用。开发库用户名和密码均为 `gw`，数据库端口只绑定本机。
 
-### 双实例分布式运行（Redis + Nginx）
+### 双实例分布式运行（Redis + Kafka + Worker + Nginx）
 
-需要验证多实例共享准入与负载均衡排空时，使用独立的 [deploy/docker-compose.distributed.yml](deploy/docker-compose.distributed.yml)（保持单机 `deploy/docker-compose.yml` 零改动），启动 `postgres`、`redis`（`--maxmemory-policy noeviction`）、`migrate`、`gw-a`、`gw-b` 与 `nginx`（关闭流式缓冲、通过 `/app/gateway -healthcheck-url=http://127.0.0.1:8080/readyz` 就绪探针摘除）：
+需要验证多实例共享准入、异步批量结算、水位广播、定时对账与负载均衡排空时，使用独立的 [deploy/docker-compose.distributed.yml](deploy/docker-compose.distributed.yml)（保持单机 `deploy/docker-compose.yml` 零改动），启动 `postgres`、`redis`（`--maxmemory-policy noeviction`）、单节点 KRaft `kafka`（`apache/kafka:3.9.1`，默认 3 分区）、`migrate`、`worker`（启动自动建 topic、运行 `Relay`/`Settler`/`Rollup`/`Sweep`/`Reconcile` 并通过 `/app/worker -healthcheck-url=http://127.0.0.1:8081/readyz` 做就绪检查）、`gw-a`/`gw-b`（注入 `GW_INSTANCE_ID` 与 `GW_SETTLEMENT_MODE=async`）及 `nginx`（关闭流式缓冲、通过 `/app/gateway -healthcheck-url=http://127.0.0.1:8080/readyz` 就绪探针摘除）：
 
 ```bash
 docker compose -f deploy/docker-compose.distributed.yml up --build -d
 curl -i http://127.0.0.1:8080/nginx-health
 curl -i http://127.0.0.1:8080/readyz
+curl -i http://127.0.0.1:8080/admin/reconcile
 ```
 
-可选环境变量：`GW_CONFIG_PATH` 覆盖挂载到 `/app/config.yaml` 的配置文件路径，`GW_DISTRIBUTED_PORT`（默认 `8080`）、`GW_PG_PORT`（默认 `5432`）、`GW_BENCHSTUB_PORT`（默认 `19090`）调整宿主机监听端口。附加 `--profile bench` 可同步拉起本地可控压测桩 `benchstub`（`cmd/benchstub`）以在压测中剥离外网抖动。
+可选环境变量：`GW_CONFIG_PATH` 覆盖挂载到 `/app/config.yaml` 的配置文件路径，`GW_SETTLEMENT_MODE`（默认 `async`，可切回 `sync` 对照）、`GW_KAFKA_BROKERS`（默认 `kafka:9092`）、`GW_DISTRIBUTED_PORT`（默认 `8080`）、`GW_PG_PORT`（默认 `5432`）、`GW_BENCHSTUB_PORT`（默认 `19090`）调整运行参数与宿主机监听端口。附加 `--profile bench` 可同步拉起本地可控压测桩 `benchstub`（`cmd/benchstub`）以在压测中剥离外网抖动。
 
 ### 从 0.3.0 升级到 0.4.0
 
@@ -134,7 +135,7 @@ curl -N localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 | 路径 | 职责 |
 | --- | --- |
 | `cmd/gateway` | 配置、日志、连接池、`entitlement.v1` 广播订阅、HTTP 服务的显式组装、`-healthcheck-url` 探针子模式与停机 |
-| `cmd/worker` | Outbox Relay、分区串行批量 CTE 结算（Settler）与日汇总（Rollup）后台进程与优雅停机 |
+| `cmd/worker` | 启动自动建 topic，运行 Outbox Relay、分区串行批量 CTE 结算（Settler）、日汇总（Rollup）、带 `pg_try_advisory_lock` 的请求清扫与每分钟对账、轻量 `/healthz`/`/readyz` 监听及优雅停机 |
 | `cmd/benchstub` | 仅标准库的本地可控压测桩（Chat/Responses SSE 与非流式、embedding、rerank、延迟覆盖与 `/stats` 并发统计） |
 | `internal/config` | YAML、环境变量覆盖、类型解析与边界校验 |
 | `internal/call` | 调用、尝试与结构化 Outcome 契约 |
@@ -161,9 +162,10 @@ curl -N localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 | `internal/outbox/kafkatest` | 测试启动单节点 KRaft Kafka 容器与 topic 初始化助手 |
 | `internal/settle` | 按分区串行批量 CTE 钱包结算、`settle.lua` Redis 修复、连续前缀提交与确定性 DLQ |
 | `internal/rollup` | 独立消费组去重（`gw.processed_events`）累加 `gw.usage_daily` 与管理查询 |
+| `internal/reconcile` | 独立连接 `pg_try_advisory_lock` 防重扫对账任务（账实差、未结算终态、outbox 积压、DLQ 计数与 `SCAN` + `settle.lua` Redis 修复） |
 | `internal/requestid` | 请求 ID 的 context 存取 |
-| `internal/admin` | 请求列表、含子请求的详情、能力只读、日汇总查询与多租户管理（含事务性 `entitlement.v1` 出站、幂等充值、单条 DLQ 精确重放）JSON 接口 |
-| `internal/ledger` | 请求与尝试持久化、两段态与终态乐观锁、事务内结算钩子与过期清扫 |
+| `internal/admin` | 请求列表、含子请求的详情、能力只读、日汇总与对账查询（`/admin/reconcile`）及多租户管理（含事务性 `entitlement.v1` 出站、幂等充值、单条 DLQ 精确重放）JSON 接口 |
+| `internal/ledger` | 请求与尝试持久化、两段态与终态乐观锁、事务内结算钩子与带 `pg_try_advisory_lock` 的过期清扫 |
 | `internal/pg` | 单个 GORM 连接池 |
 | `internal/pg/pgtest` | 测试启动真实 PostgreSQL 并执行迁移 |
 | `internal/ui` | 嵌入静态资源、SPA 深层路径回落与 /ui 挂载 |

@@ -72,12 +72,15 @@ func (k KafkaConfig) WithDefaults() KafkaConfig {
 }
 
 type WorkerConfig struct {
-	RelayInterval   time.Duration `mapstructure:"relay_interval"`
-	RelayBatchSize  int           `mapstructure:"relay_batch_size"`
-	OutboxRetention time.Duration `mapstructure:"outbox_retention"`
-	SettleGroup     string        `mapstructure:"settle_group"`
-	RollupGroup     string        `mapstructure:"rollup_group"`
-	SettleBatchSize int           `mapstructure:"settle_batch_size"`
+	RelayInterval     time.Duration `mapstructure:"relay_interval"`
+	RelayBatchSize    int           `mapstructure:"relay_batch_size"`
+	OutboxRetention   time.Duration `mapstructure:"outbox_retention"`
+	SettleGroup       string        `mapstructure:"settle_group"`
+	RollupGroup       string        `mapstructure:"rollup_group"`
+	SettleBatchSize   int           `mapstructure:"settle_batch_size"`
+	ReconcileInterval time.Duration `mapstructure:"reconcile_interval"`
+	HealthListen      string        `mapstructure:"health_listen"`
+	TopicPartitions   int32         `mapstructure:"topic_partitions"`
 }
 
 // WithDefaults fills unset zero-valued WorkerConfig fields with production defaults.
@@ -99,6 +102,12 @@ func (w WorkerConfig) WithDefaults() WorkerConfig {
 	}
 	if w.SettleBatchSize == 0 {
 		w.SettleBatchSize = 200
+	}
+	if w.ReconcileInterval == 0 {
+		w.ReconcileInterval = time.Minute
+	}
+	if w.TopicPartitions == 0 {
+		w.TopicPartitions = 3
 	}
 	return w
 }
@@ -231,6 +240,9 @@ func Load(path string) (Config, error) {
 	v.SetDefault("worker.settle_group", "gw-settler")
 	v.SetDefault("worker.rollup_group", "gw-rollup")
 	v.SetDefault("worker.settle_batch_size", 200)
+	v.SetDefault("worker.reconcile_interval", "1m")
+	v.SetDefault("worker.health_listen", ":8081")
+	v.SetDefault("worker.topic_partitions", 3)
 	v.SetEnvPrefix("GW")
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
 	v.AllowEmptyEnv(true)
@@ -247,6 +259,7 @@ func Load(path string) (Config, error) {
 		"kafka.produce_timeout", "kafka.client_id",
 		"worker.relay_interval", "worker.relay_batch_size", "worker.outbox_retention",
 		"worker.settle_group", "worker.rollup_group", "worker.settle_batch_size",
+		"worker.reconcile_interval", "worker.health_listen", "worker.topic_partitions",
 	} {
 		if err := v.BindEnv(key); err != nil {
 			return cfg, err
@@ -482,6 +495,22 @@ func (c Config) validateWorker() error {
 	}
 	if w.SettleBatchSize <= 0 || w.SettleBatchSize > 10_000 {
 		return fmt.Errorf("worker.settle_batch_size: must be 1..10000")
+	}
+	if w.ReconcileInterval <= 0 || w.ReconcileInterval > time.Hour {
+		return fmt.Errorf("worker.reconcile_interval: must be positive and <=1h")
+	}
+	if w.HealthListen != "" {
+		_, port, err := net.SplitHostPort(w.HealthListen)
+		if err != nil {
+			return fmt.Errorf("worker.health_listen: expected host:port")
+		}
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return fmt.Errorf("worker.health_listen: port must be 1..65535")
+		}
+	}
+	if w.TopicPartitions <= 0 || w.TopicPartitions > 1024 {
+		return fmt.Errorf("worker.topic_partitions: must be 1..1024")
 	}
 	return nil
 }

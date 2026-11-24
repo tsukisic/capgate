@@ -61,3 +61,8 @@ SET status = ?,
 WHERE id = ? AND status = ?
 RETURNING consumer_id, reserved_amount, capability, kind, finished_at
 `
+
+const (
+	tryAdvisoryLockSQL = `SELECT pg_try_advisory_lock($1)`
+	advisoryUnlockSQL  = `SELECT pg_advisory_unlock($1)`
+)

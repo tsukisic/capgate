@@ -266,3 +266,54 @@ func testProxy(candidates []route.Candidate) *proxy.Proxy {
 	}
 	return proxy.New(upstreamslots.New(upstreams))
 }
+
+func TestSweepWithAdvisoryLockSkipsConcurrentWorker(t *testing.T) {
+	db := pgtest.Open(t)
+	ctx := t.Context()
+	l := New(db)
+
+	old := time.Now().Add(-time.Hour)
+	p := identity.Principal{ProjectID: "default", ConsumerID: "me"}
+	if err := l.StartAdmitting(ctx, call.Call{ID: "adv-adm-1", Protocol: protocol.ProtocolChat, Capability: "chat", StartedAt: old}, p, "", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold the sweep advisory lock on a separate dedicated connection.
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	holder, err := sqlDB.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = holder.Close() }()
+
+	var locked bool
+	if err := holder.QueryRowContext(ctx, tryAdvisoryLockSQL, sweepAdvisoryLockKey).Scan(&locked); err != nil || !locked {
+		t.Fatalf("holder failed to acquire sweep advisory lock: locked=%t err=%v", locked, err)
+	}
+
+	// While held, SweepWithAdvisoryLock must skip without sweeping.
+	res, err := l.SweepWithAdvisoryLock(ctx, time.Now().Add(-time.Minute), time.Now().Add(-time.Minute))
+	if err != nil || !res.Skipped || res.AdmittingAbandoned != 0 || res.RunningAbandoned != 0 {
+		t.Fatalf("expected skipped sweep while lock held, got res=%+v err=%v", res, err)
+	}
+
+	// Release lock on the same dedicated connection.
+	if _, err := holder.ExecContext(ctx, advisoryUnlockSQL, sweepAdvisoryLockKey); err != nil {
+		t.Fatal(err)
+	}
+
+	// Now SweepWithAdvisoryLock must acquire, sweep the overdue admitting row, and release.
+	res, err = l.SweepWithAdvisoryLock(ctx, time.Now().Add(-time.Minute), time.Now().Add(-time.Minute))
+	if err != nil || res.Skipped || res.AdmittingAbandoned != 1 {
+		t.Fatalf("expected sweep to abandon 1 admitting row, got res=%+v err=%v", res, err)
+	}
+
+	// Verify lock was released by acquiring it again on holder.
+	if err := holder.QueryRowContext(ctx, tryAdvisoryLockSQL, sweepAdvisoryLockKey).Scan(&locked); err != nil || !locked {
+		t.Fatalf("sweep advisory lock was not released: locked=%t err=%v", locked, err)
+	}
+	_, _ = holder.ExecContext(ctx, advisoryUnlockSQL, sweepAdvisoryLockKey)
+}

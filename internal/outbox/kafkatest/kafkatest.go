@@ -11,9 +11,75 @@ import (
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
 	"github.com/tsukisic/gateway/internal/outbox"
+	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kgo"
 )
 
 const kafkaImage = "apache/kafka:3.9.1"
+
+// Restartable controls a single-node KRaft Kafka container whose broker process
+// can be stopped and restarted cleanly while keeping the same host:port and KRaft log.
+type Restartable struct {
+	Brokers   []string
+	container testcontainers.Container
+	terminate func()
+}
+
+// StopBroker sends SIGTERM to the Kafka JVM inside the container and waits until
+// port 9092 stops accepting connections, simulating a real broker outage while
+// preserving on-disk KRaft logs and consumer group offsets.
+func (r *Restartable) StopBroker(t *testing.T) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	code, _, err := r.container.Exec(ctx, []string{"sh", "-c", "touch /tmp/kafka_paused"})
+	if err != nil || code != 0 {
+		t.Fatalf("pause kafka broker failed: code=%d err=%v", code, err)
+	}
+	deadline := time.Now().Add(25 * time.Second)
+	for time.Now().Before(deadline) {
+		c, _, execErr := r.container.Exec(ctx, []string{"sh", "-c", "[ ! -f /tmp/kafka_running ]"})
+		if execErr == nil && c == 0 {
+			return
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for kafka broker process to stop")
+}
+
+// StartBroker restarts the Kafka JVM inside the same container and waits until
+// metadata queries succeed again on the original broker address.
+func (r *Restartable) StartBroker(t *testing.T) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	code, _, err := r.container.Exec(ctx, []string{"sh", "-c", "rm -f /tmp/kafka_paused"})
+	if err != nil || code != 0 {
+		t.Fatalf("resume kafka broker failed: code=%d err=%v", code, err)
+	}
+	deadline := time.Now().Add(55 * time.Second)
+	for time.Now().Before(deadline) {
+		cl, err := kgo.NewClient(kgo.SeedBrokers(r.Brokers...))
+		if err == nil {
+			metaCtx, metaCancel := context.WithTimeout(ctx, 2*time.Second)
+			meta, mErr := kadm.NewClient(cl).Metadata(metaCtx)
+			metaCancel()
+			cl.Close()
+			if mErr == nil && len(meta.Brokers) > 0 {
+				return
+			}
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for kafka broker to restart and serve metadata")
+}
+
+// Terminate stops and removes the underlying container.
+func (r *Restartable) Terminate() {
+	if r.terminate != nil {
+		r.terminate()
+	}
+}
 
 // Start launches a single-node KRaft Kafka container and returns its broker addresses.
 func Start(t *testing.T) []string {
@@ -26,13 +92,42 @@ func Start(t *testing.T) []string {
 // addresses along with an explicit stop function for fault-injection tests.
 func StartControllable(t *testing.T) ([]string, func()) {
 	t.Helper()
+	r := StartRestartable(t)
+	return r.Brokers, r.Terminate
+}
+
+// StartRestartable launches a single-node KRaft Kafka container with broker-level
+// StopBroker / StartBroker controls for outage recovery tests.
+func StartRestartable(t *testing.T) *Restartable {
+	t.Helper()
 	ctx := context.Background()
+
+	supervisor := strings.Join([]string{
+		"while [ ! -f /tmp/testcontainers_start.sh ]; do sleep 0.1; done",
+		"while true; do",
+		"  if [ -f /tmp/kafka_paused ]; then rm -f /tmp/kafka_running; sleep 0.2; continue; fi",
+		"  touch /tmp/kafka_running",
+		"  sh /tmp/testcontainers_start.sh &",
+		"  pid=$!",
+		"  while kill -0 \"$pid\" 2>/dev/null; do",
+		"    if [ -f /tmp/kafka_paused ]; then",
+		"      kill -TERM \"$pid\" 2>/dev/null || true",
+		"      wait \"$pid\" 2>/dev/null || true",
+		"      break",
+		"    fi",
+		"    sleep 0.2",
+		"  done",
+		"  wait \"$pid\" 2>/dev/null || true",
+		"  rm -f /tmp/kafka_running",
+		"  sleep 0.2",
+		"done",
+	}, "\n")
 
 	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
 		Image:        kafkaImage,
 		ExposedPorts: []string{"9092/tcp"},
 		Entrypoint:   []string{"sh"},
-		Cmd:          []string{"-c", "while [ ! -f /tmp/testcontainers_start.sh ]; do sleep 0.1; done; sh /tmp/testcontainers_start.sh"},
+		Cmd:          []string{"-c", supervisor},
 		Env: map[string]string{
 			"KAFKA_NODE_ID":                                "1",
 			"KAFKA_PROCESS_ROLES":                          "broker,controller",
@@ -72,7 +167,7 @@ func StartControllable(t *testing.T) ([]string, func()) {
 	}
 
 	stopped := false
-	stop := func() {
+	terminate := func() {
 		if stopped {
 			return
 		}
@@ -81,7 +176,7 @@ func StartControllable(t *testing.T) ([]string, func()) {
 			t.Logf("terminate kafka container: %v", err)
 		}
 	}
-	t.Cleanup(stop)
+	t.Cleanup(terminate)
 
 	host, err := container.Host(ctx)
 	if err != nil {
@@ -95,7 +190,11 @@ func StartControllable(t *testing.T) ([]string, func()) {
 	if strings.TrimSpace(broker) == "" {
 		t.Fatal("empty kafka broker address")
 	}
-	return []string{broker}, stop
+	return &Restartable{
+		Brokers:   []string{broker},
+		container: container,
+		terminate: terminate,
+	}
 }
 
 // EnsureTopics creates topics with the given partition counts on the test broker.

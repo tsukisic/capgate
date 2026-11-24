@@ -13,6 +13,7 @@ func RegisterAdmin(r *gin.RouterGroup, handler *admin.Handler) {
 	})
 	r.GET("/capabilities", gin.WrapF(handler.GetCapabilities))
 	r.GET("/usage", gin.WrapF(handler.GetUsage))
+	r.GET("/reconcile", gin.WrapF(handler.GetReconcile))
 }
 
 func RegisterAdminAccess(r *gin.RouterGroup, handler *admin.AccessHandler) {

@@ -598,7 +598,11 @@ func (s *Settler) PollOnce(ctx context.Context) (processed int, err error) {
 			return
 		}
 		tp := topicPartition{topic: p.Topic, partition: p.Partition}
-		prefix, pending, pErr := s.ProcessPartition(ctx, p.Records)
+		// Detach batch execution from poll cancellation so a SIGTERM finishes
+		// the already-polled batch and commits its contiguous prefix cleanly.
+		batchCtx, batchCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*s.cfg.CommitTimeout)
+		prefix, pending, pErr := s.ProcessPartition(batchCtx, p.Records)
+		batchCancel()
 		if prefix != nil {
 			commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.cfg.CommitTimeout)
 			if cErr := s.consumer.CommitRecords(commitCtx, prefix); cErr != nil {

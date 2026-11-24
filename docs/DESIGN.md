@@ -132,9 +132,9 @@ HTTP 生命周期由 [server.Lifecycle](../internal/server/lifecycle.go) 持有�
 1. 标记为排空中，`/readyz` 改为返回 503，等待负载均衡摘除（默认 5s）。
 2. 调用 `http.Server.Shutdown`：停止接受新连接，等待在途请求结束。流式请求的 handler 返回前连接都算活跃，所以 Shutdown 会等它们输出完。
 3. 超过排空上限（默认 120s）后取消剩余请求的 `context`，已输出的请求按断流记为 `broken_after_output`，尚未输出的记为 `upstream_failed`。
-4. 0.1.0 等待 handler 完成独立限时记账后关闭 PG；清扫任务随停机取消并等待退出。0.3.0 的上游槽由候选循环随尝试退出释放。v1.2 由 Redis 租约接替，worker 停机另需停止拉取、处理完当前批次并按分区连续完成前缀提交 offset。
+4. 0.1.0 等待 handler 完成独立限时记账后关闭 PG；清扫任务随停机取消并等待退出。0.3.0 的上游槽由候选循环随尝试退出释放。v1.2 由 Redis 租约接替；`async` 模式下请求清扫由 [cmd/worker](../cmd/worker/main.go) 统一接管，worker 暴露轻量健康监听（`worker.health_listen`，默认 `:8081`，提供 `/healthz` 与检查 PG/Redis 的 `/readyz`）供 `-healthcheck-url` 探针检查，停机时停止拉取、完成当前 `Relay`/`Settler`/`Rollup`/`Sweep`/`Reconcile` 批次并按分区连续完成前缀提交 offset 后退出。
 
-[配置示例](../config.example.yaml) 维护生命周期默认值，[配置校验](../internal/config/) 维护允许范围。v1.2 起清扫年龄须留出 `max_request_duration + 落账宽限`，避免与正常结束的写库窗口冲突。Compose 的停机宽限覆盖就绪等待和排空时限；自定义这两个时限时同步调整 [单机 Compose](../deploy/docker-compose.yml) 与 [双实例分布式 Compose](../deploy/docker-compose.distributed.yml) 的宽限。distroless 网关容器通过 [网关入口](../cmd/gateway/main.go) 的 `-healthcheck-url` 探针子模式探测 `/readyz`，配合 [Nginx 配置](../deploy/nginx.conf)（关闭流式缓冲、仅在连接失败时切换实例）完成双实例负载均衡与排空。
+[配置示例](../config.example.yaml) 维护生命周期默认值，[配置校验](../internal/config/) 维护允许范围。v1.2 起清扫年龄须留出 `max_request_duration + 落账宽限`，避免与正常结束的写库窗口冲突。Compose 的停机宽限覆盖就绪等待和排空时限；自定义这两个时限时同步调整 [单机 Compose](../deploy/docker-compose.yml) 与 [双实例分布式 Compose](../deploy/docker-compose.distributed.yml) 的宽限。distroless 网关与 worker 容器分别通过 [网关入口](../cmd/gateway/main.go) 与 [Worker 入口](../cmd/worker/main.go) 的 `-healthcheck-url` 探针子模式探测 `/readyz`，配合 [Nginx 配置](../deploy/nginx.conf)（关闭流式缓冲、仅在连接失败时切换实例）完成双实例负载均衡与排空。
 
 ## 4. 协议层 [v1.0]
 
@@ -457,8 +457,8 @@ v1.2 完整结算流程的写入时机：
 - Redis 准入成功后条件更新 `admitting → running`，仅赢家允许发上游；若 `Sweep` 已赢则释放预留停止。
 - 请求结束时在事务首句以 `running` 抢终态，仅赢家插入 `attempts` 并插入 `usage.v1` outbox 事件。
 
-清扫任务（worker，由 `pg_try_advisory_lock` 防多实例重扫）：
-- 超时 `admitting` 行按 `admitting` 抢终态，收费 0；
+清扫任务（`async` 模式下由 [cmd/worker](../cmd/worker/main.go) 运行，经 [SweepWithAdvisoryLock](../internal/ledger/ledger.go) 在独立连接上以 `pg_try_advisory_lock` 防多实例重扫；`sync` 与 `single_user` 保留网关进程内清扫）：
+- 超时 `admitting` 行按 `admitting` 抢终态，收费 0 并核销 Redis `p:<rid>`；
 - 开始时间早于“最长请求时长 + 落账宽限”的 `running` 行按 `running` 抢终态标为 `abandoned`，按约定的未知用量政策结算并插入用量事件，随后由结算流程核销 Redis 挂起项。
 
 ### 7.1 `kb` schema [0.4.0]
@@ -555,7 +555,7 @@ key:{sha256}         STRING 鉴权摘要（含 entitlement_epoch）或 none（�
 
 结算与对账共用 `settle.lua`，单次原子执行同时删挂起项并刷余额，杜绝“已扣余额但挂起项复活”的少放行与“只删挂起项不刷余额”的多放行。重复投递即使 CTE `RETURNING` 为空，也按输入批次的 `(consumer_id, rid)` 读取最新余额执行 `settle.lua` 修复 Redis。
 
-**极端全灭边界**：本设计不做全 Redis `epoch` 关闸在线无损重建；Redis 发生极端全灭重建瞬间允许存在有界短暂漂移窗口，由每分钟对账任务（`pg_try_advisory_lock` 防多 worker 重扫）按 PG 权威流水收敛归零，混沌验收中如实记录窗口偏差与收敛时间。
+**极端全灭边界**：本设计不做全 Redis `epoch` 关闸在线无损重建；Redis 发生极端全灭重建瞬间允许存在有界短暂漂移窗口，由每分钟对账任务（实现见 [对账包](../internal/reconcile/reconcile.go) 与 [对账查询](../internal/reconcile/queries.go)，在独立 `*sql.Conn` 上以 `pg_try_advisory_lock` 防多 worker 重扫，并通过 `SCAN` 遍历 `wal:{*}` 调用共用 `settle.lua` 清理已结算/零成本终态/超宽限孤儿 `p:<rid>` 并单调刷新余额）按 PG 权威流水收敛归零，混沌验收中如实记录窗口偏差与收敛时间。
 
 ### 8.5 Redis 不可用
 
@@ -608,7 +608,7 @@ key:{sha256}         STRING 鉴权摘要（含 entitlement_epoch）或 none（�
 
 ### 9.7 Kafka 不可用
 
-网关热路径不直连 Kafka：停机期间请求照常完成并写入 `gw.outbox`，Redis `pending` 随挂起消耗累计，准入按 `balance − pending` 持续防透支；冷加载时同样把“已终态但尚无扣费流水”的应扣额纳入快照。恢复后按 4 项核对归零：outbox 积压归零、流水无重复、钱包余额等于充值减扣费、Redis 无残留 `p:<rid>`。权益变更在停 Kafka 期间按从禁用提交起算的 L1/L2 真实剩余 TTL 生效。
+网关热路径不直连 Kafka：停机期间请求照常完成并写入 `gw.outbox`，Redis `pending` 随挂起消耗累计，准入按 `balance − pending` 持续防透支；冷加载时同样把“已终态但尚无扣费流水”的应扣额纳入快照。恢复后按 4 项核对归零（可经 `GET /admin/reconcile` 观测与校验）：outbox 积压归零、流水无重复、钱包余额等于充值减扣费、Redis 无残留 `p:<rid>`。权益变更在停 Kafka 期间按从禁用提交起算的 L1/L2 真实剩余 TTL 生效。
 
 ## 10. 对外接口
 
@@ -652,7 +652,7 @@ key:{sha256}         STRING 鉴权摘要（含 entitlement_epoch）或 none（�
 | `POST /admin/consumers/{id}/grants`、`DELETE /admin/grants/{id}` | v1.1 | 授予、收回文档读写权限，同语句提升消费者权限版本 |
 | `POST /admin/consumers/{id}/topup` | v1.2 | 带调用方可重用 `Idempotency-Key` 充值流水并更新钱包（首次 `201 Created`，同键同额重放 `200 OK`，同键异额 `409 Conflict`）；接入 Redis 后随后刷缓存 |
 | `GET /admin/usage?consumer_id=&day=` | v1.2 | 读取 `usage_daily` |
-| `GET /admin/reconcile` | v1.2 | 暴露余额差、已终态未扣费请求数、outbox 积压数、死信数与 Redis 残留挂起项清理 |
+| `GET /admin/reconcile` | v1.2 | 默认只读返回余额差、已终态未扣费请求数、outbox 积压数、死信数（未重放/总数）与 Redis 残留挂起项统计；可选 `?repair=true` 经 `pg_try_advisory_lock` 触发一次共用 `settle.lua` 修复并返回修复后报告（实现见 [只读管理接口](../internal/admin/admin.go) 与 [对账包](../internal/reconcile/reconcile.go)） |
 | `POST /admin/dlq/{topic}/messages/{id}/replay` | v1.2 | 按原消息身份精确重放单条死信并留审计记录 |
 | `GET /admin/traces/{trace_id}` | v1.3 | 按项目隔离聚合一次 Trace 的调用树、检索漏斗、缓存命中与引用可追溯指标 |
 
@@ -689,7 +689,6 @@ key:{sha256}         STRING 鉴权摘要（含 entitlement_epoch）或 none（�
 
 | 版本 | 新增目录与职责 |
 | --- | --- |
-| v1.2 | `internal/reconcile/`（定时对账与 `/admin/reconcile`；`cmd/worker/`、`internal/outbox/`、`internal/settle/`、`internal/rollup/` 已落地，见包地图） |
 | v1.3 | `kb/kb_service/pipelines/`、`internal/observe/`、`web/src/pages/TraceDetail.tsx`（可版本化多域检索配置、旁路观测与引用可追溯闭环） |
 | v1.4 | `eval/`、`demo/`（固定集双基线评测、端到端对照与压测/混沌脚本，核心代码不变） |
 
@@ -706,7 +705,7 @@ v1.0 的验收见 [MVP.md](MVP.md) 第 2.4 节；压测中仅用本地可控 SSE
 - **网关附加延迟**：同一客户端直连 `cmd/benchstub` 与经网关对比**首个有效文本**延迟（P50/P99），分同协议/跨协议、热连接与并发档位。
 - **稳态准入与崩溃回收**：双实例 `gw-a`/`gw-b` 并发压测在 Redis 稳态下在途不超过上限；`kill -9 gw-a` 后 30s 内租约回收；滚动重启不断流。
 - **同步 vs 异步结算对照（三条时间线）**：因 `Dispatch` 在 `Finish` 前已向客户端交付首包，**不用 HTTP TTFT 衡量钱包行锁**。在相同开放环到达率下，对单热点钱包与分散钱包分别测量三条时间线（客户端完成、`handler/Finish` 完成、结算落库），对齐连接池与事务持久性，公开批大小分布、积压增长与停流排空时间；仅在取得可归属 PG 锁等待证据（如 `wait_event`）时标注“锁等待 P99”。
-- **三断点确定性混沌与 Kafka 停机**：锁定三个断点——① 准入后、发上游前；② PG 扣费提交后、Redis 修复前；③ DLQ 持久化确认后、源 offset 提交前；另跑 Kafka 停机 5 分钟持续流量。每项除排空后 4 项核对归零（outbox 积压=0、流水无重、余额与流水一致、Redis 无残留 `p:<rid>`）外，同时报告故障期最大超放/误拒与恢复耗时。
+- **三断点确定性混沌与 Kafka 停机**：锁定三个断点——① 准入后、发上游前；② PG 扣费提交后、Redis 修复前；③ DLQ 持久化确认后、源 offset 提交前（自动化确定性故障注入见 [chaos_test.go](../internal/server/chaos_test.go)）；另基于 [双实例分布式 Compose](../deploy/docker-compose.distributed.yml)（含单节点 KRaft `kafka` 与 `worker`）跑 Kafka 停机 5 分钟持续流量与双实例滚动重启。每项除排空后 4 项核对归零（outbox 积压=0、流水无重、余额与流水一致、Redis 无残留 `p:<rid>`）外，同时报告故障期最大超放/误拒与恢复耗时。
 - **缓存与撤权**：统计重复无效 Key 的负缓存命中率；验证双实例预热后禁用 Key `<1s` 两端同时拒绝，以及“挂起旧读 v7 撞禁用广播 v8 拒写”确定性测试；在固定路由下补 1 组只改变前缀字段的配对实验观察 `cached_tokens` 变化。
 
 ### 14.2 固定集检索与 Agentic RAG 联合评测 [v1.3 封存 / v1.4 出表]

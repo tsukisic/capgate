@@ -14,6 +14,7 @@ import (
 	"github.com/tsukisic/gateway/internal/config"
 	"github.com/tsukisic/gateway/internal/ledger"
 	"github.com/tsukisic/gateway/internal/protocol"
+	"github.com/tsukisic/gateway/internal/reconcile"
 	"github.com/tsukisic/gateway/internal/requestid"
 	"github.com/tsukisic/gateway/internal/rollup"
 )
@@ -113,10 +114,23 @@ type Handler struct {
 	ledger       *ledger.Ledger
 	log          *slog.Logger
 	capabilities Capabilities
+	reconciler   *reconcile.Reconciler
 }
 
 func New(l *ledger.Ledger, cfg config.Config, log *slog.Logger) *Handler {
-	return &Handler{ledger: l, log: log, capabilities: capabilitiesFrom(cfg)}
+	var rec *reconcile.Reconciler
+	if l != nil && l.DB() != nil {
+		rec = reconcile.New(l.DB(), nil, nil, reconcile.Config{}, log)
+	}
+	return &Handler{ledger: l, log: log, capabilities: capabilitiesFrom(cfg), reconciler: rec}
+}
+
+// WithReconciler attaches a Reconciler (with optional Redis/Admission clients) for GET /admin/reconcile.
+func (h *Handler) WithReconciler(r *reconcile.Reconciler) *Handler {
+	if r != nil {
+		h.reconciler = r
+	}
+	return h
 }
 func (h *Handler) queryFailed(w http.ResponseWriter, r *http.Request, err error) {
 	h.log.Error("admin request query failed", "error", err, "request_id", requestid.FromContext(r.Context()))
@@ -191,6 +205,44 @@ func (h *Handler) GetUsage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, UsageDailyList{Items: items})
+}
+
+func (h *Handler) GetReconcile(w http.ResponseWriter, r *http.Request) {
+	repair := false
+	for field, values := range r.URL.Query() {
+		if field != "repair" || len(values) != 1 || values[0] == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid query parameter", "field": field})
+			return
+		}
+		switch values[0] {
+		case "true":
+			repair = true
+		case "false":
+			repair = false
+		default:
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid query parameter", "field": field})
+			return
+		}
+	}
+	if h.reconciler == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "reconciler not configured"})
+		return
+	}
+	var (
+		report reconcile.Report
+		err    error
+	)
+	if repair {
+		report, err = h.reconciler.RunOnce(r.Context())
+	} else {
+		report, err = h.reconciler.Check(r.Context())
+	}
+	if err != nil {
+		h.log.Error("admin reconcile failed", "repair", repair, "error", err, "request_id", requestid.FromContext(r.Context()))
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "reconcile failed"})
+		return
+	}
+	writeJSON(w, http.StatusOK, report)
 }
 func capabilitiesFrom(cfg config.Config) Capabilities {
 	result := Capabilities{Upstreams: []Upstream{}, Capabilities: []Capability{}}

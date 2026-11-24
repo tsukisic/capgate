@@ -131,8 +131,13 @@ func run(log *slog.Logger) error {
 		APIKeyCache:      keyCache,
 		EntitlementCache: entCache,
 	})
-	stopSweep := startSweeper(accounting, cfg, log)
-	defer stopSweep()
+	stopSweep := func() {}
+	if cfg.Settlement.EffectiveMode() == config.SettlementAsync {
+		log.Info("in-process request sweeper disabled in async settlement mode; delegated to worker")
+	} else {
+		stopSweep = startSweeper(accounting, cfg, log)
+		defer stopSweep()
+	}
 	srv := &http.Server{
 		Addr:              cfg.Listen,
 		BaseContext:       lifecycle.BaseContext,
@@ -169,8 +174,11 @@ func startSweeper(accounting *ledger.Ledger, cfg config.Config, log *slog.Logger
 }
 
 func shutdown(srv *http.Server, lifecycle *server.Lifecycle, readinessWait, drainTimeout time.Duration, stopSweep func()) {
-	// DESIGN §3.1 step 1: withdraw readiness and allow routing to converge.
+	// DESIGN §3.1 step 1: withdraw readiness, stop advertising keep-alive so reverse
+	// proxies drain pooled connections cleanly before listener close, and wait for
+	// routing to converge.
 	lifecycle.StartDrain()
+	srv.SetKeepAlivesEnabled(false)
 	stopSweep()
 	time.Sleep(readinessWait)
 	// Step 2: stop accepting connections and drain in-flight responses.
