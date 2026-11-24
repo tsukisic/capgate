@@ -20,6 +20,7 @@ func RegisterAdminAccess(r *gin.RouterGroup, handler *admin.AccessHandler) {
 	r.PUT("/plans/:id", accessResource(handler.UpdatePlan))
 	r.POST("/consumers", gin.WrapF(handler.CreateConsumer))
 	r.POST("/consumers/:id/disable", accessResource(handler.DisableConsumer))
+	r.POST("/consumers/:id/topup", accessResource(handler.TopUpConsumer))
 	r.POST("/consumers/:id/keys", accessResource(handler.IssueKey))
 	r.DELETE("/keys/:id", accessResource(handler.RevokeKey))
 	r.POST("/consumers/:id/grants", accessResource(handler.AddGrant))

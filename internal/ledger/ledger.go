@@ -3,8 +3,10 @@ package ledger
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/tsukisic/gateway/internal/call"
@@ -15,11 +17,66 @@ import (
 	"gorm.io/gorm"
 )
 
-const WriteTimeout = 5 * time.Second
+const (
+	WriteTimeout   = 5 * time.Second
+	sweepBatchSize = 200
+)
 
-type Ledger struct{ db *gorm.DB }
+// SettlementEvent carries the finalized charge written inside the winning
+// Finish or Sweep PostgreSQL transaction.
+type SettlementEvent struct {
+	RequestID  string
+	ConsumerID string
+	Cost       int64
+}
+
+// SettlementHook executes inside the winning terminal transaction (synchronous
+// wallet debit in v1.2a, transactional outbox insert in v1.2b). Returning an
+// error rolls back the terminal state transition and attempts.
+type SettlementHook func(tx *gorm.DB, event SettlementEvent) error
+
+type FinishResult struct {
+	Won        bool
+	ConsumerID string
+	Cost       *int64
+}
+
+type SweepResult struct {
+	AdmittingAbandoned int
+	RunningAbandoned   int
+}
+
+type Ledger struct {
+	db     *gorm.DB
+	hookMu sync.RWMutex
+	settle SettlementHook
+
+	// Package-internal test synchronization points invoked while holding the row lock.
+	onFinishLocked       func()
+	onSweepRunningLocked func(id string)
+}
 
 func New(db *gorm.DB) *Ledger { return &Ledger{db: db} }
+
+// SetSettlementHook installs or replaces the settlement hook safely across goroutines.
+func (l *Ledger) SetSettlementHook(hook SettlementHook) {
+	l.hookMu.Lock()
+	l.settle = hook
+	l.hookMu.Unlock()
+}
+
+// WithSettlementHook installs hook on l and returns l for chaining.
+func (l *Ledger) WithSettlementHook(hook SettlementHook) *Ledger {
+	l.SetSettlementHook(hook)
+	return l
+}
+
+func (l *Ledger) settlementHook() SettlementHook {
+	l.hookMu.RLock()
+	hook := l.settle
+	l.hookMu.RUnlock()
+	return hook
+}
 
 func (l *Ledger) Owner(ctx context.Context, id string) (project, consumer string, err error) {
 	var row requestRow
@@ -31,19 +88,29 @@ func (l *Ledger) Owner(ctx context.Context, id string) (project, consumer string
 }
 
 func (l *Ledger) Start(ctx context.Context, c call.Call, p identity.Principal, client, trace string) error {
-	return l.start(ctx, c, p, client, trace, string(config.KindForProtocol(c.Protocol)))
+	return l.start(ctx, c, p, client, trace, string(config.KindForProtocol(c.Protocol)), call.RequestRunning)
+}
+
+// StartAdmitting records a request in the pre-upstream admitting state along with
+// its reserved micro-unit amount.
+func (l *Ledger) StartAdmitting(ctx context.Context, c call.Call, p identity.Principal, client, trace string) error {
+	kind := string(config.KindForProtocol(c.Protocol))
+	if c.Protocol == protocol.ProtocolMCP {
+		kind = "tool"
+	}
+	return l.start(ctx, c, p, client, trace, kind, call.RequestAdmitting)
 }
 
 func (l *Ledger) StartIngest(ctx context.Context, c call.Call, p identity.Principal, client, trace string) error {
-	return l.start(ctx, c, p, client, trace, "ingest")
+	return l.start(ctx, c, p, client, trace, "ingest", call.RequestRunning)
 }
 
 func (l *Ledger) StartTool(ctx context.Context, c call.Call, p identity.Principal, client, trace string) error {
 	c.Protocol = protocol.ProtocolMCP
-	return l.start(ctx, c, p, client, trace, "tool")
+	return l.start(ctx, c, p, client, trace, "tool", call.RequestRunning)
 }
 
-func (l *Ledger) start(ctx context.Context, c call.Call, p identity.Principal, client, trace, kind string) error {
+func (l *Ledger) start(ctx context.Context, c call.Call, p identity.Principal, client, trace, kind string, status call.RequestStatus) error {
 	row := requestRow{
 		ID:              c.ID,
 		ParentRequestID: p.ParentRequestID,
@@ -52,7 +119,8 @@ func (l *Ledger) start(ctx context.Context, c call.Call, p identity.Principal, c
 		TraceID:         &trace,
 		Capability:      c.Capability,
 		Stream:          c.Stream,
-		Status:          call.RequestRunning,
+		Status:          status,
+		ReservedAmount:  c.ReservedAmount,
 		UsageStatus:     new("unknown"),
 		StartedAt:       c.StartedAt,
 		ProjectID:       p.ProjectID,
@@ -71,32 +139,114 @@ func (l *Ledger) start(ctx context.Context, c call.Call, p identity.Principal, c
 	return l.db.WithContext(ctx).Create(&row).Error
 }
 
+// RejectAdmitting conditionally transitions an admitting request to rejected
+// with zero charge. It returns won=true only when this call claimed the terminal state.
+func (l *Ledger) RejectAdmitting(ctx context.Context, id, reason string) (bool, error) {
+	var rejectReason *string
+	if reason != "" {
+		rejectReason = &reason
+	}
+	var claimedID string
+	err := l.db.WithContext(ctx).Raw(rejectAdmittingSQL,
+		call.RequestRejected, rejectReason, id, call.RequestAdmitting,
+	).Row().Scan(&claimedID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// PromoteToRunning conditionally promotes an admitting request to running.
+// Only the caller receiving won=true is permitted to dispatch upstream.
+func (l *Ledger) PromoteToRunning(ctx context.Context, id string) (bool, error) {
+	var claimedID string
+	err := l.db.WithContext(ctx).Raw(promoteToRunningSQL,
+		call.RequestRunning, id, call.RequestAdmitting,
+	).Row().Scan(&claimedID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func (l *Ledger) Finish(c call.Call, out call.Outcome, price pricing.Snapshot) error {
+	_, err := l.FinishWithResult(c, out, price)
+	return err
+}
+
+func (l *Ledger) FinishWithResult(c call.Call, out call.Outcome, price pricing.Snapshot) (FinishResult, error) {
 	cost, pricingErr := price.Cost(out)
 	// Invalid upstream usage or an out-of-range charge still leaves a terminal
 	// record and attempts. The NULL cost can be investigated separately.
-	return errors.Join(l.finish(c, out, out.RequestStatus(), cost), pricingErr)
+	res, err := l.finish(c, out, out.RequestStatus(), cost)
+	return res, errors.Join(err, pricingErr)
 }
 
 // FinishWithoutAttempts records terminal state for a tool or upload.
 func (l *Ledger) FinishWithoutAttempts(c call.Call, status call.RequestStatus, endedAt time.Time) error {
+	_, err := l.FinishWithoutAttemptsWithResult(c, status, endedAt)
+	return err
+}
+
+func (l *Ledger) FinishWithoutAttemptsWithResult(c call.Call, status call.RequestStatus, endedAt time.Time) (FinishResult, error) {
 	return l.finish(c, call.Outcome{EndedAt: endedAt}, status, nil)
 }
 
-func (l *Ledger) finish(c call.Call, out call.Outcome, status call.RequestStatus, cost *int64) error {
+func (l *Ledger) finish(c call.Call, out call.Outcome, status call.RequestStatus, cost *int64) (FinishResult, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), WriteTimeout)
 	defer cancel()
-	return l.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+
+	var inputTokens, outputTokens, cachedTokens, reasoningTokens *int64
+	usageStatus := "unknown"
+	if out.Usage != nil {
+		inputTokens = &out.Usage.PromptTokens
+		outputTokens = &out.Usage.CompletionTokens
+		cachedTokens = out.Usage.CachedTokens
+		reasoningTokens = out.Usage.ReasoningTokens
+		usageStatus = "reported"
+	}
+	firstOutputMs := milliseconds(c.StartedAt, out.FirstOutputAt)
+	durationMs := out.EndedAt.Sub(c.StartedAt).Milliseconds()
+	hook := l.settlementHook()
+
+	var result FinishResult
+	err := l.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var consumerID string
+		var reservedAmount int64
+		// First statement in the transaction claims the terminal transition
+		// optimistically. Losers exit immediately without writing attempts or settling.
+		err := tx.Raw(finishRunningSQL,
+			status,
+			inputTokens, outputTokens, cachedTokens, reasoningTokens,
+			usageStatus, cost, firstOutputMs, durationMs, out.EndedAt,
+			c.ID, call.RequestRunning,
+		).Row().Scan(&consumerID, &reservedAmount)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if l.onFinishLocked != nil {
+			l.onFinishLocked()
+		}
+
 		attempts := make([]attemptRow, len(out.Attempts))
 		for i, a := range out.Attempts {
-			_, result, detail := a.Terminal()
+			_, outcome, detail := a.Terminal()
 			attempts[i] = attemptRow{
 				RequestID:     c.ID,
 				Seq:           i + 1,
 				UpstreamID:    a.Upstream,
 				UpstreamModel: new(a.Model),
 				ProtocolOut:   new(a.Protocol),
-				Outcome:       result,
+				Outcome:       outcome,
 				HTTPStatus:    new(a.HTTPStatus),
 				Error:         &detail,
 				FirstByteMs:   milliseconds(a.StartedAt, a.FirstByteAt),
@@ -110,26 +260,27 @@ func (l *Ledger) finish(c call.Call, out call.Outcome, status call.RequestStatus
 			}
 		}
 
-		terminal := requestRow{
-			Status:        status,
-			Cost:          cost,
-			UsageStatus:   new("unknown"),
-			FirstOutputMs: milliseconds(c.StartedAt, out.FirstOutputAt),
-			DurationMs:    new(out.EndedAt.Sub(c.StartedAt).Milliseconds()),
-			FinishedAt:    &out.EndedAt,
+		if hook != nil && cost != nil && *cost > 0 {
+			if err := hook(tx, SettlementEvent{
+				RequestID:  c.ID,
+				ConsumerID: consumerID,
+				Cost:       *cost,
+			}); err != nil {
+				return err
+			}
 		}
-		if out.Usage != nil {
-			terminal.InputTokens = &out.Usage.PromptTokens
-			terminal.OutputTokens = &out.Usage.CompletionTokens
-			terminal.CachedTokens = out.Usage.CachedTokens
-			terminal.ReasoningTokens = out.Usage.ReasoningTokens
-			terminal.UsageStatus = new("reported")
+
+		result = FinishResult{
+			Won:        true,
+			ConsumerID: consumerID,
+			Cost:       cost,
 		}
-		// Select the terminal columns so Updates also writes NULL and zero values.
-		return tx.Model(&requestRow{}).Where("id = ?", c.ID).
-			Select("status", "input_tokens", "output_tokens", "cached_tokens", "reasoning_tokens", "usage_status", "cost", "first_output_ms", "duration_ms", "finished_at").
-			Updates(&terminal).Error
+		return nil
 	})
+	if err != nil {
+		return FinishResult{}, err
+	}
+	return result, nil
 }
 
 func milliseconds(start time.Time, end *time.Time) *int64 {
@@ -139,12 +290,138 @@ func milliseconds(start time.Time, end *time.Time) *int64 {
 	return new(end.Sub(start).Milliseconds())
 }
 
-func (l *Ledger) Sweep(ctx context.Context, cutoff time.Time) error {
-	return l.db.WithContext(ctx).Exec(sweepSQL,
-		call.RequestAbandoned, call.RequestRunning, cutoff,
-	).Error
+// Sweep marks overdue running requests abandoned using runningCutoff.
+func (l *Ledger) Sweep(ctx context.Context, runningCutoff time.Time) error {
+	_, err := l.SweepWithCutoffs(ctx, time.Time{}, runningCutoff)
+	return err
 }
+
+// SweepWithCutoffs abandons overdue admitting rows (at zero cost) and overdue
+// running rows (settling reserved_amount when positive). A zero cutoff skips
+// that state.
+func (l *Ledger) SweepWithCutoffs(ctx context.Context, admittingCutoff, runningCutoff time.Time) (SweepResult, error) {
+	var result SweepResult
+	var errs []error
+
+	if !admittingCutoff.IsZero() {
+		n, err := l.sweepAdmitting(ctx, admittingCutoff)
+		result.AdmittingAbandoned = n
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if !runningCutoff.IsZero() {
+		n, err := l.sweepRunning(ctx, runningCutoff)
+		result.RunningAbandoned = n
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return result, errors.Join(errs...)
+}
+
+func (l *Ledger) sweepAdmitting(ctx context.Context, cutoff time.Time) (int, error) {
+	total := 0
+	for {
+		var ids []string
+		if err := l.db.WithContext(ctx).Raw(sweepCandidatesSQL, call.RequestAdmitting, cutoff, sweepBatchSize).Scan(&ids).Error; err != nil {
+			return total, err
+		}
+		if len(ids) == 0 {
+			return total, nil
+		}
+		var batchErrs []error
+		progressed := false
+		for _, id := range ids {
+			var claimedID string
+			err := l.db.WithContext(ctx).Raw(sweepAdmittingOneSQL,
+				call.RequestAbandoned, id, call.RequestAdmitting,
+			).Row().Scan(&claimedID)
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			if err != nil {
+				batchErrs = append(batchErrs, err)
+				continue
+			}
+			total++
+			progressed = true
+		}
+		if len(batchErrs) > 0 || len(ids) < sweepBatchSize || !progressed {
+			return total, errors.Join(batchErrs...)
+		}
+	}
+}
+
+func (l *Ledger) sweepRunning(ctx context.Context, cutoff time.Time) (int, error) {
+	hook := l.settlementHook()
+	total := 0
+	for {
+		var ids []string
+		if err := l.db.WithContext(ctx).Raw(sweepCandidatesSQL, call.RequestRunning, cutoff, sweepBatchSize).Scan(&ids).Error; err != nil {
+			return total, err
+		}
+		if len(ids) == 0 {
+			return total, nil
+		}
+		var batchErrs []error
+		progressed := false
+		for _, id := range ids {
+			won, err := l.sweepRunningOne(ctx, id, hook)
+			if err != nil {
+				batchErrs = append(batchErrs, err)
+				continue
+			}
+			if won {
+				total++
+				progressed = true
+			}
+		}
+		if len(batchErrs) > 0 || len(ids) < sweepBatchSize || !progressed {
+			return total, errors.Join(batchErrs...)
+		}
+	}
+}
+
+func (l *Ledger) sweepRunningOne(ctx context.Context, id string, hook SettlementHook) (bool, error) {
+	won := false
+	err := l.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var consumerID string
+		var reservedAmount int64
+		err := tx.Raw(sweepRunningOneSQL, call.RequestAbandoned, id, call.RequestRunning).
+			Row().Scan(&consumerID, &reservedAmount)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if l.onSweepRunningLocked != nil {
+			l.onSweepRunningLocked(id)
+		}
+		if hook != nil && reservedAmount > 0 {
+			if err := hook(tx, SettlementEvent{
+				RequestID:  id,
+				ConsumerID: consumerID,
+				Cost:       reservedAmount,
+			}); err != nil {
+				return err
+			}
+		}
+		won = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return won, nil
+}
+
 func (l *Ledger) Run(ctx context.Context, interval, maxAge time.Duration, log *slog.Logger) {
+	l.RunWithCutoffs(ctx, interval, 0, maxAge, log)
+}
+
+func (l *Ledger) RunWithCutoffs(ctx context.Context, interval, admittingMaxAge, runningMaxAge time.Duration, log *slog.Logger) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -153,7 +430,14 @@ func (l *Ledger) Run(ctx context.Context, interval, maxAge time.Duration, log *s
 			return
 		case now := <-ticker.C:
 			sweepCtx, cancel := context.WithTimeout(ctx, WriteTimeout)
-			if err := l.Sweep(sweepCtx, now.Add(-maxAge)); err != nil && ctx.Err() == nil {
+			var admittingCutoff, runningCutoff time.Time
+			if admittingMaxAge > 0 {
+				admittingCutoff = now.Add(-admittingMaxAge)
+			}
+			if runningMaxAge > 0 {
+				runningCutoff = now.Add(-runningMaxAge)
+			}
+			if _, err := l.SweepWithCutoffs(sweepCtx, admittingCutoff, runningCutoff); err != nil && ctx.Err() == nil {
 				log.Error("ledger sweep", "error", err)
 			}
 			cancel()

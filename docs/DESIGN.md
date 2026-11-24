@@ -425,31 +425,13 @@ API Key 明文仅在签发时返回，数据库保存 SHA-256 摘要和供识别
 
 请求与尝试表见 [请求迁移](../migrations/00002_requests.sql)。0.4.0 的上传账本以 `kind=ingest` 记录任务提交结果。知识库的 embedding 子请求通过 `parent_request_id` 关联上传请求，`caller_id` 写 `svc:kb`，项目与消费者继承父请求。普通请求的 `caller_id` 取消费者 ID。按父请求读取直接子请求使用 [父请求索引](../migrations/00003_requests_parent_index.sql)。`cost` 随请求终态写入，计费契约见 [模型](#61-模型-v10rerank-与微单位计费-v11)。`reserved_amount` 供 v1.2 预留与结算使用。`trace_id` 优先取 `X-Trace-Id`，缺省时兼容解析 W3C `traceparent`。
 
-`requests.status` 在 v1.0 使用 `running | ok | rejected | upstream_failed | broken_after_output | client_canceled | abandoned`，v1.2 起新增 `admitting` 区分“正在申请准入”与“已获准发上游”；`attempts.outcome` 使用 `ok | retryable_error | fatal_error | timeout | broken_after_output | canceled`。v1.2 起 `Finish` 与 `Sweep` 事务首句均须按预期前态执行 `UPDATE gw.requests ... WHERE id = $1 AND status = <预期前态> RETURNING ...`，仅赢家继续写入 `attempts` 与扣费/outbox 事件，输家回滚，杜绝双算与脏尝试。
+`requests.status` 在 v1.0 使用 `running | ok | rejected | upstream_failed | broken_after_output | client_canceled | abandoned`，v1.2 起新增 `admitting` 区分“正在申请准入”与“已获准发上游”；`attempts.outcome` 使用 `ok | retryable_error | fatal_error | timeout | broken_after_output | canceled`。v1.2 起 `Finish` 与 `Sweep` 事务首句均按预期前态执行 `UPDATE gw.requests ... WHERE id = $1 AND status = <预期前态> RETURNING ...`，仅赢家继续写入 `attempts` 并触发事务内结算钩子（1.2a 同步扣费接入 [wallet.ChargeTx](../internal/wallet/wallet.go)，1.2b 切换为写 `gw.outbox`），输家立即退出或回滚，杜绝双算与脏尝试；实现见 [账本写入](../internal/ledger/ledger.go) 与 [条件更新 SQL](../internal/ledger/queries.go)。
 
-以下为后续版本的数据模型：
+钱包表 `gw.wallets`、不可变流水表 `gw.wallet_entries`、存量消费者 `0` 余额回填与两段态清扫部分索引定义见 [钱包迁移](../migrations/00005_wallets.sql)，幂等充值、同事务扣费与账实不变量校验见 [钱包包](../internal/wallet/wallet.go)。新建消费者在 [管理写入](../internal/admin/access.go) 同一事务内初始化 `0` 余额钱包。`gw.wallet_entries` 按 `request_id` 唯一保证单请求至多扣费一次，按 `(consumer_id, idempotency_key)` 唯一保证充值幂等。
+
+以下为尚未落地的后续版本数据模型：
 
 ```sql
--- v1.2a
-CREATE TABLE gw.wallets (
-  consumer_id        text PRIMARY KEY REFERENCES gw.consumers(id),
-  balance            bigint NOT NULL,         -- 微单位
-  version            bigint NOT NULL DEFAULT 0,
-  updated_at         timestamptz NOT NULL DEFAULT now()
-);
-
--- 钱包流水：充值和扣费。扣费按 request_id 唯一，充值按 (consumer_id, idempotency_key) 唯一
-CREATE TABLE gw.wallet_entries (
-  id                 bigserial PRIMARY KEY,
-  consumer_id        text NOT NULL REFERENCES gw.consumers(id),
-  kind               text NOT NULL,           -- topup | charge | adjust
-  amount             bigint NOT NULL,         -- 充值为正，扣费为负
-  request_id         text UNIQUE,
-  idempotency_key    text,
-  created_at         timestamptz NOT NULL DEFAULT now(),
-  UNIQUE (consumer_id, idempotency_key)
-);
-
 -- v1.2b
 CREATE TABLE gw.outbox (
   id                 bigserial PRIMARY KEY,
@@ -746,13 +728,13 @@ COMMIT;
 | `POST /admin/consumers`、`POST /admin/consumers/{id}/disable` | v1.1 | 创建消费者（v1.2 起同事务建 0 余额钱包）；禁用并推高权限版本 |
 | `POST /admin/consumers/{id}/keys`、`DELETE /admin/keys/{id}` | v1.1 | 签发 Key（明文仅返回一次）、撤销并提升消费者权限版本 |
 | `POST /admin/consumers/{id}/grants`、`DELETE /admin/grants/{id}` | v1.1 | 授予、收回文档读写权限，同语句提升消费者权限版本 |
-| `POST /admin/consumers/{id}/topup` | v1.2 | 带调用方可重用 `Idempotency-Key` 充值流水并更新钱包，随后刷 Redis |
+| `POST /admin/consumers/{id}/topup` | v1.2 | 带调用方可重用 `Idempotency-Key` 充值流水并更新钱包（首次 `201 Created`，同键同额重放 `200 OK`，同键异额 `409 Conflict`）；接入 Redis 后随后刷缓存 |
 | `GET /admin/usage?consumer_id=&day=` | v1.2 | 读取 `usage_daily` |
 | `GET /admin/reconcile` | v1.2 | 暴露余额差、已终态未扣费请求数、outbox 积压数、死信数与 Redis 残留挂起项清理 |
 | `POST /admin/dlq/{topic}/messages/{id}/replay` | v1.2 | 按原消息身份精确重放单条死信并留审计记录 |
 | `GET /admin/traces/{trace_id}` | v1.3 | 按项目隔离聚合一次 Trace 的调用树、检索漏斗、缓存命中与引用可追溯指标 |
 
-管理写接口仅在 `api_key` 模式注册。创建消费者时必须使用同项目的套餐。签发响应包含 `key`、`id` 和 `prefix`，并使用 `Cache-Control: no-store`。接口与字段见 [管理写入](../internal/admin/access.go)。[只读接口](../internal/admin/admin.go)沿用原有 JSON 契约和前端 `satisfies` 夹具。
+管理写接口仅在 `api_key` 模式注册。创建消费者时必须使用同项目的套餐，并在同一事务中初始化 `0` 余额钱包。`POST /admin/consumers/{id}/topup` 要求单个有效 `Idempotency-Key` 头与正整数微单位 `amount`（校验 `0 < amount <= 2^53 - 1` 且充值后余额不溢出），拒绝服务身份与不存在消费者返回 `404`。签发响应包含 `key`、`id` 和 `prefix`，并使用 `Cache-Control: no-store`。接口与字段见 [管理写入](../internal/admin/access.go) 与 [钱包包](../internal/wallet/wallet.go)。[只读接口](../internal/admin/admin.go)沿用原有 JSON 契约和前端 `satisfies` 夹具。
 
 ## 11. 技术栈
 

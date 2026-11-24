@@ -17,6 +17,7 @@ import (
 	"github.com/tsukisic/gateway/internal/entitlement"
 	"github.com/tsukisic/gateway/internal/identity"
 	"github.com/tsukisic/gateway/internal/requestid"
+	"github.com/tsukisic/gateway/internal/wallet"
 	"gorm.io/gorm"
 )
 
@@ -50,6 +51,10 @@ type consumerInput struct {
 	PlanID    string `json:"plan_id"`
 	Name      string `json:"name"`
 	Kind      string `json:"kind"`
+}
+
+type topUpInput struct {
+	Amount *int64 `json:"amount"`
 }
 
 var resourceID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`)
@@ -194,12 +199,59 @@ func (h *AccessHandler) CreateConsumer(w http.ResponseWriter, r *http.Request) {
 		accessError(w, http.StatusBadRequest, "valid id, project_id, plan_id, name and consumer kind are required")
 		return
 	}
-	if h.exec(w, r, `
-		INSERT INTO gw.consumers (id, project_id, plan_id, kind, name)
-		SELECT ?, project_id, id, ?, ? FROM gw.plans WHERE id = ? AND project_id = ?`,
-		input.ID, input.Kind, input.Name, input.PlanID, input.ProjectID) {
-		writeJSON(w, http.StatusCreated, input)
+	err := h.db.WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
+		result := tx.Exec(`
+			INSERT INTO gw.consumers (id, project_id, plan_id, kind, name)
+			SELECT ?, project_id, id, ?, ? FROM gw.plans WHERE id = ? AND project_id = ?`,
+			input.ID, input.Kind, input.Name, input.PlanID, input.ProjectID)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			return sql.ErrNoRows
+		}
+		return tx.Exec(`INSERT INTO gw.wallets (consumer_id, balance) VALUES (?, 0)`, input.ID).Error
+	})
+	if err != nil {
+		h.databaseError(w, r, err)
+		return
 	}
+	writeJSON(w, http.StatusCreated, input)
+}
+
+func (h *AccessHandler) TopUpConsumer(w http.ResponseWriter, r *http.Request, consumerID string) {
+	keys := r.Header.Values("Idempotency-Key")
+	if len(keys) != 1 || !wallet.ValidIdempotencyKey(keys[0]) {
+		accessError(w, http.StatusBadRequest, "a single valid Idempotency-Key header is required")
+		return
+	}
+	var input topUpInput
+	if !decodeAccess(w, r, &input) {
+		return
+	}
+	if input.Amount == nil {
+		accessError(w, http.StatusBadRequest, "positive integer amount is required")
+		return
+	}
+	result, err := wallet.TopUp(r.Context(), h.db, consumerID, keys[0], *input.Amount)
+	if err != nil {
+		switch {
+		case errors.Is(err, wallet.ErrInvalidAmount), errors.Is(err, wallet.ErrInvalidIdempotencyKey), errors.Is(err, wallet.ErrBalanceOverflow):
+			accessError(w, http.StatusBadRequest, err.Error())
+		case errors.Is(err, wallet.ErrIdempotencyConflict):
+			accessError(w, http.StatusConflict, err.Error())
+		case errors.Is(err, wallet.ErrNotFound):
+			accessError(w, http.StatusNotFound, err.Error())
+		default:
+			h.databaseError(w, r, err)
+		}
+		return
+	}
+	status := http.StatusCreated
+	if result.Replayed {
+		status = http.StatusOK
+	}
+	writeJSON(w, status, result)
 }
 
 func (h *AccessHandler) DisableConsumer(w http.ResponseWriter, r *http.Request, id string) {

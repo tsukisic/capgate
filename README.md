@@ -139,9 +139,10 @@ curl -N localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 | `internal/entitlement` | 多租户套餐、文档授权快照与委托实时复核 |
 | `internal/delegation` | 单跳 EdDSA 委托令牌签发、验签、密钥轮换与三态 ACL 构造 |
 | `internal/pricing` | 微单位费率快照与计费计算 |
+| `internal/wallet` | 消费者钱包余额、幂等充值、同事务扣费与账实不变量校验 |
 | `internal/requestid` | 请求 ID 的 context 存取 |
-| `internal/admin` | 请求列表、含子请求的详情、能力只读与多租户管理 JSON 接口 |
-| `internal/ledger` | 请求与尝试持久化、过期 running 清扫 |
+| `internal/admin` | 请求列表、含子请求的详情、能力只读与多租户管理（含幂等充值）JSON 接口 |
+| `internal/ledger` | 请求与尝试持久化、两段态与终态乐观锁、事务内结算钩子与过期清扫 |
 | `internal/pg` | 单个 GORM 连接池 |
 | `internal/pg/pgtest` | 测试启动真实 PostgreSQL 并执行迁移 |
 | `internal/ui` | 嵌入静态资源、SPA 深层路径回落与 /ui 挂载 |

@@ -11,12 +11,13 @@ import (
 var ErrShutdown = errors.New("gateway shutdown")
 
 type Call struct {
-	Protocol   protocol.Protocol
-	ID         string
-	ToolCallID string
-	Capability string
-	Stream     bool
-	StartedAt  time.Time
+	Protocol       protocol.Protocol
+	ID             string
+	ToolCallID     string
+	Capability     string
+	Stream         bool
+	ReservedAmount int64
+	StartedAt      time.Time
 }
 
 type Usage struct {
@@ -86,6 +87,7 @@ const (
 type RequestStatus string
 
 const (
+	RequestAdmitting         RequestStatus = "admitting"
 	RequestRunning           RequestStatus = "running"
 	RequestOK                RequestStatus = "ok"
 	RequestRejected          RequestStatus = "rejected"

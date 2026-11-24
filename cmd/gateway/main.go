@@ -37,8 +37,6 @@ func run(log *slog.Logger) error {
 	router := server.New(log, lifecycle.Readiness(pool.PingContext))
 	router.Use(lifecycle.Middleware())
 	accounting := ledger.New(db)
-	stopSweep := startSweeper(accounting, cfg, log)
-	defer stopSweep()
 	ui.Mount(router)
 	var knowledge *kb.Client
 	if cfg.KB.Address != "" {
@@ -49,6 +47,8 @@ func run(log *slog.Logger) error {
 		defer func() { _ = knowledge.Close() }()
 	}
 	server.RegisterRoutes(router, cfg, db, knowledge, accounting, log)
+	stopSweep := startSweeper(accounting, cfg, log)
+	defer stopSweep()
 	srv := &http.Server{
 		Addr:              cfg.Listen,
 		BaseContext:       lifecycle.BaseContext,
@@ -73,7 +73,13 @@ func startSweeper(accounting *ledger.Ledger, cfg config.Config, log *slog.Logger
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		accounting.Run(ctx, cfg.Lifecycle.SweepInterval, cfg.Lifecycle.MaxRequestDuration, log)
+		accounting.RunWithCutoffs(
+			ctx,
+			cfg.Lifecycle.SweepInterval,
+			cfg.Lifecycle.AdmittingTimeout,
+			cfg.Lifecycle.MaxRequestDuration+cfg.Lifecycle.SweepGrace,
+			log,
+		)
 	}()
 	return func() { cancel(); <-done }
 }
