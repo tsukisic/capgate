@@ -104,7 +104,7 @@ gw 实例                                 Redis                    PostgreSQL   
       ├──── Redis ─────┤   租约、TPM、余额预留、两级权益水位缓存 [v1.2]
       │                │
       └── PostgreSQL ──┘   requests、attempts、request_observations、plans/keys/grants、
-              │            wallets、wallet_entries、outbox、usage_daily、processed_events
+              │            wallets、wallet_entries、outbox、usage_daily、processed_events、dlq_messages
               ▼  outbox relay [v1.2]
             Kafka  ── usage.v1 ──────▶ settler（分区批量扣余额）、rollup（日汇总）
                    ── entitlement.v1 ▶ 每个 gw 实例（独立 group，推高版本水位）
@@ -418,11 +418,11 @@ requests.protocol_in 记录客户端入口协议，attempts.protocol_out 记录�
 
 一个 PostgreSQL 实例，`gw` schema 归网关和 worker 写。迁移用纯 SQL，执行方式和改表规则见第 7.2 节。
 
-各表的引入版本：v1.0 有 `projects`、`consumers`（只有默认行和 `svc:kb`）、`requests`、`attempts`，以及全部 `kb` 表；v1.1 加 `plans`、`api_keys`、`kb_grants` 及 `requests` 的 `cached_tokens`/`reasoning_tokens`/`tool_call_id`；v1.2 加 `wallets`、`wallet_entries`、`outbox`、`usage_daily`、`processed_events`；v1.3 加独立旁路表 `request_observations`。归属列（`project_id`、`consumer_id`）从 v1.0 起就在，加身份时不需要改表。
+各表的引入版本：v1.0 有 `projects`、`consumers`（只有默认行和 `svc:kb`）、`requests`、`attempts`，以及全部 `kb` 表；v1.1 加 `plans`、`api_keys`、`kb_grants` 及 `requests` 的 `cached_tokens`/`reasoning_tokens`/`tool_call_id`；v1.2 加 `wallets`、`wallet_entries`、`outbox`、`usage_daily`、`processed_events`、`dlq_messages`；v1.3 加独立旁路表 `request_observations`。归属列（`project_id`、`consumer_id`）从 v1.0 起就在，加身份时不需要改表。
 
 基础表 `projects`、`consumers` 与默认行定义见 [初始化迁移](../migrations/00001_init.sql)。[多租户迁移](../migrations/00004_auth_plans_grants.sql)创建套餐、API Key 和文档授权表，回填默认消费者套餐并为 `plan_id` 建立外键与必填约束，同时预留请求计费与工具调用列。默认套餐覆盖示例配置的模型能力和内置 MCP 工具，服务套餐包含默认 embedding。文档授权由管理员显式签发。
 
-API Key 明文仅在签发时返回，数据库保存 SHA-256 摘要和供识别的前缀。文档授权每行保留 `(prefix, tag)` 配对语义，读授权多条取 OR 再与用户筛选取 AND，写授权只使用路径前缀。计划中的全 RPC 权检消费这些授权（§10.3）。
+API Key 明文仅在签发时返回，数据库保存 SHA-256 摘要和供识别的前缀。文档授权每行保留 `(prefix, tag)` 配对语义，读授权多条取 OR 再与用户筛选取 AND，写授权只使用路径前缀。全 RPC 权检消费这些授权（§10.3）。
 
 请求与尝试表见 [请求迁移](../migrations/00002_requests.sql)。0.4.0 的上传账本以 `kind=ingest` 记录任务提交结果。知识库的 embedding 子请求通过 `parent_request_id` 关联上传请求，`caller_id` 写 `svc:kb`，项目与消费者继承父请求。普通请求的 `caller_id` 取消费者 ID。按父请求读取直接子请求使用 [父请求索引](../migrations/00003_requests_parent_index.sql)。`cost` 随请求终态写入，计费契约见 [模型](#61-模型-v10rerank-与微单位计费-v11)。`reserved_amount` 供 v1.2 预留与结算使用。`trace_id` 优先取 `X-Trace-Id`，缺省时兼容解析 W3C `traceparent`。
 
@@ -539,7 +539,7 @@ key:{sha256}         STRING 鉴权摘要（含 entitlement_epoch）或 none（�
 | [`finalize.lua`](../internal/admission/lua/finalize.lua) | 请求结束事务提交后 | **单向状态机**：仅当 `p:<rid>` 仍存在且处于 `reserved` 时更新为 `finalized:<实际金额>`、`pending` 加差值并执行唯一一次 TPM 补差；若已被结算删除或已 `finalized` 则直接 noop，杜绝复活已结算预留 |
 | [`settle.lua`](../internal/admission/lua/settle.lua) | 1.2a 同步 `ChargeTx`/`Sweep`/`TopUp` 提交后；1.2b settler / reconcile | **共用结算脚本**：对批次每个 `rid`，存在则 `HDEL` 并扣减 `pending`；仅当 `incoming.version > existing.version` 且 `wal:{cid}` 已加载 `balance` 时刷新 `balance`/`version`，保留其他并发请求的 `p:*` |
 
-**失租处理**：续期返回失租或发生 Redis 故障时，[租约续期器](../internal/admission/lease.go) 以 [`call.ErrLeaseLost`](../internal/call/call.go) 主动 `cancel()` 取消本地上游调用并进入同一套终态竞争（输出前记 `upstream_failed`，已输出按 §6.1 断流与错误帧规则记 `broken_after_output`，不误记为 `client_canceled`），保持并发上限语义一致。极端进程暂停或网络分区下上游实际停止窗口超出网关控制。
+**失租处理**：续期返回失租或发生 Redis 故障时，[租约续期器](../internal/admission/lease.go) 以 [`call.ErrLeaseLost`](../internal/call/call.go) 主动 `cancel()` 取消本地上游调用并进入同一套终态竞争（输出前记 `upstream_failed`，已输出按 §4.1 断流与错误帧规则记 `broken_after_output`，不误记为 `client_canceled`），保持并发上限语义一致。极端进程暂停或网络分区下上游实际停止窗口超出网关控制。
 
 和秒杀扣库存的区别：并发槽是借出后必须归还的资源，归还方可能崩溃，所以每个占用带 TTL 由存活方续期、崩溃方由时间回收。litellm 的 `parallel_request_limiter_v3.py` 采用类似的槽登记表。
 
@@ -583,7 +583,7 @@ key:{sha256}         STRING 鉴权摘要（含 entitlement_epoch）或 none（�
 实现见 [Outbox 写入与事件契约](../internal/outbox/outbox.go)、[Relay 轮询与清理](../internal/outbox/relay.go)与 [SQL 定义](../internal/outbox/queries.go)，由 [Worker 入口](../cmd/worker/main.go) 常驻运行。
 
 - 单次周期在同一 PG 事务内用 `FOR UPDATE SKIP LOCKED` 按 `id` 升序领取至多 `worker.relay_batch_size`（默认 200）条未发布记录，经幂等 producer（`acks=all` + `kafka.produce_timeout`）同步等待 broker ack 后更新 `published_at` 并提交；多 worker 并行跑 relay 时互不重叠，发送失败回滚留待重试，发后提交前崩溃由下游幂等吸收重复。
-- 已发布行默认保留 `worker.outbox_retention`（7 天）后清理。
+- 已发布行采用定时批量 `DELETE` 清理（保持单表迁移简单，不按天分区），默认保留 `worker.outbox_retention`（7 天）。
 
 ### 9.4 Settler
 
@@ -744,6 +744,5 @@ v1.0 的验收见 [MVP.md](MVP.md) 第 2.4 节；压测中仅用本地可控 SSE
 
 ## 17. 待定事项
 
-- 预留额估算系数（字节数 / 3）在 v1.2 用真实请求校准。
-- outbox 已发布行的清理方式：定时 `DELETE` 还是按天分区整区删除。
+- 预留额估算系数（当前实现为字节数 / 3）在 v1.4 真实请求评测中校准。
 - 支持不同维度的 embedding 模型时，确定向量迁移采用新增列还是按模型分表。

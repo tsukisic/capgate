@@ -164,7 +164,7 @@ v1.1 额外锁定 **3 道正交接缝**，使 **v1.2（Track A 分布式管控�
 
 ### v1.2 分布式管控与异步结算（Track A）
 
-分连续两段 `1.2a → 1.2b` 推进，共用同一套钱包表、双实例 Compose 拓扑与 ~100 行本地可控 SSE 压测桩 `cmd/benchstub`（仅用于剥离外网抖动）。
+分连续两段 `1.2a → 1.2b` 推进，共用同一套钱包表、双实例 Compose 拓扑与仅标准库的本地可控 SSE 压测桩 `cmd/benchstub`（仅用于剥离外网抖动）。
 
 - **1.2a · Redis 原子准入、两段终态乐观锁与同步扣费基线**：
   - 迁移（`00005`）：`gw.wallets`、`gw.wallet_entries(request_id UNIQUE)`、`POST /admin/consumers/{id}/topup`（带调用方可重用 `Idempotency-Key`）。
@@ -173,7 +173,7 @@ v1.1 额外锁定 **3 道正交接缝**，使 **v1.2（Track A 分布式管控�
   - 务实冷加载与两级缓存：部署禁止钱包键淘汰（`noeviction`），Redis 不可用 fail-closed 返回 503；冷加载按 `consumer_id` 经 `singleflight` 在同一 PG 快照读余额、`running` 预留额及 `1.2b` 已终态未扣款应扣额，原子“仍缺失才安装”（不覆盖现存挂起项）。两级权益缓存 L1（继承 L2 剩余 TTL）→ L2（±10% 抖动）→ PG（设查询超时），配短 TTL 容量有界负缓存与每实例每键 `singleflight`。
   - 双实例运维与同步基线：Compose 增加 `redis`、拆 `gw-a`/`gw-b` + `nginx`；`/readyz` 增加 Redis 探针；暴露 `/metrics`；记录同步扣费下热点钱包与分散钱包的三条时间线基线及可重跑参数。
 - **1.2b · Outbox + Kafka 异步批量结算、单调水位广播与三断点混沌对账**：
-  - 迁移（`00006`）：`gw.outbox`、`gw.usage_daily`、`gw.processed_events`。
+  - 迁移（`00006`）：`gw.outbox`、`gw.usage_daily`、`gw.processed_events`、`gw.dlq_messages` 及权益单调序号 `gw.entitlement_epoch_seq`。
   - 热路径切换：`Finish` 与 `Sweep` 将同步扣钱包替换为同事务 `INSERT gw.outbox(topic='usage.v1', key=consumer_id)`。
   - 单向预留状态机：`p:<rid>` 仅单向流转 `reserved → finalized → deleted`，补差 Lua 仅更新仍存在且为 `reserved` 的项（已删 noop），settler 与 reconcile 共用 `settle.lua`（原子删本项 + 单调版本刷余额，重复消费亦按输入批次修复 Redis）。
   - `cmd/worker` + 单节点 KRaft Kafka（`franz-go`）：relay 用 `FOR UPDATE SKIP LOCKED` + 幂等 producer（`acks=all` + ack 超时）；settler 按 `consumer_id` 分区消费，批量 CTE 去重插入流水后按钱包汇总（校验更新钱包数等于涉及不同钱包数、扣款总额等于新流水和，缺钱包回滚），按每分区连续完成前缀提交 offset；确定性坏数据直进 DLQ（确认持久化后再推进源分区 offset），支持按原消息身份精确重放与审计；`rollup` 去重累加日汇总，`reconcile` 用 `pg_try_advisory_lock` 防重扫并暴露 `/admin/reconcile`。
