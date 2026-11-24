@@ -98,6 +98,9 @@ func Load(path string) (Config, error) {
 		if strings.TrimSpace(cfg.Auth.AdminToken) == "" {
 			return cfg, fmt.Errorf("auth.admin_token_env: must name a non-empty environment variable in api_key mode")
 		}
+		if cfg.Auth.KBServiceToken == DevelopmentKBServiceToken {
+			return cfg, fmt.Errorf("auth.kb_service_token_env: set KB_SERVICE_TOKEN in the Compose environment in api_key mode (or set %s when running directly)", cfg.Auth.KBServiceTokenEnv)
+		}
 		if cfg.Auth.AdminToken == cfg.Auth.KBServiceToken {
 			return cfg, fmt.Errorf("auth.admin_token_env: token must differ from the KB service token")
 		}

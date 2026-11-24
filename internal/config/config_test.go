@@ -186,4 +186,12 @@ func TestLoadAPIKeyAuth(t *testing.T) {
 			}
 		})
 	}
+	t.Run("api_key rejects development KB service token", func(t *testing.T) {
+		t.Setenv("GW_AUTH_MODE", AuthAPIKey)
+		t.Setenv("GW_AUTH_ADMIN_TOKEN_ENV", "TEST_ADMIN_TOKEN")
+		t.Setenv("TEST_SERVICE_TOKEN", DevelopmentKBServiceToken)
+		if _, err := Load(file); err == nil || !strings.Contains(err.Error(), "KB_SERVICE_TOKEN") {
+			t.Fatalf("expected development KB service token rejection, got %v", err)
+		}
+	})
 }
