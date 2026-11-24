@@ -27,6 +27,59 @@ const (
 	AuthAPIKey     = "api_key"
 )
 
+type RedisConfig struct {
+	URL                   string        `mapstructure:"url"`
+	DialTimeout           time.Duration `mapstructure:"dial_timeout"`
+	ReadTimeout           time.Duration `mapstructure:"read_timeout"`
+	WriteTimeout          time.Duration `mapstructure:"write_timeout"`
+	LeaseTTL              time.Duration `mapstructure:"lease_ttl"`
+	RenewInterval         time.Duration `mapstructure:"renew_interval"`
+	EntitlementL1TTL      time.Duration `mapstructure:"entitlement_l1_ttl"`
+	EntitlementL1Size     int           `mapstructure:"entitlement_l1_size"`
+	EntitlementL2TTL      time.Duration `mapstructure:"entitlement_l2_ttl"`
+	NegativeKeyTTL        time.Duration `mapstructure:"negative_key_ttl"`
+	NegativeKeyMaxEntries int           `mapstructure:"negative_key_max_entries"`
+	PGFallbackTimeout     time.Duration `mapstructure:"pg_fallback_timeout"`
+}
+
+// WithDefaults fills unset zero-valued RedisConfig fields with production defaults.
+func (r RedisConfig) WithDefaults() RedisConfig {
+	if r.DialTimeout == 0 {
+		r.DialTimeout = 2 * time.Second
+	}
+	if r.ReadTimeout == 0 {
+		r.ReadTimeout = 2 * time.Second
+	}
+	if r.WriteTimeout == 0 {
+		r.WriteTimeout = 2 * time.Second
+	}
+	if r.LeaseTTL == 0 {
+		r.LeaseTTL = 30 * time.Second
+	}
+	if r.RenewInterval == 0 {
+		r.RenewInterval = 10 * time.Second
+	}
+	if r.EntitlementL1TTL == 0 {
+		r.EntitlementL1TTL = 30 * time.Second
+	}
+	if r.EntitlementL1Size == 0 {
+		r.EntitlementL1Size = 4096
+	}
+	if r.EntitlementL2TTL == 0 {
+		r.EntitlementL2TTL = 10 * time.Minute
+	}
+	if r.NegativeKeyTTL == 0 {
+		r.NegativeKeyTTL = 60 * time.Second
+	}
+	if r.NegativeKeyMaxEntries == 0 {
+		r.NegativeKeyMaxEntries = 10000
+	}
+	if r.PGFallbackTimeout == 0 {
+		r.PGFallbackTimeout = 2 * time.Second
+	}
+	return r
+}
+
 type Config struct {
 	Lifecycle struct {
 		MaxRequestDuration time.Duration `mapstructure:"max_request_duration"`
@@ -36,6 +89,7 @@ type Config struct {
 		ReadinessWait      time.Duration `mapstructure:"readiness_wait"`
 		DrainTimeout       time.Duration `mapstructure:"drain_timeout"`
 	} `mapstructure:"lifecycle"`
+	Redis        RedisConfig  `mapstructure:"redis"`
 	Upstreams    []Upstream   `mapstructure:"upstreams"`
 	Capabilities []Capability `mapstructure:"capabilities"`
 	Listen       string       `mapstructure:"listen"`
@@ -73,6 +127,17 @@ func Load(path string) (Config, error) {
 	v.SetDefault("lifecycle.admitting_timeout", "2m")
 	v.SetDefault("lifecycle.readiness_wait", "5s")
 	v.SetDefault("lifecycle.drain_timeout", "120s")
+	v.SetDefault("redis.dial_timeout", "2s")
+	v.SetDefault("redis.read_timeout", "2s")
+	v.SetDefault("redis.write_timeout", "2s")
+	v.SetDefault("redis.lease_ttl", "30s")
+	v.SetDefault("redis.renew_interval", "10s")
+	v.SetDefault("redis.entitlement_l1_ttl", "30s")
+	v.SetDefault("redis.entitlement_l1_size", 4096)
+	v.SetDefault("redis.entitlement_l2_ttl", "10m")
+	v.SetDefault("redis.negative_key_ttl", "60s")
+	v.SetDefault("redis.negative_key_max_entries", 10000)
+	v.SetDefault("redis.pg_fallback_timeout", "2s")
 	v.SetEnvPrefix("GW")
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
 	v.AllowEmptyEnv(true)
@@ -80,6 +145,10 @@ func Load(path string) (Config, error) {
 		"listen", "database.url", "auth.static_token", "auth.mode", "auth.admin_token_env",
 		"auth.delegation.private_key_env", "auth.delegation.key_id", "auth.delegation.old_public_keys_env",
 		"kb.address",
+		"redis.url", "redis.dial_timeout", "redis.read_timeout", "redis.write_timeout",
+		"redis.lease_ttl", "redis.renew_interval",
+		"redis.entitlement_l1_ttl", "redis.entitlement_l1_size", "redis.entitlement_l2_ttl",
+		"redis.negative_key_ttl", "redis.negative_key_max_entries", "redis.pg_fallback_timeout",
 	} {
 		if err := v.BindEnv(key); err != nil {
 			return cfg, err
@@ -207,6 +276,59 @@ func (c Config) validate() error {
 	}
 	if c.Lifecycle.DrainTimeout <= 0 || c.Lifecycle.DrainTimeout > time.Hour {
 		return fmt.Errorf("lifecycle.drain_timeout: must be positive and <=1h")
+	}
+	if err := c.validateRedis(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (c Config) validateRedis() error {
+	r := c.Redis
+	if r.URL != "" {
+		u, err := url.Parse(r.URL)
+		if err != nil || u.Hostname() == "" || (u.Scheme != "redis" && u.Scheme != "rediss") {
+			return fmt.Errorf("redis.url: expected redis:// or rediss:// URL")
+		}
+		if portStr := u.Port(); portStr != "" {
+			n, err := strconv.Atoi(portStr)
+			if err != nil || n < 1 || n > 65535 {
+				return fmt.Errorf("redis.url: port must be 1..65535")
+			}
+		}
+	}
+	if r.DialTimeout <= 0 || r.DialTimeout > time.Minute {
+		return fmt.Errorf("redis.dial_timeout: must be positive and <=1m")
+	}
+	if r.ReadTimeout <= 0 || r.ReadTimeout > time.Minute {
+		return fmt.Errorf("redis.read_timeout: must be positive and <=1m")
+	}
+	if r.WriteTimeout <= 0 || r.WriteTimeout > time.Minute {
+		return fmt.Errorf("redis.write_timeout: must be positive and <=1m")
+	}
+	if r.LeaseTTL <= 0 || r.LeaseTTL > 10*time.Minute {
+		return fmt.Errorf("redis.lease_ttl: must be positive and <=10m")
+	}
+	if r.RenewInterval <= 0 || r.RenewInterval >= r.LeaseTTL {
+		return fmt.Errorf("redis.renew_interval: must be positive and < redis.lease_ttl")
+	}
+	if r.EntitlementL1TTL <= 0 || r.EntitlementL1TTL > time.Hour {
+		return fmt.Errorf("redis.entitlement_l1_ttl: must be positive and <=1h")
+	}
+	if r.EntitlementL1Size <= 0 || r.EntitlementL1Size > 1_000_000 {
+		return fmt.Errorf("redis.entitlement_l1_size: must be 1..1000000")
+	}
+	if r.EntitlementL2TTL <= 0 || r.EntitlementL2TTL > 24*time.Hour {
+		return fmt.Errorf("redis.entitlement_l2_ttl: must be positive and <=24h")
+	}
+	if r.NegativeKeyTTL <= 0 || r.NegativeKeyTTL > time.Hour {
+		return fmt.Errorf("redis.negative_key_ttl: must be positive and <=1h")
+	}
+	if r.NegativeKeyMaxEntries <= 0 || r.NegativeKeyMaxEntries > 10_000_000 {
+		return fmt.Errorf("redis.negative_key_max_entries: must be 1..10000000")
+	}
+	if r.PGFallbackTimeout <= 0 || r.PGFallbackTimeout > time.Minute {
+		return fmt.Errorf("redis.pg_fallback_timeout: must be positive and <=1m")
 	}
 	return nil
 }

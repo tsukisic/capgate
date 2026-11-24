@@ -54,12 +54,17 @@ func registerKB(r *gin.RouterGroup, client *kb.Client, accounting *ledger.Ledger
 				c.Next()
 				return
 			}
-			release, ok := slots.TryAcquire(ctx, access.SlotKey, access.SlotLimit)
+			leaseCtx, release, ok, err := consumerslots.Acquire(ctx, slots, access.SlotKey, access.SlotLimit, "consumer")
+			if err != nil {
+				c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "admission_unavailable"})
+				return
+			}
 			if !ok {
 				c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"error": "consumer concurrency limit exceeded"})
 				return
 			}
 			defer release()
+			c.Request = c.Request.WithContext(leaseCtx)
 			c.Next()
 		})
 	}

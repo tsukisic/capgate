@@ -8,7 +8,10 @@ import (
 	"github.com/tsukisic/gateway/internal/protocol"
 )
 
-var ErrShutdown = errors.New("gateway shutdown")
+var (
+	ErrShutdown  = errors.New("gateway shutdown")
+	ErrLeaseLost = errors.New("lease lost")
+)
 
 type Call struct {
 	Protocol       protocol.Protocol

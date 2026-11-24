@@ -75,7 +75,9 @@ func (p *Proxy) forwardCrossProtocol(r *http.Request, candidate route.Candidate,
 		}
 		return call.StatusSucceeded
 	})
-	out.ErrorMessage = message
+	if message != "" {
+		out.ErrorMessage = message
+	}
 	return out
 }
 

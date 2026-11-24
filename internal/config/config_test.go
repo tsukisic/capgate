@@ -364,3 +364,79 @@ capabilities:
 		})
 	}
 }
+
+func TestRedisConfigValidationAndEnv(t *testing.T) {
+	const base = "listen: ':8080'\ndatabase:\n  url: postgres://localhost/db\n"
+
+	t.Run("defaults when omitted", func(t *testing.T) {
+		file := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(file, []byte(base), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Redis.URL != "" ||
+			cfg.Redis.DialTimeout != 2*time.Second ||
+			cfg.Redis.ReadTimeout != 2*time.Second ||
+			cfg.Redis.WriteTimeout != 2*time.Second ||
+			cfg.Redis.LeaseTTL != 30*time.Second ||
+			cfg.Redis.RenewInterval != 10*time.Second ||
+			cfg.Redis.EntitlementL1TTL != 30*time.Second ||
+			cfg.Redis.EntitlementL1Size != 4096 ||
+			cfg.Redis.EntitlementL2TTL != 10*time.Minute ||
+			cfg.Redis.NegativeKeyTTL != 60*time.Second ||
+			cfg.Redis.NegativeKeyMaxEntries != 10000 ||
+			cfg.Redis.PGFallbackTimeout != 2*time.Second {
+			t.Fatalf("unexpected redis defaults: %+v", cfg.Redis)
+		}
+	})
+
+	t.Run("env overrides", func(t *testing.T) {
+		file := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(file, []byte(base), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GW_REDIS_URL", "rediss://redis.internal:6380/1")
+		t.Setenv("GW_REDIS_LEASE_TTL", "45s")
+		t.Setenv("GW_REDIS_RENEW_INTERVAL", "15s")
+		t.Setenv("GW_REDIS_NEGATIVE_KEY_MAX_ENTRIES", "500")
+		cfg, err := Load(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Redis.URL != "rediss://redis.internal:6380/1" ||
+			cfg.Redis.LeaseTTL != 45*time.Second ||
+			cfg.Redis.RenewInterval != 15*time.Second ||
+			cfg.Redis.NegativeKeyMaxEntries != 500 {
+			t.Fatalf("env override mismatch: %+v", cfg.Redis)
+		}
+	})
+
+	for _, tc := range []struct {
+		name, yaml, want string
+	}{
+		{"invalid scheme", "redis:\n  url: http://localhost:6379\n", "redis.url"},
+		{"missing host", "redis:\n  url: redis:///0\n", "redis.url"},
+		{"invalid port", "redis:\n  url: redis://localhost:70000/0\n", "redis.url"},
+		{"zero lease ttl", "redis:\n  lease_ttl: 0s\n", "redis.lease_ttl"},
+		{"overlong lease ttl", "redis:\n  lease_ttl: 11m\n", "redis.lease_ttl"},
+		{"renew >= lease", "redis:\n  lease_ttl: 10s\n  renew_interval: 10s\n", "redis.renew_interval"},
+		{"negative renew", "redis:\n  renew_interval: -1s\n", "redis.renew_interval"},
+		{"zero dial timeout", "redis:\n  dial_timeout: 0s\n", "redis.dial_timeout"},
+		{"zero l1 size", "redis:\n  entitlement_l1_size: 0\n", "redis.entitlement_l1_size"},
+		{"zero neg max", "redis:\n  negative_key_max_entries: 0\n", "redis.negative_key_max_entries"},
+		{"zero pg fallback", "redis:\n  pg_fallback_timeout: 0s\n", "redis.pg_fallback_timeout"},
+	} {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(file, []byte(base+tc.yaml), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Load(file); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want error containing %q, got %v", tc.want, err)
+			}
+		})
+	}
+}

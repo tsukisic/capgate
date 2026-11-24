@@ -35,7 +35,10 @@ const maxAttempts = 3
 
 type gatewayErrorCode string
 
-const gatewayErrorUpstreamCapacity gatewayErrorCode = "upstream_capacity"
+const (
+	gatewayErrorUpstreamCapacity     gatewayErrorCode = "upstream_capacity"
+	gatewayErrorAdmissionUnavailable gatewayErrorCode = "admission_unavailable"
+)
 
 // DispatchCandidates tries candidates in order within the attempt limit.
 // Once headers and body reach the client, it stops switching candidates.
@@ -52,18 +55,32 @@ func (p *Proxy) DispatchCandidates(w http.ResponseWriter, r *http.Request, c cal
 			break
 		}
 		// Acquire a slot before preparing an upstream attempt.
-		release, acquired := p.slots.TryAcquire(candidate.Upstream.ID)
+		leaseCtx, release, acquired, err := p.acquireUpstream(r.Context(), candidate.Upstream.ID)
+		if err != nil {
+			// Fail-closed when distributed admission backend is unavailable.
+			delivery = newBufferedResponse(w)
+			result = candidateResult{
+				Status:       call.StatusUpstreamError,
+				ErrorMessage: string(gatewayErrorAdmissionUnavailable),
+				EndedAt:      time.Now(),
+				errorCode:    gatewayErrorAdmissionUnavailable,
+			}
+			break
+		}
 		if !acquired {
 			continue
 		}
 		delivery = newBufferedResponse(w)
 		last = candidate
+		var leaseLost bool
 		result = func() candidateResult {
 			defer release()
-			return p.dispatchCandidate(delivery, r, c, candidate, request)
+			res := p.dispatchCandidate(delivery, r.WithContext(leaseCtx), c, candidate, request)
+			leaseLost = errors.Is(context.Cause(leaseCtx), call.ErrLeaseLost)
+			return res
 		}()
 		attempts = append(attempts, result.Attempts...)
-		if !continueCandidates(result.Outcome, delivery.phase == deliveryCommitted) {
+		if leaseLost || !continueCandidates(result.Outcome, delivery.phase == deliveryCommitted) {
 			break
 		}
 	}
@@ -78,6 +95,9 @@ func (p *Proxy) DispatchCandidates(w http.ResponseWriter, r *http.Request, c cal
 			result.ErrorMessage = string(gatewayErrorUpstreamCapacity)
 		case errors.Is(context.Cause(ctx), call.ErrShutdown):
 			result.Status = call.StatusGatewayShutdown
+		case errors.Is(context.Cause(ctx), call.ErrLeaseLost):
+			result.Status = call.StatusUpstreamError
+			result.ErrorMessage = call.ErrLeaseLost.Error()
 		case errors.Is(err, context.DeadlineExceeded):
 			result.Status = call.StatusRequestTimeout
 		default:
@@ -99,13 +119,15 @@ func (p *Proxy) DispatchCandidates(w http.ResponseWriter, r *http.Request, c cal
 	return result.Outcome
 }
 
-// clientGone reports that the client itself canceled the request. A request deadline or
-// gateway shutdown also cancels the context, but the client can still receive the final error.
+// clientGone reports that the client itself canceled the request. A request deadline,
+// gateway shutdown, or lease loss also cancels the context, but the client can still
+// receive the final error or stream error frame.
 func clientGone(ctx context.Context) bool {
 	if !errors.Is(ctx.Err(), context.Canceled) {
 		return false
 	}
-	return !errors.Is(context.Cause(ctx), call.ErrShutdown)
+	cause := context.Cause(ctx)
+	return !errors.Is(cause, call.ErrShutdown) && !errors.Is(cause, call.ErrLeaseLost)
 }
 
 // continueCandidates applies the attempt classification before discarding private output.
@@ -158,6 +180,9 @@ func finishDelivery(w http.ResponseWriter, delivery *bufferedResponse, c call.Ca
 	message := out.ErrorMessage
 	if message == "" {
 		message = string(out.Status)
+	}
+	if result.errorCode == gatewayErrorAdmissionUnavailable {
+		status, code = http.StatusServiceUnavailable, string(gatewayErrorAdmissionUnavailable)
 	}
 	if out.Status == call.StatusRejected {
 		status, code = http.StatusBadRequest, "invalid_request"

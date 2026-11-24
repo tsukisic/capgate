@@ -77,11 +77,15 @@ func (tools knowledgeTools) record(r *http.Request) mcp.Middleware {
 				return toolRejection("knowledge tool is not allowed by the consumer plan and grants"), nil
 			}
 			if tools.access != nil && tools.slots != nil {
-				release, ok := tools.slots.TryAcquire(ctx, tools.access.SlotKey, tools.access.SlotLimit)
+				leaseCtx, release, ok, err := consumerslots.Acquire(ctx, tools.slots, tools.access.SlotKey, tools.access.SlotLimit, "consumer")
+				if err != nil {
+					return toolRejection("admission_unavailable: admission service is unavailable"), nil
+				}
 				if !ok {
 					return toolRejection("consumer_concurrency: consumer concurrency limit exceeded"), nil
 				}
 				defer release()
+				ctx = leaseCtx
 			}
 			principal := identity.FromContext(r.Context())
 			id := requestid.FromContext(r.Context())

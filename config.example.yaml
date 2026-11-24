@@ -81,3 +81,19 @@ lifecycle:
   admitting_timeout: 2m
   readiness_wait: 5s
   drain_timeout: 120s
+
+# 可选 Redis 分布式准入、租约续期与两级权益缓存配置（默认留空，不配置时沿用单机进程内模式）。
+# 生产多实例部署须在 Redis 侧关闭淘汰策略（--maxmemory-policy noeviction）。
+# redis:
+#   url: redis://127.0.0.1:6379/0 # 可通过 GW_REDIS_URL 覆盖，支持 redis:// 与 rediss://
+#   dial_timeout: 2s
+#   read_timeout: 2s
+#   write_timeout: 2s
+#   lease_ttl: 30s
+#   renew_interval: 10s
+#   entitlement_l1_ttl: 30s
+#   entitlement_l1_size: 4096
+#   entitlement_l2_ttl: 10m
+#   negative_key_ttl: 60s
+#   negative_key_max_entries: 10000
+#   pg_fallback_timeout: 2s

@@ -122,7 +122,8 @@ gw 实例                                 Redis                    PostgreSQL   
 ### 3.1 健康检查与优雅停机 [v1.0；配合负载均衡排空 v1.2]
 
 - `/healthz`：进程存活即返回 200，供容器重启策略使用。
-- `/readyz`：0.1.0 检查 PG，探测超时为 2s；PG 可达返回 200，否则返回 503。0.1.0 排空时返回 503；v1.2 加入 Redis 探测，供负载均衡摘除实例。
+- `/readyz`：0.1.0 检查 PG，探测超时为 2s；PG 可达返回 200，否则返回 503。0.1.0 排空时返回 503；v1.2 起在配置 `redis.url` 后同时探测 Redis，任一不可达返回 503（实现见 [基础设施路由](../internal/server/server.go) 与 [网关入口](../cmd/gateway/main.go)）。
+- `/metrics`：v1.2 起暴露有限基数 Prometheus 指标（请求计数/耗时、准入结果、权益与 API Key 缓存、租约续期与失租、钱包冷加载，见 [指标包](../internal/metrics/metrics.go)）。
 
 HTTP 生命周期由 [server.Lifecycle](../internal/server/lifecycle.go) 持有排空状态、请求时限、根 context 和在途 handler 计数；[shutdown](../cmd/gateway/main.go) 按以下顺序协调停机。关闭连接后继续等待 handler 的独立限时记账完成，随后关闭连接池。
 
@@ -250,7 +251,7 @@ v1.1 起：
 
 ### 5.2 权益缓存与版本水位 [v1.2]
 
-权益 = 套餐能力与配额 + consumer 状态（是否禁用）+ Key 状态 + 文档授权。读取顺序：进程内 L1 LRU（继承 L2 剩余 TTL，上限 30s ±10%）→ L2 Redis `ent:{consumer_id}`（TTL 10min ±10%）→ PG（设明确查询超时以确保水位保留期覆盖在途回填）。
+权益 = 套餐能力与配额 + consumer 状态（是否禁用）+ Key 状态 + 文档授权。配置 `redis.url` 且处于 `api_key` 模式时启用两级缓存（未配置时直查 PG）：读取顺序为进程内 L1 LRU（继承 L2 剩余 TTL，上限 30s ±10%）→ L2 Redis `ent:{consumer_id}`（TTL 10min ±10%）→ PG（设明确查询超时 `redis.pg_fallback_timeout` 以确保水位保留期覆盖在途回填），每实例每键经 `singleflight` 合并回源。实现见 [两级权益缓存](../internal/entitlement/cache.go)、[API Key 缓存与有界负缓存](../internal/identity/cache.go) 与 [负缓存淘汰脚本](../internal/identity/lua/neg_key_set.lua)（通过 `key:neg:lru` 在 `noeviction` 下维持严格容量上限）；单调版本水位检查已预留 `WatermarkGuard` 接缝供 `1.2b` 接入。
 
 管理员修改套餐、禁用消费者、撤销 Key 或变更 `kb_grants` 时，在同一 PG 事务里提升单调事务性 `entitlement_epoch`（权限版本）并写入 `entitlement.v1` outbox 事件。每个持有 L1 缓存的网关实例以独立 consumer group（`gw-<instance_id>`）消费该 topic。收到事件后，**不是单纯 `DEL` 删空缓存，而是原地推高保留期 `≥ L2 TTL` 的版本水位（watermark）并淘汰旧值**；L1 与 L2 的回写逻辑（Redis Lua）仅在 `incoming.version >= watermark` 时才允许写入，防止“删缓存后在途旧读携带旧版本回填复活已撤销 Key”。
 
@@ -527,7 +528,7 @@ v1.2 完整结算流程的写入时机：
 
 ## 8. Redis [v1.2]
 
-Redis 存跨实例共享、会过期、可从 PG 重建的派生状态；PG 存事实。部署层面禁止钱包键独立淘汰（`noeviction`），任何分歧以 PG 为准修正。
+Redis 存跨实例共享、会过期、可从 PG 重建的派生状态；PG 存事实。部署层面禁止钱包键独立淘汰（`noeviction`），任何分歧以 PG 为准修正。可选配置段与超时/租约参数见 [配置示例](../config.example.yaml) 与 [配置校验](../internal/config/config.go)；准入与冷加载实现见 [准入包](../internal/admission/admission.go)、[租约续期器](../internal/admission/lease.go)、[脚本注册](../internal/admission/scripts.go) 与 [Lua 脚本目录](../internal/admission/lua/)，热路径两段态接入见 [入口流程](../internal/server/v1.go)。
 
 ### 8.1 键
 
@@ -538,8 +539,8 @@ wal:{cid}            HASH   balance, version, pending,                      钱�
 lease:up:{uid}       ZSET   member=lease_id  score=到期时间(ms)             上游账户并发租约
 rl:{cid}             HASH   tokens, ts                                      TPM 令牌桶
 ent:{cid}            STRING 权益 JSON（带 version），TTL 10min ± 抖动
-ent:wm:{scope}       STRING 单调版本水位（保留期 ≥ L2 TTL，防删空后旧读回填）
-key:{sha256}         STRING 消费者 id，或 none（不存在），TTL 60s（容量有界）
+ent:wm:{scope}       STRING 单调版本水位（1.2b，保留期 ≥ L2 TTL，防删空后旧读回填）
+key:{sha256}         STRING 鉴权摘要或 none（不存在），TTL 60s（配合 key:neg:lru 容量有界）
 ```
 
 `{cid}` 是 hash tag：同一消费者的租约、TPM 和钱包落在同一个 slot，准入脚本可以原子操作三者，迁到 Redis Cluster 同样成立。上游租约按另一个 slot 单独获取。钱包 `version` 与权益版本水位独立定义，互不混淆。
@@ -548,38 +549,25 @@ key:{sha256}         STRING 消费者 id，或 none（不存在），TTL 60s（�
 
 ### 8.2 准入脚本（一次原子执行）
 
-```text
-输入：lease:c:{cid}、rl:{cid}、wal:{cid}；lease_id、并发上限、TTL、TPM、估算 token 数、request_id、预留额、是否强制余额
-1. ZREMRANGEBYSCORE lease:c:{cid} -inf now
-2. ZCARD >= 并发上限                       → 返回 consumer_concurrency
-3. 令牌桶补充：tokens = min(TPM, tokens + (now - ts) × TPM / 60000)
-   tokens < 估算 token 数                  → 返回 tpm_exceeded（附带需要等待的毫秒数）
-4. 强制余额时：wal 缺少 balance 字段        → 返回 need_load
-              balance - pending < 预留额   → 返回 insufficient_balance
-5. ZADD lease:c:{cid} now+TTL lease_id
-6. tokens -= 估算 token 数；写回 tokens、ts
-7. HSET wal:{cid} p:<request_id> "reserved:<预留额>"；HINCRBY wal:{cid} pending 预留额
-```
+由 [`admit.lua`](../internal/admission/lua/admit.lua) 原子操作 `lease:c:{cid}`、`rl:{cid}`、`wal:{cid}`：依次清理过期租约并校验并发上限（`consumer_concurrency`）、校验并推算 TPM 令牌桶（`tpm_exceeded` 及需等待毫秒数）、在 `enforce_balance` 开启且预留额为正时检查钱包快照是否存在（`need_load`）与 `balance - pending >= reserve`（`insufficient_balance`）。所有检查全部通过后才写入租约、扣减令牌并写入 `p:<request_id>="reserved:<reserve>"` 与递增 `pending`，任何一步拒绝都不留下部分状态；脚本按 `request_id` 幂等，并对金额与 token 作 IEEE-754 53-bit 安全整数上界校验。
 
-所有检查都通过后才开始写，任何一步拒绝都不留下部分状态；`admit.lua` 按 `request_id` 幂等，并对金额作 IEEE-754 53-bit 安全整数上界校验。
-
-- 预留额 = 估算 token 数 × 准入锁定的价格快照。估算 token 数 = 请求体字节数 / 3 + `max_tokens`（未指定时取 4096，且仅在实际转发也强制相应上限时构成输出上界）；按次能力取单次价格。
-- `need_load` 务实冷加载：Go 侧按 `consumer_id` 走 `singleflight`，在**同一 PG 只读快照**中读取钱包 `balance`/`version`、`status='running'` 的预留额，以及 **1.2b 已终态但尚无 `wallet_entries` 扣费流水的应扣额**（`admitting` 行不统一加总），经 `load_wallet.lua` 原子“仅在 `balance` 仍缺失时安装”，不覆盖并发新写入的现存 `p:<rid>`，也不复活已结算项，随后重试准入。
+- 预留额由 [EstimateReserve](../internal/pricing/pricing.go) 按准入锁定的价格快照计算。估算 token 数 = 请求体字节数 / 3 + `max_tokens`（chat/responses 未指定时取 4096，并在 `enforce_balance` 开启时向转发请求注入对应输出上限使预留与实际转发一致；embedding/rerank 输出估算为 0，按次能力取单次价格）。
+- `need_load` 务实冷加载：Go 侧按 `consumer_id` 走 `singleflight`，在**同一 PG 只读快照（`REPEATABLE READ, READ ONLY`）**中读取钱包 `balance`/`version`、`status='running'` 的预留额，以及 **1.2b 已终态但尚无 `wallet_entries` 扣费流水的应扣额**（`admitting` 行不统一加总），经 [`load_wallet.lua`](../internal/admission/lua/load_wallet.lua) 原子“仅在 `balance` 仍缺失时安装”，不覆盖并发新写入的现存 `p:<rid>`，也不复活已结算项，随后重试准入。
 - TPM 和余额是同一个模式：准入时按估算扣，结束时按实际补差（至多一次）。
-- 拒绝时返回 429（`consumer_concurrency`、`tpm_exceeded`，后者带 `Retry-After`）或 402（`insufficient_balance`），错误体用 OpenAI 错误格式。
-- 委托子调用（第 5.3 节）两步准入：先取服务租约 `lease:c:{svc:kb}`，再做 `sub` 的 TPM 与余额预留；第二步失败时释放前者；第二步超时（结果未知）时按同一 `rid` 查询或幂等补偿，第一步回复丢失靠有界 TTL 回收。
+- 拒绝时返回 429（`consumer_concurrency`、`tpm_exceeded`，后者带向上取整秒且不少于 1 秒的 `Retry-After`）或 402（`insufficient_balance`），错误体用 OpenAI 错误格式。
+- 委托子调用（第 5.3 节）两步准入：先经 [`upstream_acquire.lua`](../internal/admission/lua/upstream_acquire.lua) 取服务租约 `lease:c:{svc:kb}`，再对 `sub` 执行不占并发槽的 `admit.lua`（TPM 与余额预留）；第二步明确失败时立即释放前者；第二步超时（结果未知）时释放服务槽并按同一 `rid` 做幂等清理补偿，随后 fail-closed 返回 503。
 
 ### 8.3 其余脚本
 
 | 脚本 | 时机 | 动作 |
 | --- | --- | --- |
-| 上游租约获取 | 每次 candidate attempt 前 | 清理过期成员，未满则 `ZADD`，满了返回 `upstream_capacity`，调用方换下一个候选 |
-| 续期 | 长流式与慢速非流式（embedding/rerank）每 TTL/3（10s） | **专用 Lua 脚本**：先校验 `ZSCORE` 存在且 `> redis_now`，满足才 `ZADD XX` 刷新并返回成功；已过期或已缺失返回失租状态（避免裸 `ZADD XX` 复活已过期成员） |
-| 释放 | 尝试结束 / 请求结束（`context.WithoutCancel`） | `ZREM` 自己的 `lease_id`，不删他人槽位 |
-| 结束补差 | 请求结束事务提交后 | **单向状态机**：仅当 `p:<rid>` 仍存在且处于 `reserved` 时更新为 `finalized:<实际金额>`、`pending` 加差值并执行唯一一次 TPM 补差；若已被 settler 删除则直接 noop，杜绝复活已结算预留 |
-| 结算与对账 | settler PG 事务提交后 / reconcile 清理时 | **共用 `settle.lua`**：对批次每个 `rid`，存在则 `HDEL` 并扣减 `pending`；仅当 `incoming.version > existing.version` 时刷新 `balance`/`version`，保留其他并发请求的 `p:*` |
+| [`upstream_acquire.lua`](../internal/admission/lua/upstream_acquire.lua) | 每次 candidate attempt 前（及委托服务槽、`/mcp`、`/api/kb`） | 清理过期成员，未满则 `ZADD`，满了返回 `upstream_capacity`，调用方换下一个候选；Redis 故障 fail-closed 返回 503 |
+| [`renew.lua`](../internal/admission/lua/renew.lua) | 长流式与慢速非流式（embedding/rerank）每 `renew_interval`（默认 10s） | **专用 Lua 脚本**：先校验 `ZSCORE` 存在且 `> redis_now`，满足才 `ZADD XX` 刷新并返回成功；已过期或已缺失返回失租状态（避免裸 `ZADD XX` 复活已过期成员） |
+| [`release.lua`](../internal/admission/lua/release.lua) | 尝试结束 / 请求结束（`context.WithoutCancel`） | `ZREM` 自己的 `lease_id`，不删他人槽位 |
+| [`finalize.lua`](../internal/admission/lua/finalize.lua) | 请求结束事务提交后 | **单向状态机**：仅当 `p:<rid>` 仍存在且处于 `reserved` 时更新为 `finalized:<实际金额>`、`pending` 加差值并执行唯一一次 TPM 补差；若已被结算删除或已 `finalized` 则直接 noop，杜绝复活已结算预留 |
+| [`settle.lua`](../internal/admission/lua/settle.lua) | 1.2a 同步 `ChargeTx`/`Sweep`/`TopUp` 提交后；1.2b settler / reconcile | **共用结算脚本**：对批次每个 `rid`，存在则 `HDEL` 并扣减 `pending`；仅当 `incoming.version > existing.version` 且 `wal:{cid}` 已加载 `balance` 时刷新 `balance`/`version`，保留其他并发请求的 `p:*` |
 
-**失租处理**：续期返回失租状态时，网关主动 `cancel()` 取消本地上游调用并进入同一套终态竞争（已发上游按 §6.1 断流/缺 usage 规则收尾），保持并发上限语义一致。极端进程暂停或网络分区下上游实际停止窗口超出网关控制。
+**失租处理**：续期返回失租或发生 Redis 故障时，[租约续期器](../internal/admission/lease.go) 以 [`call.ErrLeaseLost`](../internal/call/call.go) 主动 `cancel()` 取消本地上游调用并进入同一套终态竞争（输出前记 `upstream_failed`，已输出按 §6.1 断流与错误帧规则记 `broken_after_output`，不误记为 `client_canceled`），保持并发上限语义一致。极端进程暂停或网络分区下上游实际停止窗口超出网关控制。
 
 和秒杀扣库存的区别：并发槽是借出后必须归还的资源，归还方可能崩溃，所以每个占用带 TTL 由存活方续期、崩溃方由时间回收。litellm 的 `parallel_request_limiter_v3.py` 采用类似的槽登记表。
 

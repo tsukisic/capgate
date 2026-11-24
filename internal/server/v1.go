@@ -2,14 +2,17 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/tsukisic/gateway/internal/admission"
 	"github.com/tsukisic/gateway/internal/call"
 	"github.com/tsukisic/gateway/internal/config"
 	"github.com/tsukisic/gateway/internal/consumerslots"
@@ -22,7 +25,10 @@ import (
 	"github.com/tsukisic/gateway/internal/route"
 )
 
-const maxRequestBytes = 32 * 1024 * 1024
+const (
+	maxRequestBytes        = 32 * 1024 * 1024
+	defaultMaxOutputTokens = 4096
+)
 
 type V1 struct {
 	log        *slog.Logger
@@ -30,6 +36,7 @@ type V1 struct {
 	forwarder  *proxy.Proxy
 	accounting *ledger.Ledger
 	slots      consumerslots.ConsumerSlots
+	admission  *admission.Admission
 }
 
 func NewV1(log *slog.Logger, routes *route.Router, forwarder *proxy.Proxy, accounting *ledger.Ledger) *V1 {
@@ -38,6 +45,11 @@ func NewV1(log *slog.Logger, routes *route.Router, forwarder *proxy.Proxy, accou
 
 func (v *V1) WithConsumerSlots(slots consumerslots.ConsumerSlots) *V1 {
 	v.slots = slots
+	return v
+}
+
+func (v *V1) WithAdmission(admitter *admission.Admission) *V1 {
+	v.admission = admitter
 	return v
 }
 
@@ -96,6 +108,10 @@ func (v *V1) handleCall(parse func([]byte) (proxy.Request, string, error)) gin.H
 			protocol.WriteError(c.Writer, http.StatusBadRequest, "capability_kind_mismatch", message)
 			return
 		}
+		if v.admission != nil && access != nil {
+			v.handleAdmittedCall(c, body, request, capability, access)
+			return
+		}
 		if access != nil && v.slots != nil {
 			release, ok := v.slots.TryAcquire(ctx, access.SlotKey, access.SlotLimit)
 			if !ok {
@@ -120,4 +136,170 @@ func (v *V1) handleCall(parse func([]byte) (proxy.Request, string, error)) gin.H
 		}
 		v.log.InfoContext(context.WithoutCancel(ctx), "call", "request_id", invocation.ID, "capability", invocation.Capability, "status", outcome.RequestStatus())
 	}
+}
+
+func (v *V1) handleAdmittedCall(c *gin.Context, body []byte, request proxy.Request, capability route.Capability, access *entitlement.Snapshot) {
+	ctx := c.Request.Context()
+	principal := identity.FromContext(ctx)
+	price := capability.Price
+
+	inputEst := int64(len(body)) / 3
+	var maxOutputTokens int64
+	if request.Protocol == protocol.ProtocolChat || request.Protocol == protocol.ProtocolResponses {
+		if request.IR.MaxTokens > 0 {
+			maxOutputTokens = int64(request.IR.MaxTokens)
+		} else {
+			maxOutputTokens = defaultMaxOutputTokens
+			if access.Plan.EnforceBalance {
+				if err := applyDefaultMaxTokens(&request, defaultMaxOutputTokens); err != nil {
+					protocol.WriteError(c.Writer, http.StatusBadRequest, "invalid_request", err.Error())
+					return
+				}
+			}
+		}
+	}
+	estTokens := inputEst + maxOutputTokens
+	reserveAmount, err := price.EstimateReserve(inputEst, maxOutputTokens)
+	if err != nil {
+		protocol.WriteError(c.Writer, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+
+	var tpm int64
+	if access.Plan.TPM != nil && *access.Plan.TPM > 0 {
+		tpm = int64(*access.Plan.TPM)
+	}
+	delegated := principal.Kind == identity.KindService && principal.ParentRequestID != nil
+
+	invocation := call.Call{
+		ID:             requestid.FromContext(ctx),
+		Protocol:       request.Protocol,
+		Capability:     request.IR.Model,
+		Stream:         request.IR.Stream,
+		ReservedAmount: reserveAmount,
+		StartedAt:      time.Now(),
+	}
+	if err := v.accounting.StartAdmitting(ctx, invocation, principal, c.GetHeader("X-Client"), resolveTraceID(c.Request)); err != nil {
+		v.log.Error("ledger start admitting", "request_id", invocation.ID, "error", err)
+		protocol.WriteError(c.Writer, http.StatusServiceUnavailable, "ledger_unavailable", "ledger_unavailable")
+		return
+	}
+
+	admitRes, lease, err := v.admission.Admit(ctx, admission.Request{
+		RequestID:      invocation.ID,
+		ConsumerID:     principal.ConsumerID,
+		SlotKey:        access.SlotKey,
+		SlotLimit:      access.SlotLimit,
+		Delegated:      delegated,
+		TPM:            tpm,
+		EstTokens:      estTokens,
+		ReserveAmount:  reserveAmount,
+		EnforceBalance: access.Plan.EnforceBalance,
+	})
+	if err != nil {
+		v.log.Error("redis admission failed", "request_id", invocation.ID, "error", err)
+		v.rejectAdmittingBestEffort(ctx, invocation.ID, "admission_unavailable")
+		protocol.WriteError(c.Writer, http.StatusServiceUnavailable, "admission_unavailable", "admission service unavailable")
+		return
+	}
+	if !admitRes.Allowed {
+		v.rejectAdmittingBestEffort(ctx, invocation.ID, string(admitRes.Reason))
+		switch admitRes.Reason {
+		case admission.ReasonTPMExceeded:
+			c.Header("Retry-After", strconv.Itoa(admitRes.RetryAfterSeconds()))
+			protocol.WriteError(c.Writer, http.StatusTooManyRequests, "tpm_exceeded", "tokens per minute limit exceeded")
+		case admission.ReasonInsufficientBalance:
+			protocol.WriteError(c.Writer, http.StatusPaymentRequired, "insufficient_balance", "insufficient wallet balance")
+		default:
+			protocol.WriteError(c.Writer, http.StatusTooManyRequests, "consumer_concurrency", "consumer concurrency limit exceeded")
+		}
+		return
+	}
+
+	leaseCtx := lease.Context()
+	won, promoteErr := v.accounting.PromoteToRunning(leaseCtx, invocation.ID)
+	if promoteErr != nil || !won {
+		lease.Release()
+		cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(ctx), ledger.WriteTimeout)
+		if cancelErr := v.admission.CancelReservation(cleanCtx, principal.ConsumerID, invocation.ID, reserveAmount, tpm, estTokens); cancelErr != nil {
+			v.log.Warn("cancel redis reservation after promote failure", "request_id", invocation.ID, "error", cancelErr)
+		}
+		cleanCancel()
+		if promoteErr != nil {
+			v.log.Error("ledger promote to running", "request_id", invocation.ID, "error", promoteErr)
+			protocol.WriteError(c.Writer, http.StatusServiceUnavailable, "ledger_unavailable", "ledger_unavailable")
+		} else {
+			protocol.WriteError(c.Writer, http.StatusServiceUnavailable, "admission_unavailable", "request admission expired before dispatch")
+		}
+		return
+	}
+
+	outcome := v.forwarder.DispatchCandidates(c.Writer, c.Request.WithContext(leaseCtx), invocation, capability.Candidates, request)
+	lease.Release()
+
+	finishRes, finishErr := v.accounting.FinishWithResult(invocation, outcome, price)
+	if finishErr != nil {
+		v.log.Error("ledger finish", "request_id", invocation.ID, "error", finishErr)
+	}
+	if finishRes.Won {
+		var actualCost int64
+		if finishRes.Cost != nil && *finishRes.Cost > 0 {
+			actualCost = *finishRes.Cost
+		}
+		actualTokens := int64(-1)
+		if outcome.Usage != nil {
+			actualTokens = max(outcome.Usage.PromptTokens+outcome.Usage.CompletionTokens, outcome.Usage.TotalTokens, 0)
+		}
+		completeCtx, completeCancel := context.WithTimeout(context.WithoutCancel(ctx), ledger.WriteTimeout)
+		if compErr := v.admission.Complete(completeCtx, admission.CompleteParams{
+			ConsumerID:      principal.ConsumerID,
+			RequestID:       invocation.ID,
+			ReservedAmount:  reserveAmount,
+			ActualCost:      actualCost,
+			TPM:             tpm,
+			EstimatedTokens: estTokens,
+			ActualTokens:    actualTokens,
+			NewBalance:      finishRes.Settlement.Balance,
+			NewVersion:      finishRes.Settlement.Version,
+			BalanceApplied:  finishRes.Settlement.Applied,
+		}); compErr != nil {
+			v.log.Warn("redis post-finish settle failed", "request_id", invocation.ID, "error", compErr)
+		}
+		completeCancel()
+	}
+	v.log.InfoContext(context.WithoutCancel(ctx), "call", "request_id", invocation.ID, "capability", invocation.Capability, "status", outcome.RequestStatus())
+}
+
+func (v *V1) rejectAdmittingBestEffort(ctx context.Context, id, reason string) {
+	rejCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ledger.WriteTimeout)
+	defer cancel()
+	if _, err := v.accounting.RejectAdmitting(rejCtx, id, reason); err != nil {
+		v.log.Warn("ledger reject admitting", "request_id", id, "reason", reason, "error", err)
+	}
+}
+
+func applyDefaultMaxTokens(req *proxy.Request, limit int) error {
+	req.IR.MaxTokens = limit
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(req.Raw, &fields); err != nil {
+		return err
+	}
+	encoded, err := json.Marshal(limit)
+	if err != nil {
+		return err
+	}
+	switch req.Protocol {
+	case protocol.ProtocolChat:
+		fields["max_tokens"] = encoded
+	case protocol.ProtocolResponses:
+		fields["max_output_tokens"] = encoded
+	default:
+		return nil
+	}
+	raw, err := json.Marshal(fields)
+	if err != nil {
+		return err
+	}
+	req.Raw = raw
+	return nil
 }
