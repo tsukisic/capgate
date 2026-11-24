@@ -16,6 +16,7 @@ import (
 	"github.com/tsukisic/gateway/internal/identity"
 	"github.com/tsukisic/gateway/internal/ledger"
 	"github.com/tsukisic/gateway/internal/metrics"
+	"github.com/tsukisic/gateway/internal/outbox"
 	"github.com/tsukisic/gateway/internal/proxy"
 	"github.com/tsukisic/gateway/internal/route"
 	"github.com/tsukisic/gateway/internal/tools/kb"
@@ -96,27 +97,58 @@ func RegisterRoutesWithOptions(router *gin.Engine, cfg config.Config, db *gorm.D
 	kbRoutes := router.Group("/api/kb", Authenticate(client))
 	mcpRoutes := router.Group("/mcp", Authenticate(client))
 	v1Routes := router.Group("/v1", Authenticate(modelCaller))
+	asyncSettlement := cfg.Settlement.EffectiveMode() == config.SettlementAsync
+	usageTopic := cfg.Kafka.WithDefaults().UsageTopic
 	if multiTenant {
-		accounting.SetTransactionalSettlementHook(func(tx *gorm.DB, event ledger.SettlementEvent) (ledger.SettlementResult, error) {
-			res, err := wallet.ChargeTx(tx, event.ConsumerID, event.RequestID, event.Cost)
-			if err != nil {
-				return ledger.SettlementResult{}, err
-			}
-			return ledger.SettlementResult{
-				Balance: res.Balance,
-				Version: res.Version,
-				Applied: res.Applied,
-			}, nil
-		})
+		if asyncSettlement {
+			accounting.SetTransactionalSettlementHook(func(tx *gorm.DB, event ledger.SettlementEvent) (ledger.SettlementResult, error) {
+				payload := outbox.UsageEvent{
+					EventID:         outbox.NewEventID(),
+					RequestID:       event.RequestID,
+					ConsumerID:      event.ConsumerID,
+					Capability:      event.Capability,
+					Kind:            event.Kind,
+					InputTokens:     event.InputTokens,
+					CachedTokens:    event.CachedTokens,
+					ReasoningTokens: event.ReasoningTokens,
+					OutputTokens:    event.OutputTokens,
+					UsageStatus:     event.UsageStatus,
+					Cost:            event.Cost,
+					FinishedAt:      event.FinishedAt.UTC(),
+				}
+				if err := outbox.InsertTx(tx, usageTopic, event.ConsumerID, payload); err != nil {
+					return ledger.SettlementResult{}, err
+				}
+				return ledger.SettlementResult{}, nil
+			})
+		} else {
+			accounting.SetTransactionalSettlementHook(func(tx *gorm.DB, event ledger.SettlementEvent) (ledger.SettlementResult, error) {
+				res, err := wallet.ChargeTx(tx, event.ConsumerID, event.RequestID, event.Cost)
+				if err != nil {
+					return ledger.SettlementResult{}, err
+				}
+				return ledger.SettlementResult{
+					Balance: res.Balance,
+					Version: res.Version,
+					Applied: res.Applied,
+				}, nil
+			})
+		}
 		accessHandler := admin.NewAccess(db, log)
 		if admitter != nil {
 			accounting.SetPostSweepHook(func(ctx context.Context, event ledger.SettlementEvent, res ledger.SettlementResult) {
+				settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ledger.WriteTimeout)
+				defer cancel()
+				if asyncSettlement && event.Cost > 0 {
+					if _, err := admitter.Finalize(settleCtx, event.ConsumerID, event.RequestID, event.Cost, 0, 0, -1, true); err != nil {
+						log.Warn("redis post-sweep finalize failed", "request_id", event.RequestID, "consumer_id", event.ConsumerID, "error", err)
+					}
+					return
+				}
 				var bal, ver int64
 				if res.Applied {
 					bal, ver = res.Balance, res.Version
 				}
-				settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ledger.WriteTimeout)
-				defer cancel()
 				if err := admitter.Settle(settleCtx, event.ConsumerID, []string{event.RequestID}, bal, ver); err != nil {
 					log.Warn("redis post-sweep settle failed", "request_id", event.RequestID, "consumer_id", event.ConsumerID, "error", err)
 				}
@@ -144,7 +176,7 @@ func RegisterRoutesWithOptions(router *gin.Engine, cfg config.Config, db *gorm.D
 	}
 	v1 := NewV1(log, route.New(cfg), forwarder, accounting).WithConsumerSlots(slots)
 	if multiTenant && admitter != nil {
-		v1.WithAdmission(admitter)
+		v1.WithAdmission(admitter).WithAsyncSettlement(asyncSettlement)
 	}
 	v1.Register(v1Routes)
 }

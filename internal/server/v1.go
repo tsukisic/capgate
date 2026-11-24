@@ -31,12 +31,13 @@ const (
 )
 
 type V1 struct {
-	log        *slog.Logger
-	routes     *route.Router
-	forwarder  *proxy.Proxy
-	accounting *ledger.Ledger
-	slots      consumerslots.ConsumerSlots
-	admission  *admission.Admission
+	log             *slog.Logger
+	routes          *route.Router
+	forwarder       *proxy.Proxy
+	accounting      *ledger.Ledger
+	slots           consumerslots.ConsumerSlots
+	admission       *admission.Admission
+	asyncSettlement bool
 }
 
 func NewV1(log *slog.Logger, routes *route.Router, forwarder *proxy.Proxy, accounting *ledger.Ledger) *V1 {
@@ -50,6 +51,11 @@ func (v *V1) WithConsumerSlots(slots consumerslots.ConsumerSlots) *V1 {
 
 func (v *V1) WithAdmission(admitter *admission.Admission) *V1 {
 	v.admission = admitter
+	return v
+}
+
+func (v *V1) WithAsyncSettlement(enabled bool) *V1 {
+	v.asyncSettlement = enabled
 	return v
 }
 
@@ -251,19 +257,31 @@ func (v *V1) handleAdmittedCall(c *gin.Context, body []byte, request proxy.Reque
 			actualTokens = max(outcome.Usage.PromptTokens+outcome.Usage.CompletionTokens, outcome.Usage.TotalTokens, 0)
 		}
 		completeCtx, completeCancel := context.WithTimeout(context.WithoutCancel(ctx), ledger.WriteTimeout)
-		if compErr := v.admission.Complete(completeCtx, admission.CompleteParams{
-			ConsumerID:      principal.ConsumerID,
-			RequestID:       invocation.ID,
-			ReservedAmount:  reserveAmount,
-			ActualCost:      actualCost,
-			TPM:             tpm,
-			EstimatedTokens: estTokens,
-			ActualTokens:    actualTokens,
-			NewBalance:      finishRes.Settlement.Balance,
-			NewVersion:      finishRes.Settlement.Version,
-			BalanceApplied:  finishRes.Settlement.Applied,
-		}); compErr != nil {
-			v.log.Warn("redis post-finish settle failed", "request_id", invocation.ID, "error", compErr)
+		if v.asyncSettlement && actualCost > 0 {
+			hadReserve := reserveAmount > 0
+			if hadReserve || (tpm > 0 && actualTokens >= 0) {
+				if _, finErr := v.admission.Finalize(
+					completeCtx, principal.ConsumerID, invocation.ID,
+					actualCost, tpm, estTokens, actualTokens, hadReserve,
+				); finErr != nil {
+					v.log.Warn("redis post-finish finalize failed", "request_id", invocation.ID, "error", finErr)
+				}
+			}
+		} else {
+			if compErr := v.admission.Complete(completeCtx, admission.CompleteParams{
+				ConsumerID:      principal.ConsumerID,
+				RequestID:       invocation.ID,
+				ReservedAmount:  reserveAmount,
+				ActualCost:      actualCost,
+				TPM:             tpm,
+				EstimatedTokens: estTokens,
+				ActualTokens:    actualTokens,
+				NewBalance:      finishRes.Settlement.Balance,
+				NewVersion:      finishRes.Settlement.Version,
+				BalanceApplied:  finishRes.Settlement.Applied,
+			}); compErr != nil {
+				v.log.Warn("redis post-finish settle failed", "request_id", invocation.ID, "error", compErr)
+			}
 		}
 		completeCancel()
 	}

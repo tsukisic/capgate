@@ -23,9 +23,84 @@ import (
 const DevelopmentKBServiceToken = "local-kb-development"
 
 const (
-	AuthSingleUser = "single_user"
-	AuthAPIKey     = "api_key"
+	AuthSingleUser  = "single_user"
+	AuthAPIKey      = "api_key"
+	SettlementSync  = "sync"
+	SettlementAsync = "async"
 )
+
+type SettlementConfig struct {
+	Mode string `mapstructure:"mode"`
+}
+
+// EffectiveMode returns the configured settlement mode, defaulting to sync.
+func (s SettlementConfig) EffectiveMode() string {
+	if s.Mode == "" {
+		return SettlementSync
+	}
+	return s.Mode
+}
+
+type KafkaConfig struct {
+	Brokers          []string      `mapstructure:"brokers"`
+	UsageTopic       string        `mapstructure:"usage_topic"`
+	UsageDLQTopic    string        `mapstructure:"usage_dlq_topic"`
+	EntitlementTopic string        `mapstructure:"entitlement_topic"`
+	ProduceTimeout   time.Duration `mapstructure:"produce_timeout"`
+	ClientID         string        `mapstructure:"client_id"`
+}
+
+// WithDefaults fills unset zero-valued KafkaConfig fields with production defaults.
+func (k KafkaConfig) WithDefaults() KafkaConfig {
+	if k.UsageTopic == "" {
+		k.UsageTopic = "usage.v1"
+	}
+	if k.UsageDLQTopic == "" {
+		k.UsageDLQTopic = "usage.v1.dlq"
+	}
+	if k.EntitlementTopic == "" {
+		k.EntitlementTopic = "entitlement.v1"
+	}
+	if k.ProduceTimeout == 0 {
+		k.ProduceTimeout = 5 * time.Second
+	}
+	if k.ClientID == "" {
+		k.ClientID = "gateway"
+	}
+	return k
+}
+
+type WorkerConfig struct {
+	RelayInterval   time.Duration `mapstructure:"relay_interval"`
+	RelayBatchSize  int           `mapstructure:"relay_batch_size"`
+	OutboxRetention time.Duration `mapstructure:"outbox_retention"`
+	SettleGroup     string        `mapstructure:"settle_group"`
+	RollupGroup     string        `mapstructure:"rollup_group"`
+	SettleBatchSize int           `mapstructure:"settle_batch_size"`
+}
+
+// WithDefaults fills unset zero-valued WorkerConfig fields with production defaults.
+func (w WorkerConfig) WithDefaults() WorkerConfig {
+	if w.RelayInterval == 0 {
+		w.RelayInterval = 100 * time.Millisecond
+	}
+	if w.RelayBatchSize == 0 {
+		w.RelayBatchSize = 200
+	}
+	if w.OutboxRetention == 0 {
+		w.OutboxRetention = 168 * time.Hour
+	}
+	if w.SettleGroup == "" {
+		w.SettleGroup = "gw-settler"
+	}
+	if w.RollupGroup == "" {
+		w.RollupGroup = "gw-rollup"
+	}
+	if w.SettleBatchSize == 0 {
+		w.SettleBatchSize = 200
+	}
+	return w
+}
 
 type RedisConfig struct {
 	URL                   string        `mapstructure:"url"`
@@ -89,8 +164,11 @@ type Config struct {
 		ReadinessWait      time.Duration `mapstructure:"readiness_wait"`
 		DrainTimeout       time.Duration `mapstructure:"drain_timeout"`
 	} `mapstructure:"lifecycle"`
-	Redis        RedisConfig  `mapstructure:"redis"`
-	Upstreams    []Upstream   `mapstructure:"upstreams"`
+	Redis        RedisConfig      `mapstructure:"redis"`
+	Settlement   SettlementConfig `mapstructure:"settlement"`
+	Kafka        KafkaConfig      `mapstructure:"kafka"`
+	Worker       WorkerConfig     `mapstructure:"worker"`
+	Upstreams    []Upstream       `mapstructure:"upstreams"`
 	Capabilities []Capability `mapstructure:"capabilities"`
 	Listen       string       `mapstructure:"listen"`
 	Database     struct {
@@ -138,6 +216,19 @@ func Load(path string) (Config, error) {
 	v.SetDefault("redis.negative_key_ttl", "60s")
 	v.SetDefault("redis.negative_key_max_entries", 10000)
 	v.SetDefault("redis.pg_fallback_timeout", "2s")
+	v.SetDefault("settlement.mode", SettlementSync)
+	v.SetDefault("kafka.brokers", []string{})
+	v.SetDefault("kafka.usage_topic", "usage.v1")
+	v.SetDefault("kafka.usage_dlq_topic", "usage.v1.dlq")
+	v.SetDefault("kafka.entitlement_topic", "entitlement.v1")
+	v.SetDefault("kafka.produce_timeout", "5s")
+	v.SetDefault("kafka.client_id", "gateway")
+	v.SetDefault("worker.relay_interval", "100ms")
+	v.SetDefault("worker.relay_batch_size", 200)
+	v.SetDefault("worker.outbox_retention", "168h")
+	v.SetDefault("worker.settle_group", "gw-settler")
+	v.SetDefault("worker.rollup_group", "gw-rollup")
+	v.SetDefault("worker.settle_batch_size", 200)
 	v.SetEnvPrefix("GW")
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
 	v.AllowEmptyEnv(true)
@@ -149,6 +240,11 @@ func Load(path string) (Config, error) {
 		"redis.lease_ttl", "redis.renew_interval",
 		"redis.entitlement_l1_ttl", "redis.entitlement_l1_size", "redis.entitlement_l2_ttl",
 		"redis.negative_key_ttl", "redis.negative_key_max_entries", "redis.pg_fallback_timeout",
+		"settlement.mode",
+		"kafka.brokers", "kafka.usage_topic", "kafka.usage_dlq_topic", "kafka.entitlement_topic",
+		"kafka.produce_timeout", "kafka.client_id",
+		"worker.relay_interval", "worker.relay_batch_size", "worker.outbox_retention",
+		"worker.settle_group", "worker.rollup_group", "worker.settle_batch_size",
 	} {
 		if err := v.BindEnv(key); err != nil {
 			return cfg, err
@@ -162,6 +258,7 @@ func Load(path string) (Config, error) {
 	}); err != nil {
 		return cfg, fmt.Errorf("config: %w", err)
 	}
+	cfg.Kafka.Brokers = normalizeBrokers(cfg.Kafka.Brokers)
 	if err := cfg.validate(); err != nil {
 		return cfg, err
 	}
@@ -279,6 +376,83 @@ func (c Config) validate() error {
 	}
 	if err := c.validateRedis(); err != nil {
 		return err
+	}
+	if err := c.validateSettlement(); err != nil {
+		return err
+	}
+	if err := c.validateKafka(); err != nil {
+		return err
+	}
+	if err := c.validateWorker(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func normalizeBrokers(brokers []string) []string {
+	if len(brokers) == 1 && strings.TrimSpace(brokers[0]) == "" {
+		return nil
+	}
+	out := make([]string, 0, len(brokers))
+	for _, b := range brokers {
+		out = append(out, strings.TrimSpace(b))
+	}
+	return out
+}
+
+func (c Config) validateSettlement() error {
+	if c.Settlement.Mode != SettlementSync && c.Settlement.Mode != SettlementAsync {
+		return fmt.Errorf("settlement.mode: must be sync or async")
+	}
+	return nil
+}
+
+func (c Config) validateKafka() error {
+	k := c.Kafka
+	for i, broker := range k.Brokers {
+		host, portStr, err := net.SplitHostPort(broker)
+		port, portErr := strconv.Atoi(portStr)
+		if err != nil || host == "" || strings.ContainsAny(host, "/?#@ \t\r\n") || portErr != nil || port < 1 || port > 65535 {
+			return fmt.Errorf("kafka.brokers[%d]: expected host:port", i)
+		}
+	}
+	for _, field := range []struct{ name, value string }{
+		{"kafka.usage_topic", k.UsageTopic},
+		{"kafka.usage_dlq_topic", k.UsageDLQTopic},
+		{"kafka.entitlement_topic", k.EntitlementTopic},
+		{"kafka.client_id", k.ClientID},
+	} {
+		if field.value == "" || strings.ContainsAny(field.value, " \t\r\n") {
+			return fmt.Errorf("%s: must be non-empty without whitespace", field.name)
+		}
+	}
+	if k.ProduceTimeout <= 0 || k.ProduceTimeout > time.Minute {
+		return fmt.Errorf("kafka.produce_timeout: must be positive and <=1m")
+	}
+	return nil
+}
+
+func (c Config) validateWorker() error {
+	w := c.Worker
+	if w.RelayInterval <= 0 || w.RelayInterval > time.Minute {
+		return fmt.Errorf("worker.relay_interval: must be positive and <=1m")
+	}
+	if w.RelayBatchSize <= 0 || w.RelayBatchSize > 10_000 {
+		return fmt.Errorf("worker.relay_batch_size: must be 1..10000")
+	}
+	if w.OutboxRetention < 0 || w.OutboxRetention > 365*24*time.Hour {
+		return fmt.Errorf("worker.outbox_retention: must be 0..8760h")
+	}
+	for _, field := range []struct{ name, value string }{
+		{"worker.settle_group", w.SettleGroup},
+		{"worker.rollup_group", w.RollupGroup},
+	} {
+		if field.value == "" || strings.ContainsAny(field.value, " \t\r\n") {
+			return fmt.Errorf("%s: must be non-empty without whitespace", field.name)
+		}
+	}
+	if w.SettleBatchSize <= 0 || w.SettleBatchSize > 10_000 {
+		return fmt.Errorf("worker.settle_batch_size: must be 1..10000")
 	}
 	return nil
 }

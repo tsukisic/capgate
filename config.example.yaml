@@ -97,3 +97,22 @@ lifecycle:
 #   negative_key_ttl: 60s
 #   negative_key_max_entries: 10000
 #   pg_fallback_timeout: 2s
+
+# 可选异步结算模式与 Kafka / Worker 配置（默认 sync，保持单机与 1.2a 同步扣费行为）。
+# settlement:
+#   mode: sync # sync | async（可通过 GW_SETTLEMENT_MODE 覆盖）
+# kafka:
+#   brokers:
+#     - 127.0.0.1:9092 # 可通过 GW_KAFKA_BROKERS 逗号分隔覆盖
+#   usage_topic: usage.v1
+#   usage_dlq_topic: usage.v1.dlq
+#   entitlement_topic: entitlement.v1
+#   produce_timeout: 5s
+#   client_id: gateway
+# worker:
+#   relay_interval: 100ms
+#   relay_batch_size: 200
+#   outbox_retention: 168h
+#   settle_group: gw-settler
+#   rollup_group: gw-rollup
+#   settle_batch_size: 200

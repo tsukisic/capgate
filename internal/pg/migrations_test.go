@@ -76,7 +76,7 @@ func TestUpgradeWallets(t *testing.T) {
 	exec(`INSERT INTO gw.consumers (id, project_id, kind, name, plan_id)
 	      VALUES ('legacy-user', 'acme', 'end_user', 'Legacy User', 'plan-acme')`)
 
-	applied, err := migration.Up(ctx)
+	applied, err := migration.UpTo(ctx, 5)
 	if err != nil || len(applied) != 1 {
 		t.Fatalf("migrate wallets: %v, %v", applied, err)
 	}
@@ -116,5 +116,74 @@ func TestUpgradeWallets(t *testing.T) {
 	`).Row().Scan(&idxCount)
 	if err != nil || idxCount != 1 {
 		t.Fatalf("expected two-phase sweep partial index, count=%d, %v", idxCount, err)
+	}
+}
+
+func TestUpgradeOutboxRollup(t *testing.T) {
+	db, migration := pgtest.Start(t)
+	ctx := t.Context()
+	upTo, err := migration.UpTo(ctx, 5)
+	if err != nil || len(upTo) != 5 {
+		t.Fatalf("migrate 1.2a: %v, %v", upTo, err)
+	}
+	exec := func(query string) {
+		t.Helper()
+		if err := db.Exec(query).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO gw.projects (id, name) VALUES ('beta', 'Beta')`)
+	exec(`INSERT INTO gw.plans (id, project_id, name, capabilities, max_concurrency)
+	      VALUES ('plan-beta', 'beta', 'Beta Plan', '{}'::jsonb, 4)`)
+	exec(`INSERT INTO gw.consumers (id, project_id, kind, name, plan_id)
+	      VALUES ('bob', 'beta', 'end_user', 'Bob', 'plan-beta')`)
+	exec(`INSERT INTO gw.wallets (consumer_id, balance) VALUES ('bob', 1000)`)
+
+	applied, err := migration.UpTo(ctx, 6)
+	if err != nil || len(applied) != 1 {
+		t.Fatalf("migrate outbox rollup: %v, %v", applied, err)
+	}
+
+	// Verify outbox partial index and inserts.
+	var idxCount int
+	err = db.Raw(`
+		SELECT count(*) FROM pg_indexes
+		WHERE schemaname = 'gw' AND tablename = 'outbox'
+		  AND indexname = 'gw_outbox_unpublished_idx'
+		  AND indexdef LIKE '%published_at IS NULL%'
+	`).Row().Scan(&idxCount)
+	if err != nil || idxCount != 1 {
+		t.Fatalf("expected gw_outbox_unpublished_idx, count=%d, %v", idxCount, err)
+	}
+	exec(`INSERT INTO gw.outbox (topic, key, payload) VALUES ('usage.v1', 'bob', '{"event_id":"e1"}'::jsonb)`)
+
+	// Verify usage_daily, processed_events, and dlq_messages constraints.
+	exec(`INSERT INTO gw.usage_daily (consumer_id, day, capability, calls, input_tokens, output_tokens, cost)
+	      VALUES ('bob', '2026-11-25', 'chat-default', 1, 10, 5, 100)`)
+	exec(`INSERT INTO gw.processed_events (consumer_group, event_id) VALUES ('gw-rollup', 'e1')`)
+	exec(`INSERT INTO gw.dlq_messages (dlq_topic, source_topic, source_partition, source_offset, consumer_group, message_key, payload, reason)
+	      VALUES ('usage.v1.dlq', 'usage.v1', 0, 42, 'gw-settler', 'bob', '{"bad":true}', 'missing_wallet')`)
+
+	for _, statement := range []string{
+		`INSERT INTO gw.usage_daily (consumer_id, day, capability) VALUES ('bob', '2026-11-25', 'chat-default')`,
+		`INSERT INTO gw.processed_events (consumer_group, event_id) VALUES ('gw-rollup', 'e1')`,
+		`INSERT INTO gw.dlq_messages (dlq_topic, source_topic, source_partition, source_offset, consumer_group, message_key, payload, reason)
+		 VALUES ('usage.v1.dlq', 'usage.v1', 0, 42, 'gw-settler', 'bob', '{"bad":true}', 'duplicate')`,
+	} {
+		if db.Exec(statement).Error == nil {
+			t.Errorf("expected unique constraint error for %s", statement)
+		}
+	}
+
+	// Verify entitlement_epoch columns defaulted to 0 and sequence starts at 1.
+	var consumerEpoch, planEpoch, seqVal int64
+	if err := db.Raw(`SELECT entitlement_epoch FROM gw.consumers WHERE id = 'bob'`).Row().Scan(&consumerEpoch); err != nil || consumerEpoch != 0 {
+		t.Fatalf("consumer entitlement_epoch=%d, err=%v", consumerEpoch, err)
+	}
+	if err := db.Raw(`SELECT entitlement_epoch FROM gw.plans WHERE id = 'plan-beta'`).Row().Scan(&planEpoch); err != nil || planEpoch != 0 {
+		t.Fatalf("plan entitlement_epoch=%d, err=%v", planEpoch, err)
+	}
+	if err := db.Raw(`SELECT nextval('gw.entitlement_epoch_seq')`).Row().Scan(&seqVal); err != nil || seqVal != 1 {
+		t.Fatalf("entitlement_epoch_seq first val=%d, err=%v", seqVal, err)
 	}
 }

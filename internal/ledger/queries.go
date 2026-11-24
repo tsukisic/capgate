@@ -31,7 +31,7 @@ SET status = ?,
     duration_ms = ?,
     finished_at = ?
 WHERE id = ? AND status = ?
-RETURNING consumer_id, reserved_amount
+RETURNING consumer_id, reserved_amount, capability, kind
 `
 
 const sweepCandidatesSQL = `
@@ -59,5 +59,5 @@ SET status = ?,
     finished_at = now(),
     duration_ms = GREATEST(0, ROUND(EXTRACT(EPOCH FROM (now() - started_at)) * 1000))::int
 WHERE id = ? AND status = ?
-RETURNING consumer_id, reserved_amount
+RETURNING consumer_id, reserved_amount, capability, kind, finished_at
 `

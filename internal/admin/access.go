@@ -13,14 +13,32 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/tsukisic/gateway/internal/entitlement"
 	"github.com/tsukisic/gateway/internal/identity"
+	"github.com/tsukisic/gateway/internal/outbox"
 	"github.com/tsukisic/gateway/internal/requestid"
 	"github.com/tsukisic/gateway/internal/wallet"
 	"gorm.io/gorm"
 )
+
+type DLQReplayResult struct {
+	ID                  int64     `json:"id"`
+	DLQTopic            string    `json:"dlq_topic"`
+	SourceTopic         string    `json:"source_topic"`
+	SourcePartition     int32     `json:"source_partition"`
+	SourceOffset        int64     `json:"source_offset"`
+	ConsumerGroup       string    `json:"consumer_group"`
+	MessageKey          string    `json:"message_key"`
+	Reason              string    `json:"reason"`
+	ReplayedAt          time.Time `json:"replayed_at"`
+	ReplayCount         int32     `json:"replay_count"`
+	LastReplayRequestID string    `json:"last_replay_request_id"`
+}
+
+var errInvalidDLQPayload = errors.New("dlq message payload is not valid JSON and cannot be replayed")
 
 type AccessHandler struct {
 	db      *gorm.DB
@@ -350,4 +368,63 @@ func (h *AccessHandler) DeleteGrant(w http.ResponseWriter, r *http.Request, rawI
 		UPDATE gw.consumers c SET version = c.version + 1 FROM removed WHERE c.id = removed.consumer_id`, id) {
 		w.WriteHeader(http.StatusNoContent)
 	}
+}
+
+func (h *AccessHandler) ReplayDLQMessage(w http.ResponseWriter, r *http.Request, topic, rawID string) {
+	if topic == "" || len(topic) > 256 || strings.ContainsAny(topic, " \t\r\n\x00") {
+		accessError(w, http.StatusBadRequest, "invalid dlq topic")
+		return
+	}
+	id, err := strconv.ParseInt(rawID, 10, 64)
+	if err != nil || id <= 0 {
+		accessError(w, http.StatusBadRequest, "invalid dlq message id")
+		return
+	}
+
+	reqID := requestid.FromContext(r.Context())
+	var res DLQReplayResult
+	err = h.db.WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
+		var payload string
+		err := tx.Raw(`
+			SELECT id, dlq_topic, source_topic, source_partition, source_offset,
+			       consumer_group, message_key, payload, reason
+			FROM gw.dlq_messages
+			WHERE dlq_topic = ? AND id = ?
+			FOR UPDATE`, topic, id).Row().Scan(
+			&res.ID, &res.DLQTopic, &res.SourceTopic, &res.SourcePartition, &res.SourceOffset,
+			&res.ConsumerGroup, &res.MessageKey, &payload, &res.Reason,
+		)
+		if err != nil {
+			return err
+		}
+		if !json.Valid([]byte(payload)) {
+			return errInvalidDLQPayload
+		}
+		if err := outbox.InsertRawTx(tx, res.SourceTopic, res.MessageKey, []byte(payload)); err != nil {
+			return err
+		}
+		var lastReqID sql.NullString
+		if err := tx.Raw(`
+			UPDATE gw.dlq_messages
+			SET replayed_at = now(),
+			    replay_count = replay_count + 1,
+			    last_replay_request_id = ?
+			WHERE id = ?
+			RETURNING replayed_at, replay_count, last_replay_request_id`,
+			reqID, id).Row().Scan(&res.ReplayedAt, &res.ReplayCount, &lastReqID); err != nil {
+			return err
+		}
+		res.ReplayedAt = res.ReplayedAt.UTC()
+		res.LastReplayRequestID = lastReqID.String
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, errInvalidDLQPayload) {
+			accessError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		h.databaseError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, res)
 }

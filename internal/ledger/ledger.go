@@ -22,12 +22,21 @@ const (
 	sweepBatchSize = 200
 )
 
-// SettlementEvent carries the finalized charge written inside the winning
-// Finish or Sweep PostgreSQL transaction.
+// SettlementEvent carries the finalized usage and charge written inside the
+// winning Finish or Sweep PostgreSQL transaction.
 type SettlementEvent struct {
-	RequestID  string
-	ConsumerID string
-	Cost       int64
+	RequestID       string
+	ConsumerID      string
+	Capability      string
+	Kind            string
+	Status          call.RequestStatus
+	InputTokens     int64
+	CachedTokens    int64
+	ReasoningTokens int64
+	OutputTokens    int64
+	UsageStatus     string
+	Cost            int64
+	FinishedAt      time.Time
 }
 
 // SettlementHook executes inside the winning terminal transaction (synchronous
@@ -75,6 +84,9 @@ type Ledger struct {
 }
 
 func New(db *gorm.DB) *Ledger { return &Ledger{db: db} }
+
+// DB returns the underlying database handle for read-only admin queries sharing the ledger pool.
+func (l *Ledger) DB() *gorm.DB { return l.db }
 
 // SetSettlementHook installs or replaces the settlement hook safely across goroutines.
 func (l *Ledger) SetSettlementHook(hook SettlementHook) {
@@ -252,7 +264,7 @@ func (l *Ledger) finish(c call.Call, out call.Outcome, status call.RequestStatus
 
 	var result FinishResult
 	err := l.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var consumerID string
+		var consumerID, capability, kind string
 		var reservedAmount int64
 		// First statement in the transaction claims the terminal transition
 		// optimistically. Losers exit immediately without writing attempts or settling.
@@ -261,7 +273,7 @@ func (l *Ledger) finish(c call.Call, out call.Outcome, status call.RequestStatus
 			inputTokens, outputTokens, cachedTokens, reasoningTokens,
 			usageStatus, cost, firstOutputMs, durationMs, out.EndedAt,
 			c.ID, call.RequestRunning,
-		).Row().Scan(&consumerID, &reservedAmount)
+		).Row().Scan(&consumerID, &reservedAmount, &capability, &kind)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -295,12 +307,33 @@ func (l *Ledger) finish(c call.Call, out call.Outcome, status call.RequestStatus
 			}
 		}
 
-		var settled SettlementResult
+		var costVal int64
 		if cost != nil && *cost > 0 {
+			costVal = *cost
+		}
+		var settled SettlementResult
+		if costVal > 0 || status == call.RequestOK || out.Usage != nil {
 			ev := SettlementEvent{
-				RequestID:  c.ID,
-				ConsumerID: consumerID,
-				Cost:       *cost,
+				RequestID:   c.ID,
+				ConsumerID:  consumerID,
+				Capability:  capability,
+				Kind:        kind,
+				Status:      status,
+				UsageStatus: usageStatus,
+				Cost:        costVal,
+				FinishedAt:  out.EndedAt.UTC(),
+			}
+			if inputTokens != nil {
+				ev.InputTokens = *inputTokens
+			}
+			if cachedTokens != nil {
+				ev.CachedTokens = *cachedTokens
+			}
+			if reasoningTokens != nil {
+				ev.ReasoningTokens = *reasoningTokens
+			}
+			if outputTokens != nil {
+				ev.OutputTokens = *outputTokens
 			}
 			if hookRes != nil {
 				settled, err = hookRes(tx, ev)
@@ -438,10 +471,11 @@ func (l *Ledger) sweepRunningOne(ctx context.Context, id string, hook Settlement
 	var ev SettlementEvent
 	var settled SettlementResult
 	err := l.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var consumerID string
+		var consumerID, capability, kind string
 		var reservedAmount int64
+		var finishedAt time.Time
 		err := tx.Raw(sweepRunningOneSQL, call.RequestAbandoned, id, call.RequestRunning).
-			Row().Scan(&consumerID, &reservedAmount)
+			Row().Scan(&consumerID, &reservedAmount, &capability, &kind, &finishedAt)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -452,9 +486,14 @@ func (l *Ledger) sweepRunningOne(ctx context.Context, id string, hook Settlement
 			l.onSweepRunningLocked(id)
 		}
 		ev = SettlementEvent{
-			RequestID:  id,
-			ConsumerID: consumerID,
-			Cost:       reservedAmount,
+			RequestID:   id,
+			ConsumerID:  consumerID,
+			Capability:  capability,
+			Kind:        kind,
+			Status:      call.RequestAbandoned,
+			UsageStatus: "unknown",
+			Cost:        reservedAmount,
+			FinishedAt:  finishedAt.UTC(),
 		}
 		if reservedAmount > 0 {
 			if hookRes != nil {

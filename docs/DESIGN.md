@@ -430,39 +430,11 @@ API Key 明文仅在签发时返回，数据库保存 SHA-256 摘要和供识别
 
 钱包表 `gw.wallets`、不可变流水表 `gw.wallet_entries`、存量消费者 `0` 余额回填与两段态清扫部分索引定义见 [钱包迁移](../migrations/00005_wallets.sql)，幂等充值、同事务扣费与账实不变量校验见 [钱包包](../internal/wallet/wallet.go)。新建消费者在 [管理写入](../internal/admin/access.go) 同一事务内初始化 `0` 余额钱包。`gw.wallet_entries` 按 `request_id` 唯一保证单请求至多扣费一次，按 `(consumer_id, idempotency_key)` 唯一保证充值幂等。
 
+事务发件箱表 `gw.outbox`（带未发布部分索引 `gw_outbox_unpublished_idx`）、日汇总表 `gw.usage_daily`、非幂等消费去重表 `gw.processed_events`、确定性死信审计表 `gw.dlq_messages`（按 `(source_topic, source_partition, source_offset, consumer_group)` 唯一保障重放幂等）以及权益单调序号 `gw.entitlement_epoch_seq` 与 `consumers`/`plans` 的 `entitlement_epoch` 列定义见 [Outbox 与日汇总迁移](../migrations/00006_outbox_rollup.sql)。
+
 以下为尚未落地的后续版本数据模型：
 
 ```sql
--- v1.2b
-CREATE TABLE gw.outbox (
-  id                 bigserial PRIMARY KEY,
-  topic              text NOT NULL,
-  key                text NOT NULL,           -- Kafka 分区键
-  payload            jsonb NOT NULL,
-  created_at         timestamptz NOT NULL DEFAULT now(),
-  published_at       timestamptz
-);
-CREATE INDEX ON gw.outbox (id) WHERE published_at IS NULL;
-
-CREATE TABLE gw.usage_daily (
-  consumer_id        text NOT NULL,
-  day                date NOT NULL,
-  capability         text NOT NULL,
-  calls              bigint NOT NULL DEFAULT 0,
-  input_tokens       bigint NOT NULL DEFAULT 0,
-  output_tokens      bigint NOT NULL DEFAULT 0,
-  cost               bigint NOT NULL DEFAULT 0,
-  PRIMARY KEY (consumer_id, day, capability)
-);
-
--- 非幂等消费者的去重表（rollup 的累加不幂等）
-CREATE TABLE gw.processed_events (
-  consumer_group     text NOT NULL,
-  event_id           text NOT NULL,
-  processed_at       timestamptz NOT NULL DEFAULT now(),
-  PRIMARY KEY (consumer_group, event_id)
-);
-
 -- v1.3 旁路观测摘要表：请求结束时最佳努力单次写入，写失败只记缺失率不阻塞业务
 CREATE TABLE gw.request_observations (
   request_id         text PRIMARY KEY REFERENCES gw.requests(id),
@@ -608,65 +580,27 @@ key:{sha256}         STRING 鉴权摘要或 none（不存在），TTL 60s（配�
 
 ### 9.3 Relay
 
-```sql
-BEGIN;
-SELECT id, topic, key, payload FROM gw.outbox
-WHERE published_at IS NULL
-ORDER BY id
-LIMIT 200
-FOR UPDATE SKIP LOCKED;
--- 批量发送到 Kafka（幂等 producer，acks=all，带 broker ack 超时上限）
-UPDATE gw.outbox SET published_at = now() WHERE id = ANY(:ids);
-COMMIT;
-```
+实现见 [Outbox 写入与事件契约](../internal/outbox/outbox.go)、[Relay 轮询与清理](../internal/outbox/relay.go)与 [SQL 定义](../internal/outbox/queries.go)，由 [Worker 入口](../cmd/worker/main.go) 常驻运行。
 
-- 多 worker 并行跑 relay 时 `SKIP LOCKED` 互不重叠；发后提交前崩溃会重发，下游靠幂等吸收重复。
-- 已发布行保留 7 天后清理。
+- 单次周期在同一 PG 事务内用 `FOR UPDATE SKIP LOCKED` 按 `id` 升序领取至多 `worker.relay_batch_size`（默认 200）条未发布记录，经幂等 producer（`acks=all` + `kafka.produce_timeout`）同步等待 broker ack 后更新 `published_at` 并提交；多 worker 并行跑 relay 时互不重叠，发送失败回滚留待重试，发后提交前崩溃由下游幂等吸收重复。
+- 已发布行默认保留 `worker.outbox_retention`（7 天）后清理。
 
 ### 9.4 Settler
 
-每次 poll 一批事件，按以下契约处理：
+实现见 [批量 CTE 结算与死信处理](../internal/settle/settle.go)与 [SQL 定义](../internal/settle/queries.go)，单条死信精确重放与审计见 [管理写入](../internal/admin/access.go)。
 
-```sql
-BEGIN;
-WITH ins AS (
-  INSERT INTO gw.wallet_entries (consumer_id, kind, amount, request_id)
-  SELECT consumer_id, 'charge', -cost, request_id FROM unnest(:consumer_ids, :costs, :request_ids)
-       AS t(consumer_id, cost, request_id)
-  ON CONFLICT (request_id) DO NOTHING
-  RETURNING consumer_id, amount
-),
-agg AS (
-  SELECT consumer_id, sum(amount) AS total FROM ins GROUP BY consumer_id
-),
-upd AS (
-  UPDATE gw.wallets w
-  SET balance = w.balance + agg.total, version = w.version + 1, updated_at = now()
-  FROM agg
-  WHERE w.consumer_id = agg.consumer_id
-  RETURNING w.consumer_id, w.balance, w.version
-)
-SELECT
-  (SELECT count(*) FROM agg) AS expected_wallets,
-  (SELECT count(*) FROM upd) AS updated_wallets,
-  (SELECT coalesce(sum(amount), 0) FROM ins) AS expected_total,
-  (SELECT coalesce(sum(total), 0) FROM agg) AS applied_total;
--- 断言 updated_wallets == expected_wallets（缺钱包时整事务回滚），扣款总额 == 新流水金额之和
-COMMIT;
-```
-
-1. 重复投递在 `ON CONFLICT (request_id) DO NOTHING` 跳过；同一钱包同批多笔消费合并为一次 `UPDATE`，校验更新钱包数等于本批新流水涉及的不同钱包数，缺钱包整笔回滚。
-2. 对**输入批次涉及的每个 `(consumer_id, rid)`**（包括本批全部重复的情形），读取最新 `balance`/`version` 并执行 `settle.lua`（第 8.3 节）。
-3. **按每分区连续处理完的前缀提交 Kafka offset**（rebalance 时只提交仍持有分区的已完成前缀；绝不在某条记录失败时把同分区后续 offset 一并提交导致丢消息）。
+1. 每次 poll 按分区串行批处理：对 `cost > 0` 的合法事件在单个 PG 事务内执行批量 CTE（`ON CONFLICT (request_id) DO NOTHING` 去重插流水 → 按 `consumer_id` `GROUP BY` 汇总 → 合并更新 `gw.wallets`），断言 `updated_wallets == expected_wallets` 且 `applied_total == expected_total`；缺失钱包或外键违例时整笔回滚，并精准识别批内坏消息送入 DLQ 后对其余合法事件重新执行批量 CTE。
+2. PG 提交后对**输入批次涉及的每个有效 `(consumer_id, rid)`**（包括本批全部重复导致 `RETURNING` 为空的情形），读取最新 `balance`/`version` 并执行共用 `settle.lua`（第 8.3 节）。
+3. **按每分区连续处理完的前缀提交 Kafka offset**（rebalance 时释放已撤回分区的待重试队列并仅提交仍持有分区的已完成前缀；绝不在某条记录失败时把同分区后续 offset 一并提交导致丢消息）。
 
 **错误分级与精简死信**：
-- **暂时性错误**（PG/Redis 抖动、超时）：不提交该分区 offset，退避重试。
-- **确定性/永久性错误**（payload 畸形、字段缺失、消费者或钱包不存在）：不盲重试，直接将原消息连同错误原因、原 `topic/partition/offset` 与 `consumer_group` 写入 `usage.v1.dlq`，**确认 DLQ broker ack 持久化后再推进源分区 offset**，防止分区队头阻塞。
-- 管理面仅提供按原消息身份精确单条重放与审计（靠 `request_id` 幂等），不做整 topic 一键重放。`/admin/reconcile` 暴露死信数。
+- **暂时性错误**（PG/Redis 抖动、超时）：不提交该分区失败记录及之后的 offset，暂停该分区拉取并退避重试。
+- **确定性/永久性错误**（payload 畸形、字段缺失、金额越界、消费者或钱包不存在）：不盲重试，直接将原消息连同错误原因、原 `topic/partition/offset` 与 `consumer_group` 写入 `usage.v1.dlq`（`acks=all`）并幂等落库 `gw.dlq_messages`，**确认 DLQ 持久化完成后再推进源分区 offset**，防止分区队头阻塞。
+- 管理面仅提供按原消息身份精确单条重放与审计（`POST /admin/dlq/{topic}/messages/{id}/replay`，同事务重写 `gw.outbox` 并递增 `replay_count`，靠 `request_id` 幂等），不做整 topic 一键重放。`/admin/reconcile` 暴露死信数。
 
 ### 9.5 Rollup
 
-使用 `gw.processed_events(consumer_group, event_id)` 去重后累加 `gw.usage_daily`，独立维护消费进度与分区连续前缀提交。
+实现见 [日汇总消费与查询](../internal/rollup/rollup.go)与 [SQL 定义](../internal/rollup/queries.go)，管理查询接口见 [只读管理接口](../internal/admin/admin.go)（`GET /admin/usage?consumer_id=&day=`）。独立消费组使用 `gw.processed_events(consumer_group, event_id)` 去重后按 UTC 日期累加 `gw.usage_daily`，跳过确定性畸形消息防队头阻塞，并独立维护按分区连续完成前缀提交。
 
 ### 9.6 为什么用 Kafka 与单节点边界
 
@@ -755,7 +689,7 @@ COMMIT;
 
 | 版本 | 新增目录与职责 |
 | --- | --- |
-| v1.2 | `cmd/worker/`、`internal/outbox/`、`internal/settle/`、`internal/rollup/`、`internal/reconcile/`（Outbox + Kafka 异步结算、水位广播与对账） |
+| v1.2 | `internal/reconcile/`（定时对账与 `/admin/reconcile`；`cmd/worker/`、`internal/outbox/`、`internal/settle/`、`internal/rollup/` 已落地，见包地图） |
 | v1.3 | `kb/kb_service/pipelines/`、`internal/observe/`、`web/src/pages/TraceDetail.tsx`（可版本化多域检索配置、旁路观测与引用可追溯闭环） |
 | v1.4 | `eval/`、`demo/`（固定集双基线评测、端到端对照与压测/混沌脚本，核心代码不变） |
 

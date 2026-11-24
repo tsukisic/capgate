@@ -440,3 +440,105 @@ func TestRedisConfigValidationAndEnv(t *testing.T) {
 		})
 	}
 }
+
+func TestSettlementKafkaWorkerConfigValidationAndEnv(t *testing.T) {
+	const base = "listen: ':8080'\ndatabase:\n  url: postgres://localhost/db\n"
+
+	t.Run("defaults when omitted", func(t *testing.T) {
+		file := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(file, []byte(base), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Settlement.Mode != SettlementSync ||
+			len(cfg.Kafka.Brokers) != 0 ||
+			cfg.Kafka.UsageTopic != "usage.v1" ||
+			cfg.Kafka.UsageDLQTopic != "usage.v1.dlq" ||
+			cfg.Kafka.EntitlementTopic != "entitlement.v1" ||
+			cfg.Kafka.ProduceTimeout != 5*time.Second ||
+			cfg.Kafka.ClientID != "gateway" ||
+			cfg.Worker.RelayInterval != 100*time.Millisecond ||
+			cfg.Worker.RelayBatchSize != 200 ||
+			cfg.Worker.OutboxRetention != 168*time.Hour ||
+			cfg.Worker.SettleGroup != "gw-settler" ||
+			cfg.Worker.RollupGroup != "gw-rollup" ||
+			cfg.Worker.SettleBatchSize != 200 {
+			t.Fatalf("unexpected defaults: settlement=%+v kafka=%+v worker=%+v", cfg.Settlement, cfg.Kafka, cfg.Worker)
+		}
+	})
+
+	t.Run("env overrides including comma-separated brokers", func(t *testing.T) {
+		file := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(file, []byte(base), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GW_SETTLEMENT_MODE", "async")
+		t.Setenv("GW_KAFKA_BROKERS", "kafka-1:9092, kafka-2:9093")
+		t.Setenv("GW_KAFKA_USAGE_TOPIC", "custom.usage.v1")
+		t.Setenv("GW_KAFKA_USAGE_DLQ_TOPIC", "custom.usage.v1.dlq")
+		t.Setenv("GW_KAFKA_PRODUCE_TIMEOUT", "8s")
+		t.Setenv("GW_WORKER_RELAY_INTERVAL", "250ms")
+		t.Setenv("GW_WORKER_RELAY_BATCH_SIZE", "50")
+		t.Setenv("GW_WORKER_OUTBOX_RETENTION", "24h")
+		t.Setenv("GW_WORKER_SETTLE_GROUP", "custom-settler")
+		t.Setenv("GW_WORKER_ROLLUP_GROUP", "custom-rollup")
+		t.Setenv("GW_WORKER_SETTLE_BATCH_SIZE", "100")
+
+		cfg, err := Load(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Settlement.Mode != SettlementAsync ||
+			len(cfg.Kafka.Brokers) != 2 ||
+			cfg.Kafka.Brokers[0] != "kafka-1:9092" ||
+			cfg.Kafka.Brokers[1] != "kafka-2:9093" ||
+			cfg.Kafka.UsageTopic != "custom.usage.v1" ||
+			cfg.Kafka.UsageDLQTopic != "custom.usage.v1.dlq" ||
+			cfg.Kafka.ProduceTimeout != 8*time.Second ||
+			cfg.Worker.RelayInterval != 250*time.Millisecond ||
+			cfg.Worker.RelayBatchSize != 50 ||
+			cfg.Worker.OutboxRetention != 24*time.Hour ||
+			cfg.Worker.SettleGroup != "custom-settler" ||
+			cfg.Worker.RollupGroup != "custom-rollup" ||
+			cfg.Worker.SettleBatchSize != 100 {
+			t.Fatalf("env override mismatch: settlement=%+v kafka=%+v worker=%+v", cfg.Settlement, cfg.Kafka, cfg.Worker)
+		}
+
+		t.Setenv("GW_KAFKA_BROKERS", "")
+		cfg, err = Load(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(cfg.Kafka.Brokers) != 0 {
+			t.Fatalf("empty GW_KAFKA_BROKERS should clear brokers, got %v", cfg.Kafka.Brokers)
+		}
+	})
+
+	for _, tc := range []struct {
+		name, yaml, want string
+	}{
+		{"bad settlement mode", "settlement:\n  mode: batch\n", "settlement.mode"},
+		{"bad broker", "kafka:\n  brokers: ['not-a-hostport']\n", "kafka.brokers[0]"},
+		{"bad broker port", "kafka:\n  brokers: ['kafka:70000']\n", "kafka.brokers[0]"},
+		{"empty usage topic", "kafka:\n  usage_topic: ''\n", "kafka.usage_topic"},
+		{"zero produce timeout", "kafka:\n  produce_timeout: 0s\n", "kafka.produce_timeout"},
+		{"zero relay interval", "worker:\n  relay_interval: 0s\n", "worker.relay_interval"},
+		{"zero relay batch", "worker:\n  relay_batch_size: 0\n", "worker.relay_batch_size"},
+		{"negative retention", "worker:\n  outbox_retention: -1h\n", "worker.outbox_retention"},
+		{"empty settle group", "worker:\n  settle_group: ''\n", "worker.settle_group"},
+		{"zero settle batch", "worker:\n  settle_batch_size: 0\n", "worker.settle_batch_size"},
+	} {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(file, []byte(base+tc.yaml), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Load(file); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want error containing %q, got %v", tc.want, err)
+			}
+		})
+	}
+}
