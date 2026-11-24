@@ -2,7 +2,7 @@
 
 用 Go 写的 AI 能力网关。Agent 循环留在客户端，循环要调用的、有成本的能力挂在网关后面：模型经 OpenAI Chat Completions 与 Responses 两种协议入口调用，可以互相转换；知识库等工具经 MCP 暴露。每次调用都留下记录，可以在控制面板查看。
 
-v1.0 面向单人自部署：pi、Codex 等客户端把 base URL 指向网关即可使用。
+默认 `auth.mode=single_user` 面向单人自部署：pi、Codex 等客户端把 base URL 指向网关即可使用；v1.1 起支持 `auth.mode=api_key` 多租户模式、单跳 EdDSA 委托与全 RPC 显式文档 ACL、微单位计费与 `POST /v1/rerank`。
 
 ## 文档
 
@@ -65,6 +65,12 @@ docker compose -p "$new_project" -f deploy/docker-compose.yml exec kb python -m 
 
 如果同一文档持续无法检索，用 `docker compose -f deploy/docker-compose.yml logs kb` 查看恢复失败的版本及原因，并确认挂载了对应的原件卷。回退时用同一项目名和数据卷启动 0.4.0 服务，保留新增列。回退期间写入的文档会在下次启动 1.0.0 后恢复重叠长度。
 
+### 从 1.0.0 升级到 1.1.0
+
+沿用 1.0.0 的 Compose 项目名、`pgdata` 和 `kbdata` 两个卷，在 1.1.0 目录执行 `docker compose -f deploy/docker-compose.yml up -d --build` 即可。`migrate` 依次追加 `migrations/00004_auth_plans_grants.sql`（创建 `plans`、`api_keys`、`kb_grants` 并为既有 `me`/`svc:kb` 回填默认套餐，为 `requests` 追加可空计费与 `tool_call_id` 列）与 `kb/migrations/00005_version_pending_tags.sql`（为 `document_versions` 追加可空 `pending_tags` 列）。
+
+默认 `auth.mode=single_user` 下既有配置无需修改即可继续运行；如需启用多租户模式，在配置中设置 `auth.mode: api_key`、独立 `auth.admin_token_env`、非默认 `KB_SERVICE_TOKEN` 与 `auth.delegation` Ed25519 私钥/当前 `key_id`，并在知识库侧设置 `KB_AUTH_MODE=api_key` 与 `KB_DELEGATION_PUBLIC_KEYS`。回退时直接启动 1.0.0 服务即可，保留已追加的向后兼容表与可空列。
+
 ### 本地开发
 
 ```bash
@@ -100,7 +106,7 @@ PYTHONPATH=kb:kb/generated mise exec -- uv run --project kb --locked python -m k
 
 [配置示例](config.example.yaml) 中的 `chat-default` 依次使用 Chat、Responses 两个候选，`responses-default` 使用单个 Responses 候选，均调用 Command Code 的 DeepSeek Flash。调用前将 `COMMANDCODE_API_KEY` 注入环境。Chat 和 Responses 入口支持流式和非流式，同协议校验后透传并替换模型，跨协议经 IR 转换。
 
-`embed-default` 经非流式 `POST /v1/embeddings` 调用 1024 维的 `BAAI/bge-m3`。示例的 `base_url` 面向 Compose：网关容器经 `host.docker.internal` 访问宿主机端口（Compose 为网关声明了 `host-gateway` 映射，Linux 上同样可用）；直接在宿主机运行网关时改为 `127.0.0.1`。示例的 embedding 上游未设 `api_key_env`，网关不发送 `Authorization`；服务开启鉴权时为该上游设置 `api_key_env` 并注入对应环境变量。`GET /v1/models` 列出能力名，调用入口按能力种类校验模型。
+`embed-default` 经非流式 `POST /v1/embeddings` 调用 1024 维的 `BAAI/bge-m3`，`rerank-default` 经非流式 `POST /v1/rerank` 调用 `BAAI/bge-reranker-v2-m3`。示例的 `base_url` 面向 Compose：网关容器经 `host.docker.internal` 访问宿主机端口（Compose 为网关声明了 `host-gateway` 映射，Linux 上同样可用）；直接在宿主机运行网关时改为 `127.0.0.1`。示例的 BGE 上游未设 `api_key_env`，网关不发送 `Authorization`；服务开启鉴权时为该上游设置 `api_key_env` 并注入对应环境变量。`GET /v1/models` 列出能力名（多租户模式按套餐过滤），调用入口按能力种类与套餐校验模型。
 
 启用知识库回调时，将 `auth.kb_service_token_env` 设为保存内部服务令牌的环境变量名，例如 `GW_KB_SERVICE_TOKEN`。网关启动时读取令牌。启用门锁后，服务令牌必须是有别于门锁和开发默认值的非空值。门锁令牌供外部客户端与面板使用，内部服务令牌供 gRPC 和知识库回调使用。知识库回调时用该令牌做 Bearer 认证，并传入 `X-Parent-Request-Id`。请求详情可查看归属、调用方、尝试结果及子请求，父子请求 ID 均可点击跳转。
 
@@ -119,14 +125,14 @@ curl -N localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 | `internal/config` | YAML、环境变量覆盖、类型解析与边界校验 |
 | `internal/call` | 调用、尝试与结构化 Outcome 契约 |
 | `internal/route` | 能力名到候选列表的静态路由 |
-| `internal/protocol` | Chat、Responses、embedding 协议名与 /v1 共用的 JSON 错误写出 |
+| `internal/protocol` | Chat、Responses、embedding、rerank 协议名与 /v1 共用的 JSON 错误写出 |
 | `internal/protocol/ir` | 两种协议共享的请求、内容、事件、用量与按 Index 累积的 Collector |
 | `internal/protocol/chat` | Chat 请求 parse/build、SSE decode/encode、流式与非流式客户端输出 |
 | `internal/protocol/responses` | Responses 请求 parse/build、上游事件与整包解码、客户端输出状态机 |
 | `internal/protocol/sse` | 共用 SSE 帧读取、event/data 组装、原始行扫描与单行上限 |
 | `internal/protocol/chat/testdata/chat` | 五组真实请求体、SSE 录制与 Result golden；测试用进程内 HTTP 回放 |
 | `internal/protocol/responses/testdata` | 五组 Responses 上游真实请求、SSE 与 Result golden |
-| `internal/proxy` | `dispatch.go` 组织候选与最终交付，`buffer.go` 暂存输出直至提交，`proxy.go` 与 `cross.go` 负责共用尝试生命周期、同协议透传和 IR 跨协议转换 |
+| `internal/proxy` | `dispatch.go` 组织候选与最终交付，`buffer.go` 暂存输出直至提交，`proxy.go`、`cross.go`、`embedding.go` 与 `rerank.go` 负责共用尝试生命周期、同协议透传、IR 跨协议转换及向量/重排转发 |
 | `internal/upstreamslots` | 按上游 ID 获取和释放进程内并发槽 |
 | `internal/consumerslots` | 按消费者或服务槽位键限制并发（防委托嵌套死锁） |
 | `internal/identity` | 默认用户、API Key 与内部服务身份解析、Principal 的 context 存取 |
@@ -151,7 +157,7 @@ curl -N localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 | `deploy` | 网关、知识库和迁移镜像、Compose 编排 |
 | `scripts` | CI 范围、迁移只追加、汇总判定及行为测试 |
 
-后续业务包与版本范围见 [目标目录](docs/DESIGN.md#12-目录结构) 与 [里程碑](docs/MVP.md#26-v10-的里程碑)。
+后续业务包与版本范围见 [目标目录](docs/DESIGN.md#12-目录结构) 与 [演进路线](docs/MVP.md#4-演进路线)。
 
 ## 知识库 MCP 接入
 
