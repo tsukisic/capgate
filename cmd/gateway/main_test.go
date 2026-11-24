@@ -71,3 +71,25 @@ func TestShutdownWaitsForFinalization(t *testing.T) {
 		t.Fatal("shutdown did not finish")
 	}
 }
+
+func TestProbeHealth(t *testing.T) {
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer okSrv.Close()
+	if err := probeHealth(context.Background(), okSrv.URL); err != nil {
+		t.Fatalf("expected 200 probe to succeed, got: %v", err)
+	}
+
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer failSrv.Close()
+	if err := probeHealth(context.Background(), failSrv.URL); err == nil {
+		t.Fatal("expected 503 probe to fail")
+	}
+
+	if err := probeHealth(context.Background(), "http://127.0.0.1:1"); err == nil {
+		t.Fatal("expected unreachable probe to fail")
+	}
+}
