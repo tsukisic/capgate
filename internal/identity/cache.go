@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -26,6 +27,7 @@ type KeyCacheConfig struct {
 	NegativeKeyTTL        time.Duration
 	NegativeKeyMaxEntries int
 	PGFallbackTimeout     time.Duration
+	WatermarkTTL          time.Duration
 }
 
 func (cfg KeyCacheConfig) withDefaults() KeyCacheConfig {
@@ -40,6 +42,9 @@ func (cfg KeyCacheConfig) withDefaults() KeyCacheConfig {
 	}
 	if cfg.PGFallbackTimeout == 0 {
 		cfg.PGFallbackTimeout = 2 * time.Second
+	}
+	if cfg.WatermarkTTL == 0 {
+		cfg.WatermarkTTL = WatermarkTTL(10*time.Minute, cfg.NegativeKeyTTL, cfg.PGFallbackTimeout)
 	}
 	return cfg
 }
@@ -65,6 +70,8 @@ type keyLRU struct {
 	maxSize int
 	list    *list.List
 	items   map[string]*list.Element
+	wm      *WatermarkMap
+	wmTTL   time.Duration
 }
 
 type keyLRUItem struct {
@@ -72,7 +79,7 @@ type keyLRUItem struct {
 	entry cachedKeyEntry
 }
 
-func newKeyLRU(maxSize int) *keyLRU {
+func newKeyLRU(maxSize int, wmTTL time.Duration) *keyLRU {
 	if maxSize < 1 {
 		maxSize = 1
 	}
@@ -80,6 +87,8 @@ func newKeyLRU(maxSize int) *keyLRU {
 		maxSize: maxSize,
 		list:    list.New(),
 		items:   make(map[string]*list.Element),
+		wm:      NewWatermarkMap(),
+		wmTTL:   wmTTL,
 	}
 }
 
@@ -96,17 +105,39 @@ func (c *keyLRU) get(key string, now time.Time) (cachedKeyEntry, bool) {
 		delete(c.items, key)
 		return cachedKeyEntry{}, false
 	}
+	if !item.entry.negative {
+		p := item.entry.principal
+		if c.wm.IsStale(p.EntitlementEpoch, now,
+			[2]string{WatermarkScopeKey, key},
+			[2]string{WatermarkScopeConsumer, p.ConsumerID},
+			[2]string{WatermarkScopePlan, p.PlanID},
+		) {
+			c.list.Remove(elem)
+			delete(c.items, key)
+			return cachedKeyEntry{}, false
+		}
+	}
 	c.list.MoveToFront(elem)
 	return item.entry, true
 }
 
-func (c *keyLRU) set(key string, entry cachedKeyEntry) {
+func (c *keyLRU) setIfFresh(key string, entry cachedKeyEntry, now time.Time) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if !entry.negative {
+		p := entry.principal
+		if c.wm.IsStale(p.EntitlementEpoch, now,
+			[2]string{WatermarkScopeKey, key},
+			[2]string{WatermarkScopeConsumer, p.ConsumerID},
+			[2]string{WatermarkScopePlan, p.PlanID},
+		) {
+			return false
+		}
+	}
 	if elem, ok := c.items[key]; ok {
 		elem.Value.(*keyLRUItem).entry = entry
 		c.list.MoveToFront(elem)
-		return
+		return true
 	}
 	elem := c.list.PushFront(&keyLRUItem{key: key, entry: entry})
 	c.items[key] = elem
@@ -118,6 +149,54 @@ func (c *keyLRU) set(key string, entry cachedKeyEntry) {
 		c.list.Remove(back)
 		delete(c.items, back.Value.(*keyLRUItem).key)
 	}
+	return true
+}
+
+func (c *keyLRU) isStale(hexHash, consumerID, planID string, epoch int64, now time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.wm.IsStale(epoch, now,
+		[2]string{WatermarkScopeKey, hexHash},
+		[2]string{WatermarkScopeConsumer, consumerID},
+		[2]string{WatermarkScopePlan, planID},
+	)
+}
+
+func (c *keyLRU) advanceWatermark(kind, id string, epoch int64, now time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	advanced := c.wm.Advance(kind, id, epoch, now, c.wmTTL)
+	switch kind {
+	case WatermarkScopeKey:
+		if elem, ok := c.items[id]; ok {
+			item := elem.Value.(*keyLRUItem)
+			if !item.entry.negative && item.entry.principal.EntitlementEpoch < epoch {
+				c.list.Remove(elem)
+				delete(c.items, id)
+			}
+		}
+	case WatermarkScopeConsumer:
+		for elem := c.list.Front(); elem != nil; {
+			next := elem.Next()
+			item := elem.Value.(*keyLRUItem)
+			if !item.entry.negative && item.entry.principal.ConsumerID == id && item.entry.principal.EntitlementEpoch < epoch {
+				c.list.Remove(elem)
+				delete(c.items, item.key)
+			}
+			elem = next
+		}
+	case WatermarkScopePlan:
+		for elem := c.list.Front(); elem != nil; {
+			next := elem.Next()
+			item := elem.Value.(*keyLRUItem)
+			if !item.entry.negative && item.entry.principal.PlanID == id && item.entry.principal.EntitlementEpoch < epoch {
+				c.list.Remove(elem)
+				delete(c.items, item.key)
+			}
+			elem = next
+		}
+	}
+	return advanced
 }
 
 func (c *keyLRU) len() int {
@@ -127,27 +206,32 @@ func (c *keyLRU) len() int {
 }
 
 type redisKeyPayload struct {
-	ProjectID       string `json:"project_id"`
-	ConsumerID      string `json:"consumer_id"`
-	CallerID        string `json:"caller_id"`
-	Kind            string `json:"kind"`
-	PlanID          string `json:"plan_id"`
-	ConsumerVersion int64  `json:"consumer_version"`
-	PlanVersion     int64  `json:"plan_version"`
+	ProjectID        string `json:"project_id"`
+	ConsumerID       string `json:"consumer_id"`
+	CallerID         string `json:"caller_id"`
+	Kind             string `json:"kind"`
+	PlanID           string `json:"plan_id"`
+	ConsumerVersion  int64  `json:"consumer_version"`
+	PlanVersion      int64  `json:"plan_version"`
+	EntitlementEpoch int64  `json:"entitlement_epoch"`
 }
 
 // APIKeyCache provides a two-level (bounded L1 LRU + Redis key:{sha256}) cache
-// for API key authentication with bounded negative caching and per-key singleflight.
+// for API key authentication with bounded negative caching, monotonic version
+// watermarks, and per-key singleflight.
 type APIKeyCache struct {
-	db                *gorm.DB
-	redis             *redis.Client
-	metrics           *metrics.Metrics
-	l1                *keyLRU
-	l1TTL             time.Duration
-	negTTL            time.Duration
-	negMaxEntries     int
-	pgFallbackTimeout time.Duration
-	sf                singleflight.Group
+	db                   *gorm.DB
+	redis                *redis.Client
+	metrics              *metrics.Metrics
+	l1                   *keyLRU
+	l1TTL                time.Duration
+	negTTL               time.Duration
+	negMaxEntries        int
+	pgFallbackTimeout    time.Duration
+	sf                   singleflight.Group
+	now                  func() time.Time
+	beforeWriteBack      func(ctx context.Context, epoch int64)
+	staleWriteRejections atomic.Int64
 }
 
 func NewAPIKeyCache(db *gorm.DB, rdb *redis.Client, cfg KeyCacheConfig, m *metrics.Metrics) *APIKeyCache {
@@ -156,16 +240,45 @@ func NewAPIKeyCache(db *gorm.DB, rdb *redis.Client, cfg KeyCacheConfig, m *metri
 		db:                db,
 		redis:             rdb,
 		metrics:           m,
-		l1:                newKeyLRU(cfg.NegativeKeyMaxEntries),
+		l1:                newKeyLRU(cfg.NegativeKeyMaxEntries, cfg.WatermarkTTL),
 		l1TTL:             cfg.L1TTL,
 		negTTL:            cfg.NegativeKeyTTL,
 		negMaxEntries:     cfg.NegativeKeyMaxEntries,
 		pgFallbackTimeout: cfg.PGFallbackTimeout,
+		now:               time.Now,
 	}
+}
+
+// WithBeforeWriteBackHook registers a synchronization hook invoked after a
+// PostgreSQL fallback read succeeds and before L2/L1 write-back (for deterministic
+// anti-resurrection tests).
+func (c *APIKeyCache) WithBeforeWriteBackHook(fn func(ctx context.Context, epoch int64)) *APIKeyCache {
+	c.beforeWriteBack = fn
+	return c
+}
+
+// AdvanceLocalWatermark raises the in-process watermark for (scopeKind, scopeID)
+// and immediately evicts any positive L1 entries whose entitlement_epoch is below epoch.
+func (c *APIKeyCache) AdvanceLocalWatermark(scopeKind, scopeID string, epoch int64) bool {
+	return c.l1.advanceWatermark(scopeKind, scopeID, epoch, c.now())
+}
+
+// StaleWriteRejections returns the number of stale PG write-backs rejected by
+// Redis or local monotonic watermarks.
+func (c *APIKeyCache) StaleWriteRejections() int64 {
+	return c.staleWriteRejections.Load()
 }
 
 // L1Len reports the current in-process L1 entry count (for capacity-bound verification).
 func (c *APIKeyCache) L1Len() int { return c.l1.len() }
+
+// HasL1Entry reports whether rawKey is currently present in the in-process L1 cache.
+func (c *APIKeyCache) HasL1Entry(rawKey string) bool {
+	digest := sha256.Sum256([]byte(rawKey))
+	hexHash := hex.EncodeToString(digest[:])
+	_, ok := c.l1.get(hexHash, c.now())
+	return ok
+}
 
 // Resolver returns an identity.Resolver backed by this cache.
 func (c *APIKeyCache) Resolver(kbServiceToken string) Resolver {
@@ -197,7 +310,7 @@ type keyLookupResult struct {
 func (c *APIKeyCache) ResolveKey(ctx context.Context, rawKey string) (Principal, bool) {
 	digest := sha256.Sum256([]byte(rawKey))
 	hexHash := hex.EncodeToString(digest[:])
-	now := time.Now()
+	now := c.now()
 
 	if entry, ok := c.l1.get(hexHash, now); ok {
 		if entry.negative {
@@ -209,7 +322,7 @@ func (c *APIKeyCache) ResolveKey(ctx context.Context, rawKey string) (Principal,
 	}
 
 	ch := c.sf.DoChan(hexHash, func() (any, error) {
-		now := time.Now()
+		now := c.now()
 		if entry, ok := c.l1.get(hexHash, now); ok {
 			if entry.negative {
 				c.metrics.IncAPIKeyCache("hit_negative")
@@ -219,44 +332,72 @@ func (c *APIKeyCache) ResolveKey(ctx context.Context, rawKey string) (Principal,
 			return keyLookupResult{principal: entry.principal, found: true}, nil
 		}
 
-		// L2 Redis check: pipeline GET + PTTL so L1 inherits L2 remaining TTL.
+		// L2 Redis check: pipeline GET + PTTL + key watermark so L1 inherits L2 remaining TTL
+		// and stale entries are never promoted to L1.
 		if c.redis != nil {
 			l2Ctx, l2Cancel := context.WithTimeout(context.Background(), c.pgFallbackTimeout)
 			pipe := c.redis.Pipeline()
 			redisKey := KeyCacheKey(hexHash)
 			getCmd := pipe.Get(l2Ctx, redisKey)
 			ttlCmd := pipe.PTTL(l2Ctx, redisKey)
-			_, pipeErr := pipe.Exec(l2Ctx)
+			wmKeyCmd := pipe.Get(l2Ctx, KeyWatermarkKey(hexHash))
+			_, _ = pipe.Exec(l2Ctx)
 			l2Cancel()
 
-			if pipeErr == nil {
-				val, err := getCmd.Result()
+			getErr := getCmd.Err()
+			wmKey, wmKeyErr := ParseOptionalWatermark(wmKeyCmd)
+			if getErr == nil && ttlCmd.Err() == nil && wmKeyErr == nil {
+				val := getCmd.Val()
 				remTTL := ttlCmd.Val()
-				if err == nil && remTTL > 0 {
+				if remTTL > 0 {
 					if val == "none" {
 						ttl := min(remTTL, c.negTTL)
-						c.l1.set(hexHash, cachedKeyEntry{negative: true, expiresAt: time.Now().Add(ttl)})
+						c.l1.setIfFresh(hexHash, cachedKeyEntry{negative: true, expiresAt: c.now().Add(ttl)}, c.now())
 						c.metrics.IncAPIKeyCache("hit_negative")
 						return keyLookupResult{found: false}, nil
 					}
 					var payload redisKeyPayload
 					if json.Unmarshal([]byte(val), &payload) == nil && payload.ConsumerID != "" {
-						p := Principal{
-							ProjectID:       payload.ProjectID,
-							ConsumerID:      payload.ConsumerID,
-							CallerID:        payload.CallerID,
-							Kind:            payload.Kind,
-							PlanID:          payload.PlanID,
-							ConsumerVersion: payload.ConsumerVersion,
-							PlanVersion:     payload.PlanVersion,
+						stale := wmKey > payload.EntitlementEpoch ||
+							c.l1.isStale(hexHash, payload.ConsumerID, payload.PlanID, payload.EntitlementEpoch, c.now())
+						if !stale {
+							wmCtx, wmCancel := context.WithTimeout(context.Background(), c.pgFallbackTimeout)
+							wmPipe := c.redis.Pipeline()
+							wmConsCmd := wmPipe.Get(wmCtx, ConsumerWatermarkKey(payload.ConsumerID))
+							wmPlanCmd := wmPipe.Get(wmCtx, PlanWatermarkKey(payload.PlanID))
+							_, _ = wmPipe.Exec(wmCtx)
+							wmCancel()
+
+							wmCons, wmConsErr := ParseOptionalWatermark(wmConsCmd)
+							wmPlan, wmPlanErr := ParseOptionalWatermark(wmPlanCmd)
+							if wmConsErr != nil || wmPlanErr != nil {
+								c.metrics.IncAPIKeyCache("error")
+								stale = true
+							} else if wmCons > payload.EntitlementEpoch || wmPlan > payload.EntitlementEpoch {
+								stale = true
+							}
 						}
-						ttl := min(remTTL, jitterDuration(c.l1TTL))
-						c.l1.set(hexHash, cachedKeyEntry{principal: p, expiresAt: time.Now().Add(ttl)})
-						c.metrics.IncAPIKeyCache("hit_positive")
-						return keyLookupResult{principal: p, found: true}, nil
+						if !stale {
+							p := Principal{
+								ProjectID:        payload.ProjectID,
+								ConsumerID:       payload.ConsumerID,
+								CallerID:         payload.CallerID,
+								Kind:             payload.Kind,
+								PlanID:           payload.PlanID,
+								ConsumerVersion:  payload.ConsumerVersion,
+								PlanVersion:      payload.PlanVersion,
+								EntitlementEpoch: payload.EntitlementEpoch,
+							}
+							ttl := min(remTTL, jitterDuration(c.l1TTL))
+							nowWrite := c.now()
+							if c.l1.setIfFresh(hexHash, cachedKeyEntry{principal: p, expiresAt: nowWrite.Add(ttl)}, nowWrite) {
+								c.metrics.IncAPIKeyCache("hit_positive")
+								return keyLookupResult{principal: p, found: true}, nil
+							}
+						}
 					}
 				}
-			} else if !errors.Is(pipeErr, redis.Nil) {
+			} else if !errors.Is(getErr, redis.Nil) {
 				c.metrics.IncAPIKeyCache("error")
 			}
 		}
@@ -270,7 +411,8 @@ func (c *APIKeyCache) ResolveKey(ctx context.Context, rawKey string) (Principal,
 		var principal Principal
 		res := c.db.WithContext(pgCtx).Raw(`
 			SELECT c.project_id, c.id AS consumer_id, c.id AS caller_id, c.kind,
-			       p.id AS plan_id, c.version AS consumer_version, p.version AS plan_version
+			       p.id AS plan_id, c.version AS consumer_version, p.version AS plan_version,
+			       GREATEST(c.entitlement_epoch, p.entitlement_epoch) AS entitlement_epoch
 			FROM gw.api_keys k
 			JOIN gw.consumers c ON c.id = k.consumer_id
 			JOIN gw.plans p ON p.id = c.plan_id AND p.project_id = c.project_id
@@ -280,27 +422,50 @@ func (c *APIKeyCache) ResolveKey(ctx context.Context, rawKey string) (Principal,
 			return keyLookupResult{found: false}, res.Error
 		}
 		if res.RowsAffected == 1 {
+			if c.beforeWriteBack != nil {
+				c.beforeWriteBack(ctx, principal.EntitlementEpoch)
+			}
 			posTTL := jitterDuration(c.negTTL)
+			allowL1 := true
 			if c.redis != nil {
 				if data, err := json.Marshal(redisKeyPayload{
-					ProjectID:       principal.ProjectID,
-					ConsumerID:      principal.ConsumerID,
-					CallerID:        principal.CallerID,
-					Kind:            principal.Kind,
-					PlanID:          principal.PlanID,
-					ConsumerVersion: principal.ConsumerVersion,
-					PlanVersion:     principal.PlanVersion,
+					ProjectID:        principal.ProjectID,
+					ConsumerID:       principal.ConsumerID,
+					CallerID:         principal.CallerID,
+					Kind:             principal.Kind,
+					PlanID:           principal.PlanID,
+					ConsumerVersion:  principal.ConsumerVersion,
+					PlanVersion:      principal.PlanVersion,
+					EntitlementEpoch: principal.EntitlementEpoch,
 				}); err == nil {
 					wCtx, wCancel := context.WithTimeout(context.Background(), c.pgFallbackTimeout)
-					pipe := c.redis.Pipeline()
-					pipe.Set(wCtx, KeyCacheKey(hexHash), data, posTTL)
-					pipe.ZRem(wCtx, negKeyLRUKey, hexHash)
-					_, _ = pipe.Exec(wCtx)
+					written, wmErr := CacheSetIfFresh(
+						wCtx, c.redis,
+						KeyCacheKey(hexHash), data, posTTL, principal.EntitlementEpoch,
+						KeyWatermarkKey(hexHash),
+						ConsumerWatermarkKey(principal.ConsumerID),
+						PlanWatermarkKey(principal.PlanID),
+					)
+					if wmErr != nil {
+						c.metrics.IncEntitlementWatermark("error")
+					} else if !written {
+						allowL1 = false
+						c.staleWriteRejections.Add(1)
+						c.metrics.IncEntitlementWatermark("rejected_stale")
+					} else {
+						_ = c.redis.ZRem(wCtx, negKeyLRUKey, hexHash).Err()
+					}
 					wCancel()
 				}
 			}
-			l1TTL := min(posTTL, jitterDuration(c.l1TTL))
-			c.l1.set(hexHash, cachedKeyEntry{principal: principal, expiresAt: time.Now().Add(l1TTL)})
+			if allowL1 {
+				l1TTL := min(posTTL, jitterDuration(c.l1TTL))
+				nowWrite := c.now()
+				if !c.l1.setIfFresh(hexHash, cachedKeyEntry{principal: principal, expiresAt: nowWrite.Add(l1TTL)}, nowWrite) {
+					c.staleWriteRejections.Add(1)
+					c.metrics.IncEntitlementWatermark("rejected_stale")
+				}
+			}
 			return keyLookupResult{principal: principal, found: true}, nil
 		}
 
@@ -314,7 +479,8 @@ func (c *APIKeyCache) ResolveKey(ctx context.Context, rawKey string) (Principal,
 			).Err()
 			wCancel()
 		}
-		c.l1.set(hexHash, cachedKeyEntry{negative: true, expiresAt: time.Now().Add(negTTL)})
+		nowWrite := c.now()
+		c.l1.setIfFresh(hexHash, cachedKeyEntry{negative: true, expiresAt: nowWrite.Add(negTTL)}, nowWrite)
 		return keyLookupResult{found: false}, nil
 	})
 

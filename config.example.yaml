@@ -1,4 +1,7 @@
 listen: ":8080"
+# 可选实例标识（可通过 GW_INSTANCE_ID 覆盖）；留空时运行时自动生成 <hostname>-<rand>，
+# 用于为每个持有 L1 缓存的网关实例分配独立 entitlement.v1 消费组 gw-<instance_id>。
+# instance_id: ""
 database:
   url: postgres://gw:gw@127.0.0.1:5432/gw?sslmode=disable
 auth:

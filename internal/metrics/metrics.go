@@ -15,13 +15,14 @@ import (
 type Metrics struct {
 	registry *prometheus.Registry
 
-	requestsTotal         *prometheus.CounterVec
-	requestDuration       *prometheus.HistogramVec
-	admissionTotal        *prometheus.CounterVec
-	entitlementCacheTotal *prometheus.CounterVec
-	apiKeyCacheTotal      *prometheus.CounterVec
-	leaseRenewTotal       *prometheus.CounterVec
-	walletColdLoadTotal   *prometheus.CounterVec
+	requestsTotal             *prometheus.CounterVec
+	requestDuration           *prometheus.HistogramVec
+	admissionTotal            *prometheus.CounterVec
+	entitlementCacheTotal     *prometheus.CounterVec
+	entitlementWatermarkTotal *prometheus.CounterVec
+	apiKeyCacheTotal          *prometheus.CounterVec
+	leaseRenewTotal           *prometheus.CounterVec
+	walletColdLoadTotal       *prometheus.CounterVec
 }
 
 func New() *Metrics {
@@ -45,6 +46,10 @@ func New() *Metrics {
 			Name: "gateway_entitlement_cache_total",
 			Help: "Entitlement lookup results by cache tier.",
 		}, []string{"tier", "result"}),
+		entitlementWatermarkTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gateway_entitlement_watermark_total",
+			Help: "Entitlement monotonic watermark advancement and stale-writeback rejection outcomes.",
+		}, []string{"result"}),
 		apiKeyCacheTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "gateway_apikey_cache_total",
 			Help: "API key cache lookup results.",
@@ -63,6 +68,7 @@ func New() *Metrics {
 		m.requestDuration,
 		m.admissionTotal,
 		m.entitlementCacheTotal,
+		m.entitlementWatermarkTotal,
 		m.apiKeyCacheTotal,
 		m.leaseRenewTotal,
 		m.walletColdLoadTotal,
@@ -98,6 +104,13 @@ func (m *Metrics) IncEntitlementCache(tier, result string) {
 		return
 	}
 	m.entitlementCacheTotal.WithLabelValues(tier, result).Inc()
+}
+
+func (m *Metrics) IncEntitlementWatermark(result string) {
+	if m == nil {
+		return
+	}
+	m.entitlementWatermarkTotal.WithLabelValues(result).Inc()
 }
 
 func (m *Metrics) IncAPIKeyCache(result string) {

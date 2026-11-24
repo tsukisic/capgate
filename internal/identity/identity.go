@@ -19,6 +19,7 @@ type Principal struct {
 	ProjectID, ConsumerID, CallerID string
 	Kind, PlanID                    string
 	ConsumerVersion, PlanVersion    int64
+	EntitlementEpoch                int64
 	ParentRequestID                 *string
 }
 type Resolver interface {

@@ -1,0 +1,167 @@
+package identity
+
+import (
+	"context"
+	_ "embed"
+	"errors"
+	"strconv"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+)
+
+//go:embed lua/cache_set_if_fresh.lua
+var cacheSetIfFreshLua string
+
+var scriptCacheSetIfFresh = redis.NewScript(cacheSetIfFreshLua)
+
+// Watermark scope identifiers shared by L1/L2 caches and entitlement.v1 broadcasts.
+const (
+	WatermarkScopeConsumer = "consumer"
+	WatermarkScopePlan     = "plan"
+	WatermarkScopeKey      = "key"
+)
+
+// WatermarkKey returns the Redis key for a monotonic entitlement watermark.
+func WatermarkKey(scope string) string { return "ent:wm:" + scope }
+
+// ConsumerWatermarkKey returns ent:wm:consumer:{consumerID}.
+func ConsumerWatermarkKey(consumerID string) string {
+	return WatermarkKey(WatermarkScopeConsumer + ":" + consumerID)
+}
+
+// PlanWatermarkKey returns ent:wm:plan:{planID}.
+func PlanWatermarkKey(planID string) string {
+	return WatermarkKey(WatermarkScopePlan + ":" + planID)
+}
+
+// KeyWatermarkKey returns ent:wm:key:{sha256Hex}.
+func KeyWatermarkKey(sha256Hex string) string {
+	return WatermarkKey(WatermarkScopeKey + ":" + sha256Hex)
+}
+
+// WatermarkTTL computes the minimum safe retention duration for monotonic
+// watermarks so they always exceed L2 TTL (with +10% jitter), API key cache TTL,
+// and any in-flight PostgreSQL fallback query timeout.
+func WatermarkTTL(l2TTL, keyTTL, pgFallbackTimeout time.Duration) time.Duration {
+	fromL2 := l2TTL*12/10 + pgFallbackTimeout
+	fromKey := keyTTL*2 + pgFallbackTimeout
+	return max(fromL2, fromKey, time.Second)
+}
+
+// CacheSetIfFresh atomically writes targetKey in Redis only when every watermark
+// key in wmKeys has value <= incomingEpoch (or is absent).
+// Returns (true, nil) when written, (false, nil) when rejected as stale, or
+// (false, err) on Redis error.
+func CacheSetIfFresh(ctx context.Context, rdb *redis.Client, targetKey string, payload any, ttl time.Duration, incomingEpoch int64, wmKeys ...string) (bool, error) {
+	keys := make([]string, 0, 1+len(wmKeys))
+	keys = append(keys, targetKey)
+	for _, k := range wmKeys {
+		if k != "" {
+			keys = append(keys, k)
+		}
+	}
+	res, err := scriptCacheSetIfFresh.Run(ctx, rdb, keys, payload, ttl.Milliseconds(), incomingEpoch).Int()
+	if err != nil {
+		return false, err
+	}
+	return res == 1, nil
+}
+
+// ParseOptionalWatermark parses a Redis GET result for a watermark key.
+// Missing keys (redis.Nil) yield (0, nil).
+func ParseOptionalWatermark(cmd *redis.StringCmd) (int64, error) {
+	val, err := cmd.Result()
+	if err != nil {
+		if errors.Is(err, redis.Nil) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	n, parseErr := strconv.ParseInt(val, 10, 64)
+	if parseErr != nil {
+		return 0, parseErr
+	}
+	return n, nil
+}
+
+// WatermarkEntry holds a monotonic epoch and expiration time for an in-process watermark.
+type WatermarkEntry struct {
+	Epoch     int64
+	ExpiresAt time.Time
+}
+
+// WatermarkMap stores expiring monotonic watermarks keyed by "<kind>:<id>".
+// Callers must guard access with their cache mutex so L1 reads, writes, and
+// invalidations share one atomic critical section.
+type WatermarkMap struct {
+	entries map[string]WatermarkEntry
+}
+
+func NewWatermarkMap() *WatermarkMap {
+	return &WatermarkMap{entries: make(map[string]WatermarkEntry)}
+}
+
+func watermarkMapKey(kind, id string) string {
+	return kind + ":" + id
+}
+
+// Advance raises the watermark for (kind, id) to at least epoch and refreshes
+// its expiry to at least now+ttl. Returns true if the stored epoch increased.
+func (m *WatermarkMap) Advance(kind, id string, epoch int64, now time.Time, ttl time.Duration) bool {
+	if kind == "" || id == "" || epoch <= 0 {
+		return false
+	}
+	key := watermarkMapKey(kind, id)
+	exp := now.Add(ttl)
+	if cur, ok := m.entries[key]; ok && now.Before(cur.ExpiresAt) {
+		if epoch <= cur.Epoch {
+			if exp.After(cur.ExpiresAt) {
+				cur.ExpiresAt = exp
+				m.entries[key] = cur
+			}
+			return false
+		}
+	}
+	m.entries[key] = WatermarkEntry{Epoch: epoch, ExpiresAt: exp}
+	if len(m.entries) > 4096 {
+		m.pruneExpired(now)
+	}
+	return true
+}
+
+// Get returns the active watermark epoch for (kind, id), or 0 if absent/expired.
+func (m *WatermarkMap) Get(kind, id string, now time.Time) int64 {
+	if kind == "" || id == "" {
+		return 0
+	}
+	key := watermarkMapKey(kind, id)
+	cur, ok := m.entries[key]
+	if !ok {
+		return 0
+	}
+	if !now.Before(cur.ExpiresAt) {
+		delete(m.entries, key)
+		return 0
+	}
+	return cur.Epoch
+}
+
+// IsStale reports whether any of the provided (kind, id) watermarks is strictly
+// greater than epoch.
+func (m *WatermarkMap) IsStale(epoch int64, now time.Time, scopes ...[2]string) bool {
+	for _, s := range scopes {
+		if m.Get(s[0], s[1], now) > epoch {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *WatermarkMap) pruneExpired(now time.Time) {
+	for k, v := range m.entries {
+		if !now.Before(v.ExpiresAt) {
+			delete(m.entries, k)
+		}
+	}
+}

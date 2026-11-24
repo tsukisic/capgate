@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/tsukisic/gateway/internal/config"
+	"github.com/tsukisic/gateway/internal/entitlement"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -32,6 +33,20 @@ type UsageEvent struct {
 	Cost            int64     `json:"cost"`
 	FinishedAt      time.Time `json:"finished_at"`
 }
+
+const (
+	EntitlementScopeConsumer = entitlement.ScopeConsumer
+	EntitlementScopePlan     = entitlement.ScopePlan
+
+	EntitlementActionPlanUpdated      = entitlement.ActionPlanUpdated
+	EntitlementActionConsumerDisabled = entitlement.ActionConsumerDisabled
+	EntitlementActionKeyRevoked       = entitlement.ActionKeyRevoked
+	EntitlementActionGrantAdded       = entitlement.ActionGrantAdded
+	EntitlementActionGrantDeleted     = entitlement.ActionGrantDeleted
+)
+
+// EntitlementEvent is the entitlement.v1 Kafka payload contract (DESIGN.md §5.2, §9.1).
+type EntitlementEvent = entitlement.Event
 
 // NewEventID generates a globally unique event identifier.
 func NewEventID() string {

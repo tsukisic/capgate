@@ -282,7 +282,7 @@ func TestAPIKeyRoutes(t *testing.T) {
 	p, ok := resolve(alice.Key)
 	if !ok || p != (identity.Principal{
 		ProjectID: "alpha", ConsumerID: "alice", CallerID: "alice", Kind: identity.KindEndUser,
-		PlanID: "plan-a", ConsumerVersion: 2, PlanVersion: 1,
+		PlanID: "plan-a", ConsumerVersion: 2, PlanVersion: 1, EntitlementEpoch: 1,
 	}) {
 		t.Fatalf("principal: %+v, resolved=%t", p, ok)
 	}

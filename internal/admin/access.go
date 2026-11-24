@@ -41,9 +41,10 @@ type DLQReplayResult struct {
 var errInvalidDLQPayload = errors.New("dlq message payload is not valid JSON and cannot be replayed")
 
 type AccessHandler struct {
-	db      *gorm.DB
-	log     *slog.Logger
-	onTopUp func(ctx context.Context, res wallet.TopUpResult)
+	db               *gorm.DB
+	log              *slog.Logger
+	onTopUp          func(ctx context.Context, res wallet.TopUpResult)
+	entitlementTopic string
 }
 
 func NewAccess(db *gorm.DB, log *slog.Logger) *AccessHandler {
@@ -54,6 +55,20 @@ func NewAccess(db *gorm.DB, log *slog.Logger) *AccessHandler {
 func (h *AccessHandler) WithTopUpHook(fn func(ctx context.Context, res wallet.TopUpResult)) *AccessHandler {
 	h.onTopUp = fn
 	return h
+}
+
+// WithEntitlementTopic overrides the Kafka topic name written to gw.outbox for
+// entitlement.v1 broadcasts (defaults to "entitlement.v1").
+func (h *AccessHandler) WithEntitlementTopic(topic string) *AccessHandler {
+	h.entitlementTopic = topic
+	return h
+}
+
+func (h *AccessHandler) effectiveEntitlementTopic() string {
+	if h.entitlementTopic != "" {
+		return h.entitlementTopic
+	}
+	return "entitlement.v1"
 }
 
 type projectInput struct {
@@ -203,12 +218,31 @@ func (h *AccessHandler) UpdatePlan(w http.ResponseWriter, r *http.Request, id st
 		return
 	}
 	args := append(input.settings(), id, input.ProjectID, input.ProjectID)
-	if h.exec(w, r, `
-		UPDATE gw.plans SET name = ?, capabilities = ?::jsonb, max_concurrency = ?, tpm = ?,
-		                    enforce_balance = ?, version = version + 1
-		WHERE id = ? AND (? = '' OR project_id = ?)`, args...) {
-		w.WriteHeader(http.StatusNoContent)
+	err := h.db.WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
+		var epoch int64
+		if err := tx.Raw(`
+			UPDATE gw.plans SET name = ?, capabilities = ?::jsonb, max_concurrency = ?, tpm = ?,
+			                    enforce_balance = ?, version = version + 1,
+			                    entitlement_epoch = nextval('gw.entitlement_epoch_seq')
+			WHERE id = ? AND (? = '' OR project_id = ?)
+			RETURNING entitlement_epoch`, args...).Row().Scan(&epoch); err != nil {
+			return err
+		}
+		return outbox.InsertTx(tx, h.effectiveEntitlementTopic(), id, outbox.EntitlementEvent{
+			EventID:    outbox.NewEventID(),
+			ScopeKind:  outbox.EntitlementScopePlan,
+			ScopeID:    id,
+			PlanID:     id,
+			Action:     outbox.EntitlementActionPlanUpdated,
+			Epoch:      epoch,
+			OccurredAt: time.Now().UTC(),
+		})
+	})
+	if err != nil {
+		h.databaseError(w, r, err)
+		return
 	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (h *AccessHandler) CreateConsumer(w http.ResponseWriter, r *http.Request) {
@@ -284,11 +318,30 @@ func (h *AccessHandler) TopUpConsumer(w http.ResponseWriter, r *http.Request, co
 }
 
 func (h *AccessHandler) DisableConsumer(w http.ResponseWriter, r *http.Request, id string) {
-	if h.exec(w, r, `
-		UPDATE gw.consumers SET disabled_at = now(), version = version + 1
-		WHERE id = ? AND disabled_at IS NULL AND kind IN ('client', 'end_user')`, id) {
-		w.WriteHeader(http.StatusNoContent)
+	err := h.db.WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
+		var epoch int64
+		if err := tx.Raw(`
+			UPDATE gw.consumers SET disabled_at = now(), version = version + 1,
+			                        entitlement_epoch = nextval('gw.entitlement_epoch_seq')
+			WHERE id = ? AND disabled_at IS NULL AND kind IN ('client', 'end_user')
+			RETURNING entitlement_epoch`, id).Row().Scan(&epoch); err != nil {
+			return err
+		}
+		return outbox.InsertTx(tx, h.effectiveEntitlementTopic(), id, outbox.EntitlementEvent{
+			EventID:    outbox.NewEventID(),
+			ScopeKind:  outbox.EntitlementScopeConsumer,
+			ScopeID:    id,
+			ConsumerID: id,
+			Action:     outbox.EntitlementActionConsumerDisabled,
+			Epoch:      epoch,
+			OccurredAt: time.Now().UTC(),
+		})
+	})
+	if err != nil {
+		h.databaseError(w, r, err)
+		return
 	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (h *AccessHandler) IssueKey(w http.ResponseWriter, r *http.Request, consumerID string) {
@@ -305,14 +358,42 @@ func (h *AccessHandler) IssueKey(w http.ResponseWriter, r *http.Request, consume
 }
 
 func (h *AccessHandler) RevokeKey(w http.ResponseWriter, r *http.Request, id string) {
-	if h.exec(w, r, `
-		WITH revoked AS (
-			UPDATE gw.api_keys SET revoked_at = now()
-			WHERE id = ? AND revoked_at IS NULL RETURNING consumer_id
+	err := h.db.WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
+		var (
+			consumerID string
+			keyHash    string
+			epoch      int64
 		)
-		UPDATE gw.consumers c SET version = c.version + 1 FROM revoked WHERE c.id = revoked.consumer_id`, id) {
-		w.WriteHeader(http.StatusNoContent)
+		if err := tx.Raw(`
+			WITH revoked AS (
+				UPDATE gw.api_keys SET revoked_at = now()
+				WHERE id = ? AND revoked_at IS NULL
+				RETURNING consumer_id, encode(key_hash, 'hex') AS key_hash
+			)
+			UPDATE gw.consumers c
+			SET version = c.version + 1,
+			    entitlement_epoch = nextval('gw.entitlement_epoch_seq')
+			FROM revoked
+			WHERE c.id = revoked.consumer_id
+			RETURNING revoked.consumer_id, revoked.key_hash, c.entitlement_epoch`, id).Row().Scan(&consumerID, &keyHash, &epoch); err != nil {
+			return err
+		}
+		return outbox.InsertTx(tx, h.effectiveEntitlementTopic(), consumerID, outbox.EntitlementEvent{
+			EventID:    outbox.NewEventID(),
+			ScopeKind:  outbox.EntitlementScopeConsumer,
+			ScopeID:    consumerID,
+			ConsumerID: consumerID,
+			KeyHash:    keyHash,
+			Action:     outbox.EntitlementActionKeyRevoked,
+			Epoch:      epoch,
+			OccurredAt: time.Now().UTC(),
+		})
+	})
+	if err != nil {
+		h.databaseError(w, r, err)
+		return
 	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (h *AccessHandler) AddGrant(w http.ResponseWriter, r *http.Request, consumerID string) {
@@ -325,16 +406,37 @@ func (h *AccessHandler) AddGrant(w http.ResponseWriter, r *http.Request, consume
 		return
 	}
 	var id int64
-	err := h.db.WithContext(r.Context()).Raw(`
-		WITH added AS (
-			INSERT INTO gw.kb_grants (project_id, consumer_id, mode, prefix, tag)
-			SELECT project_id, id, ?, ?, ? FROM gw.consumers
-			WHERE id = ? AND disabled_at IS NULL AND kind IN ('client', 'end_user')
-			RETURNING id, consumer_id
+	err := h.db.WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
+		var (
+			cid   string
+			epoch int64
 		)
-		UPDATE gw.consumers c SET version = c.version + 1
-		FROM added WHERE c.id = added.consumer_id RETURNING added.id`,
-		input.Mode, input.Prefix, input.Tag, consumerID).Row().Scan(&id)
+		if err := tx.Raw(`
+			WITH added AS (
+				INSERT INTO gw.kb_grants (project_id, consumer_id, mode, prefix, tag)
+				SELECT project_id, id, ?, ?, ? FROM gw.consumers
+				WHERE id = ? AND disabled_at IS NULL AND kind IN ('client', 'end_user')
+				RETURNING id, consumer_id
+			)
+			UPDATE gw.consumers c
+			SET version = c.version + 1,
+			    entitlement_epoch = nextval('gw.entitlement_epoch_seq')
+			FROM added
+			WHERE c.id = added.consumer_id
+			RETURNING added.id, added.consumer_id, c.entitlement_epoch`,
+			input.Mode, input.Prefix, input.Tag, consumerID).Row().Scan(&id, &cid, &epoch); err != nil {
+			return err
+		}
+		return outbox.InsertTx(tx, h.effectiveEntitlementTopic(), cid, outbox.EntitlementEvent{
+			EventID:    outbox.NewEventID(),
+			ScopeKind:  outbox.EntitlementScopeConsumer,
+			ScopeID:    cid,
+			ConsumerID: cid,
+			Action:     outbox.EntitlementActionGrantAdded,
+			Epoch:      epoch,
+			OccurredAt: time.Now().UTC(),
+		})
+	})
 	if err != nil {
 		h.databaseError(w, r, err)
 		return
@@ -361,13 +463,38 @@ func (h *AccessHandler) DeleteGrant(w http.ResponseWriter, r *http.Request, rawI
 		accessError(w, http.StatusBadRequest, "invalid grant id")
 		return
 	}
-	if h.exec(w, r, `
-		WITH removed AS (
-			DELETE FROM gw.kb_grants WHERE id = ? RETURNING consumer_id
+	err = h.db.WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
+		var (
+			cid   string
+			epoch int64
 		)
-		UPDATE gw.consumers c SET version = c.version + 1 FROM removed WHERE c.id = removed.consumer_id`, id) {
-		w.WriteHeader(http.StatusNoContent)
+		if err := tx.Raw(`
+			WITH removed AS (
+				DELETE FROM gw.kb_grants WHERE id = ? RETURNING consumer_id
+			)
+			UPDATE gw.consumers c
+			SET version = c.version + 1,
+			    entitlement_epoch = nextval('gw.entitlement_epoch_seq')
+			FROM removed
+			WHERE c.id = removed.consumer_id
+			RETURNING removed.consumer_id, c.entitlement_epoch`, id).Row().Scan(&cid, &epoch); err != nil {
+			return err
+		}
+		return outbox.InsertTx(tx, h.effectiveEntitlementTopic(), cid, outbox.EntitlementEvent{
+			EventID:    outbox.NewEventID(),
+			ScopeKind:  outbox.EntitlementScopeConsumer,
+			ScopeID:    cid,
+			ConsumerID: cid,
+			Action:     outbox.EntitlementActionGrantDeleted,
+			Epoch:      epoch,
+			OccurredAt: time.Now().UTC(),
+		})
+	})
+	if err != nil {
+		h.databaseError(w, r, err)
+		return
 	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (h *AccessHandler) ReplayDLQMessage(w http.ResponseWriter, r *http.Request, topic, rawID string) {

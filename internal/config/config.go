@@ -2,6 +2,7 @@ package config
 
 import (
 	"crypto/ed25519"
+	"crypto/rand"
 	"fmt"
 	"net"
 	"net/url"
@@ -169,8 +170,9 @@ type Config struct {
 	Kafka        KafkaConfig      `mapstructure:"kafka"`
 	Worker       WorkerConfig     `mapstructure:"worker"`
 	Upstreams    []Upstream       `mapstructure:"upstreams"`
-	Capabilities []Capability `mapstructure:"capabilities"`
-	Listen       string       `mapstructure:"listen"`
+	Capabilities []Capability     `mapstructure:"capabilities"`
+	Listen       string           `mapstructure:"listen"`
+	InstanceID   string           `mapstructure:"instance_id"`
 	Database     struct {
 		URL string `mapstructure:"url"`
 	} `mapstructure:"database"`
@@ -233,7 +235,7 @@ func Load(path string) (Config, error) {
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
 	v.AllowEmptyEnv(true)
 	for _, key := range []string{
-		"listen", "database.url", "auth.static_token", "auth.mode", "auth.admin_token_env",
+		"listen", "instance_id", "database.url", "auth.static_token", "auth.mode", "auth.admin_token_env",
 		"auth.delegation.private_key_env", "auth.delegation.key_id", "auth.delegation.old_public_keys_env",
 		"kb.address",
 		"redis.url", "redis.dial_timeout", "redis.read_timeout", "redis.write_timeout",
@@ -331,6 +333,9 @@ func loadDelegationKeys(cfg *Config) error {
 }
 
 func (c Config) validate() error {
+	if c.InstanceID != "" && strings.ContainsAny(c.InstanceID, " \t\r\n") {
+		return fmt.Errorf("instance_id: must not contain whitespace")
+	}
 	_, port, err := net.SplitHostPort(c.Listen)
 	if err != nil {
 		return fmt.Errorf("listen: expected host:port")
@@ -387,6 +392,30 @@ func (c Config) validate() error {
 		return err
 	}
 	return nil
+}
+
+// EffectiveInstanceID returns the configured instance_id, or generates a unique
+// "<hostname>-<rand>" identifier when unset so every gateway instance gets its
+// own Kafka consumer group ("gw-" + instanceID) for entitlement.v1 broadcasts.
+func (c Config) EffectiveInstanceID() string {
+	if c.InstanceID != "" {
+		return c.InstanceID
+	}
+	host, err := os.Hostname()
+	if err != nil || strings.TrimSpace(host) == "" {
+		host = "gw"
+	}
+	host = strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			return r
+		}
+		return '-'
+	}, host)
+	suffix := rand.Text()
+	if len(suffix) > 8 {
+		suffix = strings.ToLower(suffix[:8])
+	}
+	return host + "-" + suffix
 }
 
 func normalizeBrokers(brokers []string) []string {
