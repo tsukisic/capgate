@@ -3,6 +3,7 @@ package server
 import (
 	"github.com/gin-gonic/gin"
 	"github.com/tsukisic/gateway/internal/admin"
+	"net/http"
 )
 
 func RegisterAdmin(r *gin.RouterGroup, handler *admin.Handler) {
@@ -11,4 +12,22 @@ func RegisterAdmin(r *gin.RouterGroup, handler *admin.Handler) {
 		handler.GetRequest(c.Writer, c.Request, c.Param("id"))
 	})
 	r.GET("/capabilities", gin.WrapF(handler.GetCapabilities))
+}
+
+func RegisterAdminAccess(r *gin.RouterGroup, handler *admin.AccessHandler) {
+	r.POST("/projects", gin.WrapF(handler.CreateProject))
+	r.POST("/plans", gin.WrapF(handler.CreatePlan))
+	r.PUT("/plans/:id", accessResource(handler.UpdatePlan))
+	r.POST("/consumers", gin.WrapF(handler.CreateConsumer))
+	r.POST("/consumers/:id/disable", accessResource(handler.DisableConsumer))
+	r.POST("/consumers/:id/keys", accessResource(handler.IssueKey))
+	r.DELETE("/keys/:id", accessResource(handler.RevokeKey))
+	r.POST("/consumers/:id/grants", accessResource(handler.AddGrant))
+	r.DELETE("/grants/:id", accessResource(handler.DeleteGrant))
+}
+
+func accessResource(handle func(http.ResponseWriter, *http.Request, string)) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		handle(c.Writer, c.Request, c.Param("id"))
+	}
 }

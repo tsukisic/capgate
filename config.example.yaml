@@ -2,6 +2,9 @@ listen: ":8080"
 database:
   url: postgres://gw:gw@127.0.0.1:5432/gw?sslmode=disable
 auth:
+  mode: single_user
+  # api_key 模式下，填写保存管理员凭证的环境变量名。
+  # admin_token_env: GW_ADMIN_TOKEN
   static_token: ""
   kb_service_token_env: GW_KB_SERVICE_TOKEN
 kb:

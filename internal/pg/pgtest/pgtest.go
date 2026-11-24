@@ -16,6 +16,16 @@ import (
 
 func Open(t *testing.T) *gorm.DB {
 	t.Helper()
+	db, provider := Start(t)
+	if _, err := provider.Up(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	return db
+}
+
+// Start opens a fresh database with a migration provider for staged upgrades.
+func Start(t *testing.T) (*gorm.DB, *goose.Provider) {
+	t.Helper()
 	ctx := context.Background()
 	container, err := postgres.Run(ctx, "paradedb/paradedb:v0.26.0-pg17", postgres.WithDatabase("gw"), postgres.WithUsername("gw"), postgres.WithPassword("gw"), postgres.BasicWaitStrategies())
 	if err != nil {
@@ -44,8 +54,5 @@ func Open(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := provider.Up(ctx); err != nil {
-		t.Fatal(err)
-	}
-	return db
+	return db, provider
 }

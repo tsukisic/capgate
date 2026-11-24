@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/tsukisic/gateway/internal/entitlement"
 	pb "github.com/tsukisic/gateway/internal/gen/knowledge/v1"
 	"github.com/tsukisic/gateway/internal/identity"
 	"github.com/tsukisic/gateway/internal/requestid"
@@ -15,26 +16,48 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+const (
+	searchKnowledge = "search_knowledge"
+	grepKnowledge   = "grep_knowledge"
+	readDocument    = "read_document"
+	listKnowledge   = "list_knowledge"
+	saveKnowledge   = "save_knowledge"
+)
+
+func (tools knowledgeTools) allows(name string) bool {
+	if tools.access == nil {
+		return true
+	}
+	switch name {
+	case searchKnowledge, grepKnowledge, readDocument, listKnowledge:
+		return tools.access.AllowsTool(name, entitlement.Read)
+	case saveKnowledge:
+		return tools.access.AllowsTool(name, entitlement.Write)
+	default:
+		return false
+	}
+}
+
 func (tools knowledgeTools) register(server *mcp.Server) {
 	readOnly := &mcp.ToolAnnotations{ReadOnlyHint: true}
 	addKnowledgeTool(tools, server, &mcp.Tool{
-		Name: "search_knowledge", Description: "Search the knowledge base for relevant passages. Use grep_knowledge for exact text and read_document to expand a citation.",
+		Name: searchKnowledge, Description: "Search the knowledge base for relevant passages. Use grep_knowledge for exact text and read_document to expand a citation.",
 		Annotations: readOnly,
 	}, tools.search)
 	addKnowledgeTool(tools, server, &mcp.Tool{
-		Name: "grep_knowledge", Description: "Find exact error codes, commands, or other text in the knowledge base. Returns up to 50 matching lines.",
+		Name: grepKnowledge, Description: "Find exact error codes, commands, or other text in the knowledge base. Returns up to 50 matching lines.",
 		Annotations: readOnly,
 	}, tools.grep)
 	addKnowledgeTool(tools, server, &mcp.Tool{
-		Name: "read_document", Description: "Read consecutive whole chunks from a kb:// citation. Use next_chunk and version_seq to continue in the same version.",
+		Name: readDocument, Description: "Read consecutive whole chunks from a kb:// citation. Use next_chunk and version_seq to continue in the same version.",
 		Annotations: readOnly,
 	}, tools.read)
 	addKnowledgeTool(tools, server, &mcp.Tool{
-		Name: "list_knowledge", Description: "List the immediate subdirectories and documents of a directory. Use these paths to choose a search scope or read a document.",
+		Name: listKnowledge, Description: "List the immediate subdirectories and documents of a directory. Use these paths to choose a search scope or read a document.",
 		Annotations: readOnly,
 	}, tools.list)
 	addKnowledgeTool(tools, server, &mcp.Tool{
-		Name: "save_knowledge", Description: "Submit a Markdown note for indexing. Saving to the same path creates a new version.",
+		Name: saveKnowledge, Description: "Submit a Markdown note for indexing. Saving to the same path creates a new version.",
 	}, tools.save)
 }
 

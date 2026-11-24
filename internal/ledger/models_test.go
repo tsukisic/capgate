@@ -39,6 +39,7 @@ func TestPersistenceColumns(t *testing.T) {
 			"kind":"chat", "capability":"chat-default", "protocol_in":"chat", "stream":false,
 			"status":"running", "reject_reason":null, "reserved_amount":0,
 			"input_tokens":null, "output_tokens":null, "usage_status":"unknown", "cost":null,
+			"cached_tokens":null, "reasoning_tokens":null, "tool_call_id":null,
 			"first_output_ms":null, "duration_ms":null, "started_at":"2026-01-01T00:00:00+00:00",
 			"finished_at":null
 		}`)
@@ -97,6 +98,7 @@ func TestPersistenceColumns(t *testing.T) {
 			"kind":"chat", "capability":"chat-default", "protocol_in":"responses", "stream":true,
 			"status":"rejected", "reject_reason":null, "reserved_amount":0,
 			"input_tokens":null, "output_tokens":null, "usage_status":"unknown", "cost":null,
+			"cached_tokens":null, "reasoning_tokens":null, "tool_call_id":null,
 			"first_output_ms":null, "duration_ms":0, "started_at":"2026-01-01T00:00:00+00:00",
 			"finished_at":"2026-01-01T00:00:00+00:00"
 		}`))

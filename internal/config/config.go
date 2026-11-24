@@ -19,6 +19,11 @@ import (
 // refuses it once the door lock is enabled.
 const DevelopmentKBServiceToken = "local-kb-development"
 
+const (
+	AuthSingleUser = "single_user"
+	AuthAPIKey     = "api_key"
+)
+
 type Config struct {
 	Lifecycle struct {
 		MaxRequestDuration time.Duration `mapstructure:"max_request_duration"`
@@ -33,6 +38,9 @@ type Config struct {
 		URL string `mapstructure:"url"`
 	} `mapstructure:"database"`
 	Auth struct {
+		Mode              string `mapstructure:"mode"`
+		AdminTokenEnv     string `mapstructure:"admin_token_env"`
+		AdminToken        string `mapstructure:"-"`
 		StaticToken       string `mapstructure:"static_token"`
 		KBServiceTokenEnv string `mapstructure:"kb_service_token_env"`
 		KBServiceToken    string `mapstructure:"-"`
@@ -46,6 +54,7 @@ func Load(path string) (Config, error) {
 	var cfg Config
 	v := viper.New()
 	v.SetConfigFile(path)
+	v.SetDefault("auth.mode", AuthSingleUser)
 	v.SetDefault("lifecycle.max_request_duration", "30m")
 	v.SetDefault("lifecycle.sweep_interval", "1m")
 	v.SetDefault("lifecycle.readiness_wait", "5s")
@@ -53,7 +62,7 @@ func Load(path string) (Config, error) {
 	v.SetEnvPrefix("GW")
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
 	v.AllowEmptyEnv(true)
-	for _, key := range []string{"listen", "database.url", "auth.static_token", "kb.address"} {
+	for _, key := range []string{"listen", "database.url", "auth.static_token", "auth.mode", "auth.admin_token_env", "kb.address"} {
 		if err := v.BindEnv(key); err != nil {
 			return cfg, err
 		}
@@ -67,18 +76,33 @@ func Load(path string) (Config, error) {
 	if err := cfg.validate(); err != nil {
 		return cfg, err
 	}
+	if cfg.Auth.Mode != AuthSingleUser && cfg.Auth.Mode != AuthAPIKey {
+		return cfg, fmt.Errorf("auth.mode: must be single_user or api_key")
+	}
 	if env := cfg.Auth.KBServiceTokenEnv; env != "" {
 		cfg.Auth.KBServiceToken = os.Getenv(env)
 		if cfg.Auth.KBServiceToken == "" {
 			return cfg, fmt.Errorf("auth.kb_service_token_env: %q must name a non-empty environment variable", env)
 		}
-		if cfg.Auth.StaticToken != "" {
-			if cfg.Auth.KBServiceToken == DevelopmentKBServiceToken {
+		if cfg.Auth.Mode == AuthSingleUser {
+			if cfg.Auth.StaticToken != "" && cfg.Auth.KBServiceToken == DevelopmentKBServiceToken {
 				return cfg, fmt.Errorf("auth.kb_service_token_env: set KB_SERVICE_TOKEN in the Compose environment when auth.static_token is enabled (or set %s when running directly)", env)
 			}
+			if cfg.Auth.KBServiceToken == cfg.Auth.StaticToken {
+				return cfg, fmt.Errorf("auth.kb_service_token_env: token must differ from auth.static_token")
+			}
 		}
-		if cfg.Auth.KBServiceToken == cfg.Auth.StaticToken {
-			return cfg, fmt.Errorf("auth.kb_service_token_env: token must differ from auth.static_token")
+	}
+	if cfg.Auth.Mode == AuthAPIKey {
+		cfg.Auth.AdminToken = os.Getenv(cfg.Auth.AdminTokenEnv)
+		if strings.TrimSpace(cfg.Auth.AdminToken) == "" {
+			return cfg, fmt.Errorf("auth.admin_token_env: must name a non-empty environment variable in api_key mode")
+		}
+		if cfg.Auth.KBServiceToken == DevelopmentKBServiceToken {
+			return cfg, fmt.Errorf("auth.kb_service_token_env: set KB_SERVICE_TOKEN in the Compose environment in api_key mode (or set %s when running directly)", cfg.Auth.KBServiceTokenEnv)
+		}
+		if cfg.Auth.AdminToken == cfg.Auth.KBServiceToken {
+			return cfg, fmt.Errorf("auth.admin_token_env: token must differ from the KB service token")
 		}
 	}
 	return cfg, nil
