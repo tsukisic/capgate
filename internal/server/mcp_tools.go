@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/tsukisic/gateway/internal/delegation"
 	"github.com/tsukisic/gateway/internal/entitlement"
 	pb "github.com/tsukisic/gateway/internal/gen/knowledge/v1"
 	"github.com/tsukisic/gateway/internal/identity"
@@ -78,7 +80,40 @@ type knowledgeSearchResult struct {
 	VersionSeq *uint32 `json:"version_seq"`
 }
 
+func (tools knowledgeTools) delegateContext(ctx context.Context, caps []string, ingest bool) (context.Context, error) {
+	if tools.access == nil {
+		return ctx, nil
+	}
+	if tools.signer == nil {
+		return nil, status.Error(codes.Internal, "delegation signer is not configured")
+	}
+	now := time.Now()
+	expiresAt := tools.client.DeadlineFor(ctx, now).Add(delegation.SearchGrace)
+	if ingest {
+		expiresAt = now.Add(delegation.IngestTTL)
+	}
+	principal := identity.FromContext(ctx)
+	token, err := tools.signer.Sign(delegation.IssueParams{
+		ConsumerID:  principal.ConsumerID,
+		ProjectID:   principal.ProjectID,
+		RequestID:   requestid.FromContext(ctx),
+		TraceID:     traceIDFromContext(ctx),
+		ACL:         delegation.ACLFromGrants(tools.access.Grants),
+		Caps:        caps,
+		PermVersion: delegation.PermVersion{Consumer: principal.ConsumerVersion, Plan: principal.PlanVersion},
+		ExpiresAt:   expiresAt,
+	})
+	if err != nil {
+		return nil, status.Error(codes.Internal, "failed to sign delegation token")
+	}
+	return delegation.WithToken(ctx, token), nil
+}
+
 func (tools knowledgeTools) search(ctx context.Context, in searchKnowledgeInput) (string, any, error) {
+	ctx, err := tools.delegateContext(ctx, delegation.CapsForSearch(), false)
+	if err != nil {
+		return "", nil, err
+	}
 	response, err := tools.client.Search(ctx, &pb.SearchRequest{
 		Query: in.Query, Scope: in.Scope, Tags: in.Tags, TopK: in.TopK,
 		ParentRequestId: requestid.FromContext(ctx),
@@ -122,6 +157,10 @@ type knowledgeGrepMatch struct {
 }
 
 func (tools knowledgeTools) grep(ctx context.Context, in grepKnowledgeInput) (string, any, error) {
+	ctx, err := tools.delegateContext(ctx, delegation.CapsNone(), false)
+	if err != nil {
+		return "", nil, err
+	}
 	response, err := tools.client.Grep(ctx, &pb.GrepRequest{Pattern: in.Pattern, Scope: in.Scope, Regex: in.Regex})
 	if err != nil {
 		return "", nil, err
@@ -164,6 +203,10 @@ func (tools knowledgeTools) read(ctx context.Context, in readDocumentInput) (str
 			from = new(uint32(offset))
 		}
 	}
+	ctx, err := tools.delegateContext(ctx, delegation.CapsNone(), false)
+	if err != nil {
+		return "", nil, err
+	}
 	request := &pb.ReadRequest{Uri: uri, FromChunk: from, MaxChars: in.MaxChars, VersionSeq: in.VersionSeq}
 	response, err := tools.client.Read(ctx, request)
 	if err != nil {
@@ -203,6 +246,10 @@ type knowledgeListDocument struct {
 }
 
 func (tools knowledgeTools) list(ctx context.Context, in listKnowledgeInput) (string, any, error) {
+	ctx, err := tools.delegateContext(ctx, delegation.CapsNone(), false)
+	if err != nil {
+		return "", nil, err
+	}
 	response, err := tools.client.List(ctx, &pb.ListRequest{Prefix: in.Prefix, Tags: in.Tags})
 	if err != nil {
 		return "", nil, err
@@ -238,6 +285,10 @@ type saveKnowledgeInput struct {
 func (tools knowledgeTools) save(ctx context.Context, in saveKnowledgeInput) (string, any, error) {
 	if len(in.Content) > kb.MaxUploadBytes {
 		return "", nil, status.Error(codes.ResourceExhausted, "Markdown exceeds the 10 MiB upload limit")
+	}
+	ctx, err := tools.delegateContext(ctx, delegation.CapsForIngest(), true)
+	if err != nil {
+		return "", nil, err
 	}
 	response, err := tools.client.Upload(ctx, &pb.CreateDocumentMetadata{
 		Path: in.Path, Tags: in.Tags, ContentType: new("text/markdown; charset=utf-8"),

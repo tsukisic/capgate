@@ -12,6 +12,8 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/tsukisic/gateway/internal/call"
+	"github.com/tsukisic/gateway/internal/consumerslots"
+	"github.com/tsukisic/gateway/internal/delegation"
 	"github.com/tsukisic/gateway/internal/entitlement"
 	"github.com/tsukisic/gateway/internal/identity"
 	"github.com/tsukisic/gateway/internal/ledger"
@@ -22,18 +24,28 @@ import (
 )
 
 type knowledgeTools struct {
-	client     *kb.Client
-	accounting *ledger.Ledger
-	log        *slog.Logger
-	access     *entitlement.Snapshot
+	client         *kb.Client
+	accounting     *ledger.Ledger
+	log            *slog.Logger
+	access         *entitlement.Snapshot
+	signer         *delegation.Signer
+	slots          consumerslots.ConsumerSlots
+	restrictTenant bool
 }
 
 func RegisterMCP(r *gin.RouterGroup, client *kb.Client, accounting *ledger.Ledger, log *slog.Logger) {
+	registerMCP(r, client, accounting, log, nil, nil, true)
+}
+
+func registerMCP(r *gin.RouterGroup, client *kb.Client, accounting *ledger.Ledger, log *slog.Logger, signer *delegation.Signer, slots consumerslots.ConsumerSlots, restrictTenant bool) {
 	options := &mcp.ServerOptions{Logger: log, SchemaCache: &mcp.SchemaCache{}}
 	handler := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
 		tools := knowledgeTools{
 			client: client, accounting: accounting, log: log,
-			access: entitlement.FromContext(r.Context()),
+			access:         entitlement.FromContext(r.Context()),
+			signer:         signer,
+			slots:          slots,
+			restrictTenant: restrictTenant,
 		}
 		server := mcp.NewServer(&mcp.Implementation{Name: "gateway"}, options)
 		tools.register(server)
@@ -66,8 +78,17 @@ func (tools knowledgeTools) record(r *http.Request) mcp.Middleware {
 			if !tools.allows(name) {
 				return toolRejection("knowledge tool is not allowed by the consumer plan and grants"), nil
 			}
-			if reason := tenantKBRestriction(tools.access != nil); reason != "" {
-				return toolRejection(reason), nil
+			if tools.restrictTenant {
+				if reason := tenantKBRestriction(tools.access != nil); reason != "" {
+					return toolRejection(reason), nil
+				}
+			}
+			if tools.access != nil && tools.slots != nil {
+				release, ok := tools.slots.TryAcquire(ctx, tools.access.SlotKey, tools.access.SlotLimit)
+				if !ok {
+					return toolRejection("consumer_concurrency: consumer concurrency limit exceeded"), nil
+				}
+				defer release()
 			}
 			principal := identity.FromContext(r.Context())
 			id := requestid.FromContext(r.Context())
@@ -75,12 +96,13 @@ func (tools knowledgeTools) record(r *http.Request) mcp.Middleware {
 			if !firstCall.CompareAndSwap(false, true) {
 				id = rand.Text()
 			}
+			traceID := resolveTraceID(r)
 			invocation := call.Call{
-				ID: id, Capability: name,
+				ID: id, ToolCallID: rand.Text(), Capability: name,
 				StartedAt: time.Now(),
 			}
 			startCtx, cancel := context.WithTimeout(ctx, ledger.WriteTimeout)
-			err := tools.accounting.StartTool(startCtx, invocation, principal, r.Header.Get("X-Client"), r.Header.Get("X-Trace-Id"))
+			err := tools.accounting.StartTool(startCtx, invocation, principal, r.Header.Get("X-Client"), traceID)
 			cancel()
 			if err != nil {
 				tools.log.Error("ledger start tool", "request_id", id, "error", err)
@@ -93,6 +115,7 @@ func (tools knowledgeTools) record(r *http.Request) mcp.Middleware {
 			ctx = identity.WithContext(ctx, principal)
 			ctx = context.WithValue(ctx, toolFailureKey{}, failure)
 			ctx = requestid.WithContext(ctx, id)
+			ctx = withTraceID(ctx, traceID)
 			result, err := next(ctx, method, req)
 			state := failure.state
 			if response, ok := result.(*mcp.CallToolResult); err == nil && ok && response != nil && !response.IsError {

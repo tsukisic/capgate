@@ -7,6 +7,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/tsukisic/gateway/internal/delegation"
 	knowledgev1 "github.com/tsukisic/gateway/internal/gen/knowledge/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -44,8 +45,29 @@ func (c *Client) Close() error {
 	return c.conn.Close()
 }
 
+// Timeout returns the configured per-RPC timeout, defaulting to DefaultTimeout.
+func (c *Client) Timeout() time.Duration {
+	if c != nil && c.timeout > 0 {
+		return c.timeout
+	}
+	return DefaultTimeout
+}
+
+// DeadlineFor returns the effective gRPC deadline that rpcContext will apply to parent.
+func (c *Client) DeadlineFor(parent context.Context, now time.Time) time.Time {
+	effective := now.Add(c.Timeout())
+	if deadline, ok := parent.Deadline(); ok && deadline.Before(effective) {
+		return deadline
+	}
+	return effective
+}
+
 func (c *Client) rpcContext(parent context.Context) (context.Context, context.CancelFunc) {
-	ctx := metadata.AppendToOutgoingContext(parent, "authorization", "Bearer "+c.token)
+	pairs := []string{"authorization", "Bearer " + c.token}
+	if token, ok := delegation.TokenFromContext(parent); ok {
+		pairs = append(pairs, delegation.MetadataKey, token)
+	}
+	ctx := metadata.AppendToOutgoingContext(parent, pairs...)
 	return context.WithTimeout(ctx, c.timeout)
 }
 

@@ -104,6 +104,20 @@ func TestPersistenceColumns(t *testing.T) {
 			"finished_at":"2026-01-01T00:00:00+00:00"
 		}`))
 	})
+
+	t.Run("tool_call_id persists and reads back", func(t *testing.T) {
+		c := call.Call{ID: "tool-1", ToolCallID: "call-abc", Capability: "search_knowledge", StartedAt: start}
+		if err := l.StartTool(ctx, c, principal, "mcp", "trace-tool"); err != nil {
+			t.Fatal(err)
+		}
+		if err := l.FinishWithoutAttempts(c, call.RequestOK, start.Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		got, _, _, err := l.Request(ctx, c.ID)
+		if err != nil || got.ToolCallID == nil || *got.ToolCallID != "call-abc" {
+			t.Fatalf("tool_call_id read back: %+v, %v", got, err)
+		}
+	})
 }
 
 func databaseJSON(t *testing.T, data string) map[string]any {

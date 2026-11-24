@@ -1,12 +1,17 @@
 package config
 
 import (
-	"github.com/tsukisic/gateway/internal/protocol"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/tsukisic/gateway/internal/protocol"
 )
 
 func TestLoad(t *testing.T) {
@@ -155,6 +160,19 @@ func TestComposeUsesDevelopmentKBServiceToken(t *testing.T) {
 }
 
 func TestLoadAPIKeyAuth(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldPub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldKeysJSON, err := json.Marshal(map[string]string{"k0": base64.StdEncoding.EncodeToString(oldPub)})
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	file := filepath.Join(t.TempDir(), "config.yaml")
 	body := "listen: ':8080'\ndatabase:\n  url: postgres://localhost/gw\nauth:\n  static_token: door\n  kb_service_token_env: TEST_SERVICE_TOKEN\n"
 	if err := os.WriteFile(file, []byte(body), 0600); err != nil {
@@ -162,17 +180,26 @@ func TestLoadAPIKeyAuth(t *testing.T) {
 	}
 	t.Setenv("TEST_SERVICE_TOKEN", "internal-only")
 	t.Setenv("TEST_ADMIN_TOKEN", "management-only")
-	for _, tc := range []struct{ mode, env, want string }{
-		{"single_user", "UNSET_TEST_ADMIN_TOKEN", ""},
-		{"invalid", "", "auth.mode"},
-		{"api_key", "", "auth.admin_token_env"},
-		{"api_key", "UNSET_TEST_ADMIN_TOKEN", "auth.admin_token_env"},
-		{"api_key", "TEST_SERVICE_TOKEN", "must differ"},
-		{"api_key", "TEST_ADMIN_TOKEN", ""},
+	t.Setenv("TEST_DELEGATION_PRIV", base64.StdEncoding.EncodeToString(priv))
+	t.Setenv("TEST_DELEGATION_OLD_PUBS", string(oldKeysJSON))
+	for _, tc := range []struct{ mode, env, kid, privEnv, oldEnv, want string }{
+		{"single_user", "UNSET_TEST_ADMIN_TOKEN", "", "", "", ""},
+		{"invalid", "", "", "", "", "auth.mode"},
+		{"api_key", "", "k1", "TEST_DELEGATION_PRIV", "", "auth.admin_token_env"},
+		{"api_key", "UNSET_TEST_ADMIN_TOKEN", "k1", "TEST_DELEGATION_PRIV", "", "auth.admin_token_env"},
+		{"api_key", "TEST_SERVICE_TOKEN", "k1", "TEST_DELEGATION_PRIV", "", "must differ"},
+		{"api_key", "TEST_ADMIN_TOKEN", "", "TEST_DELEGATION_PRIV", "", "auth.delegation.key_id"},
+		{"api_key", "TEST_ADMIN_TOKEN", "k1", "", "", "auth.delegation.private_key_env"},
+		{"api_key", "TEST_ADMIN_TOKEN", "k1", "UNSET_DELEGATION_PRIV", "", "auth.delegation.private_key_env"},
+		{"api_key", "TEST_ADMIN_TOKEN", "k1", "TEST_DELEGATION_PRIV", "", ""},
+		{"api_key", "TEST_ADMIN_TOKEN", "k1", "TEST_DELEGATION_PRIV", "TEST_DELEGATION_OLD_PUBS", ""},
 	} {
-		t.Run(tc.mode+"/"+tc.env, func(t *testing.T) {
+		t.Run(tc.mode+"/"+tc.env+"/"+tc.kid+"/"+tc.privEnv, func(t *testing.T) {
 			t.Setenv("GW_AUTH_MODE", tc.mode)
 			t.Setenv("GW_AUTH_ADMIN_TOKEN_ENV", tc.env)
+			t.Setenv("GW_AUTH_DELEGATION_KEY_ID", tc.kid)
+			t.Setenv("GW_AUTH_DELEGATION_PRIVATE_KEY_ENV", tc.privEnv)
+			t.Setenv("GW_AUTH_DELEGATION_OLD_PUBLIC_KEYS_ENV", tc.oldEnv)
 			cfg, err := Load(file)
 			if tc.want != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.want) {
@@ -180,18 +207,55 @@ func TestLoadAPIKeyAuth(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || cfg.Auth.Mode != tc.mode || (tc.mode == AuthAPIKey && cfg.Auth.AdminToken != "management-only") ||
-				(tc.mode == AuthSingleUser && (cfg.Auth.AdminToken != "" || cfg.Auth.StaticToken != "door")) {
+			if err != nil || cfg.Auth.Mode != tc.mode ||
+				(tc.mode == AuthAPIKey && (cfg.Auth.AdminToken != "management-only" || !cfg.Auth.Delegation.PrivateKey.Equal(priv) || cfg.Auth.Delegation.KeyID != "k1")) ||
+				(tc.mode == AuthSingleUser && (cfg.Auth.AdminToken != "" || cfg.Auth.StaticToken != "door" || cfg.Auth.Delegation.PrivateKey != nil)) {
 				t.Fatalf("could not load %s auth: %v", tc.mode, err)
+			}
+			if tc.oldEnv != "" && !cfg.Auth.Delegation.OldPublicKeys["k0"].Equal(oldPub) {
+				t.Fatalf("old public keys not loaded: %+v", cfg.Auth.Delegation.OldPublicKeys)
 			}
 		})
 	}
 	t.Run("api_key rejects development KB service token", func(t *testing.T) {
 		t.Setenv("GW_AUTH_MODE", AuthAPIKey)
 		t.Setenv("GW_AUTH_ADMIN_TOKEN_ENV", "TEST_ADMIN_TOKEN")
+		t.Setenv("GW_AUTH_DELEGATION_KEY_ID", "k1")
+		t.Setenv("GW_AUTH_DELEGATION_PRIVATE_KEY_ENV", "TEST_DELEGATION_PRIV")
 		t.Setenv("TEST_SERVICE_TOKEN", DevelopmentKBServiceToken)
 		if _, err := Load(file); err == nil || !strings.Contains(err.Error(), "KB_SERVICE_TOKEN") {
 			t.Fatalf("expected development KB service token rejection, got %v", err)
+		}
+	})
+	t.Run("api_key rejects invalid delegation key without leaking secret", func(t *testing.T) {
+		const fakeSecret = "super-secret-invalid-key-material"
+		t.Setenv("GW_AUTH_MODE", AuthAPIKey)
+		t.Setenv("GW_AUTH_ADMIN_TOKEN_ENV", "TEST_ADMIN_TOKEN")
+		t.Setenv("GW_AUTH_DELEGATION_KEY_ID", "k1")
+		t.Setenv("GW_AUTH_DELEGATION_PRIVATE_KEY_ENV", "TEST_BAD_DELEGATION_PRIV")
+		t.Setenv("TEST_BAD_DELEGATION_PRIV", fakeSecret)
+		_, err := Load(file)
+		if err == nil || !strings.Contains(err.Error(), "auth.delegation.private_key_env") || strings.Contains(err.Error(), fakeSecret) {
+			t.Fatalf("unexpected delegation key error: %v", err)
+		}
+	})
+	t.Run("api_key rejects colliding old kid", func(t *testing.T) {
+		colliding, _ := json.Marshal(map[string]string{"k1": base64.StdEncoding.EncodeToString(oldPub)})
+		t.Setenv("GW_AUTH_MODE", AuthAPIKey)
+		t.Setenv("GW_AUTH_ADMIN_TOKEN_ENV", "TEST_ADMIN_TOKEN")
+		t.Setenv("GW_AUTH_DELEGATION_KEY_ID", "k1")
+		t.Setenv("GW_AUTH_DELEGATION_PRIVATE_KEY_ENV", "TEST_DELEGATION_PRIV")
+		t.Setenv("GW_AUTH_DELEGATION_OLD_PUBLIC_KEYS_ENV", "TEST_COLLIDING_OLD")
+		t.Setenv("TEST_COLLIDING_OLD", string(colliding))
+		if _, err := Load(file); err == nil || !strings.Contains(err.Error(), "duplicates") {
+			t.Fatalf("expected duplicate kid rejection, got %v", err)
+		}
+	})
+	t.Run("example config starts in single_user without delegation keys", func(t *testing.T) {
+		t.Setenv("GW_KB_SERVICE_TOKEN", DevelopmentKBServiceToken)
+		cfg, err := Load(filepath.Join("..", "..", "config.example.yaml"))
+		if err != nil || cfg.Auth.Mode != AuthSingleUser {
+			t.Fatalf("example config failed to load: %+v, %v", cfg.Auth, err)
 		}
 	})
 }

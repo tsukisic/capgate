@@ -23,6 +23,7 @@ type Request struct {
 	ConsumerID      string             `json:"consumer_id"`
 	Client          *string            `json:"client"`
 	TraceID         *string            `json:"trace_id"`
+	ToolCallID      *string            `json:"tool_call_id,omitempty"`
 	Capability      string             `json:"capability"`
 	ProtocolIn      *protocol.Protocol `json:"protocol_in"`
 	Stream          bool               `json:"stream"`

@@ -246,7 +246,7 @@ v1.1 起：
 - `/admin/*` 在多租户模式下拆出独立的 `admin_token_env` 管理员凭证，与消费者身份分离；
 - 发现与执行统一鉴权：`GET /v1/models`、所有 `/v1` 模型执行入口（chat、responses、embeddings、rerank）共用套餐能力判定，MCP `tools/list` / `tools/call` 进一步要求匹配的授权模式，禁止绕过模型列表按已知模型名直接调用；
 - [权益加载](../internal/entitlement/entitlement.go)按身份中的项目、消费者与两个版本，从 PostgreSQL 同一次读取取得套餐和文档授权。认证到权益加载之间若发生权限变更，本次请求返回 401，客户端可重试。
-- `svc:kb` 凭证仅在 `/v1` 识别为服务身份。双凭据委托接入前，多租户服务回调返回 401 `invalid_delegation`（第 5.3 节）。
+- `svc:kb` 凭证仅在 `/v1` 识别为服务身份；多租户模式下强制服务凭据与 `X-On-Behalf-Of` 双凭据委托校验，验签或父账本校验失败返回 401 `invalid_delegation`（第 5.3 节）。
 
 ### 5.2 权益缓存与版本水位 [v1.2]
 
@@ -280,19 +280,19 @@ v1.1 在多租户模式下关闭“仅服务凭据 + `X-Parent-Request-Id`”的
 | `rid` | 父请求 ID，子调用记为它的子请求 |
 | `tid` | `trace_id`，串联跨服务因果链 |
 | `acl` | 该消费者的显式文档读写授权列表（保留 `(prefix, tags)` 配对及无限制/显式集/拒绝三态） |
-| `caps` | 签发允许代调的能力上限（检索：`embed-default`、`rerank-default`；入库：`embed-default`） |
-| `perm_ver` | 签发时的权限版本 |
-| `exp` | 检索类调用为 gRPC deadline + 5s；入库任务为 24h（持久化在 `kb.ingest_jobs.delegation`） |
+| `caps` | 签发允许代调的能力上限（检索：`embed-default`、`rerank-default`；入库：`embed-default`；不回调模型的纯读/管理 RPC：`[]`） |
+| `perm_ver` | 签发时的权限版本（同时记录 `consumer` 与 `plan` 两个版本） |
+| `exp` | 检索与普通 KB RPC 为有效 gRPC deadline + 5s（无 deadline 时默认 `kb.DefaultTimeout + 5s`）；入库任务为 24h（持久化在 `kb.ingest_jobs.delegation`） |
 
-网关持有私钥、知识库只持有公钥（均由环境变量注入并预留 `kid` 字段，轮换期间保留旧公钥至已发令牌自然到期）；知识库能验签但无法伪造令牌。Python gRPC 健康检查沿用服务凭据。
+网关持有私钥、知识库只持有公钥（配置形状见 [配置示例](../config.example.yaml) 的 `auth.delegation`，均由环境变量注入并预留 `kid` 字段，轮换期间通过旧公钥映射保留旧公钥至已发令牌自然到期）；知识库能验签但无法伪造令牌。签发与验签见 [委托令牌](../internal/delegation/token.go)，gRPC metadata `x-delegation` 注入见 [gRPC 客户端](../internal/tools/kb/client.go)。Python gRPC 健康检查沿用服务凭据。
 
-知识库回调网关 `/v1/embeddings` 或 `/v1/rerank` 时携带双凭据：`Authorization: Bearer <svc:kb 凭证>` 与 `X-On-Behalf-Of: <委托令牌>`。网关按以下顺序处理：
+知识库回调网关 `/v1/embeddings` 或 `/v1/rerank` 时携带双凭据：`Authorization: Bearer <svc:kb 凭证>` 与 `X-On-Behalf-Of: <委托令牌>`。回调校验见 [委托鉴权中间件](../internal/server/auth.go)，按以下顺序处理：
 
-1. 验证服务凭据，且服务身份必须等于令牌 `aud`。
-2. 固定校验 `alg=EdDSA`、`iss`、`aud`、`exp`，核对 `rid/pid/sub` 与父账本一致；校验失败返回 401。
-3. 实时复查 `sub` 状态、权限版本与当前套餐，能力取 `token.caps ∩ 当前套餐`，越权返回 403。
-4. 计费归属取 `sub`，`parent_request_id` 取 `rid`，`caller_id` 记为 `svc:kb`。
-5. 并发与配额隔离：余额预留和 TPM 记在 `sub` 名下；并发槽占用 **`svc:kb` 服务槽**（`ConsumerSlots`），不占 `sub` 槽，根治用户 `max_concurrency=1` 时工具父请求等待子回调的嵌套死锁。
+1. 验证服务凭据，且服务身份必须等于令牌 `aud`；非服务身份传入 `X-On-Behalf-Of` 直接返回 401 `invalid_delegation`。
+2. 固定校验 `alg=EdDSA`、`typ=JWT`、`kid`、`iss`、单目标 `aud`、`exp`，核对 `rid/pid/sub` 与父账本一致；校验失败返回 401。
+3. 实时复查 `sub` 状态（`disabled_at IS NULL`）、`perm_ver`（`consumer` 与 `plan` 双版本）与当前套餐，能力取 `token.caps ∩ sub 当前套餐`，越权返回 403 `forbidden`（不被 `svc:kb` 套餐能力列表拦截合法的 `rerank-default` 回调）。
+4. 计费归属取 `sub`，`parent_request_id` 取 `rid`，`caller_id` 记为 `svc:kb`；回调未自带 trace 头时回退使用令牌 `tid`。
+5. 并发与配额隔离：余额预留和 TPM 记在 `sub` 名下；并发槽由 [消费者并发槽](../internal/consumerslots/slots.go) 管理，普通请求占 `consumer_id` 槽（上限取消费者当前套餐 `max_concurrency`），委托回调占用 **`svc:kb` 服务槽**（上限取 `svc:kb` 套餐 `max_concurrency`），不占 `sub` 槽，根治用户 `max_concurrency=1` 时工具父请求等待子回调的嵌套死锁。
 
 明确设计边界：
 - **不做 JWT 黑名单**：回调准入实时复查 `sub` 状态与权限版本，禁用消费者或权限变更后立即阻断所有后续收费回调（未完成入库任务随之终止并记录可重提错误）；
@@ -720,13 +720,13 @@ COMMIT;
 | [`POST /v1/embeddings`](../internal/server/embeddings.go) | [0.4.0] 非流式，复用候选回退与并发槽。账本记录 `kind=embedding`，v1.1 起校验套餐能力并支持双凭据委托回调 |
 | [`POST /v1/rerank`](../internal/server/rerank.go) | [v1.1] 非流式。请求体包含非空 `model`、`query`、非空字符串列表 `documents` 与可选的正整数 `top_n`。网关改写上游 `model`，账本记录 `kind=rerank`。 |
 
-[共用入口流程](../internal/server/v1.go) 定义正文读取、路由和账本错误码。Chat 和 Responses 入口接收 `kind: chat`，embeddings 入口接收 `kind: embedding`，rerank 入口接收 `kind: rerank`。能力种类不匹配返回 400 `capability_kind_mismatch`。身份校验失败返回 401，未授权能力返回 403 `forbidden`，委托验签失败返回 401 `invalid_delegation`。上游候选全部因容量满跳过返回 429 `upstream_capacity`。后续准入错误使用 OpenAI 错误格式：`consumer_concurrency`、`tpm_exceeded`、`insufficient_balance`、`admission_unavailable`。每个响应带 `X-Request-Id`，请求 ID 也存入 [request context](../internal/requestid/requestid.go)。
+[共用入口流程](../internal/server/v1.go) 定义正文读取、路由和账本错误码。Chat 和 Responses 入口接收 `kind: chat`，embeddings 入口接收 `kind: embedding`，rerank 入口接收 `kind: rerank`。能力种类不匹配返回 400 `capability_kind_mismatch`。身份校验失败返回 401，未授权能力返回 403 `forbidden`，委托验签失败返回 401 `invalid_delegation`。消费者并发超限返回 429 `consumer_concurrency`，上游候选全部因容量满跳过返回 429 `upstream_capacity`。v1.2 准入错误沿用 OpenAI 错误格式：`tpm_exceeded`、`insufficient_balance`、`admission_unavailable`。每个响应带 `X-Request-Id`，请求 ID 也存入 [request context](../internal/requestid/requestid.go)。
 
 流中错误码由 [StreamErrorCode](../internal/protocol/failure.go) 定义：`upstream_stream_broken`、`upstream_timeout`、`upstream_error`、`gateway_shutdown`。
 
 ### 10.2 `/mcp`
 
-`POST /mcp` 接收 MCP Streamable HTTP 的 JSON-RPC 请求。v1.1 起与 `/v1` 共用多租户 `IdentityResolver` 并按 `Plan + kb_grants` 过滤工具发现与执行，授权工具需要套餐包含该工具名，并至少有一条相应模式的文档授权（读工具要求读授权，保存要求写授权）。全 RPC 权检接入前，符合权益的工具仍可发现，所有实际调用均返回工具错误，且网关在建账及发出 RPC 前拒绝。处理已放行的工具时，单 POST 批处理中每个 `tools/call` 拥有独立请求 ID，`tool_call_id` 由后续账本接入。传输、客户端兼容性和工具契约见 §6.2、§6.4。
+`POST /mcp` 接收 MCP Streamable HTTP 的 JSON-RPC 请求。v1.1 起与 `/v1` 共用多租户 `IdentityResolver` 并按 `Plan + kb_grants` 过滤工具发现与执行，授权工具需要套餐包含该工具名，并至少有一条相应模式的文档授权（读工具要求读授权，保存要求写授权）。全 RPC 权检接入前，符合权益的工具仍可发现，所有实际调用均返回工具错误，且网关在建账及发出 RPC 前拒绝。处理已放行的工具时，单 POST 批处理中每个 `tools/call` 分配独立请求 ID 与 `tool_call_id` 并写入账本，同时按 `X-Trace-Id` / W3C `traceparent` 透传 `trace_id`。传输、客户端兼容性和工具契约见 §6.2、§6.4。
 
 ### 10.3 知识库管理 [0.4.0；读写授权 v1.1]
 

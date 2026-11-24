@@ -12,6 +12,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/tsukisic/gateway/internal/call"
 	"github.com/tsukisic/gateway/internal/config"
+	"github.com/tsukisic/gateway/internal/consumerslots"
 	"github.com/tsukisic/gateway/internal/entitlement"
 	"github.com/tsukisic/gateway/internal/identity"
 	"github.com/tsukisic/gateway/internal/ledger"
@@ -28,10 +29,16 @@ type V1 struct {
 	routes     *route.Router
 	forwarder  *proxy.Proxy
 	accounting *ledger.Ledger
+	slots      consumerslots.ConsumerSlots
 }
 
 func NewV1(log *slog.Logger, routes *route.Router, forwarder *proxy.Proxy, accounting *ledger.Ledger) *V1 {
 	return &V1{log: log, routes: routes, forwarder: forwarder, accounting: accounting}
+}
+
+func (v *V1) WithConsumerSlots(slots consumerslots.ConsumerSlots) *V1 {
+	v.slots = slots
+	return v
 }
 
 func (v *V1) Register(r *gin.RouterGroup) {
@@ -79,7 +86,8 @@ func (v *V1) handleCall(parse func([]byte) (proxy.Request, string, error)) gin.H
 			return
 		}
 		ctx := c.Request.Context()
-		if access := entitlement.FromContext(ctx); access != nil && !access.AllowsCapability(request.IR.Model) {
+		access := entitlement.FromContext(ctx)
+		if access != nil && !access.AllowsCapability(request.IR.Model) {
 			protocol.WriteError(c.Writer, http.StatusForbidden, "forbidden", "capability is not allowed by the consumer plan")
 			return
 		}
@@ -88,12 +96,20 @@ func (v *V1) handleCall(parse func([]byte) (proxy.Request, string, error)) gin.H
 			protocol.WriteError(c.Writer, http.StatusBadRequest, "capability_kind_mismatch", message)
 			return
 		}
+		if access != nil && v.slots != nil {
+			release, ok := v.slots.TryAcquire(ctx, access.SlotKey, access.SlotLimit)
+			if !ok {
+				protocol.WriteError(c.Writer, http.StatusTooManyRequests, "consumer_concurrency", "consumer concurrency limit exceeded")
+				return
+			}
+			defer release()
+		}
 		price := capability.Price
 		invocation := call.Call{
 			ID: requestid.FromContext(ctx), Protocol: request.Protocol,
 			Capability: request.IR.Model, Stream: request.IR.Stream, StartedAt: time.Now(),
 		}
-		if err := v.accounting.Start(ctx, invocation, identity.FromContext(ctx), c.GetHeader("X-Client"), c.GetHeader("X-Trace-Id")); err != nil {
+		if err := v.accounting.Start(ctx, invocation, identity.FromContext(ctx), c.GetHeader("X-Client"), resolveTraceID(c.Request)); err != nil {
 			v.log.Error("ledger start", "request_id", invocation.ID, "error", err)
 			protocol.WriteError(c.Writer, http.StatusServiceUnavailable, "ledger_unavailable", "ledger_unavailable")
 			return
