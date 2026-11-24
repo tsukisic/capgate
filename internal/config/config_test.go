@@ -31,7 +31,8 @@ func TestLoad(t *testing.T) {
 	if cfg.Auth.Mode != AuthSingleUser || cfg.Listen != ":9090" || cfg.Database.URL != "postgres://env:5432/db" || cfg.Auth.StaticToken != "local-test-token" {
 		t.Fatalf("environment override missing")
 	}
-	if cfg.Lifecycle.MaxRequestDuration != 20*time.Minute || cfg.Lifecycle.DrainTimeout != 120*time.Second {
+	if cfg.Lifecycle.MaxRequestDuration != 20*time.Minute || cfg.Lifecycle.DrainTimeout != 120*time.Second ||
+		cfg.Lifecycle.SweepGrace != 2*time.Minute || cfg.Lifecycle.AdmittingTimeout != 2*time.Minute {
 		t.Fatalf("lifecycle values: %+v", cfg.Lifecycle)
 	}
 	t.Setenv("GW_AUTH_STATIC_TOKEN", "")
@@ -258,6 +259,45 @@ func TestLoadAPIKeyAuth(t *testing.T) {
 			t.Fatalf("example config failed to load: %+v, %v", cfg.Auth, err)
 		}
 	})
+}
+
+func TestLifecycleSweepGraceAndAdmittingTimeout(t *testing.T) {
+	const base = "listen: ':8080'\ndatabase:\n  url: postgres://localhost/db\nlifecycle:\n"
+	for _, tc := range []struct {
+		name, extra, wantErr string
+		wantGrace            time.Duration
+		wantAdmitting        time.Duration
+	}{
+		{"defaults", "  max_request_duration: 10m\n", "", 2 * time.Minute, 2 * time.Minute},
+		{"zero grace", "  sweep_grace: 0s\n  admitting_timeout: 30s\n", "", 0, 30 * time.Second},
+		{"max bounds", "  sweep_grace: 1h\n  admitting_timeout: 1h\n", "", time.Hour, time.Hour},
+		{"negative grace", "  sweep_grace: -1s\n", "lifecycle.sweep_grace", 0, 0},
+		{"overlong grace", "  sweep_grace: 61m\n", "lifecycle.sweep_grace", 0, 0},
+		{"zero admitting", "  admitting_timeout: 0s\n", "lifecycle.admitting_timeout", 0, 0},
+		{"negative admitting", "  admitting_timeout: -1s\n", "lifecycle.admitting_timeout", 0, 0},
+		{"overlong admitting", "  admitting_timeout: 61m\n", "lifecycle.admitting_timeout", 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(file, []byte(base+tc.extra), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := Load(file)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("want %q, got %v", tc.wantErr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Lifecycle.SweepGrace != tc.wantGrace || cfg.Lifecycle.AdmittingTimeout != tc.wantAdmitting {
+				t.Fatalf("got grace=%s admitting=%s, want grace=%s admitting=%s",
+					cfg.Lifecycle.SweepGrace, cfg.Lifecycle.AdmittingTimeout, tc.wantGrace, tc.wantAdmitting)
+			}
+		})
+	}
 }
 
 func TestLoadCapabilityPrice(t *testing.T) {

@@ -31,6 +31,8 @@ type Config struct {
 	Lifecycle struct {
 		MaxRequestDuration time.Duration `mapstructure:"max_request_duration"`
 		SweepInterval      time.Duration `mapstructure:"sweep_interval"`
+		SweepGrace         time.Duration `mapstructure:"sweep_grace"`
+		AdmittingTimeout   time.Duration `mapstructure:"admitting_timeout"`
 		ReadinessWait      time.Duration `mapstructure:"readiness_wait"`
 		DrainTimeout       time.Duration `mapstructure:"drain_timeout"`
 	} `mapstructure:"lifecycle"`
@@ -67,6 +69,8 @@ func Load(path string) (Config, error) {
 	v.SetDefault("auth.mode", AuthSingleUser)
 	v.SetDefault("lifecycle.max_request_duration", "30m")
 	v.SetDefault("lifecycle.sweep_interval", "1m")
+	v.SetDefault("lifecycle.sweep_grace", "2m")
+	v.SetDefault("lifecycle.admitting_timeout", "2m")
 	v.SetDefault("lifecycle.readiness_wait", "5s")
 	v.SetDefault("lifecycle.drain_timeout", "120s")
 	v.SetEnvPrefix("GW")
@@ -191,6 +195,12 @@ func (c Config) validate() error {
 	}
 	if c.Lifecycle.SweepInterval <= 0 || c.Lifecycle.SweepInterval > time.Hour {
 		return fmt.Errorf("lifecycle.sweep_interval: must be positive and <=1h")
+	}
+	if c.Lifecycle.SweepGrace < 0 || c.Lifecycle.SweepGrace > time.Hour {
+		return fmt.Errorf("lifecycle.sweep_grace: must be 0..1h")
+	}
+	if c.Lifecycle.AdmittingTimeout <= 0 || c.Lifecycle.AdmittingTimeout > time.Hour {
+		return fmt.Errorf("lifecycle.admitting_timeout: must be positive and <=1h")
 	}
 	if c.Lifecycle.ReadinessWait < 0 || c.Lifecycle.ReadinessWait > time.Minute {
 		return fmt.Errorf("lifecycle.readiness_wait: must be 0..1m")

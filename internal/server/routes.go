@@ -15,6 +15,7 @@ import (
 	"github.com/tsukisic/gateway/internal/route"
 	"github.com/tsukisic/gateway/internal/tools/kb"
 	"github.com/tsukisic/gateway/internal/upstreamslots"
+	"github.com/tsukisic/gateway/internal/wallet"
 	"gorm.io/gorm"
 )
 
@@ -55,6 +56,10 @@ func RegisterRoutes(router *gin.Engine, cfg config.Config, db *gorm.DB, knowledg
 	mcpRoutes := router.Group("/mcp", Authenticate(client))
 	v1Routes := router.Group("/v1", Authenticate(modelCaller))
 	if multiTenant {
+		accounting.SetSettlementHook(func(tx *gorm.DB, event ledger.SettlementEvent) error {
+			_, err := wallet.ChargeTx(tx, event.ConsumerID, event.RequestID, event.Cost)
+			return err
+		})
 		RegisterAdminAccess(management, admin.NewAccess(db, log))
 		load := loadEntitlement(db, log)
 		kbRoutes.Use(load)
