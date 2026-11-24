@@ -284,7 +284,7 @@ v1.1 在多租户模式下关闭“仅服务凭据 + `X-Parent-Request-Id`”的
 | `perm_ver` | 签发时的权限版本（同时记录 `consumer` 与 `plan` 两个版本） |
 | `exp` | 检索与普通 KB RPC 为有效 gRPC deadline + 5s（无 deadline 时默认 `kb.DefaultTimeout + 5s`）；入库任务为 24h（持久化在 `kb.ingest_jobs.delegation`） |
 
-网关持有私钥、知识库只持有公钥（配置形状见 [配置示例](../config.example.yaml) 的 `auth.delegation`，均由环境变量注入并预留 `kid` 字段，轮换期间通过旧公钥映射保留旧公钥至已发令牌自然到期）；知识库能验签但无法伪造令牌。签发与验签见 [委托令牌](../internal/delegation/token.go)，gRPC metadata `x-delegation` 注入见 [gRPC 客户端](../internal/tools/kb/client.go)。Python gRPC 健康检查沿用服务凭据。
+网关持有私钥、知识库只持有公钥（网关配置形状见 [配置示例](../config.example.yaml) 的 `auth.delegation`，知识库通过 `KB_AUTH_MODE` 与 `KB_DELEGATION_PUBLIC_KEYS` 环境变量注入 `kid -> PKIX PEM/base64` 公钥映射，轮换期间保留旧公钥至已发令牌自然到期）；知识库能验签但无法伪造令牌。签发与网关侧验签见 [委托令牌](../internal/delegation/token.go)，知识库侧验签与三态 ACL 见 [知识库认证](../kb/kb_service/auth.py)，gRPC metadata `x-delegation` 注入见 [gRPC 客户端](../internal/tools/kb/client.go)。Python gRPC 健康检查沿用服务凭据。
 
 知识库回调网关 `/v1/embeddings` 或 `/v1/rerank` 时携带双凭据：`Authorization: Bearer <svc:kb 凭证>` 与 `X-On-Behalf-Of: <委托令牌>`。回调校验见 [委托鉴权中间件](../internal/server/auth.go)，按以下顺序处理：
 
@@ -341,7 +341,7 @@ pi 1.5.2 和 Codex CLI 0.171.0 使用独立配置及 Bearer 认证连接 go-sdk 
 | 网关 → 知识库 | 内网 gRPC（unary 与流式上传），服务端拦截器校验 Bearer 内部服务令牌 | 额外通过 gRPC metadata `x-delegation` 传入单跳 EdDSA 委托令牌（同时覆盖 unary 与流式上传独立 context）；全部业务 RPC 按显式 ACL 执行项目与读写隔离；健康检查沿用服务凭据 |
 | 知识库 → 网关 | 经 `/v1/embeddings` 回调，携带服务令牌与 `X-Parent-Request-Id` | 新增 `/v1/rerank`；多租户模式关闭无令牌回退，强制双凭据（服务凭证 + `X-On-Behalf-Of` 委托令牌） |
 
-网关与知识库共用一份契约生成 Go 和 Python 绑定。上传走客户端流，首帧传元数据，随后传文件字节。知识库将文件与任务持久化后返回 `job_id`，worker 使用该任务的父请求 ID（v1.1 起含持久化 24h 委托令牌）回调网关。健康检查使用内部服务令牌，知识库能查询已迁移的文档表时返回 `SERVING`。参见 [gRPC 契约](../proto/knowledge/v1/knowledge.proto)、[服务端拦截器与健康检查](../kb/kb_service/server.py)及 [运行配置](../README.md#运行)。
+网关与知识库共用一份契约生成 Go 和 Python 绑定。上传走客户端流，首帧传元数据，随后传文件字节。知识库将文件与任务持久化后返回 `job_id`，worker 使用该任务的父请求 ID（v1.1 起含持久化 24h 委托令牌）回调网关，回调遇 401/403 立即将任务标为 `failed`（不退避重试）并提示可重提。健康检查使用内部服务令牌，知识库能查询已迁移的文档表时返回 `SERVING`。参见 [gRPC 契约](../proto/knowledge/v1/knowledge.proto)、[服务端拦截器与健康检查](../kb/kb_service/server.py)、[知识库认证与 ACL](../kb/kb_service/auth.py)及 [运行配置](../README.md#运行)。
 
 | 消息 | 字段与语义 |
 | --- | --- |
@@ -374,15 +374,15 @@ v1.3 为 `search_knowledge` 引入**诊断双通道**：
 
 ### 6.5 入库 [0.4.0；MCP 写入 v1.0；写授权 v1.1]
 
-面板与 HTTP 上传共用网关文档接口，MCP `save_knowledge` 共用同一 gRPC `CreateDocument` 上传流。v1.1 起，多租户模式要求上传路径落在写授权内并分别校验写路径与改标签权限，签发 24 小时入库委托令牌随任务持久化；**同路径覆写上传默认沿用旧标签，不在新版本仍为 `pending` 时提前改写旧生效版本的 `tags` 或清除 `deleted_at`**。入库流程（上传与版本分配、租约领取与重试、去重、子进程隔离解析、按标题切块、分批 embedding、原子发布、软删除与延后清理）以 [文档 RPC](../kb/kb_service/documents.py)、[任务状态](../kb/kb_service/jobs.py)、[worker](../kb/kb_service/worker.py) 与 [清理任务](../kb/kb_service/cleanup.py) 为准。
+面板与 HTTP 上传共用网关文档接口，MCP `save_knowledge` 共用同一 gRPC `CreateDocument` 上传流。v1.1 起，多租户模式在暂存文件与写库前校验写路径授权，强制使用验签后的 `consumer_id` 作为 `created_by`，并将 24 小时入库委托令牌持久化到 `kb.ingest_jobs.delegation`；**同路径覆写上传（含已软删除文档）默认沿用旧标签，待发布的新标签暂存于 `kb.document_versions.pending_tags`（[迁移 00005](../kb/migrations/00005_version_pending_tags.sql)），不在新版本仍为 `pending`/`indexing` 时提前改写旧生效版本的 `tags` 或清除 `deleted_at`**，仅在新版本发布或重复跳过推进发布序号时原子写入 `tags` 并清除早于该版本的 `deleted_at`。入库流程（上传与版本分配、租约领取与重试、去重、子进程隔离解析、按标题切块、分批 embedding、原子发布、软删除与延后清理）以 [文档 RPC](../kb/kb_service/documents.py)、[任务状态](../kb/kb_service/jobs.py)、[worker](../kb/kb_service/worker.py) 与 [清理任务](../kb/kb_service/cleanup.py) 为准。
 
 ### 6.6 检索与装载 [v1.0；多域策略与三段重排 v1.3]
 
 0.4.0 提供向量与关键词索引，v1.0 实现混合检索、Grep、同标题邻块扩展与字符预算装载，参见 [检索实现](../kb/kb_service/retrieval.py)。
 
 **显式可见文档谓词 [v1.1]**：
-- 取消固定 `default` 项目，所有读 RPC（`Search`、`Grep`、`Read`、`List`、`Outline`、`GetJob`）共用同一份可见性谓词；
-- 授权显式区分三态：**无限制**、**显式允许集**、**拒绝全部**；多条 `kb_grants` 保留 `(prefix, tags)` 配对取并集（OR），再与 `project_id` 及用户请求自带的 `scope`/`tags` 取交集（AND），彻底杜绝“授权标签与请求标签求交为空数组后，SQL 因 `cardinality=0` 放行全库”的越权漏洞；`List` 的子目录名亦从可见文档集合推导。
+- 取消固定 `default` 项目，所有读 RPC（`Search`、`Grep`、`Read`、`List`、`GetJob`；以及 v1.3 的 `Outline`）共用 [认证与 ACL](../kb/kb_service/auth.py) 中的同一份显式可见性谓词（`GetJob` 对具备读权限或写路径权限的调用方放行，跨项目一律返回 `NOT_FOUND`）；
+- 授权显式区分三态：**无限制**（`unrestricted`）、**显式允许集**（`explicit`）、**拒绝全部**（`deny_all`）；多条 `kb_grants` 保留 `(prefix, tags)` 配对取并集（OR，非 `/` 结尾前缀精确匹配、以 `/` 结尾用 `starts_with` 防止前缀穿越），再与 `project_id` 及用户请求自带的 `scope`/`tags` 取交集（AND），彻底杜绝“授权标签与请求标签求交为空数组后，SQL 因 `cardinality=0` 放行全库”的越权漏洞；`Search` 在 `deny_all` 时直接返回空结果而不发起 embedding 回调；`List` 的子目录名亦仅从可见文档集合推导。
 
 **1 条检索引擎 + 3 份不可变域路由策略配置 [v1.3]**：
 - **事务拆分（避免外部 HTTP 占用 DB 快照，且重排作用于 RRF Top-30 而非截断后的 `top_k`）**：
@@ -508,10 +508,10 @@ v1.2 完整结算流程的写入时机：
 
 ### 7.1 `kb` schema [0.4.0]
 
-表结构以 [初始化迁移](../kb/migrations/00001_init.sql)、[入库迁移](../kb/migrations/00002_ingest_source_type.sql)与 [PDF 扫描页数迁移](../kb/migrations/00003_scanned_page_count.sql)为准。
+表结构以 [初始化迁移](../kb/migrations/00001_init.sql)、[入库迁移](../kb/migrations/00002_ingest_source_type.sql)、[PDF 扫描页数迁移](../kb/migrations/00003_scanned_page_count.sql)、[块重叠长度迁移](../kb/migrations/00004_chunk_overlap.sql)与 [版本待发布标签迁移](../kb/migrations/00005_version_pending_tags.sql)为准。
 
 - `documents` 以项目与路径标识文档。检索只看 `active_version_id` 指向的版本，并排除已软删除的文档。
-- `document_versions` 记录原文件位置、内容摘要、解析类型和向量模型。PDF 版本另记录扫描页数。每个文档按版本序号递增，发布序号保护生效指针。
+- `document_versions` 记录原文件位置、内容摘要、解析类型、向量模型与可选待发布标签 `pending_tags`（覆写上传在 `pending`/`indexing` 期不提前改写 `documents.tags` 或 `deleted_at`）。PDF 版本另记录扫描页数。每个文档按版本序号递增，发布序号保护生效指针。
 - `chunks` 按 `ord` 记录块序号。`heading_path` 保留标题路径，可空的 `page_start`、`page_end` 保留 PDF 页码。[块重叠长度](../kb/migrations/00004_chunk_overlap.sql) 记录每块开头与前一块共享的字符数，用于合并正文与还原原文行。正文使用 jieba 分词的 BM25 索引，向量使用余弦距离的 HNSW 索引。向量列固定为 1024 维，与 BGE-M3 一致。更换为不同维度的模型需要追加迁移。
 - 0.4 旧服务写入的块重叠长度为 NULL。知识库后台维护在服务启动后的首轮及随后每个清理间隔检查生效版本中的旧块。它逐个锁定文档，核对保留原件的 SHA-256，用隔离解析器重新切块，并逐块比对序号、标题路径、正文、页码及已有的重叠长度。全部一致才在同一事务填充该版本的空值。该文档的发布、软删除和清理等修改等待文档锁。并发恢复在拿锁后重读数据，跳过已填充的版本。原件缺失、解析失败或块不一致时，该版本保留原值，记录失败并在下一轮维护重试。回滚期间旧服务新增的块走同一恢复流程。
 - Search 装载到缺少重叠长度的块，或 Grep 读取到含此类块的版本时，返回 `UNAVAILABLE`。查询使用同一个只读快照，维护提交后发起的查询可读取新写入的长度。Read 仍可读取原始块。
@@ -726,11 +726,11 @@ COMMIT;
 
 ### 10.2 `/mcp`
 
-`POST /mcp` 接收 MCP Streamable HTTP 的 JSON-RPC 请求。v1.1 起与 `/v1` 共用多租户 `IdentityResolver` 并按 `Plan + kb_grants` 过滤工具发现与执行，授权工具需要套餐包含该工具名，并至少有一条相应模式的文档授权（读工具要求读授权，保存要求写授权）。全 RPC 权检接入前，符合权益的工具仍可发现，所有实际调用均返回工具错误，且网关在建账及发出 RPC 前拒绝。处理已放行的工具时，单 POST 批处理中每个 `tools/call` 分配独立请求 ID 与 `tool_call_id` 并写入账本，同时按 `X-Trace-Id` / W3C `traceparent` 透传 `trace_id`。传输、客户端兼容性和工具契约见 §6.2、§6.4。
+`POST /mcp` 接收 MCP Streamable HTTP 的 JSON-RPC 请求。v1.1 起与 `/v1` 共用多租户 `IdentityResolver` 并按 `Plan + kb_grants` 过滤工具发现与执行，授权工具需要套餐包含该工具名，并至少有一条相应模式的文档授权（读工具要求读授权，保存要求写授权）。放行的工具调用占用消费者并发槽、签发单跳 EdDSA 委托令牌（`x-delegation`）并由知识库执行显式 ACL 校验；`PermissionDenied` 与 `Unauthenticated` 映射为工具错误并将账本记为 `rejected`。单 POST 批处理中每个 `tools/call` 分配独立请求 ID 与 `tool_call_id` 并写入账本，同时按 `X-Trace-Id` / W3C `traceparent` 透传 `trace_id`。传输、客户端兼容性和工具契约见 §6.2、§6.4。
 
 ### 10.3 知识库管理 [0.4.0；读写授权 v1.1]
 
-文档管理接口（`/api/kb/documents`、`/api/kb/jobs/:id`）见 [HTTP handler](../internal/server/kb.go)、[前端 API 类型](../web/src/api/index.ts) 与 [gRPC 客户端](../internal/tools/kb/client.go)。`single_user` 模式沿用原门锁认证。全 RPC 权检接入前，`api_key` 模式的知识库管理请求通过身份认证后返回 403，网关拦截全部业务 RPC。完整的 v1.1 多租户模式经单跳委托传递到知识库，对列表、切块预览、上传、标签更新、删除与任务查询全部执行项目与读写授权校验，覆写上传不提前修改旧生效版本的标签与软删状态。
+文档管理接口（`/api/kb/documents`、`/api/kb/jobs/:id`）见 [HTTP handler](../internal/server/kb.go)、[前端 API 类型](../web/src/api/index.ts) 与 [gRPC 客户端](../internal/tools/kb/client.go)。`single_user` 模式沿用原门锁认证。v1.1 多租户模式经消费者并发槽与单跳委托令牌传递到知识库，对列表、切块预览、上传、标签更新、删除与任务查询全部执行项目与读写授权校验，覆写上传不提前修改旧生效版本的标签与软删状态；知识库返回的 `PermissionDenied` 映射为 HTTP `403`，`Unauthenticated` 映射为 HTTP `401`，上传被拒时账本记为 `rejected`。
 
 ### 10.4 `/admin` [只读接口 v1.0，JSON 管理接口 v1.1 起]
 

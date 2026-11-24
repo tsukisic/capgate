@@ -27,11 +27,13 @@ class EmbeddingError(Exception):
         retryable: bool = False,
         retry_after: float = 0,
         busy: bool = False,
+        status_code: int | None = None,
     ):
         super().__init__(message)
         self.retryable = retryable
         self.retry_after = retry_after
         self.busy = busy
+        self.status_code = status_code
 
 
 class QueryTooLarge(EmbeddingError):
@@ -116,13 +118,20 @@ class Embeddings:
         self.auth = authorization(settings.service_token)
 
     async def request(
-        self, body: bytes, parent_request_id: str, *, deadline: float | None = None
+        self,
+        body: bytes,
+        parent_request_id: str,
+        *,
+        deadline: float | None = None,
+        delegation_token: str | None = None,
     ) -> httpx.Response:
         headers = {
             "Authorization": self.auth,
             "Content-Type": "application/json",
             "X-Parent-Request-Id": parent_request_id,
         }
+        if delegation_token:
+            headers["X-On-Behalf-Of"] = delegation_token
         for attempt in range(MAX_429_RETRIES + 1):
             try:
                 # Search owns the absolute timeout, including backoff and SQL.
@@ -136,10 +145,18 @@ class Embeddings:
                     "embedding request failed", retryable=True
                 ) from error
             status = response.status_code
+            if status in (401, 403):
+                raise EmbeddingError(
+                    f"delegated embedding rejected (HTTP {status}); resubmit the document after restoring permissions",
+                    retryable=False,
+                    status_code=status,
+                )
             if status != 429:
                 if not response.is_success:
                     raise EmbeddingError(
-                        f"embedding HTTP {status}", retryable=status >= 500
+                        f"embedding HTTP {status}",
+                        retryable=status >= 500,
+                        status_code=status,
                     )
                 return response
             delay = retry_delay(response.headers.get("Retry-After", ""), attempt)
@@ -147,30 +164,51 @@ class Embeddings:
                 deadline is None and delay > MAX_INLINE_DELAY
             ):
                 raise EmbeddingError(
-                    "embedding HTTP 429", retryable=True, retry_after=delay, busy=True
+                    "embedding HTTP 429",
+                    retryable=True,
+                    retry_after=delay,
+                    busy=True,
+                    status_code=429,
                 )
             await asyncio.sleep(delay)
         raise AssertionError("429 retry budget exhausted")
 
     async def query(
-        self, text: str, parent_request_id: str, deadline: float
+        self,
+        text: str,
+        parent_request_id: str,
+        deadline: float,
+        *,
+        delegation_token: str | None = None,
     ) -> tuple[str, str | None]:
         body = BODY_PREFIX + json.dumps(text, ensure_ascii=False).encode() + BODY_SUFFIX
         if len(body) > MAX_BODY_BYTES:
             raise QueryTooLarge("query exceeds the embedding request limit")
-        response = await self.request(body, parent_request_id, deadline=deadline)
+        response = await self.request(
+            body,
+            parent_request_id,
+            deadline=deadline,
+            delegation_token=delegation_token,
+        )
         model, (vector,) = decode_response(response, 1)
         if not any(vector):
             return model, None
         return model, json.dumps(vector, separators=(",", ":"))
 
     async def embed(
-        self, chunks: list[Chunk], title: str, parent_request_id: str
+        self,
+        chunks: list[Chunk],
+        title: str,
+        parent_request_id: str,
+        *,
+        delegation_token: str | None = None,
     ) -> tuple[str, list[str]]:
         model = ""
         vectors: list[str] = []
         for body, count in batches(chunks, title):
-            response = await self.request(body, parent_request_id)
+            response = await self.request(
+                body, parent_request_id, delegation_token=delegation_token
+            )
             batch_model, batch_vectors = decode_response(response, count)
             if model and model != batch_model:
                 raise EmbeddingError("embedding model changed between batches")

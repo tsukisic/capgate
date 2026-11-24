@@ -63,7 +63,10 @@ class Worker:
             scanned_page_count = parsed.scanned_page_count
             chunks = parsed.chunks
             model, vectors = await self.embeddings.embed(
-                chunks, job.title or job.path, job.parent_request_id
+                chunks,
+                job.title or job.path,
+                job.parent_request_id,
+                delegation_token=job.delegation,
             )
             await self.jobs.publish(
                 job, chunks, vectors, model, scanned_page_count=scanned_page_count

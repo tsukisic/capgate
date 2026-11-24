@@ -17,7 +17,9 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/tsukisic/gateway/internal/call"
 	"github.com/tsukisic/gateway/internal/config"
+	"github.com/tsukisic/gateway/internal/delegation"
 	"github.com/tsukisic/gateway/internal/entitlement"
 	pb "github.com/tsukisic/gateway/internal/gen/knowledge/v1"
 	"github.com/tsukisic/gateway/internal/identity"
@@ -25,9 +27,124 @@ import (
 	"github.com/tsukisic/gateway/internal/pg/pgtest"
 	"github.com/tsukisic/gateway/internal/tools/kb"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
-func mountKnowledgeCounter(t *testing.T) (*kb.Client, *atomic.Int32) {
+type tenantErrorKnowledge struct {
+	pb.UnimplementedKnowledgeServer
+	verifier *delegation.Verifier
+}
+
+func (s tenantErrorKnowledge) verify(ctx context.Context) (delegation.Claims, error) {
+	if !slices.Equal(metadata.ValueFromIncomingContext(ctx, "authorization"), []string{"Bearer internal-only"}) {
+		return delegation.Claims{}, status.Error(codes.Unauthenticated, "missing service token")
+	}
+	tokens := metadata.ValueFromIncomingContext(ctx, delegation.MetadataKey)
+	if len(tokens) != 1 {
+		return delegation.Claims{}, status.Error(codes.Unauthenticated, "invalid delegation token")
+	}
+	claims, err := s.verifier.Verify(tokens[0])
+	if err != nil {
+		return delegation.Claims{}, status.Error(codes.Unauthenticated, "invalid delegation token")
+	}
+	return claims, nil
+}
+
+func (s tenantErrorKnowledge) Search(ctx context.Context, req *pb.SearchRequest) (*pb.SearchResponse, error) {
+	if _, err := s.verify(ctx); err != nil {
+		return nil, err
+	}
+	switch req.GetScope() {
+	case "beta/":
+		return nil, status.Error(codes.PermissionDenied, "read access denied")
+	case "unauth/":
+		return nil, status.Error(codes.Unauthenticated, "delegated query embedding authentication failed")
+	default:
+		return &pb.SearchResponse{}, nil
+	}
+}
+
+func (s tenantErrorKnowledge) List(ctx context.Context, req *pb.ListRequest) (*pb.ListResponse, error) {
+	if _, err := s.verify(ctx); err != nil {
+		return nil, err
+	}
+	if req.GetPrefix() == "unauth/" {
+		return nil, status.Error(codes.Unauthenticated, "invalid delegation token")
+	}
+	if req.GetPrefix() == "beta/" {
+		return nil, status.Error(codes.PermissionDenied, "read access denied")
+	}
+	return &pb.ListResponse{}, nil
+}
+
+func (s tenantErrorKnowledge) Read(ctx context.Context, req *pb.ReadRequest) (*pb.ReadResponse, error) {
+	if _, err := s.verify(ctx); err != nil {
+		return nil, err
+	}
+	if req.Uri == "kb://beta/private.md" {
+		return nil, status.Error(codes.PermissionDenied, "read access denied")
+	}
+	return &pb.ReadResponse{VersionSeq: 1}, nil
+}
+
+func (s tenantErrorKnowledge) UpdateTags(ctx context.Context, req *pb.UpdateTagsRequest) (*pb.UpdateTagsResponse, error) {
+	if _, err := s.verify(ctx); err != nil {
+		return nil, err
+	}
+	if req.Path == "beta/private.md" {
+		return nil, status.Error(codes.PermissionDenied, "write access denied")
+	}
+	return &pb.UpdateTagsResponse{}, nil
+}
+
+func (s tenantErrorKnowledge) DeleteDocument(ctx context.Context, req *pb.DeleteDocumentRequest) (*pb.DeleteDocumentResponse, error) {
+	if _, err := s.verify(ctx); err != nil {
+		return nil, err
+	}
+	if req.Path == "beta/private.md" {
+		return nil, status.Error(codes.PermissionDenied, "write access denied")
+	}
+	return &pb.DeleteDocumentResponse{}, nil
+}
+
+func (s tenantErrorKnowledge) GetJob(ctx context.Context, req *pb.GetJobRequest) (*pb.GetJobResponse, error) {
+	if _, err := s.verify(ctx); err != nil {
+		return nil, err
+	}
+	if req.JobId == "foreign-job" {
+		return nil, status.Error(codes.PermissionDenied, "job access denied")
+	}
+	return &pb.GetJobResponse{JobId: req.JobId, State: pb.JobState_JOB_STATE_DONE}, nil
+}
+
+func (s tenantErrorKnowledge) CreateDocument(stream pb.Knowledge_CreateDocumentServer) error {
+	if _, err := s.verify(stream.Context()); err != nil {
+		return err
+	}
+	first, err := stream.Recv()
+	if err != nil {
+		return err
+	}
+	switch first.GetMetadata().GetPath() {
+	case "alpha/private.md":
+		return status.Error(codes.PermissionDenied, "write access denied")
+	case "unauth/private.md":
+		return status.Error(codes.Unauthenticated, "invalid delegation token")
+	}
+	for {
+		if _, err := stream.Recv(); err != nil {
+			if err == io.EOF {
+				break
+			}
+			return err
+		}
+	}
+	return stream.SendAndClose(&pb.CreateDocumentResponse{JobId: testKBJob})
+}
+
+func mountKnowledgeServer(t *testing.T, srv pb.KnowledgeServer) (*kb.Client, *atomic.Int32) {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -44,7 +161,7 @@ func mountKnowledgeCounter(t *testing.T) (*kb.Client, *atomic.Int32) {
 			return next(s, stream)
 		}),
 	)
-	pb.RegisterKnowledgeServer(rpc, testKnowledge{})
+	pb.RegisterKnowledgeServer(rpc, srv)
 	go func() { _ = rpc.Serve(listener) }()
 	t.Cleanup(rpc.Stop)
 	client, err := kb.New(listener.Addr().String(), "internal-only", time.Second)
@@ -53,6 +170,11 @@ func mountKnowledgeCounter(t *testing.T) (*kb.Client, *atomic.Int32) {
 	}
 	t.Cleanup(func() { _ = client.Close() })
 	return client, &calls
+}
+
+func mountKnowledgeCounter(t *testing.T) (*kb.Client, *atomic.Int32) {
+	t.Helper()
+	return mountKnowledgeServer(t, testKnowledge{})
 }
 
 func decodeTenantResponse[T any](t *testing.T, w *httptest.ResponseRecorder) T {
@@ -68,9 +190,14 @@ func TestAPIKeyRoutes(t *testing.T) {
 	const adminToken = "management-only"
 	const serviceToken = "internal-only"
 
+	pub, priv := mustTestEd25519(t)
+	verifier, err := delegation.NewVerifier("k1", pub, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	db := pgtest.Open(t)
 	accounting := ledger.New(db)
-	knowledge, knowledgeCalls := mountKnowledgeCounter(t)
+	knowledge, knowledgeCalls := mountKnowledgeServer(t, tenantErrorKnowledge{verifier: verifier})
 	var upstreamCalls atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		upstreamCalls.Add(1)
@@ -91,6 +218,8 @@ func TestAPIKeyRoutes(t *testing.T) {
 		},
 	}
 	cfg.Auth.Mode, cfg.Auth.AdminToken, cfg.Auth.KBServiceToken = config.AuthAPIKey, adminToken, serviceToken
+	cfg.Auth.Delegation.KeyID = "k1"
+	cfg.Auth.Delegation.PrivateKey = priv
 	log := slog.New(slog.DiscardHandler)
 	router := New(log, nil)
 	RegisterRoutes(router, cfg, db, knowledge, accounting, log)
@@ -233,7 +362,7 @@ func TestAPIKeyRoutes(t *testing.T) {
 			t.Fatalf("tools: %v, want %v; %s", names, want, w.Body)
 		}
 	}
-	checkToolError := func(token, name, args, reason string) {
+	checkToolError := func(token, name, args, reason string, wantLedger call.RequestStatus) {
 		t.Helper()
 		body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":%q,"arguments":%s}}`, name, args)
 		w := send("POST", "/mcp", token, body, 200)
@@ -246,30 +375,58 @@ func TestAPIKeyRoutes(t *testing.T) {
 		if !result.IsError || len(result.Content) != 1 || !strings.Contains(result.Content[0].Text, reason) {
 			t.Fatalf("expected tool error %q: %s", reason, w.Body)
 		}
+		if wantLedger != "" {
+			reqRow, _, _, err := accounting.Request(t.Context(), w.Header().Get("X-Request-Id"))
+			if err != nil || reqRow.Status != wantLedger {
+				t.Fatalf("mcp tool ledger status = %+v, err=%v, want %s", reqRow, err, wantLedger)
+			}
+		}
 	}
 	checkTools(alice.Key, "search_knowledge")
 	checkTools(bob.Key, "save_knowledge")
-	checkToolError(alice.Key, "save_knowledge", `{"path":"beta/private.md","content":"hi"}`, "consumer plan and grants")
-	checkToolError(alice.Key, "grep_knowledge", `{"pattern":"secret"}`, "consumer plan and grants")
-	checkToolError(alice.Key, "search_knowledge", `{"query":"secret","scope":"beta/"}`, tenantKBRestriction(true))
-	checkToolError(bob.Key, "save_knowledge", `{"path":"alpha/private.md","content":"hi"}`, tenantKBRestriction(true))
+	checkToolError(alice.Key, "save_knowledge", `{"path":"beta/private.md","content":"hi"}`, "consumer plan and grants", "")
+	checkToolError(alice.Key, "grep_knowledge", `{"pattern":"secret"}`, "consumer plan and grants", "")
+	// Multi-tenant MCP calls now reach KB with delegation; PermissionDenied and Unauthenticated map to RequestRejected.
+	checkToolError(alice.Key, "search_knowledge", `{"query":"secret","scope":"beta/"}`, "Permission denied: read access denied", call.RequestRejected)
+	checkToolError(alice.Key, "search_knowledge", `{"query":"secret","scope":"unauth/"}`, "Authentication failed: delegated query embedding authentication failed", call.RequestRejected)
+	checkToolError(bob.Key, "save_knowledge", `{"path":"alpha/private.md","content":"hi"}`, "Permission denied: write access denied", call.RequestRejected)
+	// Authorized MCP call succeeds in multi-tenant mode.
+	okMCP := send("POST", "/mcp", alice.Key, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_knowledge","arguments":{"query":"ok","scope":"alpha/"}}}`, 200)
+	if strings.Contains(okMCP.Body.String(), `"isError":true`) {
+		t.Fatalf("authorized multi-tenant MCP search failed: %s", okMCP.Body)
+	}
 	send("POST", "/mcp", serviceToken, listBody, 401)
 
-	for _, attempt := range []struct{ method, path string }{
-		{"GET", "/documents?prefix=beta/"},
-		{"POST", "/documents"},
-		{"GET", "/documents/beta/private.md"},
-		{"PATCH", "/documents/beta/private.md"},
-		{"DELETE", "/documents/beta/private.md"},
-		{"GET", "/jobs/foreign-job"},
+	// Multi-tenant /api/kb/* calls reach KB and map gRPC PermissionDenied -> 403, Unauthenticated -> 401.
+	send("GET", "/api/kb/documents?prefix=alpha/", alice.Key, "", 200)
+	send("GET", "/api/kb/documents?prefix=beta/", alice.Key, "", 403)
+	send("GET", "/api/kb/documents?prefix=unauth/", alice.Key, "", 401)
+	send("GET", "/api/kb/documents/beta/private.md", alice.Key, "", 403)
+	send("PATCH", "/api/kb/documents/beta/private.md", alice.Key, `{"tags":["x"]}`, 403)
+	send("DELETE", "/api/kb/documents/beta/private.md", alice.Key, "", 403)
+	send("GET", "/api/kb/jobs/foreign-job", alice.Key, "", 403)
+
+	// Streaming upload PermissionDenied (403) and Unauthenticated (401) both record call.RequestRejected.
+	for _, tc := range []struct {
+		path string
+		want int
+	}{
+		{"alpha/private.md", 403},
+		{"unauth/private.md", 401},
 	} {
-		w := send(attempt.method, "/api/kb"+attempt.path, alice.Key, "", 403)
-		if !strings.Contains(w.Body.String(), tenantKBRestriction(true)) {
-			t.Fatalf("KB guard missing: %s", w.Body)
+		upReq := kbMultipart(t, tc.path, "content")
+		upReq.Header.Set("Authorization", "Bearer "+bob.Key)
+		upResp := serveKB(t, router, upReq, tc.want)
+		upRow, _, _, err := accounting.Request(t.Context(), upResp.Header().Get("X-Request-Id"))
+		if err != nil || upRow.Status != call.RequestRejected {
+			t.Fatalf("upload %s ledger status = %+v, err=%v, want rejected", tc.path, upRow, err)
 		}
 	}
-	if n := knowledgeCalls.Load(); n != 0 {
-		t.Fatalf("KB RPC calls = %d, want 0", n)
+	okUpload := kbMultipart(t, "beta/allowed.md", "content")
+	okUpload.Header.Set("Authorization", "Bearer "+bob.Key)
+	serveKB(t, router, okUpload, 202)
+	if n := knowledgeCalls.Load(); n == 0 {
+		t.Fatalf("expected multi-tenant KB RPC calls > 0, got %d", n)
 	}
 
 	manage("PUT", "/plans/plan-a", `{"name":"Updated","capabilities":{"other-chat":{},"search_knowledge":{}},"max_concurrency":3}`, 204)

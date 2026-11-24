@@ -57,11 +57,11 @@ func RegisterRoutes(router *gin.Engine, cfg config.Config, db *gorm.DB, knowledg
 	if multiTenant {
 		RegisterAdminAccess(management, admin.NewAccess(db, log))
 		load := loadEntitlement(db, log)
-		kbRoutes.Use(blockTenantKB, load)
+		kbRoutes.Use(load)
 		mcpRoutes.Use(load)
 		v1Routes.Use(verifyServiceDelegation(verifier, db, accounting, log), load)
 	}
 	registerKB(kbRoutes, knowledge, accounting, log, signer, slots)
-	registerMCP(mcpRoutes, knowledge, accounting, log, signer, slots, true)
+	registerMCP(mcpRoutes, knowledge, accounting, log, signer, slots)
 	NewV1(log, route.New(cfg), proxy.New(upstreamslots.New(cfg.Upstreams)), accounting).WithConsumerSlots(slots).Register(v1Routes)
 }
