@@ -124,23 +124,23 @@ func (e *CitationExtractor) record(ref Citation) {
 // needed before the reference can be decided.
 func parseCitation(buf []byte, final bool) (ref Citation, consumed int, state int) {
 	rest := buf[len(kbScheme):]
-	pathEnd, pathState := scanPath(rest, final)
+	rawPathEnd, pathState := scanPath(rest, final)
 	if pathState == parseIncomplete {
 		return Citation{}, 0, parseIncomplete
 	}
-	pathEnd = trimPathEnd(rest[:pathEnd])
+	pathEnd := trimPathEnd(rest[:rawPathEnd])
 	if pathEnd == 0 {
-		return Citation{}, len(kbScheme), parseComplete
+		return Citation{}, len(kbScheme) + rawPathEnd, parseComplete
 	}
 	ref.URI = kbScheme + string(rest[:pathEnd])
-	consumed = pathEnd
-	if pathEnd < len(rest) && rest[pathEnd] == '#' {
-		chunk, fragmentEnd, fragmentState := parseChunk(rest[pathEnd:], final)
+	consumed = len(kbScheme) + rawPathEnd
+	if rawPathEnd < len(rest) && rest[rawPathEnd] == '#' && pathEnd == rawPathEnd {
+		chunk, fragmentEnd, fragmentState := parseChunk(rest[rawPathEnd:], final)
 		if fragmentState == parseIncomplete {
 			return Citation{}, 0, parseIncomplete
 		}
 		ref.Chunk = chunk
-		consumed = pathEnd + 1 + fragmentEnd
+		consumed = len(kbScheme) + rawPathEnd + 1 + fragmentEnd
 	}
 	return ref, consumed, parseComplete
 }

@@ -61,6 +61,10 @@ func TestCitationExtractor(t *testing.T) {
 		{"bare scheme", []string{"kb://"}, nil},
 		{"deduplicate in order", []string{"kb://a.md#chunk-1 kb://b.md kb://a.md#chunk-1 kb://a.md#chunk-2"},
 			[]string{"kb://a.md#chunk-1", "kb://b.md", "kb://a.md#chunk-2"}},
+		{"adjacent short paths with chunk", []string{"kb://a#chunk-1kb://b#chunk-2"},
+			[]string{"kb://a#chunk-1", "kb://b#chunk-2"}},
+		{"short paths separated by comma", []string{"kb://a,kb://b"},
+			[]string{"kb://a", "kb://b"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -98,9 +102,10 @@ type requestFixture struct {
 	status   string
 	started  time.Time
 	cost     int64
-	input    *int64
-	cached   *int64
-	toolCall *string
+	input     *int64
+	cached    *int64
+	reasoning *int64
+	toolCall  *string
 }
 
 func insertRequest(t *testing.T, db *gorm.DB, f requestFixture) {
@@ -108,10 +113,10 @@ func insertRequest(t *testing.T, db *gorm.DB, f requestFixture) {
 	finished := f.started.Add(time.Second)
 	err := db.Exec(`INSERT INTO gw.requests
 		(id, trace_id, project_id, consumer_id, caller_id, kind, capability, status,
-		 started_at, finished_at, input_tokens, output_tokens, usage_status, cost, cached_tokens, tool_call_id)
-		VALUES (?, ?, ?, 'me', 'me', ?, ?, ?, ?, ?, ?, 0, 'reported', ?, ?, ?)`,
+		 started_at, finished_at, input_tokens, output_tokens, usage_status, cost, cached_tokens, reasoning_tokens, tool_call_id)
+		VALUES (?, ?, ?, 'me', 'me', ?, ?, ?, ?, ?, ?, 0, 'reported', ?, ?, ?, ?)`,
 		f.id, f.trace, f.project, f.kind, f.kind, f.status, f.started, finished,
-		f.input, f.cost, f.cached, f.toolCall).Error
+		f.input, f.cost, f.cached, f.reasoning, f.toolCall).Error
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +134,7 @@ func TestBuildTraceAggregation(t *testing.T) {
 		project = "alpha"
 	)
 	toolCall := "tc-search"
-	input, cached := int64(1000), int64(600)
+	input, cached, reasoning := int64(1000), int64(600), int64(120)
 	// Requests and tool delivery in time order: two identical searches, one read,
 	// then two turns, then retrieval subcalls.
 	insertRequest(t, db, requestFixture{id: "s1", project: project, trace: traceID, kind: "tool", status: "ok", started: base, toolCall: &toolCall})
@@ -158,7 +163,7 @@ func TestBuildTraceAggregation(t *testing.T) {
 			{URI: "kb://notes/other.md", Chunk: new(uint32(0))},
 		},
 	})
-	insertRequest(t, db, requestFixture{id: "t2", project: project, trace: traceID, kind: "chat", status: "ok", started: base.Add(4 * time.Second), cost: 200, input: &input, cached: &cached})
+	insertRequest(t, db, requestFixture{id: "t2", project: project, trace: traceID, kind: "chat", status: "ok", started: base.Add(4 * time.Second), cost: 200, input: &input, cached: &cached, reasoning: &reasoning})
 	recorder.Record(t.Context(), "t2", KindLLMTurn, &TurnPayload{Upstream: "up", Model: "m"})
 	insertRequest(t, db, requestFixture{id: "e1", project: project, trace: traceID, kind: "embedding", status: "ok", started: base.Add(5 * time.Second), cost: 30})
 	insertRequest(t, db, requestFixture{id: "e2", project: project, trace: traceID, kind: "rerank", status: "ok", started: base.Add(6 * time.Second), cost: 50})
@@ -228,6 +233,9 @@ func TestBuildTraceAggregation(t *testing.T) {
 	}
 	if detail.Requests[0].ToolCallID == nil || *detail.Requests[0].ToolCallID != "tc-search" {
 		t.Fatalf("tool call id = %+v", detail.Requests[0])
+	}
+	if detail.Requests[4].ReasoningTokens == nil || *detail.Requests[4].ReasoningTokens != 120 {
+		t.Fatalf("reasoning_tokens = %+v, want 120", detail.Requests[4].ReasoningTokens)
 	}
 	if detail.Requests[5].Observation != nil {
 		t.Fatalf("retrieval subcall has no observation: %+v", detail.Requests[5].Observation)

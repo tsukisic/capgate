@@ -82,6 +82,7 @@ type TraceRequest struct {
 	InputTokens     *int64            `json:"input_tokens"`
 	OutputTokens    *int64            `json:"output_tokens"`
 	CachedTokens    *int64            `json:"cached_tokens"`
+	ReasoningTokens *int64            `json:"reasoning_tokens"`
 	Cost            *int64            `json:"cost"`
 	Attempts        []AttemptSummary  `json:"attempts"`
 	Observation     *TraceObservation `json:"observation"`
@@ -155,6 +156,7 @@ type traceRequestRow struct {
 	InputTokens     *int64
 	OutputTokens    *int64
 	CachedTokens    *int64
+	ReasoningTokens *int64
 	Cost            *int64
 }
 
@@ -256,7 +258,7 @@ func BuildTrace(ctx context.Context, db *gorm.DB, traceID, projectID string) (*T
 			Kind: row.Kind, Capability: row.Capability, Status: row.Status,
 			ProtocolIn: row.ProtocolIn, StartedAt: row.StartedAt.UTC(), FinishedAt: utc(row.FinishedAt),
 			InputTokens: row.InputTokens, OutputTokens: row.OutputTokens, CachedTokens: row.CachedTokens,
-			Cost: row.Cost, Attempts: attemptsByRequest[row.ID],
+			ReasoningTokens: row.ReasoningTokens, Cost: row.Cost, Attempts: attemptsByRequest[row.ID],
 		}
 		if request.Attempts == nil {
 			request.Attempts = []AttemptSummary{}
