@@ -1,6 +1,7 @@
 import base64
 import json
 import time
+from contextlib import closing
 from dataclasses import replace
 
 import grpc
@@ -919,3 +920,54 @@ async def test_delegated_callback_401_403_terminates_immediately_without_retry(
     assert (await version(api_settings.database_url, up.job_id))[:2] == ("failed", 1)
     assert len(gateway.requests) == 2
     assert gateway.requests[1][1]["X-On-Behalf-Of"] == tok
+
+
+async def test_rerank_window_acl_narrowing_drops_candidates(api_key_env):
+    stub = api_key_env["stub"]
+    api_settings = api_key_env["settings"]
+    cur_priv = api_key_env["cur_priv"]
+    gateway = api_key_env["gateway"]
+
+    async with await psycopg.AsyncConnection.connect(api_settings.database_url) as db:
+        document = await seed_document(db, "docs/a.md", tags=["ops"], project="alpha")
+        await seed_version(db, document, [block("redis recovery")], model="old")
+
+    tok = mint_token(
+        cur_priv,
+        sub="alice",
+        pid="alpha",
+        rid="p-acl",
+        acl={
+            "read": {
+                "mode": ACL_EXPLICIT,
+                "rules": [{"prefix": "docs/", "tags": ["ops"]}],
+            },
+            "write": {"mode": ACL_EXPLICIT, "prefixes": ["notes/"]},
+        },
+    )
+    meta = make_metadata(api_settings.service_token, tok)
+
+    def narrow_tags(body):
+        # Retagging between the two short transactions removes the read grant.
+        with closing(psycopg.connect(api_settings.database_url)) as db:
+            db.execute(
+                "UPDATE kb.documents SET tags = ARRAY['archived'] WHERE id = %s",
+                (document,),
+            )
+            db.commit()
+        return gateway.ranking(0)(body)
+
+    gateway.rerank_respond = narrow_tags
+    result = await stub.Search(
+        pb.SearchRequest(query="redis recovery", parent_request_id="p-acl"),
+        metadata=meta,
+        timeout=5,
+    )
+    assert list(result.results) == []
+    assert result.reranked and result.diagnostics.reranked
+    assert result.diagnostics.fused_hits == 1
+    path, headers, body = gateway.requests[-1]
+    assert path == "/v1/rerank"
+    assert headers["X-Parent-Request-Id"] == "p-acl"
+    assert headers["X-On-Behalf-Of"] == tok
+    assert body["documents"] == ["redis recovery"]

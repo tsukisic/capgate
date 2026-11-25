@@ -16,6 +16,34 @@ RRF_K = 60
 GREP_LIMIT = 50
 GREP_LINE_CHARS = 1000
 
+# High-frequency function words that only add noise to an OR keyword match.
+# Both lists stay short on purpose: recall still comes from the index, and a
+# query made entirely of these words falls back to the unfiltered tokens.
+# Kept as column-aligned text so the two word lists stay easy to review.
+STOPWORDS = frozenset(
+    """
+    的 了 吗 呢 吧 啊 呀 哦 么 和 与 及 或 在 是 有 没 没有 就 也 都 而 但 却 因为 所以
+    如果 那么 这 那 这个 那个 这些 那些 我 你 他 她 它 我们 你们 他们 之 其 于 对 把 被
+    从 到 向 给 让 使 会 能 可以 要 一个 一些 什么 怎么 怎样 如何 为什么 哪 哪些 多少
+    是否 以及 以上 还是 就是 只是 并且 或者 然后 因此 请 帮忙 告诉 一下 具体 相关
+    the a an is are was were be been being of to in on at by for with from as it its this
+    that these those and or but if then than so such not no do does did have has had can
+    could should would will shall may might must what how why when where which who whom
+    i you he she we they my your our their me us them there here about into over under
+    """.split()  # noqa: SIM905 - the layout keeps the two word lists comparable
+)
+
+
+def query_terms(tokens) -> list[str]:
+    """Return the keyword terms of a query, dropping punctuation and noise words.
+
+    BM25 matches any of the returned terms, so a single stopword no longer
+    zeroes the route the way the former conjunction did.
+    """
+    alphanumeric = [token for token in tokens if any(c.isalnum() for c in token)]
+    terms = [token for token in alphanumeric if token.casefold() not in STOPWORDS]
+    return terms or alphanumeric
+
 
 def visible_versions_sql(
     read_acl: ReadACL,
@@ -37,6 +65,16 @@ def visible_versions_sql(
     return query, acl_params
 
 
+MATCH_ANY = """
+    WITH visible AS ({visible})
+    SELECT c.id
+    FROM kb.chunks AS c
+    WHERE c.text ||| %(terms)s::text[]
+      AND c.version_id = ANY (ARRAY(SELECT id FROM visible))
+    ORDER BY pdb.score(c.id) DESC, c.id
+    LIMIT {limit}
+"""
+
 VECTOR_RECALL = f"""
     WITH nearest AS MATERIALIZED (
         SELECT c.id, c.embedding <=> %(vector)s::vector AS distance
@@ -47,6 +85,22 @@ VECTOR_RECALL = f"""
         LIMIT {RECALL_LIMIT}
     )
     SELECT id FROM nearest ORDER BY distance + 0, id
+"""
+
+LOAD_CANDIDATES = """
+    SELECT c.id, c.version_id, c.heading_path, c.text
+    FROM kb.chunks AS c
+    WHERE c.id = ANY (%s)
+"""
+
+# Re-checked in the loading transaction: the candidates were recalled before an
+# external rerank call, so they can have been superseded, deleted or lost
+# visibility in the meantime.
+VALID_CANDIDATES = """
+    SELECT c.id
+    FROM kb.chunks AS c
+    WHERE c.id = ANY (%(ids)s)
+      AND c.version_id = ANY (ARRAY(SELECT id FROM ({visible}) AS v))
 """
 
 LOAD_CHUNKS = """
@@ -111,6 +165,28 @@ class Chunk:
         return self.version_id, self.ord
 
 
+@dataclass(frozen=True)
+class Candidate:
+    """Fused chunk handed to reranking and to the loading transaction."""
+
+    id: int
+    version_id: str
+    heading_path: str | None
+    text: str
+
+
+@dataclass(frozen=True)
+class Recall:
+    keywords: int
+    vectors: int
+    scores: dict[int, Fraction]
+    candidates: list[Candidate]
+
+    @property
+    def fused(self) -> int:
+        return len(self.scores)
+
+
 async def set_statement_timeout(db, deadline: float) -> None:
     seconds = deadline - asyncio.get_running_loop().time()
     milliseconds = int(min(seconds * 1000, 2**31 - 1))
@@ -121,31 +197,26 @@ async def set_statement_timeout(db, deadline: float) -> None:
     )
 
 
-async def search(db, scope, read_acl, query, model, vector, top_k, budget, deadline):
+async def recall(db, scope, read_acl, query, model, vector, deadline):
+    """Recall and fuse candidates inside one short, read-only transaction.
+
+    The caller closes this transaction before the external rerank call so the
+    database snapshot and its connection are not held across HTTP.
+    """
     await db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
     await set_statement_timeout(db, deadline)
     cursor = await db.execute("SELECT pdb.tokenize_jieba(%s::pdb.jieba)", (query,))
     (tokens,) = await cursor.fetchone()
-    terms = [token for token in tokens if any(char.isalnum() for char in token)]
+    terms = query_terms(tokens)
     visible_sql, acl_params = visible_versions_sql(read_acl)
 
     keywords = []
     if terms:
-        keyword_sql = sql.SQL(
-            """
-            WITH visible AS ({visible})
-            SELECT c.id
-            FROM kb.chunks AS c
-            WHERE c.text &&& %(terms)s::text[]
-              AND c.version_id = ANY (ARRAY(SELECT id FROM visible))
-            ORDER BY pdb.score(c.id) DESC, c.id
-            LIMIT {limit}
-            """
-        ).format(visible=visible_sql, limit=sql.Literal(RECALL_LIMIT))
-        await set_statement_timeout(db, deadline)
-        cursor = await db.execute(
-            keyword_sql, {**scope, **acl_params, "terms": terms}
+        keyword_sql = sql.SQL(MATCH_ANY).format(
+            visible=visible_sql, limit=sql.Literal(RECALL_LIMIT)
         )
+        await set_statement_timeout(db, deadline)
+        cursor = await db.execute(keyword_sql, {**scope, **acl_params, "terms": terms})
         keywords = [chunk_id async for (chunk_id,) in cursor]
 
     vectors = []
@@ -168,9 +239,38 @@ async def search(db, scope, read_acl, query, model, vector, top_k, budget, deadl
             )
             vectors = [chunk_id async for (chunk_id,) in cursor]
     scores = fuse(keywords, vectors)
-    hit_ids = list(scores)[:top_k]
+    candidates = []
+    if scores:
+        await set_statement_timeout(db, deadline)
+        cursor = db.cursor(row_factory=class_row(Candidate))
+        await cursor.execute(LOAD_CANDIDATES, (list(scores),))
+        loaded = {candidate.id: candidate async for candidate in cursor}
+        candidates = [loaded[chunk_id] for chunk_id in scores if chunk_id in loaded]
+    return Recall(
+        keywords=len(keywords),
+        vectors=len(vectors),
+        scores=scores,
+        candidates=candidates,
+    )
+
+
+async def load(db, scope, read_acl, recall, order, top_k, budget, deadline):
+    """Load passages for the ordered candidates in a second short transaction.
+
+    ``order`` comes from fusion or from an external rerank call, so every
+    candidate is re-checked against the active version and the read ACL before
+    its neighbors are loaded.
+    """
+    await db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+    await set_statement_timeout(db, deadline)
+    visible_sql, acl_params = visible_versions_sql(read_acl)
+    validate_sql = sql.SQL(VALID_CANDIDATES).format(visible=visible_sql)
+    await set_statement_timeout(db, deadline)
+    cursor = await db.execute(validate_sql, {**scope, **acl_params, "ids": order})
+    still_visible = {chunk_id async for (chunk_id,) in cursor}
+    hit_ids = [chunk_id for chunk_id in order if chunk_id in still_visible][:top_k]
     if not hit_ids:
-        return pb.SearchResponse()
+        return []
 
     await set_statement_timeout(db, deadline)
     cursor = db.cursor(row_factory=class_row(Chunk))
@@ -178,8 +278,14 @@ async def search(db, scope, read_acl, query, model, vector, top_k, budget, deadl
     chunks = {chunk.key: chunk async for chunk in cursor}
     if any(chunk.overlap_chars is None for chunk in chunks.values()):
         raise OverlapUnavailable
-    hits = {chunk.id: chunk for chunk in chunks.values() if chunk.id in scores}
-    return load_passages(chunks, [hits[hit_id] for hit_id in hit_ids], scores, budget)
+    candidate_ids = {candidate.id for candidate in recall.candidates}
+    hits = {chunk.id: chunk for chunk in chunks.values() if chunk.id in candidate_ids}
+    return load_passages(
+        chunks,
+        [hits[chunk_id] for chunk_id in hit_ids if chunk_id in hits],
+        recall.scores,
+        budget,
+    )
 
 
 def fuse(*routes: list[int]) -> dict[int, Fraction]:
@@ -194,17 +300,15 @@ def fuse(*routes: list[int]) -> dict[int, Fraction]:
 def load_passages(chunks, hits, scores, budget):
     strongest = hits[0]
     if len(strongest.text) > budget:
-        return pb.SearchResponse(
-            results=[
-                passage_result(
-                    [strongest],
-                    strongest,
-                    scores,
-                    strongest.text[:budget],
-                    truncated=True,
-                )
-            ]
-        )
+        return [
+            passage_result(
+                [strongest],
+                strongest,
+                scores,
+                strongest.text[:budget],
+                truncated=True,
+            )
+        ]
 
     # Adding a block charges only the text it contributes to the merged span.
     # Reserve the bodies of ranked hits before considering any neighbors.
@@ -252,7 +356,7 @@ def load_passages(chunks, hits, scores, budget):
         span.append(chunk)
         span_by_chunk[chunk.key] = span
 
-    response = pb.SearchResponse()
+    results = []
     emitted = set()
     for hit in admitted:
         span = span_by_chunk[hit.key]
@@ -262,11 +366,13 @@ def load_passages(chunks, hits, scores, budget):
         text = span[0].text + "".join(
             chunk.text[chunk.overlap_chars :] for chunk in span[1:]
         )
-        response.results.append(passage_result(span, hit, scores, text))
-    return response
+        results.append(passage_result(span, hit, scores, text))
+    return results
 
 
 def passage_result(span, hit, scores, text, *, truncated=False):
+    # The score stays the reciprocal rank fusion value so the field keeps one
+    # meaning; reranking reorders the passages without rewriting their scores.
     return pb.SearchResult(
         chunk=pb.DocumentChunk(
             uri=f"kb://{hit.path}",

@@ -42,6 +42,11 @@ func (s mcpTestKnowledge) Search(ctx context.Context, req *pb.SearchRequest) (*p
 		return nil, status.Error(codes.Internal, "search parent missing")
 	}
 	switch req.Query {
+	case "reranked":
+		return &pb.SearchResponse{
+			Reranked:    true,
+			Diagnostics: &pb.SearchDiagnostics{Bm25Hits: 2, VecHits: 1, FusedHits: 2, Reranked: true},
+		}, nil
 	case "slow":
 		<-ctx.Done()
 		return nil, status.FromContextError(ctx.Err()).Err()
@@ -58,12 +63,17 @@ func (s mcpTestKnowledge) Search(ctx context.Context, req *pb.SearchRequest) (*p
 	if req.Query != "indexing" || req.GetScope() != "notes/" || req.GetTopK() != 3 || !slices.Equal(req.Tags, []string{"design"}) {
 		return nil, status.Error(codes.InvalidArgument, "unexpected search arguments")
 	}
-	return &pb.SearchResponse{Results: []*pb.SearchResult{{
-		Chunk: &pb.DocumentChunk{
-			Uri: "kb://" + testKBPath, HeadingPath: "设计", Text: "Index…", PageStart: new(uint32(2)), PageEnd: new(uint32(3)),
+	return &pb.SearchResponse{
+		Results: []*pb.SearchResult{{
+			Chunk: &pb.DocumentChunk{
+				Uri: "kb://" + testKBPath, HeadingPath: "设计", Text: "Index…", PageStart: new(uint32(2)), PageEnd: new(uint32(3)),
+			},
+			Score: 0.25, HitChunk: 3, ChunkStart: 2, ChunkEnd: 4, Truncated: true, VersionSeq: 2,
+		}},
+		Diagnostics: &pb.SearchDiagnostics{
+			Bm25Hits: 4, VecHits: 3, FusedHits: 5, Reranked: false, DegradeReason: "unconfigured",
 		},
-		Score: 0.25, HitChunk: 3, ChunkStart: 2, ChunkEnd: 4, Truncated: true, VersionSeq: 2,
-	}}}, nil
+	}, nil
 }
 
 func (s mcpTestKnowledge) Grep(ctx context.Context, req *pb.GrepRequest) (*pb.GrepResponse, error) {
@@ -254,7 +264,10 @@ func TestMCPKnowledge(t *testing.T) {
 		structured                    []string
 	}{
 		{"search_knowledge", `{"query":"indexing","scope":"notes/","tags":["design"],"top_k":3}`, `{"query":3}`,
-			uri + "#chunk-3", []string{`"page_start":2`, `"hit_chunk":3`, `"chunk_start":2`, `"chunk_end":4`, `"truncated":true`, `"reranked":false`, `"version_seq":2`}},
+			uri + "#chunk-3", []string{
+				`"page_start":2`, `"hit_chunk":3`, `"chunk_start":2`, `"chunk_end":4`, `"truncated":true`, `"version_seq":2`,
+				`{"diagnostics":{"bm25_hits":4,"vec_hits":3,"fused_hits":5,"reranked":false,"degrade_reason":"unconfigured"},"reranked":false,"results":[`,
+			}},
 		{"grep_knowledge", `{"pattern":"ERR_[0-9]+","scope":"notes/","regex":true}`, `{}`,
 			uri + "#chunk-3  ERR_42", []string{`"line":"ERR_42"`, `"version_seq":2`}},
 		{"read_document", readArgs, `{"uri":"` + uri + `#chunk--1","from_chunk":0}`,
@@ -282,7 +295,14 @@ func TestMCPKnowledge(t *testing.T) {
 		t.Fatalf("unexpected busy search error: %q", busyText)
 	}
 	assertCall("unknown", `{}`, call.RequestRejected, "")
-	assertCall("search_knowledge", `{"query":"empty"}`, call.RequestOK, "No matching passages", `"results":[]`)
+	assertCall("search_knowledge", `{"query":"empty"}`, call.RequestOK, "No matching passages",
+		`"results":[]`,
+		`{"diagnostics":{"bm25_hits":0,"vec_hits":0,"fused_hits":0,"reranked":false,"degrade_reason":""},"reranked":false,"results":[]}`,
+	)
+	// Reranked searches keep the legacy field and the nested diagnostics aligned.
+	assertCall("search_knowledge", `{"query":"reranked"}`, call.RequestOK, "No matching passages",
+		`{"diagnostics":{"bm25_hits":2,"vec_hits":1,"fused_hits":2,"reranked":true,"degrade_reason":""},"reranked":true,"results":[]}`,
+	)
 	assertCall("read_document", strings.Replace(readArgs, `"max_chars"`, `"from_chunk":0,"max_chars"`, 1),
 		call.RequestOK, uri+"#chunk-0", `"next_chunk":1`)
 	assertCall("read_document", strings.Replace(readArgs, `"version_seq":2`, `"version_seq":1`, 1),

@@ -80,6 +80,27 @@ type knowledgeSearchResult struct {
 	VersionSeq *uint32 `json:"version_seq"`
 }
 
+type knowledgeSearchDiagnostics struct {
+	BM25Hits      uint32 `json:"bm25_hits"`
+	VecHits       uint32 `json:"vec_hits"`
+	FusedHits     uint32 `json:"fused_hits"`
+	Reranked      bool   `json:"reranked"`
+	DegradeReason string `json:"degrade_reason"`
+}
+
+// searchDiagnostics reports the compact retrieval funnel for observation
+// without widening the text channel handed to the model. The legacy top-level
+// reranked field and diagnostics.reranked always carry the same value.
+func searchDiagnostics(response *pb.SearchResponse) knowledgeSearchDiagnostics {
+	diagnostics := response.GetDiagnostics()
+	return knowledgeSearchDiagnostics{
+		BM25Hits: diagnostics.GetBm25Hits(), VecHits: diagnostics.GetVecHits(),
+		FusedHits:     diagnostics.GetFusedHits(),
+		Reranked:      response.GetReranked() || diagnostics.GetReranked(),
+		DegradeReason: diagnostics.GetDegradeReason(),
+	}
+}
+
 func (tools knowledgeTools) delegateContext(ctx context.Context, caps []string, ingest bool) (context.Context, error) {
 	if tools.access == nil {
 		return ctx, nil
@@ -122,6 +143,8 @@ func (tools knowledgeTools) search(ctx context.Context, in searchKnowledgeInput)
 		return "", nil, err
 	}
 	results := make([]knowledgeSearchResult, 0, len(response.Results))
+	// diagnostics.reranked is authoritative; the legacy top-level field mirrors it.
+	diagnostics := searchDiagnostics(response)
 	var text strings.Builder
 	for _, result := range response.Results {
 		chunk := projectKBChunk(result.Chunk)
@@ -140,7 +163,9 @@ func (tools knowledgeTools) search(ctx context.Context, in searchKnowledgeInput)
 	if len(results) == 0 {
 		text.WriteString("No matching passages. Try a broader query or scope.")
 	}
-	return strings.TrimRight(text.String(), "\n"), map[string]any{"results": results, "reranked": response.Reranked}, nil
+	return strings.TrimRight(text.String(), "\n"), map[string]any{
+		"results": results, "reranked": diagnostics.Reranked, "diagnostics": diagnostics,
+	}, nil
 }
 
 type grepKnowledgeInput struct {
