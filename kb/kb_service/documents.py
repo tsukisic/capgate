@@ -146,7 +146,7 @@ class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
         scope = await retrieval_scope(request, context, auth.project_id, request.tags)
         await validate_parent_id(request.parent_request_id, context)
         if auth.acl.read.mode == ACL_DENY_ALL:
-            return pb.SearchResponse()
+            return pb.SearchResponse(diagnostics=pb.SearchDiagnostics())
         async with (
             retrieval_deadline(context) as deadline,
             httpx.AsyncClient(trust_env=False, timeout=None) as client,
@@ -201,16 +201,16 @@ class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
                 vec_hits=found.vectors,
                 fused_hits=found.fused,
             )
-            if not self.settings.rerank_enabled:
-                diagnostics.degrade_reason = DEGRADE_DISABLED
             # Reranking is best effort over the fused candidates: every
             # failure keeps the fusion order and only records why.
             order = [candidate.id for candidate in found.candidates]
-            if order and self.settings.rerank_enabled:
+            if order and not self.settings.rerank_enabled:
+                diagnostics.degrade_reason = DEGRADE_DISABLED
+            elif order:
                 try:
                     order = await Rerank(client, self.settings).order(
                         query,
-                        [candidate.text for candidate in found.candidates],
+                        [candidate.rerank_input() for candidate in found.candidates],
                         request.parent_request_id,
                         deadline,
                         delegation_token=auth.raw_token,

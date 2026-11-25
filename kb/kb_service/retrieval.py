@@ -174,6 +174,9 @@ class Candidate:
     heading_path: str | None
     text: str
 
+    def rerank_input(self) -> str:
+        return "\n".join(part for part in (self.heading_path, self.text) if part)
+
 
 @dataclass(frozen=True)
 class Recall:
@@ -280,9 +283,12 @@ async def load(db, scope, read_acl, recall, order, top_k, budget, deadline):
         raise OverlapUnavailable
     candidate_ids = {candidate.id for candidate in recall.candidates}
     hits = {chunk.id: chunk for chunk in chunks.values() if chunk.id in candidate_ids}
+    ordered_hits = [hits[chunk_id] for chunk_id in hit_ids if chunk_id in hits]
+    if not ordered_hits:
+        return []
     return load_passages(
         chunks,
-        [hits[chunk_id] for chunk_id in hit_ids if chunk_id in hits],
+        ordered_hits,
         recall.scores,
         budget,
     )

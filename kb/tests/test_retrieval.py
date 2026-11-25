@@ -217,7 +217,10 @@ async def test_rerank_reorders_fused_candidates_and_reports_diagnostics(
     assert body == {
         "model": "rerank-default",
         "query": "redis recovery",
-        "documents": ["redis recovery setex", "redis recovery expire"],
+        "documents": [
+            "Recovery\nredis recovery setex",
+            "Recovery\nredis recovery expire",
+        ],
     }
     # Scores stay the reciprocal rank fusion values.
     assert [r.chunk_start for r in result.results] == [0, 0]
@@ -297,13 +300,23 @@ async def test_rerank_disabled_skips_the_gateway_callback(settings, gateway):
                 metadata=(("authorization", f"Bearer {settings.service_token}"),),
                 timeout=5,
             )
+            empty = await stub.Search(
+                search_request("：！？"),
+                metadata=(("authorization", f"Bearer {settings.service_token}"),),
+                timeout=5,
+            )
     finally:
         await server.stop(grace=None)
 
-    assert [path for path, _, _ in gateway.requests] == ["/v1/embeddings"]
+    assert [path for path, _, _ in gateway.requests] == [
+        "/v1/embeddings",
+        "/v1/embeddings",
+    ]
     assert [r.chunk.uri for r in result.results] == ["kb://redis.md"]
     assert not result.reranked
     assert result.diagnostics.degrade_reason == "disabled"
+    assert not empty.results
+    assert empty.diagnostics.degrade_reason == ""
 
 
 async def test_rerank_reserves_a_deadline_slice_for_loading(settings, gateway):
