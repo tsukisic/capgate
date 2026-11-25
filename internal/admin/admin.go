@@ -13,10 +13,12 @@ import (
 
 	"github.com/tsukisic/gateway/internal/config"
 	"github.com/tsukisic/gateway/internal/ledger"
+	"github.com/tsukisic/gateway/internal/observe"
 	"github.com/tsukisic/gateway/internal/protocol"
 	"github.com/tsukisic/gateway/internal/reconcile"
 	"github.com/tsukisic/gateway/internal/requestid"
 	"github.com/tsukisic/gateway/internal/rollup"
+	"gorm.io/gorm"
 )
 
 type UsageDailyList struct {
@@ -115,14 +117,25 @@ type Handler struct {
 	log          *slog.Logger
 	capabilities Capabilities
 	reconciler   *reconcile.Reconciler
+	db           *gorm.DB
 }
 
 func New(l *ledger.Ledger, cfg config.Config, log *slog.Logger) *Handler {
 	var rec *reconcile.Reconciler
+	var db *gorm.DB
 	if l != nil && l.DB() != nil {
-		rec = reconcile.New(l.DB(), nil, nil, reconcile.Config{}, log)
+		db = l.DB()
+		rec = reconcile.New(db, nil, nil, reconcile.Config{}, log)
 	}
-	return &Handler{ledger: l, log: log, capabilities: capabilitiesFrom(cfg), reconciler: rec}
+	return &Handler{ledger: l, log: log, capabilities: capabilitiesFrom(cfg), reconciler: rec, db: db}
+}
+
+// WithDB attaches the database used by GET /admin/traces/{trace_id}.
+func (h *Handler) WithDB(db *gorm.DB) *Handler {
+	if db != nil {
+		h.db = db
+	}
+	return h
 }
 
 // WithReconciler attaches a Reconciler (with optional Redis/Admission clients) for GET /admin/reconcile.
@@ -169,6 +182,41 @@ func (h *Handler) GetRequest(w http.ResponseWriter, r *http.Request, id string) 
 }
 func (h *Handler) GetCapabilities(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, h.capabilities)
+}
+
+// GetTrace aggregates one trace across /v1 calls and MCP tool calls. The trace
+// stays inside one project; project_id is required only when a trace id is not
+// unique across projects.
+func (h *Handler) GetTrace(w http.ResponseWriter, r *http.Request, traceID string) {
+	var projectID string
+	for field, values := range r.URL.Query() {
+		if field != "project_id" || len(values) != 1 || values[0] == "" || !parseText(values[0], &projectID) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid query parameter", "field": field})
+			return
+		}
+	}
+	var validatedTrace string
+	if traceID == "" || !parseText(traceID, &validatedTrace) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid trace id"})
+		return
+	}
+	if h.db == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "trace aggregation is unavailable"})
+		return
+	}
+	detail, err := observe.BuildTrace(r.Context(), h.db, validatedTrace, projectID)
+	switch {
+	case errors.Is(err, observe.ErrNotFound):
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "trace not found"})
+		return
+	case errors.Is(err, observe.ErrAmbiguousProject):
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error(), "field": "project_id"})
+		return
+	case err != nil:
+		h.queryFailed(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, detail)
 }
 
 func (h *Handler) GetUsage(w http.ResponseWriter, r *http.Request) {

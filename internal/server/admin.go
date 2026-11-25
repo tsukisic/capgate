@@ -12,6 +12,9 @@ func RegisterAdmin(r *gin.RouterGroup, handler *admin.Handler) {
 		handler.GetRequest(c.Writer, c.Request, c.Param("id"))
 	})
 	r.GET("/capabilities", gin.WrapF(handler.GetCapabilities))
+	r.GET("/traces/:trace_id", func(c *gin.Context) {
+		handler.GetTrace(c.Writer, c.Request, c.Param("trace_id"))
+	})
 	r.GET("/usage", gin.WrapF(handler.GetUsage))
 	r.GET("/reconcile", gin.WrapF(handler.GetReconcile))
 }

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/tsukisic/gateway/internal/call"
+	"github.com/tsukisic/gateway/internal/observe"
 	"github.com/tsukisic/gateway/internal/protocol/ir"
 	"github.com/tsukisic/gateway/internal/protocol/sse"
 	"github.com/tsukisic/gateway/internal/route"
@@ -29,7 +30,7 @@ type clientOutput interface {
 type deliveryError struct{ error }
 
 // forwardCrossProtocol decodes upstream events into IR and encodes them in the client protocol.
-func (p *Proxy) forwardCrossProtocol(r *http.Request, candidate route.Candidate, body []byte, source eventReader, stream bool, output clientOutput) call.Outcome {
+func (p *Proxy) forwardCrossProtocol(r *http.Request, candidate route.Candidate, body []byte, source eventReader, stream bool, output clientOutput, extractor *observe.CitationExtractor) call.Outcome {
 	var message string
 	var upstreamFailed bool
 	out := p.attemptUpstream(r, candidate, body, func(resp *http.Response, reader io.Reader, cancel context.CancelFunc, a *call.Attempt) call.Status {
@@ -42,6 +43,8 @@ func (p *Proxy) forwardCrossProtocol(r *http.Request, candidate route.Candidate,
 		lines := sse.NewLineReader(reader, idle.reset)
 		var collectedContent bool
 		consume := func(ev ir.Event) error {
+			// The collected non-stream response is still delivered answer text.
+			extractor.Observe(ev)
 			if !stream && ev.StartsOutput() {
 				collectedContent = true
 			} else {
@@ -78,6 +81,7 @@ func (p *Proxy) forwardCrossProtocol(r *http.Request, candidate route.Candidate,
 	if message != "" {
 		out.ErrorMessage = message
 	}
+	out.Citations = extractor.Citations()
 	return out
 }
 
