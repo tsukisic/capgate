@@ -24,7 +24,7 @@ v1.0 的每个部分都是真实实现，接真实上游、存真实文档，pi 
 | 控制面板 | 真实实现 |
 | 协议与故障测试 | Go 测试内回放真实录制的流并注入故障；整体验收使用真实上游 |
 
-v1.0 简化的是用户和权限这一层：系统里只有一个默认用户，所以不做权限，检索范围就是全部文档；知识库用内部服务令牌回调网关，并通过父请求 ID 继承归属。v1.1 引入多租户、显式文档授权、单跳委托令牌与 `/v1/rerank` 出口；v1.3 在知识库侧接入可版本化多域策略重排与联合观测。
+v1.0 简化的是用户和权限这一层：系统里只有一个默认用户，所以不做权限，检索范围就是全部文档；知识库用内部服务令牌回调网关，并通过父请求 ID 继承归属。v1.1 引入多租户、显式文档授权、单跳委托令牌与 `/v1/rerank` 出口；v1.3 在知识库侧补齐 BM25 召回与三段短事务重排，并在网关侧提供纯 API 版 `/v1 × /mcp` 联合观测与引用可追溯闭环。
 
 ### 2.1 使用形态
 
@@ -95,8 +95,8 @@ Compose 的常驻服务为 `postgres`、`gateway` 和 `kb`。`postgres` 健康�
 | --- | --- |
 | 精简多租户、API Key、显式文档授权、单跳 EdDSA 委托、防死锁消费者槽、微单位计费与 `/v1/rerank` 出口 | v1.1 |
 | Redis 分布式准入与续租、两级水位缓存、多实例排空、Outbox + Kafka 异步批量结算、对账与精确死信重放、指标 | v1.2 |
-| 可版本化多域 RAG 策略（含三段式重排）、`get_job_status` / `outline_document`、`/v1 × /mcp` 联合观测闭环与 Trace 视图 | v1.3 |
-| 固定集双基线 RAG 消融、Agent 工具组 `A0–A3` 端到端对照、三时间线压测与确定性断点混沌战报 | v1.4 |
+| BM25 召回修复、三段短事务 `/v1/rerank` 接入、`get_job_status` 与纯 API 版 `/v1 × /mcp` 联合观测及引用可追溯闭环 | v1.3 |
+| 更大规模 Agent × RAG 真实任务联合评测、按需扩展的检索策略/旋钮与压测战报 | 后续可选阶段 |
 
 ### 2.6 v1.0 的里程碑
 
@@ -110,7 +110,7 @@ v1.0 分五个里程碑交付。第一个里程碑一次搭好地基，之后每
 | 0.4.0 知识库入库 | Compose 部署知识库，网关经 gRPC 提交任务；支持 Markdown、纯文本、HTML 与带文字层的 PDF；异步解析、切块、经 `/v1/embeddings` 生成向量、写入 BM25 索引、原子切换生效版本与延后清理 | 文档页（目录、上传、任务、切块预览、标签、删除），请求详情显示入库的 embedding 子调用 | Python + uv、gRPC + buf、psycopg、httpx、ParadeDB（PG 17，pg_search、pgvector、pg_trgm）、markdown-it-py、pymupdf4llm / PyMuPDF、Beautiful Soup、markdownify |
 | 1.0.0 检索与 MCP | 混合检索与装载；`/mcp` 与五个工具；第 2.4 节全部验收通过 | 无新页面 | MCP go-sdk |
 
-Milestone 以版本号命名，该里程碑最后一个 PR 提升 `VERSION`，合并后打 `v<版本>` tag。v1.1 起每个版本一个里程碑：1.1.0 到 1.4.0。
+Milestone 以版本号命名，该里程碑最后一个 PR 提升 `VERSION`，合并后打 `v<版本>` tag。v1.1 起每个版本一个里程碑：1.1.0 到 1.3.0，后续大规模评测按需开展。
 
 ## 3. 预留的接缝：后加功能时侵入性有多大
 
@@ -126,10 +126,10 @@ v1.0 预留的基础接缝：
 | 子调用归属 | 知识库回调携带内部服务令牌与 `X-Parent-Request-Id`，按父请求归属记账 | v1.1 在多租户模式关闭无令牌回退，改用服务 API Key 与 `X-On-Behalf-Of` EdDSA 委托令牌 |
 | 调用结果 | 代理层返回结构化的 `Outcome`（状态、用量、首包时间） | v1.1 计费、v1.2 结算、v1.3 观测均读 `Outcome`，代理层主循环稳定 |
 | 上游候选与并发槽 | 静态路由返回有序候选；进程内信号量管上游槽 | v1.1 抽象 `ConsumerSlots`；v1.2 整体换为 Redis 共享租约 |
-| 面板与接口 | 面板是 JSON 接口的一个调用方 | v1.1 管理能力只提供 JSON API；v1.3 仅新增 Trace 联合观测页 |
+| 面板与接口 | 面板是 JSON 接口的一个调用方 | v1.1 管理能力与 v1.3 Trace 联合观测均只提供 JSON API，不再扩建前端表单或可视化页 |
 | 表结构演进 | 合并后的迁移文件只追加，CI 检查；基础数据由迁移插入 | 新表、新列一律追加迁移；v1.2 与 v1.3 共享 `public.goose_version_gw`，合入与发版按版本号顺序排列 |
 
-v1.1 额外锁定 **3 道正交接缝**，使 **v1.2（Track A 分布式管控与账务）** 与 **v1.3（Track B 多域 RAG 与联合观测）** 彻底解耦：
+v1.1 额外锁定 **3 道正交接缝**，使 **v1.2（Track A 分布式管控与账务）** 与 **v1.3（Track B RAG 核心闭环与联合观测）** 彻底解耦：
 
 1. **接缝 1 · 单跳委托与显式可见文档谓词**：`kb_service` 内部只依赖 `AuthContext` 的显式可见性谓词（区分无限制、显式允许集、拒绝全部，多条 grant 保留 `(prefix, tags)` 配对取并集后再与用户过滤相与），无论运行在单人模式还是多租户模式，检索引擎内部逻辑不变。
 2. **接缝 2 · `/v1/rerank` 出口 + 旁路观测摘要表**：`/v1/rerank` 与 `/v1/embeddings` 同构复用回退、槽位与账本；v1.3 的检索漏斗、缓存命中与引用可追溯摘要在请求结束时最佳努力单次写入独立旁路表 `gw.request_observations(request_id PK)`，不污染高频更新的 `gw.requests` 热表。
@@ -142,8 +142,8 @@ v1.1 额外锁定 **3 道正交接缝**，使 **v1.2（Track A 分布式管控�
 | **v1.0 MVP** | 单人可用：跨协议中转 + 知识库 + MCP + 控制面板（分五个里程碑，见第 2.6 节） | Go、ParadeDB、React + TypeScript、Python |
 | **v1.1 共享底座** | 精简多租户、单跳 EdDSA 委托与全入口 ACL、防死锁槽、微单位计费与 `/v1/rerank` | 无（Go/Python JWT EdDSA 库） |
 | **v1.2 分布式管控与异步结算**（Track A） | `1.2a` Redis 原子准入与同步基线 → `1.2b` Outbox + Kafka 异步批量结算、水位广播与混沌对账 | Redis、Prometheus、Kafka（单节点 KRaft） |
-| **v1.3 多域 RAG 与联合观测**（Track B） | 1 条引擎 + 3 份可版本化域路由策略、MCP 原语补齐、`/v1 × /mcp` 联合观测闭环与 Trace 页 | 无 |
-| **v1.4 联合评测与压测收口** | 固定集双基线 RAG 消融、`A0–A3` 真实上游对照、三时间线压测与混沌战报、全仓对账 | 无（只新增 `eval/`、`demo/`） |
+| **v1.3 RAG 核心闭环与轻量联合观测**（Track B） | 修复 BM25 召回、三段短事务接入 `/v1/rerank`、`get_job_status`、旁路观测表与 `GET /admin/traces/{trace_id}` 引用可追溯 API | 无 |
+| **后续可选演进**（吃透 v1.3 后按需选择） | 大规模固定集 RAG 消融、`A0–A3` Agent × RAG 真实任务联合评测、小样本验证长出的检索旋钮或前端 Trace 页 | 按需（`eval/`、`demo/`） |
 
 ### v1.1 共享底座：多租户、单跳委托、防死锁槽与统一计费出口
 
@@ -182,22 +182,28 @@ v1.1 额外锁定 **3 道正交接缝**，使 **v1.2（Track A 分布式管控�
   - `1.2a` 门禁：`admitting/running` 与 `Finish/Sweep` 终态竞争确定性单测通过；Redis 稳态双实例并发不超上限、`kill -9` 后 30s 内回收；同步基线可重跑落档；
   - `1.2b` 门禁：热点钱包批量 CTE 单测（同钱包 2 新 + 1 重复）通过；挂起旧读 v7 撞禁用广播 v8 拒写通过；双实例预热后禁用 `<1s` 两端同时拒绝；3 个确定性断点（准入后发上游前、PG 扣费后 Redis 修复前、DLQ 确认后源 offset 提交前）与 Kafka 停机 5 分钟恢复后 4 项核对归零（积压清零、流水无重、余额与流水一致、Redis 无残留挂起项），滚动重启不断流。
 
-### v1.3 多域 RAG 与联合观测闭环（Track B）
+### v1.3 RAG 核心闭环与轻量联合观测（Track B）
 
-架构上正交于 v1.2，可并行开展分词实测、语料封存与策略引擎开发；共享 `public.goose_version_gw` 的 `00007` 迁移合入与 `v1.3.0` 发版排在 `v1.2.0` 之后。
+聚焦最小高价值闭环：把已有 `/v1/rerank`、检索召回硬伤与 `/v1 × /mcp` 联合观测焊成完整可用底座，克制不扩张（不引入多域静态路由、前端 `TraceDetail` 页或面向 Agent 的底层检索旋钮）。
 
-- **前置门禁**：在固定 ParadeDB `v0.26.0-pg17` 镜像实测中文、驼峰、点号与错误码分词及执行计划；写优化代码前先封存评测语料快照、按文档族切分的调参集/盲测集、gold 标注、评测时钟、模型版本及双基线（历史 `&&&` `baseline@v1` + 仅修 `|||` OR 的强基线），固定路径并记录 SHA-256。
 - **新增**：
-  - **1 条检索引擎 + 3 份不可变域路由配置**：将 `kb/kb_service/retrieval.py` 拆为短事务 1（ACL 召回 + 融合取 top30）→ 事务外带总 deadline 调 `/v1/rerank` → 短事务 2（按 `version_id` 复核 active 与 ACL 后装配）。保留 `baseline@v1`，新增 `research-broad@v2`（`docs/`、`runbooks/`、默认）、`policy-strict@v1`（`policies/`、`specs/`，抬高 BM25 权重 + 校准集标定的 reranker 阈值，降级不混用 RRF 分）与 `memory-recency@v1`（`memory/{consumer}/`、`notes/`，基于版本 `ready_at/created_at` 的有界半衰期衰减），记录请求策略、实际策略与降级原因；索引端确需子词支持时再加规范化索引列。
-  - **MCP 原语与双通道诊断**：新增 `get_job_status(job_id)`（带租户 ACL）与 `outline_document(uri)`（按同版本 `ord` 合并连续标题段，保留同名标题不同位置并定义无标题 PDF 行为）；`SearchDiagnostics` 在文本层仅异常/降级附 ≤1 行行动提示，完整漏斗写入 `structuredContent` 与旁路观测表。
-  - **`/v1 × /mcp` 联合观测闭环与 `TraceDetail`**：迁移（`00007`）建旁路表 `gw.request_observations(request_id PK)`，请求结束最佳努力一次写入（失败只记缺失率不阻塞业务）；每次 MCP 工具调用独立记录交付区间与 `tool_call_id`；复用 Chat/Responses 可见文本解码按 candidate 独立提取 `kb://` 引用（兼容空格路径，只发布最终交付候选），优先匹配本次 Trace 此前已交付句柄，计算**引用可追溯率 / 未交付引用率**、重复检索率与首证据成本；按实际 `candidate/model` 统计 `cached_tokens` 命中率与缺失率（输入桶标为估算）；控制面板新增唯一页面 `TraceDetail`。
-- **验收**：三段短事务重排与超时降级正确；含空格路径 `kb://` 引用与单 POST 多工具关联准确；Trace 视图完整展示调用树、检索漏斗、缓存命中与引用可追溯闭环；从 `v1.1.0` 存量库顺序升级至 `v1.3.0` 通过。
+  - **PR 1 · RAG 核心召回与三段短事务重排**（纯知识库 + Proto + MCP 诊断透出，零数据库迁移）：
+    - **BM25 召回修复**：在固定 ParadeDB `v0.26.0-pg17` 上将 `kb/kb_service/retrieval.py` 中的全词合取 `&&&` 改为 `|||`（OR 匹配），并加入精简中英文停用词表过滤纯噪音虚词，先不动索引迁移；
+    - **三段短事务接入 `/v1/rerank`**：拆分为短事务 1（`REPEATABLE READ, READ ONLY` 完成 ACL 过滤 + BM25(50) + Vector(50) → RRF 融合取 top-30 及正文后释放快照）→ 事务外（带统一总 `deadline` 与 `X-Parent-Request-Id` / `X-On-Behalf-Of` 调用网关 `/v1/rerank`，未配置/超时/4xx/5xx 自动降级回 RRF 并记录 `degrade_reason`）→ 短事务 2（按 `version_id` 复核仍为 `active_version_id` 且满足显式 ACL 后执行既有邻块扩展与预算装载）；
+    - **紧凑诊断**：`SearchResponse` 新增 `SearchDiagnostics`（`bm25_hits`、`vec_hits`、`fused_hits`、`reranked`、`degrade_reason`），`search_knowledge` 经 `structuredContent` 透出，保持文本通道紧凑。
+  - **PR 2 · `get_job_status` 与纯 API 版 `/v1 × /mcp` 联合观测闭环**：
+    - **迁移（`00007`）**：新增 4 列旁路观测表 `gw.request_observations(request_id PK, kind, payload jsonb, created_at)`（请求结束 best-effort 单次写入，失败只记日志不阻塞主链路），并为默认套餐补齐 `get_job_status` 能力；
+    - **MCP 工具闭环**：新增 `get_job_status(job_id)`（复用带 ACL 的 `GetJob` RPC，闭环 `save_knowledge`）；
+    - **联合观测与引用可追溯**：MCP 工具侧记录交付区间（`uri`、`version_seq`、`chunk_start`、`chunk_end`、`truncated`）与检索漏斗；LLM 侧复用代理层既有 `observeEvent` 仅从最终交付候选的 `ir.EventTextDelta` 提取 `kb://` 引用句柄（兼容含空格路径，排除 reasoning 与工具参数）；新增 `GET /admin/traces/{trace_id}` 按项目隔离聚合调用树（含 embedding/rerank 子调用成本）、`cached_tokens` 命中率、**引用可追溯率**（精确到块 / 仅文档 / 未交付）与重复检索次数。
+- **验收**：
+  - 自然语言含停用词与中英混合查询（如 Gin 文档用例）BM25 不再归零；
+  - 三段短事务重排成功、重排超时/错误优雅降级、重排期间文档切版/撤权在短事务 2 被正确过滤；
+  - `get_job_status` 具备完整租户 ACL；含空格路径 `kb://` 引用与单 POST 多工具关联准确，`GET /admin/traces/{trace_id}` 准确汇总调用树与引用可追溯指标；从 `v1.2.0` 存量库顺序升级至 `v1.3.0` 通过。
 
-### v1.4 联合评测、压测战报与全仓对账
+### 后续可选演进（吃透 v1.3 后按需选择）
 
-- **目标**：在不新增系统核心代码的前提下，用可复跑、防偏差的固定实验交付三张量化战报，并完成全仓文档对账。
-- **改动面**：只新增 `eval/` 与 `demo/`，系统核心代码不变；收尾 PR 附实际执行命令与结果产出。
-- **验收（全部标注机器、并发、模型、提交 SHA 与上游条件）**：
-  1. **表 1 · RAG 双基线盲测消融**：`baseline@v1` vs 纯向量 vs OR 强基线 vs `research-broad@v2`（+重排）及 `policy-strict@v1`、`memory-recency@v1`，在盲测集报 `Recall@5`、`MRR@10`、交付区间覆盖、逐题配对胜负平、各域分母、延迟与微单位成本。
-  2. **表 2 · Agentic RAG `A0–A3` 端到端对照**：真实上游下同模型、同预算、独立会话交错跑，报成功率、总成本、每成功任务成本、证据覆盖、引用可追溯率、未交付引用率、首证据成本，并单列无工具答对题。
-  3. **表 3 · 网关与分布式压测 / 混沌战报**：`cmd/benchstub` 同/跨协议首个有效文本附加 TTFT；同负载对比 `1.2a` 同步 vs `1.2b` 异步在热点与分散钱包上的三条时间线、批大小与停流排空时间；3 断点与 Kafka 停机 5 分钟混沌战报（含故障期最大超放/误拒、恢复时间与 4 项核对归零）；重复无效 Key 负缓存命中率与跨实例撤销耗时；1 条固定路由前缀缓存配对实验。
+以下内容不再串行绑定在 v1.3 开发中，待完全理解并掌握 v1.0–v1.3 核心架构后，再按小样本实测暴露出的真实需求选择性定量推进：
+
+- **小量级对比验证与按需参数**：用小规模固定题集对比 `BM25(OR)`、`Vector`、`Hybrid`、`Hybrid + Rerank` 与 `gopi` × `gateway` 端到端链路；若实测暴露出具体场景需要检索参数或 `outline_document` 等原语，再自然生长。
+- **大规模联合评测与压测收口（原 v1.4 规划）**：固定集双基线盲测消融、真实上游 `A0–A3` 工具组对照、完整三时间线同步 vs 异步压测战报（`eval/`、`demo/`）。
+- **明确延后/不做**：按路径前缀写死的静态多域路由策略、控制面板前端 `TraceDetail` 可视化页、输入桶构成估算与外部 Harness 自定义上报协议。

@@ -9,7 +9,7 @@
 一个用 Go 写的能力网关。Agent 循环、状态机与沙箱留在客户端或外部 Agent Harness 里，循环要调用的、有成本的能力挂在网关后面：
 
 - **模型**：OpenAI Chat Completions 和 Responses 两种协议入口，流式按 token 计量；默认连接同一第三方平台 Command Code 的 Chat 与 Responses 两个上游条目，同时通过 `/v1/embeddings` 与 `/v1/rerank` 接入向量与重排模型，其他供应商通过配置加入。
-- **工具**：经 MCP 暴露知识库检索、精确匹配、大纲跳读、分块读取、目录浏览、笔记入库与任务查询等工具。
+- **工具**：经 MCP 暴露知识库检索、精确匹配、分块读取、目录浏览、笔记入库与任务查询等工具。
 
 每次调用走同一条管线：
 
@@ -37,7 +37,7 @@
 | Outbox + Kafka | `usage.v1` 用量事件、`entitlement.v1` 权益变更广播 [v1.2] | 热路径无跨请求钱包行锁竞争；按消费者分区串行批量更新热点钱包；下游独立扩展与重放 |
 | 协议 IR | Chat Completions ↔ IR ↔ Responses [v1.0] | 两种协议互转，首个有效内容判断、回退、计量与错误帧只针对 IR 写一次 |
 | 单跳委托令牌 | 网关 → 知识库 → 网关（EdDSA）[v1.1] | 知识库代用户调用 embedding 和 rerank，费用记到 `sub` 名下、并发走服务槽防嵌套死锁，知识库无法冒用他人身份 |
-| 可版本化 Agentic RAG × 联合观测 | 知识库多域策略管线 + MCP 工具 + 旁路观测表 [v1.0 / v1.3] | 同底座 1 条引擎承载多域策略与三段式重排；打通 `/v1 × /mcp` 调用树、检索漏斗、缓存命中与引用可追溯闭环 |
+| Agentic RAG × 联合观测 | 知识库三段式重排管线 + MCP 工具 + 旁路观测表 [v1.0 / v1.3] | 修复 BM25 召回并经短事务安全接入 `/v1/rerank`；打通 `/v1 × /mcp` 调用树、检索漏斗、缓存命中与引用可追溯闭环 |
 
 准入与结算在传统预扣异步落库模式上推进三步：消息通过 Transactional Outbox 与账本同事务落盘再由 relay 投递 Kafka；预留按估算冻结、结束后按单向状态机补差并由 settler/reconcile 共用脚本原子核销；并发槽按带 TTL 的租约管理并由存活方校验未过期后续期，失租即取消本地上游调用。
 
@@ -318,9 +318,9 @@ v1.1 引入微单位计费（`int64`，1 主单位 = `1,000,000` 微单位，避
 - **终态费用**。零次尝试记 `cost = 0`。发生回退时，以最终成功的尝试计费。尝试失败或断流、缺少计算所需的用量、能力未配置费率时，`cost` 留空。已报告的用量可随终态记录。v1.2 通过预留额接入未知费用的结算。
 - **金额边界**。乘积与总和使用 128 位整数，最终费用须在 Redis Lua 的安全整数范围 `0..2^53 - 1` 内。超限时保留请求和尝试终态，`cost` 留空并记录计算错误。
 
-### 6.2 MCP [v1.0；按套餐过滤 v1.1；诊断与新增工具 v1.3]
+### 6.2 MCP [v1.0；按套餐过滤 v1.1；诊断与任务查询 v1.3]
 
-[网关入口](../internal/server/mcp.go) 用官方 SDK 提供无状态 Streamable HTTP。每个 POST 创建临时会话，工具响应使用 `application/json`。v1.0 附带五个知识库工具，见 §6.4；v1.1 起按 `Plan + kb_grants` 过滤 `tools/list` 并在 `tools/call` 再次验权；v1.3 补充 `get_job_status` 与 `outline_document`。
+[网关入口](../internal/server/mcp.go) 用官方 SDK 提供无状态 Streamable HTTP。每个 POST 创建临时会话，工具响应使用 `application/json`。v1.0 附带五个知识库工具，见 §6.4；v1.1 起按 `Plan + kb_grants` 过滤 `tools/list` 并在 `tools/call` 再次验权；v1.3 补充 `get_job_status` 并在 `search_knowledge` 的 `structuredContent` 透出紧凑检索诊断。
 
 - POST 需要 `Content-Type: application/json`，`Accept` 同时包含 `application/json` 与 `text/event-stream`。缺少前者返回 415，`Accept` 不完整返回 400。GET、DELETE 返回 405。SDK 保持默认的 DNS rebinding 防护，本机可通过 `127.0.0.1` 或 `localhost` 连接。
 - 接收中间件只为 `tools/call` 建账；单次 HTTP POST 批处理多个 `tools/call` 时，每次调用分配独立请求 ID 与 `tool_call_id` 关联（不共用同一 HTTP 头导致错绑）。SDK 协议错误和工具结果的 `isError` 均参与终态判定。参数与文档版本错误记为 `rejected`，服务故障或 RPC 超时记为 `upstream_failed`，客户端取消传播至工具时记为 `client_canceled`。`tools/list` 不创建账本记录。
@@ -333,7 +333,7 @@ pi 1.5.2 和 Codex CLI 0.171.0 使用独立配置及 Bearer 认证连接 go-sdk 
 | pi 1.5.2 | `2025-11-25` | `application/json, text/event-stream` |
 | Codex CLI 0.171.0 | `2025-06-18` | `text/event-stream, application/json` |
 
-### 6.3 知识库服务：边界与通信 [入库 0.4.0，检索 v1.0，多租户委托 v1.1，多域策略 v1.3]
+### 6.3 知识库服务：边界与通信 [入库 0.4.0，检索 v1.0，多租户委托 v1.1，三段重排与诊断 v1.3]
 
 知识库是独立的 Python 服务，使用 `grpc.aio` 接收网关调用，使用 `psycopg` 访问自己的 `kb` schema（不跨 schema 访问 `gw.*`）。两个服务使用独立的连接串，Compose 中连接同一个 ParadeDB 实例。
 
@@ -346,16 +346,15 @@ pi 1.5.2 和 Codex CLI 0.171.0 使用独立配置及 Bearer 认证连接 go-sdk 
 
 | 消息 | 字段与语义 |
 | --- | --- |
-| `SearchRequest` | `query` 是查询正文，`scope` 与 `tags` 按第 6.6 节过滤，`top_k` 缺省为 8（1–20），`parent_request_id` 用于回调归属；v1.3 可选 `pipeline` 显式覆盖域路由策略（非法版本返回 `INVALID_ARGUMENT`）。 |
-| `SearchResponse` | `results` 是按排名返回的装载段落，`reranked` 标记是否经过重排；v1.3 增加紧凑 `SearchDiagnostics`（实际策略、各路命中数、重排降级原因、丢弃计数与交付引用清单）。 |
+| `SearchRequest` | `query` 是查询正文，`scope` 与 `tags` 按第 6.6 节过滤，`top_k` 缺省为 8（1–20），`parent_request_id` 用于回调归属。 |
+| `SearchResponse` | `results` 是按排名返回的装载段落，`reranked` 标记是否经过重排；v1.3 增加紧凑 `SearchDiagnostics`（`bm25_hits`、`vec_hits`、`fused_hits`、`reranked`、`degrade_reason`）。 |
 | `SearchResult` | `chunk` 复用 `DocumentChunk` 表示整段，包含 `uri`、`heading_path`、`text`、`page_start`/`page_end`、`chunk_start`/`chunk_end`、`hit_chunk`、`score`、`truncated`、`version_seq`。 |
 | `GrepRequest` / `GrepResponse` | 字面或简单正则匹配，最多 50 条，含 `uri`、`hit_chunk`、`line`、`version_seq`。 |
 | `ReadRequest` / `ReadResponse` | 无片段 `uri`、`from_chunk`、`max_chars` 与可选 `version_seq`（过期返回 `FAILED_PRECONDITION`）。 |
-| `OutlineRequest` / `OutlineResponse` [v1.3] | 按生效版本 `ord` 合并连续标题段，返回每段标题路径、起止块号、块数、字符数、页码范围与 `version_seq`；保留同名标题的不同位置，并明确无标题 PDF 的分段行为。 |
 
 Search 和 Grep 的 RPC `uri` 均为无片段的文档 URI。网关用零基 `hit_chunk` 拼出模型引用 `kb://<path>#chunk-N`。v1.0 网关为检索类调用设置 15 秒时限，知识库换算为单调时钟总 deadline 统一约束 HTTP 回调、退避与数据库查询。
 
-### 6.4 工具设计 [v1.0；原语补齐与双通道诊断 v1.3]
+### 6.4 工具设计 [v1.0；任务查询与结构化诊断 v1.3]
 
 工具按 Agent 的使用方式设计：描述明确何时切换工具；文本通道保持紧凑，结构化数据经 `structuredContent` 提供给观测与评测；返回量有上限并提示续读方式；报错给出下一步可执行建议。具体响应格式以 [MCP 工具实现](../internal/server/mcp_tools.go) 为准。
 
@@ -367,48 +366,36 @@ Search 和 Grep 的 RPC `uri` 均为无片段的文档 URI。网关用零基 `hi
 | `list_knowledge` | v1.0 | 可选 `prefix`、`tags` | 直接子目录（由可见文档推导）与文档元数据；确定后续 `scope` |
 | `save_knowledge` | v1.0 | `path`、`content`（Markdown），可选 `tags` | `job_id`；异步入库，同路径写入生成新版本 |
 | `get_job_status` | v1.3 | `job_id` | 复用 `GetJob` RPC（经 version/document 校项目与权限），闭环 `save_knowledge` 入库确认 |
-| `outline_document` | v1.3 | `uri` | 返回文档按标题段聚合的目录大纲与块号区间，配合 `read_document(from_chunk=...)` 精准跳读省 Token |
 
-v1.3 为 `search_knowledge` 引入**诊断双通道**：
-- **给模型的 `text` 通道**：正常路径零噪音；仅在异常或降级（如 BM25 命中为 0、重排超时降级、阈值过滤为空、预算截断）时附加不超过 1 行的行动提示（例如建议改用 `grep_knowledge` 或 `outline_document`/`read_document`）。
-- **给观测与评测的 `structuredContent` + 旁路表通道**：记录完整检索漏斗摘要（请求策略、实际策略、分词与各路命中数、重排与降级原因、过滤/截断数、交付引用区间）。
+v1.3 为 `search_knowledge` 引入**紧凑结构化诊断**：
+- **给模型的 `text` 通道**：保持紧凑零噪音，不向 Agent 暴露底层检索超参旋钮；仅在无命中或截断时沿用既有简短提示。
+- **给观测与评测的 `structuredContent` + 旁路表通道**：记录紧凑检索漏斗（`bm25_hits`、`vec_hits`、`fused_hits`、`reranked`、`degrade_reason`）与交付引用区间。
 
 ### 6.5 入库 [0.4.0；MCP 写入 v1.0；写授权 v1.1]
 
 面板与 HTTP 上传共用网关文档接口，MCP `save_knowledge` 共用同一 gRPC `CreateDocument` 上传流。v1.1 起，多租户模式在暂存文件与写库前校验写路径授权，强制使用验签后的 `consumer_id` 作为 `created_by`，并将 24 小时入库委托令牌持久化到 `kb.ingest_jobs.delegation`；**同路径覆写上传（含已软删除文档）默认沿用旧标签，待发布的新标签暂存于 `kb.document_versions.pending_tags`（[迁移 00005](../kb/migrations/00005_version_pending_tags.sql)），不在新版本仍为 `pending`/`indexing` 时提前改写旧生效版本的 `tags` 或清除 `deleted_at`**，仅在新版本发布或重复跳过推进发布序号时原子写入 `tags` 并清除早于该版本的 `deleted_at`。入库流程（上传与版本分配、租约领取与重试、去重、子进程隔离解析、按标题切块、分批 embedding、原子发布、软删除与延后清理）以 [文档 RPC](../kb/kb_service/documents.py)、[任务状态](../kb/kb_service/jobs.py)、[worker](../kb/kb_service/worker.py) 与 [清理任务](../kb/kb_service/cleanup.py) 为准。
 
-### 6.6 检索与装载 [v1.0；多域策略与三段重排 v1.3]
+### 6.6 检索与装载 [v1.0；BM25 修复与三段重排 v1.3]
 
 0.4.0 提供向量与关键词索引，v1.0 实现混合检索、Grep、同标题邻块扩展与字符预算装载，参见 [检索实现](../kb/kb_service/retrieval.py)。
 
 **显式可见文档谓词 [v1.1]**：
-- 取消固定 `default` 项目，所有读 RPC（`Search`、`Grep`、`Read`、`List`、`GetJob`；以及 v1.3 的 `Outline`）共用 [认证与 ACL](../kb/kb_service/auth.py) 中的同一份显式可见性谓词（`GetJob` 对具备读权限或写路径权限的调用方放行，跨项目一律返回 `NOT_FOUND`）；
+- 取消固定 `default` 项目，所有读 RPC（`Search`、`Grep`、`Read`、`List`、`GetJob`）共用 [认证与 ACL](../kb/kb_service/auth.py) 中的同一份显式可见性谓词（`GetJob` 对具备读权限或写路径权限的调用方放行，跨项目一律返回 `NOT_FOUND`）；
 - 授权显式区分三态：**无限制**（`unrestricted`）、**显式允许集**（`explicit`）、**拒绝全部**（`deny_all`）；多条 `kb_grants` 保留 `(prefix, tags)` 配对取并集（OR，非 `/` 结尾前缀精确匹配、以 `/` 结尾用 `starts_with` 防止前缀穿越），再与 `project_id` 及用户请求自带的 `scope`/`tags` 取交集（AND），彻底杜绝“授权标签与请求标签求交为空数组后，SQL 因 `cardinality=0` 放行全库”的越权漏洞；`Search` 在 `deny_all` 时直接返回空结果而不发起 embedding 回调；`List` 的子目录名亦仅从可见文档集合推导。
 
-**1 条检索引擎 + 3 份不可变域路由策略配置 [v1.3]**：
-- **事务拆分（避免外部 HTTP 占用 DB 快照，且重排作用于 RRF Top-30 而非截断后的 `top_k`）**：
-  1. **短事务 1（`REPEATABLE READ, READ ONLY`）**：按显式 ACL 谓词完成 BM25 + 向量两路召回（各取前 50），RRF 融合取前 30 候选及其正文；
-  2. **事务外**：携带同一总 deadline 经网关调用 `/v1/rerank`（超时或 5xx 自动降级并记录降级原因）；
-  3. **短事务 2**：按候选 `version_id` 复核仍为 `active_version_id` 且仍满足 ACL（已切版或权限收窄的候选丢弃），执行既有的同标题邻块扩展、去重合并与字符预算装载。
-- **BM25 修复前置验证**：在固定 ParadeDB `v0.26.0-pg17` 镜像实测中文、驼峰、点号与错误码分词及执行计划，先修 `&&&` → `|||` OR 召回并逐项消融停用词与子词展开；仅在索引端确需子词匹配时才追加规范化索引列。
-- **策略配置与优先级**：保留现有 `&&&` 行为冻结为对照基线 `baseline@v1`；同一执行引擎通过 3 份不可变配置按 `scope` 前缀自动路由（显式 `SearchRequest.pipeline` 覆盖，未知版本返回 `INVALID_ARGUMENT`，记录请求策略、实际策略与降级原因）：
+**BM25 OR 召回修复与三段短事务重排 [v1.3]**：
+- **BM25 修复**：将全词合取 `&&&` 改为 `|||`（OR 匹配），并在 `pdb.tokenize_jieba` 之后通过精简中英文停用词表过滤纯虚词噪音，避免自然语言问句或跨语种查询导致 BM25 归零；先不修改既有索引迁移。
+- **三段短事务（避免外部 HTTP 占用 DB 快照，且重排作用于 RRF Top-30 而非截断后的 `top_k`）**：
+  1. **短事务 1（`REPEATABLE READ, READ ONLY`）**：按显式 ACL 谓词完成 BM25(50) + 向量(50) 两路召回，RRF 融合取前 30 候选及其正文后立即结束事务释放连接；
+  2. **事务外**：携带同一总 `deadline`、父请求 ID 与委托令牌经网关调用 `/v1/rerank`（未配置、超时、4xx 或 5xx 自动降级回 RRF 顺序，并在 `SearchDiagnostics.degrade_reason` 记录降级原因）；
+  3. **短事务 2（`REPEATABLE READ, READ ONLY`）**：按候选 `version_id` 复核仍为 `active_version_id` 且仍满足显式 ACL（外部调用期间已切版、软删或权限收窄的候选丢弃），随后执行既有的同标题邻块扩展、去重合并与字符预算装载。
+- **范围克制**：不按目录前缀写死多域静态路由策略，也不向 Agent 暴露底层检索旋钮；后续是否按需补充索引子词列或查询参数，由实际小样本归因驱动。
 
-| 知识域 / 默认前缀 | 策略 ID | 配置要点 |
-| --- | --- | --- |
-| 调研 / 技术文档 / 全局默认（`docs/`、`runbooks/`） | `research-broad@v2` | 修复后 OR-BM25(50) + Vector(50) → RRF(k=60, top30) → `/v1/rerank` → 既有邻块与预算装载 |
-| 规章 / 制度 / 规范（`policies/`、`specs/`） | `policy-strict@v1` | 抬高 BM25 权重 + 按具体 reranker 在独立校准集标定的置信度门槛（低于阈值少返/返空并提示 `grep_knowledge`）；重排降级时不拿 RRF 分套用重排门槛，显式走降级规则 |
-| 记忆 / 笔记（`memory/{consumer}/`、`notes/`） | `memory-recency@v1` | 双路召回融合后叠加基于明确版本时间（`ready_at`/`created_at`）的有界半衰期衰减 `2^(-age/half_life)`（限制权重避免压倒相关性，评测固定时钟），可选轻重排或跳过 |
-
-### 6.7 控制面板 [v1.0；Trace 联合观测页 v1.3]
+### 6.7 控制面板 [v1.0]
 
 控制面板是 React + TypeScript 单页应用，源码在 `web/`，构建产物嵌入 `internal/ui/dist` 经 `go:embed` 挂在 `/ui`。设计原则、无框架约定与 `single_user` 认证以 [Vite 配置](../web/vite.config.ts) 与 [前端 API](../web/src/api/index.ts) 为准。
 
-v1.1 起多租户管理全部通过 `/admin` JSON API 完成，**不再扩展后台 CRUD 表单页**；控制面板保持精简：
-
-| 版本 | 页面 |
-| --- | --- |
-| v1.0 | 请求列表与详情（含多次尝试与父子跳转）、能力只读页、文档管理页（目录树、上传、标签、任务状态、删除、切块预览） |
-| v1.3 | 唯一新增页 `TraceDetail`：一屏展示一次 Trace 的模型/工具调用树、检索漏斗跃迁、按模型/候选统计的缓存命中与估算输入构成、以及 `kb://` 引用可追溯闭环 |
+v1.1 起多租户管理与 v1.3 Trace 联合观测均全部通过 `/admin` JSON API 完成，**不再扩展后台 CRUD 表单页或前端 Trace 可视化页**；控制面板保持精简（请求列表与详情、能力只读页、文档管理页）。
 
 ## 7. 数据模型
 
@@ -447,9 +434,9 @@ CREATE TABLE gw.request_observations (
 账本只记元数据、token 数、金额与结构化引用句柄，不存提示词、回答正文与工具完整参数。
 
 **`/v1 × /mcp` 联合观测闭环 [v1.3]**：
-- **工具交付记录**：每次 MCP 工具调用（含单 POST 批处理）写入 `(project, request_id, tool_call_id, path, version, delivered_range, truncated)` 及 `SearchDiagnostics` 漏斗摘要；外部 Agent Harness 在下一次模型请求时上报实际纳入上下文的工具结果 ID，其他客户端标为“网关已发出层”。
-- **引用可追溯提取**：复用 Chat/Responses 解码出的可见文本事件（流式与非流式共用同一提取器，每个 candidate 独立收集，仅发布最终交付候选，排除 reasoning、工具参数与失败回退候选），兼容含空格合法路径，优先与本次 Trace 此前已交付的规范 `kb://` 句柄匹配，细分状态为 `精确到块 / 仅文档 / 未交付 / 观测不全`。纯代码聚合计算**引用可追溯率 / 未交付引用率**、重复检索率与首证据成本（含工具父子 embedding/rerank 成本），不将句柄比对夸大为事实幻觉判定。
-- **缓存命中观测**：按实际交付的 `candidate/model` 统计供应商报告的 `cached_tokens` 命中率与字段缺失率；输入桶构成（System / 历史 / 工具输出 / 用户输入）明确标注为估算值，无法确认来自 MCP 的 tool 消息归为来源未知。
+- **工具交付记录**：每次 MCP 工具调用（含单 POST 批处理）写入 `(project, request_id, tool_call_id, path, version, delivered_range, truncated)` 及 `SearchDiagnostics` 漏斗摘要，以网关已发出层为诚实口径（不依赖外部客户端额外上报）。
+- **引用可追溯提取**：复用 Chat/Responses 解码出的可见文本事件（流式与非流式共用同一提取器，每个 candidate 独立收集，仅发布最终交付候选，排除 reasoning、工具参数与失败回退候选），兼容含空格合法路径，优先与本次 Trace 此前已交付的规范 `kb://` 句柄匹配，细分状态为 `精确到块 / 仅文档 / 未交付`。纯代码聚合计算**引用可追溯率 / 未交付引用率**、重复检索次数与端到端检索成本（含工具父子 embedding/rerank 成本），不将句柄比对夸大为事实幻觉判定。
+- **缓存命中观测**：按实际交付的 `candidate/model` 统计供应商报告的 `cached_tokens` 命中率与字段缺失率（不做输入桶构成估算）。
 
 v1.2 完整结算流程的写入时机：
 
@@ -689,16 +676,16 @@ key:{sha256}         STRING 鉴权摘要（含 entitlement_epoch）或 none（�
 
 | 版本 | 新增目录与职责 |
 | --- | --- |
-| v1.3 | `kb/kb_service/pipelines/`、`internal/observe/`、`web/src/pages/TraceDetail.tsx`（可版本化多域检索配置、旁路观测与引用可追溯闭环） |
-| v1.4 | `eval/`、`demo/`（固定集双基线评测、端到端对照与压测/混沌脚本，核心代码不变） |
+| v1.3 | `kb/kb_service/rerank.py`、`internal/observe/`（三段式重排客户端、旁路观测与引用可追溯聚合） |
+| 后续可选 | `eval/`、`demo/`（按需开展的固定集检索消融、Agent × RAG 端到端对照与压测脚本） |
 
 ## 13. 里程碑
 
-v1.0 的里程碑见 [MVP.md](MVP.md) 第 2.6 节；v1.1–v1.4 版本划分、正交接缝、改动面与验收标准见 [MVP.md](MVP.md) 第 3–4 节。
+v1.0 的里程碑见 [MVP.md](MVP.md) 第 2.6 节；v1.1–v1.3 及后续可选演进划分、正交接缝、改动面与验收标准见 [MVP.md](MVP.md) 第 3–4 节。
 
 ## 14. 验收演示与评测
 
-### 14.1 分布式压测与混沌验证 [v1.2 / v1.4]
+### 14.1 分布式压测与混沌验证 [v1.2 / 后续可选]
 
 v1.0 的验收见 [MVP.md](MVP.md) 第 2.4 节；压测中仅用本地可控 SSE 压测桩 [`cmd/benchstub`](../cmd/benchstub/main.go) 配合 [双实例分布式 Compose](../deploy/docker-compose.distributed.yml) 与 [Nginx 配置](../deploy/nginx.conf) 剥离外网抖动，日常与 Agentic RAG 验收均走真实上游。全部数字注明机器、并发、模型、提交 SHA 与负载参数。
 
@@ -708,18 +695,12 @@ v1.0 的验收见 [MVP.md](MVP.md) 第 2.4 节；压测中仅用本地可控 SSE
 - **三断点确定性混沌与 Kafka 停机**：锁定三个断点——① 准入后、发上游前；② PG 扣费提交后、Redis 修复前；③ DLQ 持久化确认后、源 offset 提交前（自动化确定性故障注入见 [chaos_test.go](../internal/server/chaos_test.go)）；另基于 [双实例分布式 Compose](../deploy/docker-compose.distributed.yml)（含单节点 KRaft `kafka` 与 `worker`）跑 Kafka 停机 5 分钟持续流量与双实例滚动重启。每项除排空后 4 项核对归零（outbox 积压=0、流水无重、余额与流水一致、Redis 无残留 `p:<rid>`）外，同时报告故障期最大超放/误拒与恢复耗时。
 - **缓存与撤权**：统计重复无效 Key 的负缓存命中率；验证双实例预热后禁用 Key `<1s` 两端同时拒绝，以及“挂起旧读 v7 撞禁用广播 v8 拒写”确定性测试；在固定路由下补 1 组只改变前缀字段的配对实验观察 `cached_tokens` 变化。
 
-### 14.2 固定集检索与 Agentic RAG 联合评测 [v1.3 封存 / v1.4 出表]
+### 14.2 检索与 Agentic RAG 定量评测 [后续可选]
 
-**前置封存**：在 v1.3 优化代码合并前，先固定真实技术文档与 5 类埋点语料（废弃旧版、自然语言夹带技术标识符/近义词、唯一错误码、跨文档多跳与长文档跳读、规章红线/跨用户 ACL/带时间记忆冲突），按**文档族**切分调参集与盲测集（防止同文档改写题跨集），记录语料、题集、gold 标注、评测时钟、模型与双基线的固定位置与 SHA-256。
+在完成并充分理解 v1.3 底座后，按需用固定语料与小规模/扩展题集选择性开展两类定量验证（所有结论注明语料快照、模型版本、提交 SHA 与实际分母）：
 
-**表 1 · 检索管线双基线盲测消融（40–60 题）**：
-- 同时保留历史 `baseline@v1`（旧 `&&&`）与仅修好 `|||` OR 的强基线，避免把修旧 bug 或加候选数的收益误归给重排或域路由；
-- 固定语料快照、模型、候选数、字符预算与 gold 版本，依次报告候选召回、重排前后 `Recall@5`/`MRR@10`、最终交付区间覆盖、逐题配对胜/负/平、各域实际分母、延迟与微单位成本；单独验证 `policy-strict@v1` 的覆盖率/误报率与 `memory-recency@v1` 的新版命中率。
-
-**表 2 · Agentic RAG 工具组端到端对照（`A0–A3`，真实上游）**：
-- `A0`（无知识工具）、`A1`（`grep + read + list`）、`A2`（仅 `search`）、`A3`（全工具 + `outline_document` + `get_job_status` + 诊断提示）；
-- 各组使用同一模型版本、提示、预算与语料快照，独立会话、交错运行、固定失败与超时计分，不稳定题重复运行；
-- 报告成功题数、总成本、每成功任务成本、可见 gold 证据覆盖、**引用可追溯率 / 未交付引用率**、重复检索率与首证据成本（含 embedding/rerank 子调用），无工具也能答对的题保留并单列。
+- **检索管线消融**：在固定语料与查询集上依次对比旧 `&&&` 基线、修复后的 `|||` OR 混合检索与 `OR + /v1/rerank`，报告 BM25 非零命中率、`Recall@5`、`MRR@10`、最终交付区间覆盖与延迟，用于归因索引分词边界 vs 排序收益。
+- **Agent × RAG 端到端联合观测**：以独立 Agent Harness（如 `gopi` 或 pi/Codex）携带 `X-Trace-Id` 经 `/v1` 与 `/mcp` 运行多步问答，通过 `GET /admin/traces/{trace_id}` 汇总任务完成率、**引用可追溯率 / 未交付引用率**、`cached_tokens` 命中率与检索子调用成本占比。
 
 ## 15. 参考项目对照
 
@@ -744,5 +725,5 @@ v1.0 的验收见 [MVP.md](MVP.md) 第 2.4 节；压测中仅用本地可控 SSE
 
 ## 17. 待定事项
 
-- 预留额估算系数（当前实现为字节数 / 3）在 v1.4 真实请求评测中校准。
+- 预留额估算系数（当前实现为字节数 / 3）在后续真实请求评测中校准。
 - 支持不同维度的 embedding 模型时，确定向量迁移采用新增列还是按模型分表。

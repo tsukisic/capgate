@@ -191,7 +191,7 @@ curl -N localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 
 ## 知识库 MCP 接入
 
-Agent 连接 `http://127.0.0.1:8080/mcp`，使用 Streamable HTTP。启用门锁时，将门锁令牌放入客户端进程的 `GW_MCP_TOKEN` 环境变量。五个知识库工具及其返回字段见 [工具契约](docs/DESIGN.md#64-工具设计-v10原语补齐与双通道诊断-v13)。
+Agent 连接 `http://127.0.0.1:8080/mcp`，使用 Streamable HTTP。启用门锁时，将门锁令牌放入客户端进程的 `GW_MCP_TOKEN` 环境变量。知识库工具及其返回字段见 [工具契约](docs/DESIGN.md#64-工具设计-v10任务查询与结构化诊断-v13)。
 
 **pi 1.5.2** 在终端设置独立配置目录。已配置模型的 pi 实例可在自己的配置目录内执行同一个 `pi mcp add` 命令。
 
