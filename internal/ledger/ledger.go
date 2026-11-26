@@ -128,12 +128,21 @@ func (l *Ledger) settlementHooks() (SettlementHook, TransactionalSettlementHook,
 }
 
 func (l *Ledger) Owner(ctx context.Context, id string) (project, consumer string, err error) {
+	project, consumer, _, err = l.OwnerWithTrace(ctx, id)
+	return project, consumer, err
+}
+
+// OwnerWithTrace returns the owning project, consumer and optional trace ID of a parent request.
+func (l *Ledger) OwnerWithTrace(ctx context.Context, id string) (project, consumer, traceID string, err error) {
 	var row requestRow
-	err = l.db.WithContext(ctx).Select("project_id", "consumer_id").Where("id = ?", id).Take(&row).Error
+	err = l.db.WithContext(ctx).Select("project_id", "consumer_id", "trace_id").Where("id = ?", id).Take(&row).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return "", "", ErrNotFound
+		return "", "", "", ErrNotFound
 	}
-	return row.ProjectID, row.ConsumerID, err
+	if row.TraceID != nil {
+		traceID = *row.TraceID
+	}
+	return row.ProjectID, row.ConsumerID, traceID, err
 }
 
 func (l *Ledger) Start(ctx context.Context, c call.Call, p identity.Principal, client, trace string) error {
