@@ -257,12 +257,12 @@ async def recall(db, scope, read_acl, query, model, vector, deadline):
     )
 
 
-async def load(db, scope, read_acl, recall, order, top_k, budget, deadline):
+async def load(db, scope, read_acl, recall, order, scores, top_k, budget, deadline):
     """Load passages for the ordered candidates in a second short transaction.
 
-    ``order`` comes from fusion or from an external rerank call, so every
-    candidate is re-checked against the active version and the read ACL before
-    its neighbors are loaded.
+    ``order`` and ``scores`` come from fusion or from an external rerank call,
+    so every candidate is re-checked against the active version and the read
+    ACL before its neighbors are loaded.
     """
     await db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
     await set_statement_timeout(db, deadline)
@@ -289,7 +289,7 @@ async def load(db, scope, read_acl, recall, order, top_k, budget, deadline):
     return load_passages(
         chunks,
         ordered_hits,
-        recall.scores,
+        scores,
         budget,
     )
 
@@ -377,8 +377,8 @@ def load_passages(chunks, hits, scores, budget):
 
 
 def passage_result(span, hit, scores, text, *, truncated=False):
-    # The score stays the reciprocal rank fusion value so the field keeps one
-    # meaning; reranking reorders the passages without rewriting their scores.
+    # Report the active ranking stage's score: rerank relevance_score when
+    # reranked, otherwise the reciprocal rank fusion value.
     return pb.SearchResult(
         chunk=pb.DocumentChunk(
             uri=f"kb://{hit.path}",

@@ -15,7 +15,7 @@ from test_ingest import DONE, FAILED, terminal, upload
 
 from kb_service import retrieval
 from kb_service.embeddings import Embeddings
-from kb_service.rerank import Rerank, RerankError
+from kb_service.rerank import Rerank, RerankError, decode_ranking
 from kb_service.server import create_server
 
 MODEL = "BAAI/bge-m3"
@@ -222,8 +222,35 @@ async def test_rerank_reorders_fused_candidates_and_reports_diagnostics(
             "Recovery\nredis recovery expire",
         ],
     }
-    # Scores stay the reciprocal rank fusion values.
+    # Reranked results report the active reranker scores in monotonic order.
+    assert [r.score for r in result.results] == [pytest.approx(1.0), pytest.approx(0.9)]
     assert [r.chunk_start for r in result.results] == [0, 0]
+
+
+def test_decode_ranking_keeps_omitted_candidates_monotonic():
+    prob = decode_ranking(
+        {
+            "results": [
+                {"index": 2, "relevance_score": 0.4},
+                {"index": 0, "relevance_score": 0.01},
+            ]
+        },
+        3,
+    )
+    assert prob.order == [2, 0, 1]
+    assert [prob.scores[i] for i in prob.order] == [0.4, 0.01, 0.0]
+
+    logits = decode_ranking(
+        {
+            "results": [
+                {"index": 1, "relevance_score": -1.5},
+                {"index": 2, "relevance_score": -4.2},
+            ]
+        },
+        3,
+    )
+    assert logits.order == [1, 2, 0]
+    assert [logits.scores[i] for i in logits.order] == [-1.5, -4.2, -4.2]
 
 
 @pytest.mark.parametrize(
@@ -279,6 +306,10 @@ async def test_rerank_failures_degrade_to_the_fused_order(
 
     result = await client("Search", search_request())
     assert [r.chunk.uri for r in result.results] == ["kb://a.md", "kb://b.md"]
+    assert [r.score for r in result.results] == [
+        pytest.approx(1 / 61),
+        pytest.approx(1 / 62),
+    ]
     assert not result.reranked
     assert not result.diagnostics.reranked
     assert result.diagnostics.degrade_reason == reason
@@ -329,7 +360,7 @@ async def test_rerank_reserves_a_deadline_slice_for_loading(settings, gateway):
         rerank = Rerank(client, settings)
         # Less than the reserved slice remains, so the callback is skipped.
         with pytest.raises(RerankError) as error:
-            await rerank.order(
+            await rerank.rank(
                 "q", ["d"], "parent", asyncio.get_running_loop().time() + 0.2
             )
         assert error.value.reason == "timeout"
@@ -341,7 +372,7 @@ async def test_rerank_reserves_a_deadline_slice_for_loading(settings, gateway):
 
         gateway.rerank_respond = slow
         with pytest.raises(RerankError) as error:
-            await rerank.order(
+            await rerank.rank(
                 "q", ["d"], "parent", asyncio.get_running_loop().time() + 1.0
             )
         assert error.value.reason == "timeout"

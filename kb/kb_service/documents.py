@@ -202,20 +202,25 @@ class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
                 fused_hits=found.fused,
             )
             # Reranking is best effort over the fused candidates: every
-            # failure keeps the fusion order and only records why.
+            # failure keeps the fusion order and scores and only records why.
             order = [candidate.id for candidate in found.candidates]
+            scores = found.scores
             if order and not self.settings.rerank_enabled:
                 diagnostics.degrade_reason = DEGRADE_DISABLED
             elif order:
                 try:
-                    order = await Rerank(client, self.settings).order(
+                    ranking = await Rerank(client, self.settings).rank(
                         query,
                         [candidate.rerank_input() for candidate in found.candidates],
                         request.parent_request_id,
                         deadline,
                         delegation_token=auth.raw_token,
                     )
-                    order = [found.candidates[index].id for index in order]
+                    order = [found.candidates[index].id for index in ranking.order]
+                    scores = {
+                        found.candidates[index].id: ranking.scores[index]
+                        for index in ranking.order
+                    }
                     diagnostics.reranked = True
                 except RerankError as error:
                     diagnostics.degrade_reason = error.reason
@@ -243,6 +248,7 @@ class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
                         auth.acl.read,
                         found,
                         order,
+                        scores,
                         top_k,
                         self.settings.search_max_chars,
                         deadline,
