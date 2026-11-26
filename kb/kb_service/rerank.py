@@ -1,6 +1,7 @@
 import asyncio
 import json
 import math
+from dataclasses import dataclass
 
 import httpx
 
@@ -29,28 +30,43 @@ class RerankError(Exception):
         self.reason = reason
 
 
-def decode_ranking(payload, count: int) -> list[int]:
-    """Return document indexes ordered by relevance score, best first."""
+@dataclass(frozen=True)
+class Ranking:
+    """Ordered candidate positions paired with the reranker's scores."""
+
+    order: list[int]
+    scores: dict[int, float]
+
+
+def decode_ranking(payload, count: int) -> Ranking:
+    """Return candidate indexes and scores ordered by relevance, best first."""
     try:
         results = payload["results"]
         if not isinstance(results, list) or not results:
             raise ValueError
         ranked = []
-        seen = set()
+        scores: dict[int, float] = {}
         for item in results:
             index, score = item["index"], item["relevance_score"]
-            if type(index) is not int or not 0 <= index < count or index in seen:
+            if type(index) is not int or not 0 <= index < count or index in scores:
                 raise ValueError
             if type(score) not in (int, float) or not math.isfinite(score):
                 raise ValueError
-            seen.add(index)
-            ranked.append((-score, index))
+            value = float(score)
+            scores[index] = value
+            ranked.append((-value, index))
     except (KeyError, TypeError, ValueError) as error:
         raise RerankError(DEGRADE_INVALID) from error
     # Documents the upstream left out keep no score, so they follow the scored
-    # ones in their original order instead of disappearing from the results.
+    # ones in their original order instead of disappearing from the results,
+    # capped at or below the minimum scored value to keep result scores monotonic.
     ordered = [index for _, index in sorted(ranked)]
-    return ordered + [index for index in range(count) if index not in seen]
+    unscored = [index for index in range(count) if index not in scores]
+    if unscored:
+        fallback = min(0.0, min(scores.values()))
+        for index in unscored:
+            scores[index] = fallback
+    return Ranking(order=ordered + unscored, scores=scores)
 
 
 class Rerank:
@@ -60,7 +76,7 @@ class Rerank:
         self.model = settings.rerank_model
         self.auth = authorization(settings.service_token)
 
-    async def order(
+    async def rank(
         self,
         query: str,
         documents: list[str],
@@ -68,7 +84,7 @@ class Rerank:
         deadline: float,
         *,
         delegation_token: str | None = None,
-    ) -> list[int]:
+    ) -> Ranking:
         """Rank document positions against the query, best first.
 
         A single attempt keeps the total deadline predictable: every failure
