@@ -2,7 +2,7 @@
 
 用 Go 写的 AI 能力网关。Agent 循环留在客户端，循环要调用的、有成本的能力挂在网关后面：模型经 OpenAI Chat Completions 与 Responses 两种协议入口调用，可以互相转换；知识库等工具经 MCP 暴露。每次调用都留下记录，可以在控制面板查看。
 
-默认 `auth.mode=single_user` 面向单人自部署：pi、Codex 等客户端把 base URL 指向网关即可使用；v1.1 起支持 `auth.mode=api_key` 多租户模式、单跳 EdDSA 委托与全 RPC 显式文档 ACL、微单位计费与 `POST /v1/rerank`；v1.2 起支持 Redis 原子准入与两级水位缓存、Outbox + Kafka 异步批量结算、定时对账与双实例分布式部署。
+默认 `auth.mode=single_user` 面向单人自部署：pi、Codex 等客户端把 base URL 指向网关即可使用；v1.1 起支持 `auth.mode=api_key` 多租户模式、单跳 EdDSA 委托与全 RPC 显式文档 ACL、微单位计费与 `POST /v1/rerank`；v1.2 起支持 Redis 原子准入与两级水位缓存、Outbox + Kafka 异步批量结算、定时对账与双实例分布式部署；v1.3 起修复知识库 BM25 OR 召回并经三段短事务接入 `/v1/rerank`，补充 `get_job_status` MCP 工具与 `GET /admin/traces/{trace_id}` 纯 API 联合观测和引用可追溯闭环。
 
 ## 文档
 
@@ -89,6 +89,12 @@ docker compose -p "$new_project" -f deploy/docker-compose.yml exec kb python -m 
 沿用 1.1.0 的 Compose 项目名、`pgdata` 和 `kbdata` 两个卷，执行 `docker compose -f deploy/docker-compose.yml up -d --build` 即可。`migrate` 依次追加 `migrations/00005_wallets.sql`（创建 `gw.wallets`、`gw.wallet_entries`，为存量消费者回填 `0` 余额钱包并建立两段态清扫部分索引）与 `migrations/00006_outbox_rollup.sql`（创建 `gw.outbox`、`gw.usage_daily`、`gw.processed_events`、`gw.dlq_messages`、`gw.entitlement_epoch_seq` 及 `consumers`/`plans` 的 `entitlement_epoch` 列）。
 
 默认 `auth.mode=single_user` 与 `settlement.mode=sync`（未配置 `redis.url` / `kafka.brokers`）下既有单机配置无需改动即可继续运行；如需启用 Redis 分布式准入与 Kafka 异步批量结算，按 [config.example.yaml](config.example.yaml) 或 [deploy/docker-compose.distributed.yml](deploy/docker-compose.distributed.yml) 配置 Redis（须启用 `--maxmemory-policy noeviction`）、Kafka 与 `cmd/worker`。回退时直接启动 1.1.0 服务即可，保留已追加的向后兼容表与列。
+
+### 从 1.2.0 升级到 1.3.0
+
+沿用 1.2.0 的 Compose 项目名、`pgdata` 和 `kbdata` 两个卷，执行 `docker compose -f deploy/docker-compose.yml up -d --build` 即可。`migrate` 追加 `migrations/00007_request_observations.sql`（创建 4 列旁路观测表 `gw.request_observations`，并为内置 `default` 套餐追加 `get_job_status` 能力）。
+
+既有 1.2.0 配置无需修改即可继续运行：知识库默认开启重排（`KB_RERANK_ENABLED=true`、`KB_RERANK_MODEL=rerank-default`），未配置 `rerank-default` 或重排上游不可达时检索自动降级回 RRF 顺序并在 `search_knowledge` 的 `diagnostics.degrade_reason` 记录原因；如需启用重排，按 [配置示例](config.example.yaml) 配置 `rerank-default` 能力。多租户模式下需给存量自定义套餐放行 `get_job_status` 时通过 `PUT /admin/plans/{id}` 更新能力集。回退时直接启动 1.2.0 服务即可，保留已追加的向后兼容旁路表。
 
 ### 本地开发
 
@@ -213,7 +219,7 @@ bearer_token_env_var = "GW_MCP_TOKEN"
 
 运行 `codex --profile gw-kb mcp get gateway` 查看配置，随后用 `codex --profile gw-kb` 启动。仅测试 MCP 时也可先将 `CODEX_HOME` 指向一个独立目录，再将 profile 放在该目录。门锁留空时，pi 可省略 `--bearer-token-env-var`，Codex 可省略 `bearer_token_env_var`。
 
-让 Agent 调用 `list_knowledge` 浏览根目录。工具请求可在面板中按工具名查阅。调用 `save_knowledge` 后可用返回的 `job_id` 查询入库任务，任务完成后文档即可检索。
+让 Agent 调用 `list_knowledge` 浏览根目录。工具请求可在面板中按工具名查阅。调用 `save_knowledge` 后可用 `get_job_status` 传入返回的 `job_id` 查询入库任务，任务完成后文档即可检索。
 
 ## Codex 接入
 
