@@ -28,7 +28,7 @@ func TestResponsesReplay(t *testing.T) {
 	defer upstream.Close()
 	for _, stream := range []bool{false, true} {
 		writer := httptest.NewRecorder()
-		out := newTestProxy().forwardCrossProtocol(httptest.NewRequest("POST", "/", nil), route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY", Protocol: "chat"}}, []byte(`{}`), chat.EventReader{}, stream, responses.NewOutput(writer, stream, "test", "m", time.Now().Unix(), nil))
+		out := newTestProxy().forwardCrossProtocol(httptest.NewRequest("POST", "/", nil), route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY", Protocol: "chat"}}, []byte(`{}`), chat.EventReader{}, stream, responses.NewOutput(writer, stream, "test", "m", time.Now().Unix(), nil), nil)
 		if out.Status != call.StatusSucceeded || out.Usage == nil || out.Usage.TotalTokens == 0 || out.FirstOutputAt == nil || out.Attempts[0].FirstByteAt == nil || out.FirstOutputAt.Before(*out.Attempts[0].FirstByteAt) {
 			t.Fatalf("%+v", out)
 		}
@@ -54,7 +54,7 @@ func TestResponsesCancel(t *testing.T) {
 	defer cancel()
 	done := make(chan call.Outcome, 1)
 	go func() {
-		done <- newTestProxy().forwardCrossProtocol(httptest.NewRequest("POST", "/", nil).WithContext(ctx), route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY"}}, []byte(`{}`), chat.EventReader{}, true, responses.NewOutput(httptest.NewRecorder(), true, "test", "m", time.Now().Unix(), nil))
+		done <- newTestProxy().forwardCrossProtocol(httptest.NewRequest("POST", "/", nil).WithContext(ctx), route.Candidate{Upstream: config.Upstream{BaseURL: upstream.URL, APIKeyEnv: "TEST_UPSTREAM_KEY"}}, []byte(`{}`), chat.EventReader{}, true, responses.NewOutput(httptest.NewRecorder(), true, "test", "m", time.Now().Unix(), nil), nil)
 	}()
 	select {
 	case <-started:

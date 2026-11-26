@@ -46,6 +46,13 @@ type Attempt struct {
 	Usage         *Usage
 }
 
+// Citation is a structured kb:// reference extracted from delivered answer text.
+// URI carries no fragment; Chunk is the optional zero-based chunk index.
+type Citation struct {
+	URI   string  `json:"uri"`
+	Chunk *uint32 `json:"chunk,omitempty"`
+}
+
 type Outcome struct {
 	// ErrorMessage preserves upstream errors or request construction details for final delivery.
 	ErrorMessage  string
@@ -54,6 +61,9 @@ type Outcome struct {
 	FirstOutputAt *time.Time
 	EndedAt       time.Time
 	Attempts      []Attempt
+	// Citations holds the kb:// references of the delivered candidate only; a
+	// failing candidate's extractor is discarded with that candidate.
+	Citations []Citation
 }
 
 // Status describes request preparation and transport results.

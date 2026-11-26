@@ -187,3 +187,58 @@ func TestUpgradeOutboxRollup(t *testing.T) {
 		t.Fatalf("entitlement_epoch_seq first val=%d, err=%v", seqVal, err)
 	}
 }
+
+func TestUpgradeRequestObservations(t *testing.T) {
+	db, migration := pgtest.Start(t)
+	ctx := t.Context()
+	if _, err := migration.UpTo(ctx, 7); err != nil {
+		t.Fatalf("migrate observation: %v", err)
+	}
+	exec := func(query string) {
+		t.Helper()
+		if err := db.Exec(query).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO gw.requests (id, project_id, consumer_id, caller_id, kind, capability, status, started_at)
+	      VALUES ('observed', 'default', 'me', 'me', 'chat', 'chat-default', 'ok', now())`)
+	exec(`INSERT INTO gw.requests (id, project_id, consumer_id, caller_id, kind, capability, status, started_at)
+	      VALUES ('second', 'default', 'me', 'me', 'tool', 'search_knowledge', 'ok', now())`)
+
+	// The default plan gains get_job_status and keeps its other capabilities.
+	var count int
+	err := db.Raw(`SELECT count(*) FROM gw.plans
+		WHERE id = 'default' AND project_id = 'default'
+		  AND jsonb_exists(capabilities, 'get_job_status')
+		  AND jsonb_exists(capabilities, 'save_knowledge')`).Row().Scan(&count)
+	if err != nil || count != 1 {
+		t.Fatalf("default plan capability: count=%d, %v", count, err)
+	}
+	err = db.Raw(`SELECT count(*) FROM gw.plans WHERE id = 'svc:kb' AND NOT jsonb_exists(capabilities, 'get_job_status')`).Row().Scan(&count)
+	if err != nil || count != 1 {
+		t.Fatalf("service plan must not gain the tool: count=%d, %v", count, err)
+	}
+
+	// One observation per request: the second write keeps the first payload.
+	exec(`INSERT INTO gw.request_observations (request_id, kind, payload)
+	      VALUES ('observed', 'llm_turn', '{"upstream":"up","model":"m","citations":[{"uri":"kb://a.md"}]}'::jsonb)
+	      ON CONFLICT (request_id) DO NOTHING`)
+	exec(`INSERT INTO gw.request_observations (request_id, kind, payload)
+	      VALUES ('observed', 'kb_search', '{"query_hash":"x"}'::jsonb)
+	      ON CONFLICT (request_id) DO NOTHING`)
+	var kind, upstream string
+	err = db.Raw(`SELECT kind, payload->>'upstream' FROM gw.request_observations
+		WHERE request_id = 'observed'`).Row().Scan(&kind, &upstream)
+	if err != nil || kind != "llm_turn" || upstream != "up" {
+		t.Fatalf("observation row: kind=%q upstream=%q err=%v", kind, upstream, err)
+	}
+	for _, statement := range []string{
+		`INSERT INTO gw.request_observations (request_id, kind, payload) VALUES ('missing', 'llm_turn', '{}')`,
+		`INSERT INTO gw.request_observations (request_id, payload) VALUES ('second', '{}')`,
+		`INSERT INTO gw.request_observations (request_id, kind) VALUES ('second', 'kb_tool')`,
+	} {
+		if db.Exec(statement).Error == nil {
+			t.Errorf("expected constraint error for %s", statement)
+		}
+	}
+}

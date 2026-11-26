@@ -19,6 +19,7 @@ import (
 	"github.com/tsukisic/gateway/internal/entitlement"
 	"github.com/tsukisic/gateway/internal/identity"
 	"github.com/tsukisic/gateway/internal/ledger"
+	"github.com/tsukisic/gateway/internal/observe"
 	"github.com/tsukisic/gateway/internal/protocol"
 	"github.com/tsukisic/gateway/internal/proxy"
 	"github.com/tsukisic/gateway/internal/requestid"
@@ -35,6 +36,7 @@ type V1 struct {
 	routes          *route.Router
 	forwarder       *proxy.Proxy
 	accounting      *ledger.Ledger
+	observer        *observe.Recorder
 	slots           consumerslots.ConsumerSlots
 	admission       *admission.Admission
 	asyncSettlement bool
@@ -56,6 +58,12 @@ func (v *V1) WithAdmission(admitter *admission.Admission) *V1 {
 
 func (v *V1) WithAsyncSettlement(enabled bool) *V1 {
 	v.asyncSettlement = enabled
+	return v
+}
+
+// WithObserver attaches the best-effort side-channel observation recorder.
+func (v *V1) WithObserver(recorder *observe.Recorder) *V1 {
+	v.observer = recorder
 	return v
 }
 
@@ -140,6 +148,7 @@ func (v *V1) handleCall(parse func([]byte) (proxy.Request, string, error)) gin.H
 		if err := v.accounting.Finish(invocation, outcome, price); err != nil {
 			v.log.Error("ledger finish", "request_id", invocation.ID, "error", err)
 		}
+		v.observeTurn(ctx, invocation, outcome)
 		v.log.InfoContext(context.WithoutCancel(ctx), "call", "request_id", invocation.ID, "capability", invocation.Capability, "status", outcome.RequestStatus())
 	}
 }
@@ -247,6 +256,7 @@ func (v *V1) handleAdmittedCall(c *gin.Context, body []byte, request proxy.Reque
 	if finishErr != nil {
 		v.log.Error("ledger finish", "request_id", invocation.ID, "error", finishErr)
 	}
+	v.observeTurn(ctx, invocation, outcome)
 	if finishRes.Won {
 		var actualCost int64
 		if finishRes.Cost != nil && *finishRes.Cost > 0 {
@@ -286,6 +296,30 @@ func (v *V1) handleAdmittedCall(c *gin.Context, body []byte, request proxy.Reque
 		completeCancel()
 	}
 	v.log.InfoContext(context.WithoutCancel(ctx), "call", "request_id", invocation.ID, "capability", invocation.Capability, "status", outcome.RequestStatus())
+}
+
+// observeTurn records the delivered candidate of a chat or responses turn. It
+// runs after the ledger terminal write and never changes the request result.
+func (v *V1) observeTurn(ctx context.Context, invocation call.Call, outcome call.Outcome) {
+	if v.observer == nil {
+		return
+	}
+	switch invocation.Protocol {
+	case protocol.ProtocolChat, protocol.ProtocolResponses:
+	default:
+		return
+	}
+	switch outcome.RequestStatus() {
+	case call.RequestOK, call.RequestBrokenAfterOutput:
+	default:
+		return
+	}
+	payload := observe.TurnPayload{Citations: outcome.Citations}
+	if last := len(outcome.Attempts) - 1; last >= 0 {
+		payload.Upstream = outcome.Attempts[last].Upstream
+		payload.Model = outcome.Attempts[last].Model
+	}
+	v.observer.Record(ctx, invocation.ID, observe.KindLLMTurn, payload)
 }
 
 func (v *V1) rejectAdmittingBestEffort(ctx context.Context, id, reason string) {

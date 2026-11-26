@@ -36,7 +36,7 @@ func (v *V1) attributeCaller(c *gin.Context) {
 		c.Abort()
 		return
 	}
-	project, consumer, err := v.accounting.Owner(ctx, parents[0])
+	project, consumer, parentTrace, err := v.accounting.OwnerWithTrace(ctx, parents[0])
 	if err != nil {
 		if errors.Is(err, ledger.ErrNotFound) {
 			protocol.WriteError(c.Writer, http.StatusBadRequest, "invalid_parent_request", "parent request not found")
@@ -50,5 +50,9 @@ func (v *V1) attributeCaller(c *gin.Context) {
 	principal.ProjectID = project
 	principal.ConsumerID = consumer
 	principal.ParentRequestID = &parents[0]
-	c.Request = c.Request.WithContext(identity.WithContext(ctx, principal))
+	ctx = identity.WithContext(ctx, principal)
+	if parentTrace != "" {
+		ctx = withDelegatedTrace(ctx, parentTrace)
+	}
+	c.Request = c.Request.WithContext(ctx)
 }

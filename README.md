@@ -170,8 +170,9 @@ curl -N localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 | `internal/rollup` | 独立消费组去重（`gw.processed_events`）累加 `gw.usage_daily` 与管理查询 |
 | `internal/reconcile` | 独立连接 `pg_try_advisory_lock` 防重扫对账任务（账实差、未结算终态、outbox 积压、DLQ 计数与 `SCAN` + `settle.lua` Redis 修复） |
 | `internal/requestid` | 请求 ID 的 context 存取 |
-| `internal/admin` | 请求列表、含子请求的详情、能力只读、日汇总与对账查询（`/admin/reconcile`）及多租户管理（含事务性 `entitlement.v1` 出站、幂等充值、单条 DLQ 精确重放）JSON 接口 |
+| `internal/admin` | 请求列表、含子请求的详情、能力只读、日汇总与对账查询（`/admin/reconcile`）及多租户管理（含事务性 `entitlement.v1` 出站、幂等充值、单条 DLQ 精确重放）JSON 接口，以及按项目隔离的 `GET /admin/traces/{trace_id}` 联合聚合 |
 | `internal/ledger` | 请求与尝试持久化、两段态与终态乐观锁、事务内结算钩子与带 `pg_try_advisory_lock` 的过期清扫 |
+| `internal/observe` | 请求结束后的旁路观测写入（`gw.request_observations`）、流式 `kb://` 引用提取与按 `trace_id` 的 `/v1 × /mcp` 联合聚合 |
 | `internal/pg` | 单个 GORM 连接池 |
 | `internal/pg/pgtest` | 测试启动真实 PostgreSQL 并执行迁移 |
 | `internal/ui` | 嵌入静态资源、SPA 深层路径回落与 /ui 挂载 |

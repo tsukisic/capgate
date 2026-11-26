@@ -481,8 +481,9 @@ func TestSingleUserRouteRegistration(t *testing.T) {
 	req := mcpPost(t.Context(), "/mcp", "2025-11-25", `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
 	w := serveKB(t, router, req, 200)
 	list := decodeTenantResponse[struct{ Result mcp.ListToolsResult }](t, w)
-	if n := len(list.Result.Tools); n != 5 {
-		t.Fatalf("single_user MCP tool count = %d, want 5", n)
+	// single_user mode lists every built-in tool, including the v1.3 job lookup.
+	if n := len(list.Result.Tools); n != 6 {
+		t.Fatalf("single_user MCP tool count = %d, want 6", n)
 	}
 	if n := knowledgeCalls.Load(); n != 1 {
 		t.Fatalf("single_user KB calls = %d, want 1", n)

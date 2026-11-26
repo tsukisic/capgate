@@ -12,6 +12,7 @@ import (
 	"github.com/tsukisic/gateway/internal/entitlement"
 	pb "github.com/tsukisic/gateway/internal/gen/knowledge/v1"
 	"github.com/tsukisic/gateway/internal/identity"
+	"github.com/tsukisic/gateway/internal/observe"
 	"github.com/tsukisic/gateway/internal/requestid"
 	"github.com/tsukisic/gateway/internal/tools/kb"
 	"google.golang.org/grpc/codes"
@@ -24,6 +25,7 @@ const (
 	readDocument    = "read_document"
 	listKnowledge   = "list_knowledge"
 	saveKnowledge   = "save_knowledge"
+	getJobStatus    = "get_job_status"
 )
 
 func (tools knowledgeTools) allows(name string) bool {
@@ -35,6 +37,10 @@ func (tools knowledgeTools) allows(name string) bool {
 		return tools.access.AllowsTool(name, entitlement.Read)
 	case saveKnowledge:
 		return tools.access.AllowsTool(name, entitlement.Write)
+	case getJobStatus:
+		// The knowledge service answers a job for either a write grant on the
+		// uploaded path or a read grant on the active document.
+		return tools.access.AllowsTool(name, entitlement.Read) || tools.access.AllowsTool(name, entitlement.Write)
 	default:
 		return false
 	}
@@ -61,6 +67,10 @@ func (tools knowledgeTools) register(server *mcp.Server) {
 	addKnowledgeTool(tools, server, &mcp.Tool{
 		Name: saveKnowledge, Description: "Submit a Markdown note for indexing. Saving to the same path creates a new version.",
 	}, tools.save)
+	addKnowledgeTool(tools, server, &mcp.Tool{
+		Name: getJobStatus, Description: "Check an indexing job started by save_knowledge. Returns pending, running, done or failed, with the resulting version and any error.",
+		Annotations: readOnly,
+	}, tools.job)
 }
 
 type searchKnowledgeInput struct {
@@ -143,6 +153,7 @@ func (tools knowledgeTools) search(ctx context.Context, in searchKnowledgeInput)
 		return "", nil, err
 	}
 	results := make([]knowledgeSearchResult, 0, len(response.Results))
+	delivered := make([]observe.DeliveredRange, 0, len(response.Results))
 	// diagnostics.reranked is authoritative; the legacy top-level field mirrors it.
 	diagnostics := searchDiagnostics(response)
 	var text strings.Builder
@@ -152,6 +163,10 @@ func (tools knowledgeTools) search(ctx context.Context, in searchKnowledgeInput)
 			Chunk: chunk, Score: result.Score, HitChunk: result.HitChunk,
 			ChunkStart: result.ChunkStart, ChunkEnd: result.ChunkEnd,
 			Truncated: result.Truncated, VersionSeq: knowledgeVersion(result.VersionSeq),
+		})
+		delivered = append(delivered, observe.DeliveredRange{
+			URI: chunk.URI, VersionSeq: knowledgeVersion(result.VersionSeq),
+			ChunkStart: result.ChunkStart, ChunkEnd: result.ChunkEnd, Truncated: result.Truncated,
 		})
 		ref := chunkReference(chunk.URI, result.HitChunk)
 		fmt.Fprintf(&text, "%s%s  %.8g\n%s\n", ref, chunkHeading(chunk), result.Score, chunk.Text)
@@ -163,6 +178,15 @@ func (tools knowledgeTools) search(ctx context.Context, in searchKnowledgeInput)
 	if len(results) == 0 {
 		text.WriteString("No matching passages. Try a broader query or scope.")
 	}
+	observeToolCall(ctx, observe.KindKBSearch, &observe.SearchPayload{
+		QueryHash: observe.QueryHash(in.Query), Scope: valueOrZero(in.Scope), TopK: valueOrZero(in.TopK),
+		Diagnostics: &observe.SearchFunnel{
+			BM25Hits: diagnostics.BM25Hits, VecHits: diagnostics.VecHits,
+			FusedHits: diagnostics.FusedHits, Reranked: diagnostics.Reranked,
+			DegradeReason: diagnostics.DegradeReason,
+		},
+		Delivered: delivered,
+	})
 	return strings.TrimRight(text.String(), "\n"), map[string]any{
 		"results": results, "reranked": diagnostics.Reranked, "diagnostics": diagnostics,
 	}, nil
@@ -191,17 +215,23 @@ func (tools knowledgeTools) grep(ctx context.Context, in grepKnowledgeInput) (st
 		return "", nil, err
 	}
 	matches := make([]knowledgeGrepMatch, 0, len(response.Matches))
+	delivered := make([]observe.DeliveredRange, 0, len(response.Matches))
 	var text strings.Builder
 	for _, match := range response.Matches {
 		matches = append(matches, knowledgeGrepMatch{
 			URI: match.Uri, HitChunk: match.HitChunk, Line: match.Line,
 			VersionSeq: knowledgeVersion(match.VersionSeq),
 		})
+		delivered = append(delivered, observe.DeliveredRange{
+			URI: match.Uri, VersionSeq: knowledgeVersion(match.VersionSeq),
+			ChunkStart: match.HitChunk, ChunkEnd: match.HitChunk,
+		})
 		fmt.Fprintf(&text, "%s  %s\n", chunkReference(match.Uri, match.HitChunk), match.Line)
 	}
 	if len(matches) == 0 {
 		text.WriteString("No matching lines. Try a shorter pattern or a broader scope.")
 	}
+	observeToolCall(ctx, observe.KindKBTool, &observe.ToolPayload{Delivered: delivered})
 	return strings.TrimRight(text.String(), "\n"), map[string]any{"matches": matches}, nil
 }
 
@@ -238,15 +268,22 @@ func (tools knowledgeTools) read(ctx context.Context, in readDocumentInput) (str
 		return "", nil, err
 	}
 	chunks := make([]kbChunk, 0, len(response.Chunks))
+	delivered := make([]observe.DeliveredRange, 0, len(response.Chunks))
 	var text strings.Builder
 	for i, chunk := range response.Chunks {
 		projected := projectKBChunk(chunk)
 		chunks = append(chunks, projected)
-		fmt.Fprintf(&text, "%s%s\n%s\n\n", chunkReference(projected.URI, request.GetFromChunk()+uint32(i)), chunkHeading(projected), projected.Text)
+		index := request.GetFromChunk() + uint32(i)
+		delivered = append(delivered, observe.DeliveredRange{
+			URI: projected.URI, VersionSeq: knowledgeVersion(response.VersionSeq),
+			ChunkStart: index, ChunkEnd: index,
+		})
+		fmt.Fprintf(&text, "%s%s\n%s\n\n", chunkReference(projected.URI, index), chunkHeading(projected), projected.Text)
 	}
 	if len(chunks) == 0 {
 		text.WriteString("No chunks at this offset. Use an earlier chunk index to read the document.")
 	}
+	observeToolCall(ctx, observe.KindKBTool, &observe.ToolPayload{Delivered: delivered})
 	version := knowledgeVersion(response.VersionSeq)
 	if response.NextChunk != nil {
 		fmt.Fprintf(&text, "Continue with read_document using uri=%q, from_chunk=%d", uri, *response.NextChunk)
@@ -307,6 +344,45 @@ type saveKnowledgeInput struct {
 	Tags    []string `json:"tags,omitempty"`
 }
 
+type getJobStatusInput struct {
+	JobID string `json:"job_id" jsonschema:"Job ID returned by save_knowledge."`
+}
+
+// job reports the state of an indexing job submitted through save_knowledge. The
+// knowledge service applies the same project and grant checks as the upload.
+func (tools knowledgeTools) job(ctx context.Context, in getJobStatusInput) (string, any, error) {
+	jobID := strings.TrimSpace(in.JobID)
+	if jobID == "" || invalidKBText(jobID) {
+		return "", nil, status.Error(codes.InvalidArgument, "job_id is required")
+	}
+	ctx, err := tools.delegateContext(ctx, delegation.CapsNone(), false)
+	if err != nil {
+		return "", nil, err
+	}
+	response, err := tools.client.GetJob(ctx, &pb.GetJobRequest{JobId: jobID})
+	if err != nil {
+		return "", nil, err
+	}
+	state := kbJobState(response.GetState())
+	version := knowledgeVersion(response.GetVersionSeq())
+	var text strings.Builder
+	fmt.Fprintf(&text, "Job %s is %s", response.GetJobId(), state)
+	if version != nil {
+		fmt.Fprintf(&text, " (version %d)", *version)
+	}
+	text.WriteByte('.')
+	if response.GetError() != "" {
+		fmt.Fprintf(&text, " Error: %s", response.GetError())
+	}
+	if response.ScannedPageCount != nil {
+		fmt.Fprintf(&text, " Scanned pages: %d.", *response.ScannedPageCount)
+	}
+	return text.String(), map[string]any{
+		"job_id": response.GetJobId(), "state": state, "error": response.GetError(),
+		"version_seq": version, "scanned_page_count": response.ScannedPageCount,
+	}, nil
+}
+
 func (tools knowledgeTools) save(ctx context.Context, in saveKnowledgeInput) (string, any, error) {
 	if len(in.Content) > kb.MaxUploadBytes {
 		return "", nil, status.Error(codes.ResourceExhausted, "Markdown exceeds the 10 MiB upload limit")
@@ -331,6 +407,14 @@ func knowledgeVersion(version uint32) *uint32 {
 		return nil
 	}
 	return &version
+}
+
+func valueOrZero[T any](value *T) T {
+	if value == nil {
+		var zero T
+		return zero
+	}
+	return *value
 }
 
 func chunkReference(uri string, index uint32) string {

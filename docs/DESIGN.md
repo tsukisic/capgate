@@ -384,10 +384,10 @@ v1.3 为 `search_knowledge` 引入**紧凑结构化诊断**：
 - 授权显式区分三态：**无限制**（`unrestricted`）、**显式允许集**（`explicit`）、**拒绝全部**（`deny_all`）；多条 `kb_grants` 保留 `(prefix, tags)` 配对取并集（OR，非 `/` 结尾前缀精确匹配、以 `/` 结尾用 `starts_with` 防止前缀穿越），再与 `project_id` 及用户请求自带的 `scope`/`tags` 取交集（AND），彻底杜绝“授权标签与请求标签求交为空数组后，SQL 因 `cardinality=0` 放行全库”的越权漏洞；`Search` 在 `deny_all` 时直接返回空结果而不发起 embedding 回调；`List` 的子目录名亦仅从可见文档集合推导。
 
 **BM25 OR 召回修复与三段短事务重排 [v1.3]**：
-- **BM25 修复**：将全词合取 `&&&` 改为 `|||`（OR 匹配），并在 `pdb.tokenize_jieba` 之后通过精简中英文停用词表过滤纯虚词噪音，避免自然语言问句或跨语种查询导致 BM25 归零；先不修改既有索引迁移。
+- **BM25 修复**：将全词合取 `&&&` 改为 `|||`（OR 匹配），并在 `pdb.tokenize_jieba` 之后通过精简中英文停用词表过滤纯虚词噪音，避免自然语言问句或跨语种查询导致 BM25 归零（见 [检索实现](../kb/kb_service/retrieval.py)）；先不修改既有索引迁移。
 - **三段短事务（避免外部 HTTP 占用 DB 快照，且重排作用于 RRF Top-30 而非截断后的 `top_k`）**：
   1. **短事务 1（`REPEATABLE READ, READ ONLY`）**：按显式 ACL 谓词完成 BM25(50) + 向量(50) 两路召回，RRF 融合取前 30 候选及其正文后立即结束事务释放连接；
-  2. **事务外**：携带同一总 `deadline`、父请求 ID 与委托令牌经网关调用 `/v1/rerank`（未配置、超时、4xx 或 5xx 自动降级回 RRF 顺序，并在 `SearchDiagnostics.degrade_reason` 记录降级原因）；
+  2. **事务外**：携带同一总 `deadline`、父请求 ID 与委托令牌经 [重排客户端](../kb/kb_service/rerank.py) 调用网关 `/v1/rerank`（拼接非空 `heading_path + text`，未配置、超时、4xx 或 5xx 自动降级回 RRF 顺序，并在 `SearchDiagnostics.degrade_reason` 记录降级原因）；
   3. **短事务 2（`REPEATABLE READ, READ ONLY`）**：按候选 `version_id` 复核仍为 `active_version_id` 且仍满足显式 ACL（外部调用期间已切版、软删或权限收窄的候选丢弃），随后执行既有的同标题邻块扩展、去重合并与字符预算装载。
 - **范围克制**：不按目录前缀写死多域静态路由策略，也不向 Agent 暴露底层检索旋钮；后续是否按需补充索引子词列或查询参数，由实际小样本归因驱动。
 
@@ -419,17 +419,7 @@ API Key 明文仅在签发时返回，数据库保存 SHA-256 摘要和供识别
 
 事务发件箱表 `gw.outbox`（带未发布部分索引 `gw_outbox_unpublished_idx`）、日汇总表 `gw.usage_daily`、非幂等消费去重表 `gw.processed_events`、确定性死信审计表 `gw.dlq_messages`（按 `(source_topic, source_partition, source_offset, consumer_group)` 唯一保障重放幂等）以及权益单调序号 `gw.entitlement_epoch_seq` 与 `consumers`/`plans` 的 `entitlement_epoch` 列定义见 [Outbox 与日汇总迁移](../migrations/00006_outbox_rollup.sql)。
 
-以下为尚未落地的后续版本数据模型：
-
-```sql
--- v1.3 旁路观测摘要表：请求结束时最佳努力单次写入，写失败只记缺失率不阻塞业务
-CREATE TABLE gw.request_observations (
-  request_id         text PRIMARY KEY REFERENCES gw.requests(id),
-  kind               text NOT NULL,           -- llm_turn | kb_search | kb_tool
-  payload            jsonb NOT NULL,
-  created_at         timestamptz NOT NULL DEFAULT now()
-);
-```
+旁路观测摘要表 `gw.request_observations` 及内置默认套餐补齐 `get_job_status` 定义见 [旁路观测迁移](../migrations/00007_request_observations.sql)；请求结束后的最佳努力写入、流式 `kb://` 引用提取与 Trace 聚合实现见 [旁路观测包](../internal/observe/observe.go)、[引用提取器](../internal/observe/citation.go) 与 [Trace 聚合](../internal/observe/trace.go)，管理查询入口见 [只读管理接口](../internal/admin/admin.go)（`GET /admin/traces/{trace_id}`）。
 
 账本只记元数据、token 数、金额与结构化引用句柄，不存提示词、回答正文与工具完整参数。
 
@@ -676,7 +666,6 @@ key:{sha256}         STRING 鉴权摘要（含 entitlement_epoch）或 none（�
 
 | 版本 | 新增目录与职责 |
 | --- | --- |
-| v1.3 | `kb/kb_service/rerank.py`、`internal/observe/`（三段式重排客户端、旁路观测与引用可追溯聚合） |
 | 后续可选 | `eval/`、`demo/`（按需开展的固定集检索消融、Agent × RAG 端到端对照与压测脚本） |
 
 ## 13. 里程碑

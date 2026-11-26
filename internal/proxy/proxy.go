@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/tsukisic/gateway/internal/call"
+	"github.com/tsukisic/gateway/internal/observe"
 	"github.com/tsukisic/gateway/internal/protocol"
 	"github.com/tsukisic/gateway/internal/protocol/chat"
 	"github.com/tsukisic/gateway/internal/protocol/ir"
@@ -74,20 +75,23 @@ func (p *Proxy) acquireUpstream(ctx context.Context, upstream string) (context.C
 }
 
 // forwardSameProtocol copies the upstream status and body and observes usage and timing.
-func (p *Proxy) forwardSameProtocol(w http.ResponseWriter, r *http.Request, c call.Call, candidate route.Candidate, body []byte, observeFrame func(sse.Frame)) call.Outcome {
+func (p *Proxy) forwardSameProtocol(w http.ResponseWriter, r *http.Request, c call.Call, candidate route.Candidate, body []byte, observeFrame func(sse.Frame), extractor *observe.CitationExtractor) call.Outcome {
 	var message string
 	out := p.attemptUpstream(r, candidate, body, func(resp *http.Response, reader io.Reader, cancel context.CancelFunc, a *call.Attempt) call.Status {
 		writeUpstreamHeaders(w, resp, c.Protocol == protocol.ProtocolEmbedding)
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 || !c.Stream {
-			return copyBody(w, reader, resp.StatusCode, a, observeModelBody)
+			return copyBody(w, reader, resp.StatusCode, a, func(data []byte, a *call.Attempt) bool {
+				return observeModelBody(data, a, extractor)
+			})
 		}
-		status, failureMessage := copyStream(w, reader, cancel, a, p.idleTimeout, observeFrame)
+		status, failureMessage := copyStream(w, reader, cancel, a, p.idleTimeout, observeFrame, extractor)
 		message = failureMessage
 		return status
 	})
 	if message != "" {
 		out.ErrorMessage = message
 	}
+	out.Citations = extractor.Citations()
 	return out
 }
 
@@ -192,7 +196,7 @@ func copyBody(w http.ResponseWriter, reader io.Reader, status int, a *call.Attem
 	return call.StatusSucceeded
 }
 
-func observeModelBody(data []byte, a *call.Attempt) bool {
+func observeModelBody(data []byte, a *call.Attempt, extractor *observe.CitationExtractor) bool {
 	if a.Protocol == protocol.ProtocolEmbedding {
 		return observeEmbedding(data, a)
 	}
@@ -200,11 +204,14 @@ func observeModelBody(data []byte, a *call.Attempt) bool {
 		return false
 	}
 	decoder := newResponseObserver(a.Protocol)
-	_ = decoder.DecodeResponse(data, func(ev ir.Event) { observeEvent(a, ev) })
+	_ = decoder.DecodeResponse(data, func(ev ir.Event) {
+		observeEvent(a, ev)
+		extractor.Observe(ev)
+	})
 	return !decoder.Failed()
 }
 
-func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelFunc, a *call.Attempt, timeout time.Duration, observeFrame func(sse.Frame)) (status call.Status, message string) {
+func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelFunc, a *call.Attempt, timeout time.Duration, observeFrame func(sse.Frame), extractor *observe.CitationExtractor) (status call.Status, message string) {
 	idle := newIdleTimer(cancel, timeout)
 	defer idle.stop()
 	lines := sse.NewLineReader(reader, idle.reset)
@@ -226,6 +233,7 @@ func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelFu
 			// Observation never interrupts forwarding: a frame the observer cannot decode is still sent to the client.
 			_ = decoder.Observe(frame, func(ev ir.Event) {
 				observeEvent(a, ev)
+				extractor.Observe(ev)
 				if ev.Kind == ir.EventError {
 					message = ev.Text
 				}

@@ -107,6 +107,23 @@ func (s mcpTestKnowledge) Read(ctx context.Context, req *pb.ReadRequest) (*pb.Re
 	}, nil
 }
 
+func (s mcpTestKnowledge) GetJob(ctx context.Context, req *pb.GetJobRequest) (*pb.GetJobResponse, error) {
+	if err := checkKBContext(ctx); err != nil {
+		return nil, err
+	}
+	switch req.GetJobId() {
+	case testKBJob:
+		return &pb.GetJobResponse{
+			JobId: testKBJob, State: pb.JobState_JOB_STATE_DONE, VersionSeq: 2, ScannedPageCount: new(uint32(3)),
+		}, nil
+	case "failed-job":
+		return &pb.GetJobResponse{JobId: "failed-job", State: pb.JobState_JOB_STATE_FAILED, Error: "parse failed"}, nil
+	case "running-job":
+		return &pb.GetJobResponse{JobId: "running-job", State: pb.JobState_JOB_STATE_RUNNING}, nil
+	}
+	return nil, status.Error(codes.NotFound, "job not found")
+}
+
 func (s mcpTestKnowledge) CreateDocument(stream pb.Knowledge_CreateDocumentServer) error {
 	ctx := stream.Context()
 	if err := checkKBContext(ctx); err != nil {
@@ -209,7 +226,7 @@ func TestMCPKnowledge(t *testing.T) {
 	for _, tool := range listing.Result.Tools {
 		names = append(names, tool.Name)
 	}
-	if !slices.Equal(names, []string{"grep_knowledge", "list_knowledge", "read_document", "save_knowledge", "search_knowledge"}) {
+	if !slices.Equal(names, []string{"get_job_status", "grep_knowledge", "list_knowledge", "read_document", "save_knowledge", "search_knowledge"}) {
 		t.Fatalf("unexpected tools: %v", names)
 	}
 	if _, _, _, err := accounting.Request(ctx, w.Header().Get("X-Request-Id")); !errors.Is(err, ledger.ErrNotFound) {
@@ -276,6 +293,10 @@ func TestMCPKnowledge(t *testing.T) {
 			"notes/sub/", []string{`"updated_at":"2026-01-01T00:00:00Z"`, `"active_scanned_page_count":null`, `"latest_job_state":"failed"`}},
 		{"save_knowledge", `{"path":"` + testKBPath + `","tags":["design"],"content":"# 设计\n检索用例"}`, `{"path":"note.md"}`,
 			"searchable once indexing completes", []string{`"job_id":"` + testKBJob + `"`}},
+		{"get_job_status", `{"job_id":"` + testKBJob + `"}`, `{"job_id":""}`,
+			"is done (version 2). Scanned pages: 3.", []string{
+				`{"error":"","job_id":"` + testKBJob + `","scanned_page_count":3,"state":"done","version_seq":2}`,
+			}},
 	}
 	for _, tc := range cases {
 		id, _ := assertCall(tc.name, tc.args, call.RequestOK, tc.text, tc.structured...)
@@ -308,6 +329,9 @@ func TestMCPKnowledge(t *testing.T) {
 	assertCall("read_document", strings.Replace(readArgs, `"version_seq":2`, `"version_seq":1`, 1),
 		call.RequestRejected, "read again from chunk 0")
 	assertCall("search_knowledge", `{"query":"slow"}`, call.RequestUpstreamFailed, "timed out")
+	assertCall("get_job_status", `{"job_id":"failed-job"}`, call.RequestOK, "is failed. Error: parse failed")
+	assertCall("get_job_status", `{"job_id":"running-job"}`, call.RequestOK, "is running.", `"version_seq":null`)
+	assertCall("get_job_status", `{"job_id":"missing-job"}`, call.RequestRejected, "Job not found")
 
 	httpServer := httptest.NewServer(router)
 	t.Cleanup(httpServer.Close)

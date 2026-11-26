@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/tsukisic/gateway/internal/call"
+	"github.com/tsukisic/gateway/internal/observe"
 	"github.com/tsukisic/gateway/internal/protocol"
 	"github.com/tsukisic/gateway/internal/protocol/chat"
 	"github.com/tsukisic/gateway/internal/protocol/ir"
@@ -116,6 +117,11 @@ func (p *Proxy) DispatchCandidates(w http.ResponseWriter, r *http.Request, c cal
 		}
 	}
 	result.Attempts = attempts
+	// Only the delivered candidate keeps its references; output of a discarded
+	// fallback candidate is dropped together with that candidate's extractor.
+	if delivery.phase != deliveryCommitted && result.Status != call.StatusSucceeded {
+		result.Citations = nil
+	}
 	return result.Outcome
 }
 
@@ -215,7 +221,7 @@ func (p *Proxy) dispatchCandidate(delivery *bufferedResponse, r *http.Request, c
 			failure = responseFailure
 			observeFrame = responseFailure.ObserveFrame
 		}
-		out := p.forwardSameProtocol(delivery, r, c, candidate, body, observeFrame)
+		out := p.forwardSameProtocol(delivery, r, c, candidate, body, observeFrame, observe.NewCitationExtractor())
 		return candidateResult{Outcome: out, failure: failure}
 	}
 	var output interface {
@@ -228,7 +234,7 @@ func (p *Proxy) dispatchCandidate(delivery *bufferedResponse, r *http.Request, c
 		output = responses.NewOutput(delivery, c.Stream, c.ID, c.Capability, c.StartedAt.Unix(), request.Custom)
 	}
 	bufferedOutput := candidateOutput{clientOutput: output, delivery: delivery, stream: c.Stream}
-	out := p.forwardCrossProtocol(r, candidate, body, source, c.Stream, bufferedOutput)
+	out := p.forwardCrossProtocol(r, candidate, body, source, c.Stream, bufferedOutput, observe.NewCitationExtractor())
 	return candidateResult{Outcome: out, failure: output}
 }
 

@@ -17,6 +17,7 @@ import (
 	"github.com/tsukisic/gateway/internal/entitlement"
 	"github.com/tsukisic/gateway/internal/identity"
 	"github.com/tsukisic/gateway/internal/ledger"
+	"github.com/tsukisic/gateway/internal/observe"
 	"github.com/tsukisic/gateway/internal/requestid"
 	"github.com/tsukisic/gateway/internal/tools/kb"
 	"google.golang.org/grpc/codes"
@@ -30,20 +31,22 @@ type knowledgeTools struct {
 	access     *entitlement.Snapshot
 	signer     *delegation.Signer
 	slots      consumerslots.ConsumerSlots
+	observer   *observe.Recorder
 }
 
 func RegisterMCP(r *gin.RouterGroup, client *kb.Client, accounting *ledger.Ledger, log *slog.Logger) {
-	registerMCP(r, client, accounting, log, nil, nil)
+	registerMCP(r, client, accounting, log, nil, nil, nil)
 }
 
-func registerMCP(r *gin.RouterGroup, client *kb.Client, accounting *ledger.Ledger, log *slog.Logger, signer *delegation.Signer, slots consumerslots.ConsumerSlots) {
+func registerMCP(r *gin.RouterGroup, client *kb.Client, accounting *ledger.Ledger, log *slog.Logger, signer *delegation.Signer, slots consumerslots.ConsumerSlots, observer *observe.Recorder) {
 	options := &mcp.ServerOptions{Logger: log, SchemaCache: &mcp.SchemaCache{}}
 	handler := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
 		tools := knowledgeTools{
 			client: client, accounting: accounting, log: log,
-			access: entitlement.FromContext(r.Context()),
-			signer: signer,
-			slots:  slots,
+			access:   entitlement.FromContext(r.Context()),
+			signer:   signer,
+			slots:    slots,
+			observer: observer,
 		}
 		server := mcp.NewServer(&mcp.Implementation{Name: "gateway"}, options)
 		tools.register(server)
@@ -64,6 +67,39 @@ func registerMCP(r *gin.RouterGroup, client *kb.Client, accounting *ledger.Ledge
 type toolFailure struct{ state call.RequestStatus }
 
 type toolFailureKey struct{}
+
+// pendingObservation carries one tool call's observation payload from the tool
+// handler, which knows what it delivered, to the middleware, which knows the
+// request and tool call IDs and owns the best-effort write.
+type pendingObservation struct {
+	kind    string
+	payload observe.ToolCallIdentified
+}
+
+type pendingObservationKey struct{}
+
+type toolNameKey struct{}
+
+func withToolName(ctx context.Context, name string) context.Context {
+	return context.WithValue(ctx, toolNameKey{}, name)
+}
+
+// toolNameFromContext names the running tool so error messages can be specific.
+func toolNameFromContext(ctx context.Context) string {
+	name, _ := ctx.Value(toolNameKey{}).(string)
+	return name
+}
+
+// observeToolCall attaches the delivered ranges and funnel of one successful
+// tool call to the request. Handlers call it with metadata only.
+func observeToolCall(ctx context.Context, kind string, payload observe.ToolCallIdentified) {
+	pending, ok := ctx.Value(pendingObservationKey{}).(*pendingObservation)
+	if !ok {
+		return
+	}
+	pending.kind = kind
+	pending.payload = payload
+}
 
 func (tools knowledgeTools) record(r *http.Request) mcp.Middleware {
 	return func(next mcp.MethodHandler) mcp.MethodHandler {
@@ -109,8 +145,11 @@ func (tools knowledgeTools) record(r *http.Request) mcp.Middleware {
 			}
 
 			failure := &toolFailure{state: call.RequestRejected}
+			pending := &pendingObservation{}
 			ctx = identity.WithContext(ctx, principal)
 			ctx = context.WithValue(ctx, toolFailureKey{}, failure)
+			ctx = context.WithValue(ctx, pendingObservationKey{}, pending)
+			ctx = withToolName(ctx, name)
 			ctx = requestid.WithContext(ctx, id)
 			ctx = withTraceID(ctx, traceID)
 			result, err := next(ctx, method, req)
@@ -120,6 +159,10 @@ func (tools knowledgeTools) record(r *http.Request) mcp.Middleware {
 			}
 			if finishErr := tools.accounting.FinishWithoutAttempts(invocation, state, time.Now()); finishErr != nil {
 				tools.log.Error("ledger finish tool", "request_id", id, "error", finishErr)
+			}
+			if pending.payload != nil {
+				pending.payload.SetToolCallID(invocation.ToolCallID)
+				tools.observer.Record(ctx, id, pending.kind, pending.payload)
 			}
 			return result, err
 		}
@@ -163,7 +206,12 @@ func (tools knowledgeTools) toolError(ctx context.Context, err error) error {
 	case codes.ResourceExhausted:
 		state, message = call.RequestRejected, rpc.Message()
 	case codes.NotFound:
-		state, message = call.RequestRejected, "Document not found. Use list_knowledge to find an available path."
+		state = call.RequestRejected
+		if toolNameFromContext(ctx) == getJobStatus {
+			message = "Job not found. Check the job_id returned by save_knowledge."
+		} else {
+			message = "Document not found. Use list_knowledge to find an available path."
+		}
 	case codes.FailedPrecondition:
 		state, message = call.RequestRejected, rpc.Message()
 	case codes.Canceled:

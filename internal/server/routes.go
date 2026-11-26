@@ -16,6 +16,7 @@ import (
 	"github.com/tsukisic/gateway/internal/identity"
 	"github.com/tsukisic/gateway/internal/ledger"
 	"github.com/tsukisic/gateway/internal/metrics"
+	"github.com/tsukisic/gateway/internal/observe"
 	"github.com/tsukisic/gateway/internal/outbox"
 	"github.com/tsukisic/gateway/internal/proxy"
 	"github.com/tsukisic/gateway/internal/reconcile"
@@ -181,13 +182,14 @@ func RegisterRoutesWithOptions(router *gin.Engine, cfg config.Config, db *gorm.D
 		v1Routes.Use(verifyServiceDelegation(verifier, db, accounting, log), load)
 	}
 	registerKB(kbRoutes, knowledge, accounting, log, signer, slots)
-	registerMCP(mcpRoutes, knowledge, accounting, log, signer, slots)
+	recorder := observe.NewRecorder(db, log)
+	registerMCP(mcpRoutes, knowledge, accounting, log, signer, slots, recorder)
 
 	forwarder := proxy.New(upstreamslots.New(cfg.Upstreams))
 	if admitter != nil {
 		forwarder.WithLeaseSlots(admitter.UpstreamSlots(cfg.Upstreams))
 	}
-	v1 := NewV1(log, route.New(cfg), forwarder, accounting).WithConsumerSlots(slots)
+	v1 := NewV1(log, route.New(cfg), forwarder, accounting).WithConsumerSlots(slots).WithObserver(recorder)
 	if multiTenant && admitter != nil {
 		v1.WithAdmission(admitter).WithAsyncSettlement(asyncSettlement)
 	}
