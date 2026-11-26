@@ -24,7 +24,8 @@ from .blobs import UploadTooLarge, blob_lock_key, publish_blob, stage_blob
 from .config import Settings
 from .embeddings import EmbeddingError, Embeddings, QueryTooLarge
 from .parsers import ParseError, source_type
-from .retrieval import OverlapUnavailable, grep, search
+from .rerank import DEGRADE_DISABLED, DEGRADE_UNCONFIGURED, Rerank, RerankError
+from .retrieval import OverlapUnavailable, grep, load, recall
 
 logger = logging.getLogger(__name__)
 DEFAULT_READ_CHARS = 4000
@@ -145,16 +146,18 @@ class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
         scope = await retrieval_scope(request, context, auth.project_id, request.tags)
         await validate_parent_id(request.parent_request_id, context)
         if auth.acl.read.mode == ACL_DENY_ALL:
-            return pb.SearchResponse()
-        async with retrieval_deadline(context) as deadline:
+            return pb.SearchResponse(diagnostics=pb.SearchDiagnostics())
+        async with (
+            retrieval_deadline(context) as deadline,
+            httpx.AsyncClient(trust_env=False, timeout=None) as client,
+        ):
             try:
-                async with httpx.AsyncClient(trust_env=False, timeout=None) as client:
-                    model, vector = await Embeddings(client, self.settings).query(
-                        query,
-                        request.parent_request_id,
-                        deadline,
-                        delegation_token=auth.raw_token,
-                    )
+                model, vector = await Embeddings(client, self.settings).query(
+                    query,
+                    request.parent_request_id,
+                    deadline,
+                    delegation_token=auth.raw_token,
+                )
             except QueryTooLarge as error:
                 await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(error))
             except EmbeddingError as error:
@@ -178,18 +181,74 @@ class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
                         grpc.StatusCode.UNAVAILABLE, "query embedding unavailable"
                     )
                 await context.abort(grpc.StatusCode.INTERNAL, str(error))
+
+            # Short transaction 1: ACL-filtered recall, fusion and the
+            # candidate text. The connection is released before any rerank
+            # HTTP call so no snapshot spans the external request.
             async with self.database(context) as db:
-                return await search(
+                found = await recall(
                     db,
                     scope,
                     auth.acl.read,
                     query,
                     model,
                     vector,
-                    top_k,
-                    self.settings.search_max_chars,
                     deadline,
                 )
+
+            diagnostics = pb.SearchDiagnostics(
+                bm25_hits=found.keywords,
+                vec_hits=found.vectors,
+                fused_hits=found.fused,
+            )
+            # Reranking is best effort over the fused candidates: every
+            # failure keeps the fusion order and only records why.
+            order = [candidate.id for candidate in found.candidates]
+            if order and not self.settings.rerank_enabled:
+                diagnostics.degrade_reason = DEGRADE_DISABLED
+            elif order:
+                try:
+                    order = await Rerank(client, self.settings).order(
+                        query,
+                        [candidate.rerank_input() for candidate in found.candidates],
+                        request.parent_request_id,
+                        deadline,
+                        delegation_token=auth.raw_token,
+                    )
+                    order = [found.candidates[index].id for index in order]
+                    diagnostics.reranked = True
+                except RerankError as error:
+                    diagnostics.degrade_reason = error.reason
+                    # An absent capability is an expected deployment state and
+                    # would otherwise log on every search.
+                    if error.reason != DEGRADE_UNCONFIGURED:
+                        logger.info(
+                            "rerank degraded for parent %s: %s",
+                            request.parent_request_id,
+                            error.reason,
+                        )
+            response = pb.SearchResponse(
+                reranked=diagnostics.reranked, diagnostics=diagnostics
+            )
+            if not order:
+                return response
+
+            # Short transaction 2: re-check each candidate against the
+            # active version and read ACL, then load the top_k passages.
+            async with self.database(context) as db:
+                response.results.extend(
+                    await load(
+                        db,
+                        scope,
+                        auth.acl.read,
+                        found,
+                        order,
+                        top_k,
+                        self.settings.search_max_chars,
+                        deadline,
+                    )
+                )
+            return response
 
     async def Grep(self, request, context):
         auth = current_auth()

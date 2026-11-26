@@ -25,7 +25,7 @@ _sym_db = _symbol_database.Default()
 from google.protobuf import timestamp_pb2 as google_dot_protobuf_dot_timestamp__pb2
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x1cknowledge/v1/knowledge.proto\x12\x0cknowledge.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\xae\x01\n\rSearchRequest\x12\x14\n\x05query\x18\x01 \x01(\tR\x05query\x12\x19\n\x05scope\x18\x02 \x01(\tH\x00R\x05scope\x88\x01\x01\x12\x12\n\x04tags\x18\x03 \x03(\tR\x04tags\x12\x18\n\x05top_k\x18\x04 \x01(\rH\x01R\x04topK\x88\x01\x01\x12*\n\x11parent_request_id\x18\x05 \x01(\tR\x0fparentRequestIdB\x08\n\x06_scopeB\x08\n\x06_top_k\"\xf1\x01\n\x0cSearchResult\x12\x31\n\x05\x63hunk\x18\x01 \x01(\x0b\x32\x1b.knowledge.v1.DocumentChunkR\x05\x63hunk\x12\x14\n\x05score\x18\x02 \x01(\x01R\x05score\x12\x1b\n\thit_chunk\x18\x03 \x01(\rR\x08hitChunk\x12\x1f\n\x0b\x63hunk_start\x18\x04 \x01(\rR\nchunkStart\x12\x1b\n\tchunk_end\x18\x05 \x01(\rR\x08\x63hunkEnd\x12\x1c\n\ttruncated\x18\x06 \x01(\x08R\ttruncated\x12\x1f\n\x0bversion_seq\x18\x07 \x01(\rR\nversionSeq\"b\n\x0eSearchResponse\x12\x34\n\x07results\x18\x01 \x03(\x0b\x32\x1a.knowledge.v1.SearchResultR\x07results\x12\x1a\n\x08reranked\x18\x02 \x01(\x08R\x08reranked\"\xb8\x01\n\rDocumentChunk\x12\x10\n\x03uri\x18\x01 \x01(\tR\x03uri\x12!\n\x0cheading_path\x18\x02 \x01(\tR\x0bheadingPath\x12\x12\n\x04text\x18\x03 \x01(\tR\x04text\x12\"\n\npage_start\x18\x04 \x01(\rH\x00R\tpageStart\x88\x01\x01\x12\x1e\n\x08page_end\x18\x05 \x01(\rH\x01R\x07pageEnd\x88\x01\x01\x42\r\n\x0b_page_startB\x0b\n\t_page_end\"b\n\x0bGrepRequest\x12\x18\n\x07pattern\x18\x01 \x01(\tR\x07pattern\x12\x19\n\x05scope\x18\x02 \x01(\tH\x00R\x05scope\x88\x01\x01\x12\x14\n\x05regex\x18\x03 \x01(\x08R\x05regexB\x08\n\x06_scope\"o\n\tGrepMatch\x12\x10\n\x03uri\x18\x01 \x01(\tR\x03uri\x12\x12\n\x04line\x18\x02 \x01(\tR\x04line\x12\x1b\n\thit_chunk\x18\x03 \x01(\rR\x08hitChunk\x12\x1f\n\x0bversion_seq\x18\x04 \x01(\rR\nversionSeq\"A\n\x0cGrepResponse\x12\x31\n\x07matches\x18\x01 \x03(\x0b\x32\x17.knowledge.v1.GrepMatchR\x07matches\"\xb8\x01\n\x0bReadRequest\x12\x10\n\x03uri\x18\x01 \x01(\tR\x03uri\x12\"\n\nfrom_chunk\x18\x02 \x01(\rH\x00R\tfromChunk\x88\x01\x01\x12 \n\tmax_chars\x18\x03 \x01(\rH\x01R\x08maxChars\x88\x01\x01\x12$\n\x0bversion_seq\x18\x04 \x01(\rH\x02R\nversionSeq\x88\x01\x01\x42\r\n\x0b_from_chunkB\x0c\n\n_max_charsB\x0e\n\x0c_version_seq\"\x97\x01\n\x0cReadResponse\x12\x33\n\x06\x63hunks\x18\x01 \x03(\x0b\x32\x1b.knowledge.v1.DocumentChunkR\x06\x63hunks\x12\"\n\nnext_chunk\x18\x02 \x01(\rH\x00R\tnextChunk\x88\x01\x01\x12\x1f\n\x0bversion_seq\x18\x03 \x01(\rR\nversionSeqB\r\n\x0b_next_chunk\"I\n\x0bListRequest\x12\x1b\n\x06prefix\x18\x01 \x01(\tH\x00R\x06prefix\x88\x01\x01\x12\x12\n\x04tags\x18\x02 \x03(\tR\x04tagsB\t\n\x07_prefix\"\x8c\x04\n\x08\x44ocument\x12\x12\n\x04path\x18\x01 \x01(\tR\x04path\x12\x14\n\x05title\x18\x02 \x01(\tR\x05title\x12\x12\n\x04tags\x18\x03 \x03(\tR\x04tags\x12\x39\n\nupdated_at\x18\x04 \x01(\x0b\x32\x1a.google.protobuf.TimestampR\tupdatedAt\x12\x1f\n\x0b\x63hunk_count\x18\x05 \x01(\rR\nchunkCount\x12\x32\n\x15\x61\x63tive_version_status\x18\x06 \x01(\tR\x13\x61\x63tiveVersionStatus\x12\x31\n\x12\x61\x63tive_version_seq\x18\x07 \x01(\rH\x00R\x10\x61\x63tiveVersionSeq\x88\x01\x01\x12@\n\x10latest_job_state\x18\x08 \x01(\x0e\x32\x16.knowledge.v1.JobStateR\x0elatestJobState\x12\x31\n\x12latest_version_seq\x18\t \x01(\rH\x01R\x10latestVersionSeq\x88\x01\x01\x12>\n\x19\x61\x63tive_scanned_page_count\x18\n \x01(\rH\x02R\x16\x61\x63tiveScannedPageCount\x88\x01\x01\x42\x15\n\x13_active_version_seqB\x15\n\x13_latest_version_seqB\x1c\n\x1a_active_scanned_page_count\"f\n\x0cListResponse\x12 \n\x0b\x64irectories\x18\x01 \x03(\tR\x0b\x64irectories\x12\x34\n\tdocuments\x18\x02 \x03(\x0b\x32\x16.knowledge.v1.DocumentR\tdocuments\"\x89\x02\n\x16\x43reateDocumentMetadata\x12\x12\n\x04path\x18\x01 \x01(\tR\x04path\x12\x12\n\x04tags\x18\x02 \x03(\tR\x04tags\x12\x1f\n\x08\x66ilename\x18\x03 \x01(\tH\x00R\x08\x66ilename\x88\x01\x01\x12&\n\x0c\x63ontent_type\x18\x04 \x01(\tH\x01R\x0b\x63ontentType\x88\x01\x01\x12*\n\x11parent_request_id\x18\x05 \x01(\tR\x0fparentRequestId\x12$\n\x0b\x63onsumer_id\x18\x06 \x01(\tH\x02R\nconsumerId\x88\x01\x01\x42\x0b\n\t_filenameB\x0f\n\r_content_typeB\x0e\n\x0c_consumer_id\"y\n\x15\x43reateDocumentRequest\x12\x42\n\x08metadata\x18\x01 \x01(\x0b\x32$.knowledge.v1.CreateDocumentMetadataH\x00R\x08metadata\x12\x14\n\x04\x64\x61ta\x18\x02 \x01(\x0cH\x00R\x04\x64\x61taB\x06\n\x04part\"/\n\x16\x43reateDocumentResponse\x12\x15\n\x06job_id\x18\x01 \x01(\tR\x05jobId\"&\n\rGetJobRequest\x12\x15\n\x06job_id\x18\x01 \x01(\tR\x05jobId\"\xd6\x01\n\x0eGetJobResponse\x12\x15\n\x06job_id\x18\x01 \x01(\tR\x05jobId\x12,\n\x05state\x18\x02 \x01(\x0e\x32\x16.knowledge.v1.JobStateR\x05state\x12\x14\n\x05\x65rror\x18\x03 \x01(\tR\x05\x65rror\x12\x1f\n\x0bversion_seq\x18\x04 \x01(\rR\nversionSeq\x12\x31\n\x12scanned_page_count\x18\x05 \x01(\rH\x00R\x10scannedPageCount\x88\x01\x01\x42\x15\n\x13_scanned_page_count\"+\n\x15\x44\x65leteDocumentRequest\x12\x12\n\x04path\x18\x01 \x01(\tR\x04path\"\x18\n\x16\x44\x65leteDocumentResponse\";\n\x11UpdateTagsRequest\x12\x12\n\x04path\x18\x01 \x01(\tR\x04path\x12\x12\n\x04tags\x18\x02 \x03(\tR\x04tags\"\x14\n\x12UpdateTagsResponse*}\n\x08JobState\x12\x19\n\x15JOB_STATE_UNSPECIFIED\x10\x00\x12\x15\n\x11JOB_STATE_PENDING\x10\x01\x12\x15\n\x11JOB_STATE_RUNNING\x10\x02\x12\x12\n\x0eJOB_STATE_DONE\x10\x03\x12\x14\n\x10JOB_STATE_FAILED\x10\x04\x32\xdf\x04\n\tKnowledge\x12\x43\n\x06Search\x12\x1b.knowledge.v1.SearchRequest\x1a\x1c.knowledge.v1.SearchResponse\x12=\n\x04Grep\x12\x19.knowledge.v1.GrepRequest\x1a\x1a.knowledge.v1.GrepResponse\x12=\n\x04Read\x12\x19.knowledge.v1.ReadRequest\x1a\x1a.knowledge.v1.ReadResponse\x12=\n\x04List\x12\x19.knowledge.v1.ListRequest\x1a\x1a.knowledge.v1.ListResponse\x12]\n\x0e\x43reateDocument\x12#.knowledge.v1.CreateDocumentRequest\x1a$.knowledge.v1.CreateDocumentResponse(\x01\x12\x43\n\x06GetJob\x12\x1b.knowledge.v1.GetJobRequest\x1a\x1c.knowledge.v1.GetJobResponse\x12[\n\x0e\x44\x65leteDocument\x12#.knowledge.v1.DeleteDocumentRequest\x1a$.knowledge.v1.DeleteDocumentResponse\x12O\n\nUpdateTags\x12\x1f.knowledge.v1.UpdateTagsRequest\x1a .knowledge.v1.UpdateTagsResponseBCZAgithub.com/tsukisic/gateway/internal/gen/knowledge/v1;knowledgev1b\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x1cknowledge/v1/knowledge.proto\x12\x0cknowledge.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\xae\x01\n\rSearchRequest\x12\x14\n\x05query\x18\x01 \x01(\tR\x05query\x12\x19\n\x05scope\x18\x02 \x01(\tH\x00R\x05scope\x88\x01\x01\x12\x12\n\x04tags\x18\x03 \x03(\tR\x04tags\x12\x18\n\x05top_k\x18\x04 \x01(\rH\x01R\x04topK\x88\x01\x01\x12*\n\x11parent_request_id\x18\x05 \x01(\tR\x0fparentRequestIdB\x08\n\x06_scopeB\x08\n\x06_top_k\"\xf1\x01\n\x0cSearchResult\x12\x31\n\x05\x63hunk\x18\x01 \x01(\x0b\x32\x1b.knowledge.v1.DocumentChunkR\x05\x63hunk\x12\x14\n\x05score\x18\x02 \x01(\x01R\x05score\x12\x1b\n\thit_chunk\x18\x03 \x01(\rR\x08hitChunk\x12\x1f\n\x0b\x63hunk_start\x18\x04 \x01(\rR\nchunkStart\x12\x1b\n\tchunk_end\x18\x05 \x01(\rR\x08\x63hunkEnd\x12\x1c\n\ttruncated\x18\x06 \x01(\x08R\ttruncated\x12\x1f\n\x0bversion_seq\x18\x07 \x01(\rR\nversionSeq\"\xa5\x01\n\x0eSearchResponse\x12\x34\n\x07results\x18\x01 \x03(\x0b\x32\x1a.knowledge.v1.SearchResultR\x07results\x12\x1a\n\x08reranked\x18\x02 \x01(\x08R\x08reranked\x12\x41\n\x0b\x64iagnostics\x18\x03 \x01(\x0b\x32\x1f.knowledge.v1.SearchDiagnosticsR\x0b\x64iagnostics\"\xad\x01\n\x11SearchDiagnostics\x12\x1b\n\tbm25_hits\x18\x01 \x01(\rR\x08\x62m25Hits\x12\x19\n\x08vec_hits\x18\x02 \x01(\rR\x07vecHits\x12\x1d\n\nfused_hits\x18\x03 \x01(\rR\tfusedHits\x12\x1a\n\x08reranked\x18\x04 \x01(\x08R\x08reranked\x12%\n\x0e\x64\x65grade_reason\x18\x05 \x01(\tR\rdegradeReason\"\xb8\x01\n\rDocumentChunk\x12\x10\n\x03uri\x18\x01 \x01(\tR\x03uri\x12!\n\x0cheading_path\x18\x02 \x01(\tR\x0bheadingPath\x12\x12\n\x04text\x18\x03 \x01(\tR\x04text\x12\"\n\npage_start\x18\x04 \x01(\rH\x00R\tpageStart\x88\x01\x01\x12\x1e\n\x08page_end\x18\x05 \x01(\rH\x01R\x07pageEnd\x88\x01\x01\x42\r\n\x0b_page_startB\x0b\n\t_page_end\"b\n\x0bGrepRequest\x12\x18\n\x07pattern\x18\x01 \x01(\tR\x07pattern\x12\x19\n\x05scope\x18\x02 \x01(\tH\x00R\x05scope\x88\x01\x01\x12\x14\n\x05regex\x18\x03 \x01(\x08R\x05regexB\x08\n\x06_scope\"o\n\tGrepMatch\x12\x10\n\x03uri\x18\x01 \x01(\tR\x03uri\x12\x12\n\x04line\x18\x02 \x01(\tR\x04line\x12\x1b\n\thit_chunk\x18\x03 \x01(\rR\x08hitChunk\x12\x1f\n\x0bversion_seq\x18\x04 \x01(\rR\nversionSeq\"A\n\x0cGrepResponse\x12\x31\n\x07matches\x18\x01 \x03(\x0b\x32\x17.knowledge.v1.GrepMatchR\x07matches\"\xb8\x01\n\x0bReadRequest\x12\x10\n\x03uri\x18\x01 \x01(\tR\x03uri\x12\"\n\nfrom_chunk\x18\x02 \x01(\rH\x00R\tfromChunk\x88\x01\x01\x12 \n\tmax_chars\x18\x03 \x01(\rH\x01R\x08maxChars\x88\x01\x01\x12$\n\x0bversion_seq\x18\x04 \x01(\rH\x02R\nversionSeq\x88\x01\x01\x42\r\n\x0b_from_chunkB\x0c\n\n_max_charsB\x0e\n\x0c_version_seq\"\x97\x01\n\x0cReadResponse\x12\x33\n\x06\x63hunks\x18\x01 \x03(\x0b\x32\x1b.knowledge.v1.DocumentChunkR\x06\x63hunks\x12\"\n\nnext_chunk\x18\x02 \x01(\rH\x00R\tnextChunk\x88\x01\x01\x12\x1f\n\x0bversion_seq\x18\x03 \x01(\rR\nversionSeqB\r\n\x0b_next_chunk\"I\n\x0bListRequest\x12\x1b\n\x06prefix\x18\x01 \x01(\tH\x00R\x06prefix\x88\x01\x01\x12\x12\n\x04tags\x18\x02 \x03(\tR\x04tagsB\t\n\x07_prefix\"\x8c\x04\n\x08\x44ocument\x12\x12\n\x04path\x18\x01 \x01(\tR\x04path\x12\x14\n\x05title\x18\x02 \x01(\tR\x05title\x12\x12\n\x04tags\x18\x03 \x03(\tR\x04tags\x12\x39\n\nupdated_at\x18\x04 \x01(\x0b\x32\x1a.google.protobuf.TimestampR\tupdatedAt\x12\x1f\n\x0b\x63hunk_count\x18\x05 \x01(\rR\nchunkCount\x12\x32\n\x15\x61\x63tive_version_status\x18\x06 \x01(\tR\x13\x61\x63tiveVersionStatus\x12\x31\n\x12\x61\x63tive_version_seq\x18\x07 \x01(\rH\x00R\x10\x61\x63tiveVersionSeq\x88\x01\x01\x12@\n\x10latest_job_state\x18\x08 \x01(\x0e\x32\x16.knowledge.v1.JobStateR\x0elatestJobState\x12\x31\n\x12latest_version_seq\x18\t \x01(\rH\x01R\x10latestVersionSeq\x88\x01\x01\x12>\n\x19\x61\x63tive_scanned_page_count\x18\n \x01(\rH\x02R\x16\x61\x63tiveScannedPageCount\x88\x01\x01\x42\x15\n\x13_active_version_seqB\x15\n\x13_latest_version_seqB\x1c\n\x1a_active_scanned_page_count\"f\n\x0cListResponse\x12 \n\x0b\x64irectories\x18\x01 \x03(\tR\x0b\x64irectories\x12\x34\n\tdocuments\x18\x02 \x03(\x0b\x32\x16.knowledge.v1.DocumentR\tdocuments\"\x89\x02\n\x16\x43reateDocumentMetadata\x12\x12\n\x04path\x18\x01 \x01(\tR\x04path\x12\x12\n\x04tags\x18\x02 \x03(\tR\x04tags\x12\x1f\n\x08\x66ilename\x18\x03 \x01(\tH\x00R\x08\x66ilename\x88\x01\x01\x12&\n\x0c\x63ontent_type\x18\x04 \x01(\tH\x01R\x0b\x63ontentType\x88\x01\x01\x12*\n\x11parent_request_id\x18\x05 \x01(\tR\x0fparentRequestId\x12$\n\x0b\x63onsumer_id\x18\x06 \x01(\tH\x02R\nconsumerId\x88\x01\x01\x42\x0b\n\t_filenameB\x0f\n\r_content_typeB\x0e\n\x0c_consumer_id\"y\n\x15\x43reateDocumentRequest\x12\x42\n\x08metadata\x18\x01 \x01(\x0b\x32$.knowledge.v1.CreateDocumentMetadataH\x00R\x08metadata\x12\x14\n\x04\x64\x61ta\x18\x02 \x01(\x0cH\x00R\x04\x64\x61taB\x06\n\x04part\"/\n\x16\x43reateDocumentResponse\x12\x15\n\x06job_id\x18\x01 \x01(\tR\x05jobId\"&\n\rGetJobRequest\x12\x15\n\x06job_id\x18\x01 \x01(\tR\x05jobId\"\xd6\x01\n\x0eGetJobResponse\x12\x15\n\x06job_id\x18\x01 \x01(\tR\x05jobId\x12,\n\x05state\x18\x02 \x01(\x0e\x32\x16.knowledge.v1.JobStateR\x05state\x12\x14\n\x05\x65rror\x18\x03 \x01(\tR\x05\x65rror\x12\x1f\n\x0bversion_seq\x18\x04 \x01(\rR\nversionSeq\x12\x31\n\x12scanned_page_count\x18\x05 \x01(\rH\x00R\x10scannedPageCount\x88\x01\x01\x42\x15\n\x13_scanned_page_count\"+\n\x15\x44\x65leteDocumentRequest\x12\x12\n\x04path\x18\x01 \x01(\tR\x04path\"\x18\n\x16\x44\x65leteDocumentResponse\";\n\x11UpdateTagsRequest\x12\x12\n\x04path\x18\x01 \x01(\tR\x04path\x12\x12\n\x04tags\x18\x02 \x03(\tR\x04tags\"\x14\n\x12UpdateTagsResponse*}\n\x08JobState\x12\x19\n\x15JOB_STATE_UNSPECIFIED\x10\x00\x12\x15\n\x11JOB_STATE_PENDING\x10\x01\x12\x15\n\x11JOB_STATE_RUNNING\x10\x02\x12\x12\n\x0eJOB_STATE_DONE\x10\x03\x12\x14\n\x10JOB_STATE_FAILED\x10\x04\x32\xdf\x04\n\tKnowledge\x12\x43\n\x06Search\x12\x1b.knowledge.v1.SearchRequest\x1a\x1c.knowledge.v1.SearchResponse\x12=\n\x04Grep\x12\x19.knowledge.v1.GrepRequest\x1a\x1a.knowledge.v1.GrepResponse\x12=\n\x04Read\x12\x19.knowledge.v1.ReadRequest\x1a\x1a.knowledge.v1.ReadResponse\x12=\n\x04List\x12\x19.knowledge.v1.ListRequest\x1a\x1a.knowledge.v1.ListResponse\x12]\n\x0e\x43reateDocument\x12#.knowledge.v1.CreateDocumentRequest\x1a$.knowledge.v1.CreateDocumentResponse(\x01\x12\x43\n\x06GetJob\x12\x1b.knowledge.v1.GetJobRequest\x1a\x1c.knowledge.v1.GetJobResponse\x12[\n\x0e\x44\x65leteDocument\x12#.knowledge.v1.DeleteDocumentRequest\x1a$.knowledge.v1.DeleteDocumentResponse\x12O\n\nUpdateTags\x12\x1f.knowledge.v1.UpdateTagsRequest\x1a .knowledge.v1.UpdateTagsResponseBCZAgithub.com/tsukisic/gateway/internal/gen/knowledge/v1;knowledgev1b\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
@@ -33,50 +33,52 @@ _builder.BuildTopDescriptorsAndMessages(DESCRIPTOR, 'knowledge.v1.knowledge_pb2'
 if not _descriptor._USE_C_DESCRIPTORS:
   _globals['DESCRIPTOR']._loaded_options = None
   _globals['DESCRIPTOR']._serialized_options = b'ZAgithub.com/tsukisic/gateway/internal/gen/knowledge/v1;knowledgev1'
-  _globals['_JOBSTATE']._serialized_start=2965
-  _globals['_JOBSTATE']._serialized_end=3090
+  _globals['_JOBSTATE']._serialized_start=3209
+  _globals['_JOBSTATE']._serialized_end=3334
   _globals['_SEARCHREQUEST']._serialized_start=80
   _globals['_SEARCHREQUEST']._serialized_end=254
   _globals['_SEARCHRESULT']._serialized_start=257
   _globals['_SEARCHRESULT']._serialized_end=498
-  _globals['_SEARCHRESPONSE']._serialized_start=500
-  _globals['_SEARCHRESPONSE']._serialized_end=598
-  _globals['_DOCUMENTCHUNK']._serialized_start=601
-  _globals['_DOCUMENTCHUNK']._serialized_end=785
-  _globals['_GREPREQUEST']._serialized_start=787
-  _globals['_GREPREQUEST']._serialized_end=885
-  _globals['_GREPMATCH']._serialized_start=887
-  _globals['_GREPMATCH']._serialized_end=998
-  _globals['_GREPRESPONSE']._serialized_start=1000
-  _globals['_GREPRESPONSE']._serialized_end=1065
-  _globals['_READREQUEST']._serialized_start=1068
-  _globals['_READREQUEST']._serialized_end=1252
-  _globals['_READRESPONSE']._serialized_start=1255
-  _globals['_READRESPONSE']._serialized_end=1406
-  _globals['_LISTREQUEST']._serialized_start=1408
-  _globals['_LISTREQUEST']._serialized_end=1481
-  _globals['_DOCUMENT']._serialized_start=1484
-  _globals['_DOCUMENT']._serialized_end=2008
-  _globals['_LISTRESPONSE']._serialized_start=2010
-  _globals['_LISTRESPONSE']._serialized_end=2112
-  _globals['_CREATEDOCUMENTMETADATA']._serialized_start=2115
-  _globals['_CREATEDOCUMENTMETADATA']._serialized_end=2380
-  _globals['_CREATEDOCUMENTREQUEST']._serialized_start=2382
-  _globals['_CREATEDOCUMENTREQUEST']._serialized_end=2503
-  _globals['_CREATEDOCUMENTRESPONSE']._serialized_start=2505
-  _globals['_CREATEDOCUMENTRESPONSE']._serialized_end=2552
-  _globals['_GETJOBREQUEST']._serialized_start=2554
-  _globals['_GETJOBREQUEST']._serialized_end=2592
-  _globals['_GETJOBRESPONSE']._serialized_start=2595
-  _globals['_GETJOBRESPONSE']._serialized_end=2809
-  _globals['_DELETEDOCUMENTREQUEST']._serialized_start=2811
-  _globals['_DELETEDOCUMENTREQUEST']._serialized_end=2854
-  _globals['_DELETEDOCUMENTRESPONSE']._serialized_start=2856
-  _globals['_DELETEDOCUMENTRESPONSE']._serialized_end=2880
-  _globals['_UPDATETAGSREQUEST']._serialized_start=2882
-  _globals['_UPDATETAGSREQUEST']._serialized_end=2941
-  _globals['_UPDATETAGSRESPONSE']._serialized_start=2943
-  _globals['_UPDATETAGSRESPONSE']._serialized_end=2963
-  _globals['_KNOWLEDGE']._serialized_start=3093
-  _globals['_KNOWLEDGE']._serialized_end=3700
+  _globals['_SEARCHRESPONSE']._serialized_start=501
+  _globals['_SEARCHRESPONSE']._serialized_end=666
+  _globals['_SEARCHDIAGNOSTICS']._serialized_start=669
+  _globals['_SEARCHDIAGNOSTICS']._serialized_end=842
+  _globals['_DOCUMENTCHUNK']._serialized_start=845
+  _globals['_DOCUMENTCHUNK']._serialized_end=1029
+  _globals['_GREPREQUEST']._serialized_start=1031
+  _globals['_GREPREQUEST']._serialized_end=1129
+  _globals['_GREPMATCH']._serialized_start=1131
+  _globals['_GREPMATCH']._serialized_end=1242
+  _globals['_GREPRESPONSE']._serialized_start=1244
+  _globals['_GREPRESPONSE']._serialized_end=1309
+  _globals['_READREQUEST']._serialized_start=1312
+  _globals['_READREQUEST']._serialized_end=1496
+  _globals['_READRESPONSE']._serialized_start=1499
+  _globals['_READRESPONSE']._serialized_end=1650
+  _globals['_LISTREQUEST']._serialized_start=1652
+  _globals['_LISTREQUEST']._serialized_end=1725
+  _globals['_DOCUMENT']._serialized_start=1728
+  _globals['_DOCUMENT']._serialized_end=2252
+  _globals['_LISTRESPONSE']._serialized_start=2254
+  _globals['_LISTRESPONSE']._serialized_end=2356
+  _globals['_CREATEDOCUMENTMETADATA']._serialized_start=2359
+  _globals['_CREATEDOCUMENTMETADATA']._serialized_end=2624
+  _globals['_CREATEDOCUMENTREQUEST']._serialized_start=2626
+  _globals['_CREATEDOCUMENTREQUEST']._serialized_end=2747
+  _globals['_CREATEDOCUMENTRESPONSE']._serialized_start=2749
+  _globals['_CREATEDOCUMENTRESPONSE']._serialized_end=2796
+  _globals['_GETJOBREQUEST']._serialized_start=2798
+  _globals['_GETJOBREQUEST']._serialized_end=2836
+  _globals['_GETJOBRESPONSE']._serialized_start=2839
+  _globals['_GETJOBRESPONSE']._serialized_end=3053
+  _globals['_DELETEDOCUMENTREQUEST']._serialized_start=3055
+  _globals['_DELETEDOCUMENTREQUEST']._serialized_end=3098
+  _globals['_DELETEDOCUMENTRESPONSE']._serialized_start=3100
+  _globals['_DELETEDOCUMENTRESPONSE']._serialized_end=3124
+  _globals['_UPDATETAGSREQUEST']._serialized_start=3126
+  _globals['_UPDATETAGSREQUEST']._serialized_end=3185
+  _globals['_UPDATETAGSRESPONSE']._serialized_start=3187
+  _globals['_UPDATETAGSRESPONSE']._serialized_end=3207
+  _globals['_KNOWLEDGE']._serialized_start=3337
+  _globals['_KNOWLEDGE']._serialized_end=3944
 # @@protoc_insertion_point(module_scope)

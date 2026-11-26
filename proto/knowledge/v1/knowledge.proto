@@ -48,7 +48,24 @@ message SearchResult {
 
 message SearchResponse {
   repeated SearchResult results = 1;
+  // Mirrors diagnostics.reranked for older callers.
   bool reranked = 2;
+  SearchDiagnostics diagnostics = 3;
+}
+
+// Compact retrieval funnel for observation and evaluation. Never widens the
+// text channel handed to the model.
+message SearchDiagnostics {
+  // Keyword and vector route sizes before fusion.
+  uint32 bm25_hits = 1;
+  uint32 vec_hits = 2;
+  // Candidates after reciprocal rank fusion.
+  uint32 fused_hits = 3;
+  bool reranked = 4;
+  // Empty when reranking succeeded or was not attempted; otherwise a stable
+  // reason code: disabled, unconfigured, timeout, busy, unauthorized,
+  // forbidden, upstream_error or invalid_response.
+  string degrade_reason = 5;
 }
 
 message DocumentChunk {

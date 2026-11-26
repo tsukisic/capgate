@@ -116,9 +116,17 @@ def database_url():
 
 
 class FakeGateway:
+    """Embedding and rerank callbacks served from one test HTTP server.
+
+    ``respond`` keeps answering /v1/embeddings and ``rerank_respond`` answers
+    /v1/rerank, which defaults to the 404 a gateway without the capability
+    returns, so searches degrade to the fused order unless a test opts in.
+    """
+
     def __init__(self):
         self.requests = []
         self.respond = self.success
+        self.rerank_respond = self.unconfigured
 
     @staticmethod
     def success(body, dimensions=1024):
@@ -134,6 +142,28 @@ class FakeGateway:
             },
         )
 
+    @staticmethod
+    def unconfigured(_body):
+        return 404, {}, {"error": {"code": "model_not_found"}}
+
+    @staticmethod
+    def ranking(*indexes):
+        """Answer /v1/rerank with descending scores in the given order."""
+
+        def respond(body):
+            return (
+                200,
+                {},
+                {
+                    "results": [
+                        {"index": index, "relevance_score": 1 - 0.1 * rank}
+                        for rank, index in enumerate(indexes)
+                    ]
+                },
+            )
+
+        return respond
+
 
 @pytest.fixture
 def gateway():
@@ -143,8 +173,17 @@ def gateway():
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             gateway.requests.append((self.path, self.headers, body))
-            status, headers, result = gateway.respond(body)
-            data = json.dumps(result).encode()
+            respond = (
+                gateway.rerank_respond if self.path == "/v1/rerank" else gateway.respond
+            )
+            status, headers, result = respond(body)
+            data = (
+                result.encode()
+                if isinstance(result, str)
+                else result
+                if isinstance(result, bytes)
+                else json.dumps(result).encode()
+            )
             self.send_response(status)
             for key, value in headers.items():
                 self.send_header(key, value)

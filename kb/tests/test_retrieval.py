@@ -1,15 +1,22 @@
 import asyncio
 import json
+import time
+from contextlib import closing
+from dataclasses import replace
 from threading import Event
 
 import grpc
+import httpx
 import psycopg
 import pytest
 from knowledge.v1 import knowledge_pb2 as pb
+from knowledge.v1 import knowledge_pb2_grpc
 from test_ingest import DONE, FAILED, terminal, upload
 
 from kb_service import retrieval
 from kb_service.embeddings import Embeddings
+from kb_service.rerank import Rerank, RerankError
+from kb_service.server import create_server
 
 MODEL = "BAAI/bge-m3"
 VECTOR = json.dumps([1] + [0] * 1023)
@@ -121,17 +128,276 @@ async def test_search_limits_each_route_after_visibility(client, settings, gatew
     assert body == {"model": "embed-default", "input": ["redis recovery"]}
 
 
-async def test_search_uses_clean_jieba_terms_and_conjunction(client, settings):
+async def test_search_matches_any_clean_term_instead_of_all(client, settings):
     async with await psycopg.AsyncConnection.connect(settings.database_url) as db:
         for i, body in enumerate(
             ("缓存 恢复", "缓存 告警", "some space", "+！", "缓存 恢复！")
         ):
             document = await seed_document(db, f"{i}.md")
             await seed_version(db, document, [block(body)], model="old")
+    # Every alphanumeric term is its own alternative: 缓存 alone now recalls
+    # the 告警 document instead of zeroing the keyword route.
     result = await client("Search", search_request("缓存 +  恢复："))
-    assert {r.chunk.uri for r in result.results} == {"kb://0.md", "kb://4.md"}
+    assert {r.chunk.uri for r in result.results} == {
+        "kb://0.md",
+        "kb://1.md",
+        "kb://4.md",
+    }
+    assert result.diagnostics.bm25_hits == 3
+    assert result.diagnostics.vec_hits == 0
+    # Punctuation-only queries skip BM25 and never reach the rerank callback.
     result = await client("Search", search_request("：！？"))
     assert not result.results
+    assert result.diagnostics == pb.SearchDiagnostics()
+
+
+async def test_search_filters_stopwords_and_falls_back_when_all_are_noise(
+    client, settings
+):
+    async with await psycopg.AsyncConnection.connect(settings.database_url) as db:
+        noise = await seed_document(db, "noise.md")
+        await seed_version(db, noise, [block("什么 是 的 了")], model="old")
+        signal = await seed_document(db, "signal.md")
+        await seed_version(db, signal, [block("redis recovery")], model="old")
+
+    # 什么/是 are dropped, so the question only recalls the Redis document.
+    result = await client("Search", search_request("什么是 redis？"))
+    assert [r.chunk.uri for r in result.results] == ["kb://signal.md"]
+    assert result.diagnostics.bm25_hits == 1
+
+    # A query made only of stopwords keeps its alphanumeric tokens instead of
+    # silently losing the keyword route.
+    result = await client("Search", search_request("的 了"))
+    assert [r.chunk.uri for r in result.results] == ["kb://noise.md"]
+    assert result.diagnostics.bm25_hits == 1
+
+
+async def test_search_mixed_chinese_english_question_recalls_english_chunk(
+    client, settings
+):
+    gin = (
+        "# Gin\n\n## Handlers\n\n"
+        "A handler is a function with the signature func(*gin.Context).\n"
+        "The standard library handler uses http.ResponseWriter.\n"
+    )
+    async with await psycopg.AsyncConnection.connect(settings.database_url) as db:
+        document = await seed_document(db, "notes/gin.md")
+        await seed_version(db, document, [block(gin)], model="old")
+
+    # A natural question mixes keywords with question words; the conjunction
+    # operator used to return nothing because of 的/和/有/什么.
+    result = await client(
+        "Search", search_request("gin 的 handler 接口和标准库有什么区别?")
+    )
+    assert [r.chunk.uri for r in result.results] == ["kb://notes/gin.md"]
+    assert result.diagnostics.bm25_hits == 1
+
+
+async def test_rerank_reorders_fused_candidates_and_reports_diagnostics(
+    client, settings, gateway
+):
+    async with await psycopg.AsyncConnection.connect(settings.database_url) as db:
+        first = await seed_document(db, "a.md")
+        await seed_version(db, first, [block("redis recovery setex")], model="old")
+        second = await seed_document(db, "b.md")
+        await seed_version(db, second, [block("redis recovery expire")], model="old")
+    gateway.rerank_respond = gateway.ranking(1, 0)
+
+    result = await client("Search", search_request())
+    assert [r.chunk.uri for r in result.results] == ["kb://b.md", "kb://a.md"]
+    assert result.reranked and result.diagnostics.reranked
+    assert result.diagnostics.degrade_reason == ""
+    assert (result.diagnostics.bm25_hits, result.diagnostics.vec_hits) == (2, 0)
+    assert result.diagnostics.fused_hits == 2
+    path, headers, body = gateway.requests[-1]
+    assert path == "/v1/rerank"
+    assert headers["Authorization"] == f"Bearer {settings.service_token}"
+    assert headers["X-Parent-Request-Id"] == "parent-search"
+    assert "X-On-Behalf-Of" not in headers
+    assert body == {
+        "model": "rerank-default",
+        "query": "redis recovery",
+        "documents": [
+            "Recovery\nredis recovery setex",
+            "Recovery\nredis recovery expire",
+        ],
+    }
+    # Scores stay the reciprocal rank fusion values.
+    assert [r.chunk_start for r in result.results] == [0, 0]
+
+
+@pytest.mark.parametrize(
+    ("respond", "reason"),
+    [
+        (lambda _: (404, {}, {"error": {"code": "model_not_found"}}), "unconfigured"),
+        (lambda _: (500, {}, {"error": {"code": "upstream_error"}}), "upstream_error"),
+        (lambda _: (429, {}, {}), "busy"),
+        (lambda _: (401, {}, {}), "unauthorized"),
+        (lambda _: (403, {}, {}), "forbidden"),
+        (lambda _: (200, {}, "not json"), "invalid_response"),
+        (
+            lambda _: (
+                200,
+                {},
+                {
+                    "results": [
+                        {"index": 0, "relevance_score": 1},
+                        {"index": 0, "relevance_score": 0},
+                    ]
+                },
+            ),
+            "invalid_response",
+        ),
+        (
+            lambda _: (200, {}, {"results": [{"index": 5, "relevance_score": 1}]}),
+            "invalid_response",
+        ),
+        (
+            lambda _: (200, {}, {"results": [{"index": 0, "relevance_score": None}]}),
+            "invalid_response",
+        ),
+        (
+            lambda _: (
+                200,
+                {},
+                {"results": [{"index": 0, "relevance_score": float("nan")}]},
+            ),
+            "invalid_response",
+        ),
+        (lambda _: (200, {}, {"results": []}), "invalid_response"),
+    ],
+)
+async def test_rerank_failures_degrade_to_the_fused_order(
+    client, settings, gateway, respond, reason
+):
+    async with await psycopg.AsyncConnection.connect(settings.database_url) as db:
+        first = await seed_document(db, "a.md")
+        await seed_version(db, first, [block("redis recovery a")], model="old")
+        second = await seed_document(db, "b.md")
+        await seed_version(db, second, [block("redis recovery b")], model="old")
+    gateway.rerank_respond = respond
+
+    result = await client("Search", search_request())
+    assert [r.chunk.uri for r in result.results] == ["kb://a.md", "kb://b.md"]
+    assert not result.reranked
+    assert not result.diagnostics.reranked
+    assert result.diagnostics.degrade_reason == reason
+    assert result.diagnostics.fused_hits == 2
+
+
+async def test_rerank_disabled_skips_the_gateway_callback(settings, gateway):
+    async with await psycopg.AsyncConnection.connect(settings.database_url) as db:
+        document = await seed_document(db, "redis.md")
+        await seed_version(db, document, [block("redis recovery")], model="old")
+    server = create_server(replace(settings, rerank_enabled=False))
+    port = server.add_insecure_port("127.0.0.1:0")
+    await server.start()
+    try:
+        async with grpc.aio.insecure_channel(f"127.0.0.1:{port}") as channel:
+            stub = knowledge_pb2_grpc.KnowledgeStub(channel)
+            result = await stub.Search(
+                search_request(),
+                metadata=(("authorization", f"Bearer {settings.service_token}"),),
+                timeout=5,
+            )
+            empty = await stub.Search(
+                search_request("：！？"),
+                metadata=(("authorization", f"Bearer {settings.service_token}"),),
+                timeout=5,
+            )
+    finally:
+        await server.stop(grace=None)
+
+    assert [path for path, _, _ in gateway.requests] == [
+        "/v1/embeddings",
+        "/v1/embeddings",
+    ]
+    assert [r.chunk.uri for r in result.results] == ["kb://redis.md"]
+    assert not result.reranked
+    assert result.diagnostics.degrade_reason == "disabled"
+    assert not empty.results
+    assert empty.diagnostics.degrade_reason == ""
+
+
+async def test_rerank_reserves_a_deadline_slice_for_loading(settings, gateway):
+    gateway.rerank_respond = lambda _: (
+        200,
+        {},
+        {"results": [{"index": 0, "relevance_score": 1}]},
+    )
+    async with httpx.AsyncClient(trust_env=False, timeout=None) as client:
+        rerank = Rerank(client, settings)
+        # Less than the reserved slice remains, so the callback is skipped.
+        with pytest.raises(RerankError) as error:
+            await rerank.order(
+                "q", ["d"], "parent", asyncio.get_running_loop().time() + 0.2
+            )
+        assert error.value.reason == "timeout"
+        assert not gateway.requests
+
+        def slow(_body):
+            time.sleep(0.8)
+            return 200, {}, {"results": [{"index": 0, "relevance_score": 1}]}
+
+        gateway.rerank_respond = slow
+        with pytest.raises(RerankError) as error:
+            await rerank.order(
+                "q", ["d"], "parent", asyncio.get_running_loop().time() + 1.0
+            )
+        assert error.value.reason == "timeout"
+
+
+async def test_loading_drops_candidates_made_stale_during_the_rerank_call(
+    client, settings, gateway
+):
+    async with await psycopg.AsyncConnection.connect(settings.database_url) as db:
+        switched = await seed_document(db, "a-switched.md")
+        await seed_version(db, switched, [block("redis recovery old")], model="old")
+        new = await seed_version(
+            db,
+            switched,
+            [block("redis recovery new")],
+            seq=2,
+            active=False,
+            model="old",
+        )
+        deleted = await seed_document(db, "b-deleted.md")
+        await seed_version(db, deleted, [block("redis recovery deleted")], model="old")
+        kept = await seed_document(db, "c-kept.md")
+        await seed_version(db, kept, [block("redis recovery kept")], model="old")
+
+    def publish(body):
+        # Runs between the recall and loading transactions, exactly where the
+        # external rerank call sits.
+        with closing(psycopg.connect(settings.database_url)) as db:
+            db.execute(
+                "UPDATE kb.documents SET active_version_id = %s WHERE id = %s",
+                (new, switched),
+            )
+            db.execute(
+                "UPDATE kb.documents SET deleted_at = now() WHERE id = %s", (deleted,)
+            )
+            db.commit()
+        return (
+            200,
+            {},
+            {
+                "results": [
+                    {"index": index, "relevance_score": 1 - 0.1 * index}
+                    for index in range(len(body["documents"]))
+                ]
+            },
+        )
+
+    gateway.rerank_respond = publish
+    result = await client("Search", search_request(top_k=3))
+    assert [r.chunk.uri for r in result.results] == ["kb://c-kept.md"]
+    assert result.reranked
+    assert result.diagnostics.fused_hits == 3
+    assert (
+        result.diagnostics.bm25_hits,
+        result.diagnostics.vec_hits,
+    ) == (3, 0)
 
 
 async def test_failed_upload_keeps_search_and_grep_on_previous_version(
@@ -148,43 +414,6 @@ async def test_failed_upload_keeps_search_and_grep_on_previous_version(
     (line,) = (await client("Grep", pb.GrepRequest(pattern="E123", scope=path))).matches
     assert hit.version_seq == line.version_seq == 1
     assert line.line == "redis recovery E123"
-
-
-async def test_search_recall_and_loading_share_snapshot(client, settings, monkeypatch):
-    async with await psycopg.AsyncConnection.connect(settings.database_url) as db:
-        document = await seed_document(db, "redis.md")
-        old = await seed_version(
-            db, document, [block("redis recovery old"), block("\nold neighbor")]
-        )
-        new = await seed_version(
-            db, document, [block("redis recovery new")], seq=2, active=False
-        )
-
-    execute = psycopg.AsyncCursor.execute
-
-    async def publish_then_load(cursor, sql, *args, **kwargs):
-        if sql == retrieval.LOAD_CHUNKS:
-            async with await psycopg.AsyncConnection.connect(
-                settings.database_url
-            ) as publisher:
-                await publisher.execute(
-                    "UPDATE kb.documents SET active_version_id = %s WHERE id = %s",
-                    (new, document),
-                )
-                await publisher.execute(
-                    "DELETE FROM kb.chunks WHERE version_id = %s", (old,)
-                )
-        return await execute(cursor, sql, *args, **kwargs)
-
-    monkeypatch.setattr(psycopg.AsyncCursor, "execute", publish_then_load)
-    (hit,) = (await client("Search", search_request())).results
-    assert hit.chunk.text == "redis recovery old\nold neighbor"
-    assert hit.version_seq == 1
-    with pytest.raises(grpc.aio.AioRpcError) as error:
-        await client(
-            "Read", pb.ReadRequest(uri=hit.chunk.uri, version_seq=hit.version_seq)
-        )
-    assert error.value.code() == grpc.StatusCode.FAILED_PRECONDITION
 
 
 async def test_load_prefers_hit_then_merges_neighbors_and_truncated_hit_can_be_read(
@@ -266,11 +495,17 @@ async def test_search_retries_after_ingest_releases_one_slot(
     result = await call
     assert len(result.results) == 1
     assert (await terminal(client, job)).state == DONE
-    assert [h["X-Parent-Request-Id"] for _, h, _ in gateway.requests] == [
-        "parent-upload",
-        "parent-search",
-        "parent-search",
-    ]
+    assert [
+        headers["X-Parent-Request-Id"]
+        for path, headers, _ in gateway.requests
+        if path == "/v1/embeddings"
+    ] == ["parent-upload", "parent-search", "parent-search"]
+    # The degraded rerank still runs once over the fused candidates.
+    assert [
+        headers["X-Parent-Request-Id"]
+        for path, headers, _ in gateway.requests
+        if path == "/v1/rerank"
+    ] == ["parent-search"]
 
 
 async def test_search_deadline_retry_exhaustion_and_cancel(

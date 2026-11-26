@@ -10,6 +10,7 @@ from .auth import AUTH_MODE_API_KEY, AUTH_MODE_SINGLE_USER, parse_public_key_map
 DEFAULT_CLEANUP_RETENTION_SECONDS = 7 * 24 * 60 * 60
 DEFAULT_CLEANUP_INTERVAL_SECONDS = 60 * 60
 DEFAULT_SEARCH_MAX_CHARS = 6000
+DEFAULT_RERANK_MODEL = "rerank-default"
 
 
 def parser_memory_limit_bytes() -> int:
@@ -62,6 +63,17 @@ def positive_integer(name: str, default: int, maximum: int = 2**31 - 1) -> int:
     return value
 
 
+def boolean_env(name: str, default: bool) -> bool:
+    value = os.getenv(name, "").strip().lower()
+    if not value:
+        return default
+    if value in ("1", "true", "yes"):
+        return True
+    if value in ("0", "false", "no"):
+        return False
+    raise SystemExit(f"{name} must be true or false")
+
+
 def parse_auth_mode(raw: str) -> str:
     mode = raw.strip() or AUTH_MODE_SINGLE_USER
     if mode not in (AUTH_MODE_SINGLE_USER, AUTH_MODE_API_KEY):
@@ -81,6 +93,10 @@ class Settings:
     search_max_chars: int = DEFAULT_SEARCH_MAX_CHARS
     auth_mode: str = AUTH_MODE_SINGLE_USER
     delegation_public_keys: dict[str, Ed25519PublicKey] = field(default_factory=dict)
+    # Reranking is best effort; a missing gateway capability only degrades the
+    # order of the fused candidates and never fails the search.
+    rerank_model: str = DEFAULT_RERANK_MODEL
+    rerank_enabled: bool = True
 
     def validate_auth(self) -> None:
         if self.auth_mode not in (AUTH_MODE_SINGLE_USER, AUTH_MODE_API_KEY):
@@ -120,6 +136,9 @@ class Settings:
                 ),
                 auth_mode=auth_mode,
                 delegation_public_keys=public_keys,
+                rerank_model=os.getenv("KB_RERANK_MODEL", "").strip()
+                or DEFAULT_RERANK_MODEL,
+                rerank_enabled=boolean_env("KB_RERANK_ENABLED", True),
             )
             settings.validate_auth()
             return settings
