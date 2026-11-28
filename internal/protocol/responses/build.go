@@ -8,8 +8,9 @@ import (
 )
 
 type upstreamRequest struct {
-	Model        string             `json:"model"`
-	Instructions string             `json:"instructions,omitempty"`
+	Model          string             `json:"model"`
+	PromptCacheKey string             `json:"prompt_cache_key,omitempty"`
+	Instructions   string             `json:"instructions,omitempty"`
 	Input        []inputItem        `json:"input"`
 	Tools        []tool             `json:"tools,omitempty"`
 	ToolChoice   json.RawMessage    `json:"tool_choice,omitempty"`
@@ -27,7 +28,7 @@ type upstreamReasoning struct {
 }
 
 func Build(r ir.Request) ([]byte, error) {
-	w := upstreamRequest{Model: r.Model, Stream: r.Stream, Input: []inputItem{}, MaxTokens: r.MaxTokens, Temperature: r.Temperature, TopP: r.TopP, Parallel: r.ParallelToolCalls}
+	w := upstreamRequest{Model: r.Model, PromptCacheKey: r.PromptCacheKey, Stream: r.Stream, Input: []inputItem{}, MaxTokens: r.MaxTokens, Temperature: r.Temperature, TopP: r.TopP, Parallel: r.ParallelToolCalls}
 	var instructions []string
 	for _, m := range r.Messages {
 		if m.Role == ir.RoleSystem {

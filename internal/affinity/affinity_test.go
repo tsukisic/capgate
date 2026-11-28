@@ -24,6 +24,17 @@ func TestKeyPriority(t *testing.T) {
 	if got := Key("", "", ""); got != "" {
 		t.Fatalf("got %q, want empty", got)
 	}
+
+	called := false
+	if got := KeyFunc("cache-k", "", func() string { called = true; return "fp" }); got != "pck:cache-k" || called {
+		t.Fatalf("KeyFunc should not invoke fingerprint when prompt_cache_key is set: got=%q called=%v", got, called)
+	}
+	if got := KeyFunc("", "trace-1", func() string { called = true; return "fp" }); got != "trace:trace-1" || called {
+		t.Fatalf("KeyFunc should not invoke fingerprint when trace_id is set: got=%q called=%v", got, called)
+	}
+	if got := KeyFunc("", "", func() string { called = true; return "fp" }); got != "fp:fp" || !called {
+		t.Fatalf("KeyFunc should invoke fingerprint when explicit keys are empty: got=%q called=%v", got, called)
+	}
 }
 
 func TestReorderPreservesFallbackOrder(t *testing.T) {
@@ -88,6 +99,29 @@ func TestRedisStoreCrossInstanceAndFailOpen(t *testing.T) {
 	// Different consumer must be isolated.
 	if _, ok := gwB.Lookup(t.Context(), "c2", "chat-default", "trace:t1"); ok {
 		t.Fatal("expected consumer isolation")
+	}
+
+	// Global MaxEntries must evict the oldest entries atomically under noeviction.
+	bounded := New(rdb, Config{TTL: 2 * time.Minute, MaxEntries: 2}, nil)
+	bounded.Remember(t.Context(), "c1", "chat-default", "trace:k1", Target{Upstream: "u1", Model: "m1"})
+	time.Sleep(5 * time.Millisecond)
+	bounded.Remember(t.Context(), "c1", "chat-default", "trace:k2", Target{Upstream: "u2", Model: "m2"})
+	time.Sleep(5 * time.Millisecond)
+	bounded.Remember(t.Context(), "c1", "chat-default", "trace:k3", Target{Upstream: "u3", Model: "m3"})
+
+	lruCount, err := rdb.ZCard(t.Context(), redisLRUKey).Result()
+	if err != nil || lruCount != 2 {
+		t.Fatalf("redis lru cardinality = %d (err=%v), want 2", lruCount, err)
+	}
+	valCount, err := rdb.HLen(t.Context(), redisValKey).Result()
+	if err != nil || valCount != 2 {
+		t.Fatalf("redis val hash len = %d (err=%v), want 2", valCount, err)
+	}
+	if _, ok := bounded.Lookup(t.Context(), "c1", "chat-default", "trace:t1"); ok {
+		t.Fatal("expected oldest entry trace:t1 to be evicted")
+	}
+	if got, ok := bounded.Lookup(t.Context(), "c1", "chat-default", "trace:k3"); !ok || got.Upstream != "u3" {
+		t.Fatalf("expected newest entry trace:k3 retained, got %+v %v", got, ok)
 	}
 
 	// Unreachable Redis must fail open without error/panic.

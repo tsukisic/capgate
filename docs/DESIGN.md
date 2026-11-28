@@ -173,7 +173,7 @@ Chat 的 `max_tokens` 与 `max_completion_tokens` 都映射到 MaxTokens，同�
 - **首个有效内容**：第一个 `EventTextDelta`、`EventReasoningDelta` 或 `EventToolCallStart` 事件。两条路径共用字节暂存：跨协议事件直接交给客户端编码器，编码后的响应头与字节保留在网关；确认首个有效内容后先提交暂存，再实时输出。首个有效内容之前失败可换候选。同协议路径暂存响应头和原始行，非流式路径读取完整正文后再提交。
 - **计量**：只读 `EventUsage` 事件。
 - **断流**：首个有效内容提交后，缺少协议终止帧的 EOF、空闲超时、行或帧超限、上游错误事件、整体 deadline 与停机取消，统一由候选交付收口调用客户端协议的错误帧写出接口，随后 Flush 并关闭。Chat 写 `data: {"error":{"message":...,"type":"gateway_error","code":...}}`，省略 `[DONE]`；Responses 写 `response.failed`，response 的 status 为 failed 并携带 error，沿用编码器的 sequence_number，已打开的 output item 保持当前状态。同协议在原始字节之后追加错误帧，并跟踪上游 Responses 的 response ID 与序号；跨协议沿用当前客户端编码器。客户端断开时停止写出。
-- **语义总线横切能力**：`ir.Request` 提供协议无关的前缀指纹（`AffinityFingerprint`，基于系统提示、工具定义与首条用户消息）、工具循环状态识别（`InToolLoop`）及图文分离的输入 token 预估（`EstimateInputTokens`，图片固定视觉预算避免 base64 膨胀误杀准入）；`ir.Event` 同时驱动流式 `kb://` 引用提取（`observe.CitationExtractor`）。
+- **语义总线横切能力**：`ir.Request` 提供协议无关的前缀指纹（`AffinityFingerprint`，基于系统提示、工具定义与首条用户消息）、工具循环状态识别（`InToolLoop`）及图文分离的输入 token 预估（`EstimateInputTokensWithRaw`，图片固定视觉预算避免 base64 膨胀误杀准入，同时以剔除图片 URL 字节后的原始正文下界兜底同协议透传字段）；`ir.Event` 同时驱动流式 `kb://` 引用提取（`observe.CitationExtractor`）。
 
 客户端协议和上游协议相同时，原始字节直接转发，解码器旁路运行，只用来判断首个有效内容、读取 usage、识别正常结束与上游错误；旁路解码不了的帧照常转发，观察只跳过这一帧。
 
@@ -213,7 +213,7 @@ Command Code 的 deepseek/deepseek-v4-flash 接受任意名称 custom 工具：e
 - instructions 作为 system 消息；字符串 input 作为 user 消息。message 的 developer/system 归一到 system，input_text/output_text 和 input_image 映射到文本及图片 Part。
 - 连续 function_call/custom_tool_call 归入同一 assistant 消息；call_id 对应 tool_call_id。custom 历史 input 封装为单字符串参数 input，工具结果转换为 tool 消息。两种协议解析工具结果时，只含图片的结果都先补一个空文本结果，调用标识由它携带（[ToolResultParts](../internal/protocol/ir/ir.go)）；构建上游请求时空文本块保留 `text` 字段。
 - function 工具保留名称、描述、schema 和 strict；custom 工具转换为单 input 字符串参数的 function，原描述及 format 加入工具描述，调用编码回 custom_tool_call。参数到齐后不是完整的 `{"input": ...}` 对象（例如上游在输出上限处截断）时，该 custom_tool_call 以 incomplete 状态和空 input 输出，响应状态仍由结束原因决定。
-- model、stream、max_output_tokens、temperature、top_p、parallel_tool_calls、tool_choice、reasoning.effort 映射到 IR。跨协议时 store 固定为 false，include、prompt_cache_key、client_metadata 和其他未知顶层字段丢弃；同协议保留原始字段，仅替换 model 并强制 store:false。
+- model、stream、max_output_tokens、temperature、top_p、parallel_tool_calls、tool_choice、reasoning.effort、prompt_cache_key 映射到 IR（跨协议时保留非空 `prompt_cache_key`，store 固定为 false，include、client_metadata 和其他未知顶层字段丢弃；同协议保留原始字段，仅替换 model 并强制 store:false）。
 - previous_response_id 和内置工具（web_search、file_search 等），以及未知工具、item、content 类型返回 400 unsupported_feature。请求字段类型错误返回 400。
 - reasoning input item 丢弃。Codex 回传的可读 summary 在真实多轮工具任务中丢弃后正常完成，保持无状态历史规则。
 
@@ -226,7 +226,7 @@ Command Code 的 deepseek/deepseek-v4-flash 接受任意名称 custom 工具：e
 ### 4.3 回退规则 [0.3.0；分布式租约 v1.2]
 
 - 能力声明有序候选，每个候选引用一个上游并指定模型；被引用的上游声明协议（`chat | responses`）。[候选调度](../internal/proxy/dispatch.go) 按顺序为每次尝试构造正文和选择协议路径，最多发起三次尝试，共用请求的整体时限。
-- **软前缀缓存亲和（Soft Prompt-Cache Affinity）**：多候选 Chat/Responses 能力在调度前由 [亲和存储](../internal/affinity/affinity.go) 按 `prompt_cache_key > trace_id > ir.Request.AffinityFingerprint()` 解析亲和键（单机使用有界内存 LRU，配置 Redis 时复用 `aff:{cid}:<hash>` 跨实例共享，TTL 5 分钟，fail-open）。命中时仅将上次成功交付的 `(upstream, model)` 置顶为第一候选，其余候选保持原序作为兜底；满载或失败仍按既定回退规则切换，旁路 `TurnPayload` 记录 `affinity_hit` 与 `in_tool_loop`。
+- **软前缀缓存亲和（Soft Prompt-Cache Affinity）**：多候选 Chat/Responses 能力在调度前由 [亲和存储](../internal/affinity/affinity.go) 惰性按 `prompt_cache_key > trace_id > ir.Request.AffinityFingerprint()` 解析亲和键（仅在显式键均为空时计算前缀指纹；单机使用有界内存 LRU，配置 Redis 时以共享 `{global}` hash tag 的 `aff:{global}:lru` + `aff:{global}:val` 经 Lua 脚本执行全局硬容量 4096 条 LRU 淘汰与 5 分钟 TTL，独立 500ms 短 socket 超时且严格 fail-open，杜绝在 `noeviction` 下耗尽准入 Redis 内存）。命中时仅将上次成功交付的 `(upstream, model)` 置顶为第一候选，其余候选保持原序作为兜底；满载或失败仍按既定回退规则切换，旁路 `TurnPayload` 记录 `affinity_hit` 与 `in_tool_loop`。
 - [暂存与提交](../internal/proxy/buffer.go) 在候选之间隔离响应头和正文。流式在首个有效内容处提交；非流式在整包就绪后交付。同协议的角色帧、空内容和纯 usage 帧可在首个有效内容前暂存；成功结束时，即使只有元数据也交付响应。
 - [尝试分类](../internal/call/call.go) 统一驱动回退和记账。首个有效内容前的连接失败、响应头超时、429、5xx、提前 EOF、空闲超时、行或帧超限、缺失上游密钥记为 `retryable_error`，候选循环继续。400/401/403/404 等不可重试的上游 HTTP 错误记为 `fatal_error`，直接交付该错误。整体 deadline、客户端取消和停机结束候选遍历。
 - 流式有效内容已提交或非流式整包已就绪后停止回退。中断记为 `broken_after_output`，已提交的流按 §4.1 写客户端协议的错误帧。已报告的 usage 保留，缺失时记 `unknown`。客户端断开会取消上游请求，账本记录 `client_canceled` 与 `canceled`。
@@ -352,7 +352,7 @@ pi 1.5.2 和 Codex CLI 0.171.0 使用独立配置及 Bearer 认证连接 go-sdk 
 | `SearchResponse` | `results` 是按排名返回的装载段落，`reranked` 标记是否经过重排；v1.3 增加紧凑 `SearchDiagnostics`（`bm25_hits`、`vec_hits`、`fused_hits`、`reranked`、`degrade_reason`）。 |
 | `SearchResult` | `chunk` 复用 `DocumentChunk` 表示整段，包含 `uri`、`heading_path`、`text`、`page_start`/`page_end`、`chunk_start`/`chunk_end`、`hit_chunk`、`score`、`truncated`、`version_seq`。 |
 | `GrepRequest` / `GrepResponse` | 字面或简单正则匹配，最多 50 条，含 `uri`、`hit_chunk`、`line`、`version_seq`。 |
-| `ReadRequest` / `ReadResponse` | 无片段 `uri`、`from_chunk`、`max_chars`、可选 `version_seq`（过期返回 `FAILED_PRECONDITION`）与可选 `outline` 标志（为 `true` 时通过单条只读窗口 SQL 聚合连续 `heading_path` 返回章节到块/页码区间的 `OutlineEntry` 列表，零数据库迁移）。 |
+| `ReadRequest` / `ReadResponse` | 无片段 `uri`、`from_chunk`、`max_chars`、可选 `version_seq`（过期返回 `FAILED_PRECONDITION`）与可选 `outline` 标志（为 `true` 时在统一检索 `deadline` 与 `statement_timeout` 约束下通过单条只读窗口 SQL 聚合连续 `heading_path` 返回章节到块/页码区间的 `OutlineEntry` 列表，单页上限 200 条 / 256 KiB 并以 `next_chunk` + `version_seq` 续读，零数据库迁移）。 |
 
 Search 和 Grep 的 RPC `uri` 均为无片段的文档 URI。网关用零基 `hit_chunk` 拼出模型引用 `kb://<path>#chunk-N`。v1.0 网关为检索类调用设置 15 秒时限，知识库换算为单调时钟总 deadline 统一约束 HTTP 回调、退避与数据库查询。
 
@@ -427,7 +427,7 @@ API Key 明文仅在签发时返回，数据库保存 SHA-256 摘要和供识别
 
 **`/v1 × /mcp` 联合观测闭环 [v1.3]**：
 - **工具交付记录**：每次 MCP 工具调用（含单 POST 批处理）写入 `(project, request_id, tool_call_id, path, version, delivered_range, truncated)` 及 `SearchDiagnostics` 漏斗摘要，以网关已发出层为诚实口径（不依赖外部客户端额外上报）。
-- **引用可追溯提取**：复用 Chat/Responses 解码出的可见文本事件（流式与非流式共用同一提取器，每个 candidate 独立收集，仅发布最终交付候选，排除 reasoning、工具参数与失败回退候选），兼容含空格合法路径，优先与本次 Trace 此前已交付的规范 `kb://` 句柄匹配，细分状态为 `精确到块 / 仅文档 / 未交付`。纯代码聚合计算**引用可追溯率 / 未交付引用率**、重复检索次数与按父请求拆分的端到端成本（`llm_cost`、`retrieval_subcall_cost` 与 `ingest_subcall_cost`，避免同 Trace 下入库嵌入污染检索成本），不将句柄比对夸大为事实幻觉判定。
+- **引用可追溯提取**：复用 Chat/Responses 解码出的可见文本事件（流式与非流式共用同一提取器，每个 candidate 独立收集，仅发布最终交付候选，排除 reasoning、工具参数与失败回退候选），兼容含空格合法路径，优先与本次 Trace 此前已交付的规范 `kb://` 句柄匹配，细分状态为 `精确到块 / 仅文档 / 未交付`。纯代码聚合计算**引用可追溯率 / 未交付引用率**、重复检索次数与按父请求拆分的端到端成本（`llm_cost`、检索工具父请求下的 `retrieval_subcall_cost` 与入库/保存父请求下的 `ingest_subcall_cost`，无父请求的独立 `/v1/embeddings` 与 `/v1/rerank` 仅计入 `total_cost`），不将句柄比对夸大为事实幻觉判定。
 - **缓存命中观测**：按实际交付的 `candidate/model` 统计供应商报告的 `cached_tokens` 命中率与字段缺失率（不做输入桶构成估算）。
 
 v1.2 完整结算流程的写入时机：
@@ -492,7 +492,8 @@ rl:{cid}             HASH   tokens, ts                                      TPM 
 ent:{cid}            STRING 权益 JSON（带 version），TTL 10min ± 抖动
 ent:wm:{scope}       STRING 单调版本水位（consumer:{cid} / plan:{pid} / key:{sha256}，保留期 ≥ L2 TTL，防删空后旧读回填）
 key:{sha256}         STRING 鉴权摘要（含 entitlement_epoch）或 none（不存在），TTL 60s（配合 key:neg:lru 容量有界）
-aff:{cid}:{hash}     STRING 软前缀缓存亲和目标（upstream\0model），TTL 5min（fail-open 性能提示，不参与准入安全边界）
+aff:{global}:lru     ZSET   软前缀缓存亲和全局有界 LRU（member=hash(cid,cap,key), score=到期 ms），上限 4096 条
+aff:{global}:val     HASH   软前缀缓存亲和目标（field=member → upstream\0model），与 lru 同 slot 原子淘汰，TTL 5min（fail-open）
 ```
 
 `{cid}` 是 hash tag：同一消费者的租约、TPM 和钱包落在同一个 slot，准入脚本可以原子操作三者，迁到 Redis Cluster 同样成立。上游租约按另一个 slot 单独获取。钱包 `version` 与权益版本水位独立定义，互不混淆。
@@ -503,7 +504,7 @@ aff:{cid}:{hash}     STRING 软前缀缓存亲和目标（upstream\0model），T
 
 由 [`admit.lua`](../internal/admission/lua/admit.lua) 原子操作 `lease:c:{cid}`、`rl:{cid}`、`wal:{cid}`：依次清理过期租约并校验并发上限（`consumer_concurrency`）、校验并推算 TPM 令牌桶（`tpm_exceeded` 及需等待毫秒数）、在 `enforce_balance` 开启且预留额为正时检查钱包快照是否存在（`need_load`）与 `balance - pending >= reserve`（`insufficient_balance`）。所有检查全部通过后才写入租约、扣减令牌并写入 `p:<request_id>="reserved:<reserve>"` 与递增 `pending`，任何一步拒绝都不留下部分状态；脚本按 `request_id` 幂等，并对金额与 token 作 IEEE-754 53-bit 安全整数上界校验。
 
-- 预留额由 [EstimateReserve](../internal/pricing/pricing.go) 按准入锁定的价格快照计算。Chat/Responses 入口的输入估算由 [IR.EstimateInputTokens](../internal/protocol/ir/ir.go) 基于已解析的消息与工具定义计算（图片采用固定视觉预算避免 base64 膨胀误杀），embedding/rerank 入口沿用请求体字节数 / 3；输出估算取 `max_tokens`（chat/responses 未指定时取 4096，并在 `enforce_balance` 开启时向转发请求注入对应输出上限使预留与实际转发一致；embedding/rerank 输出估算为 0，按次能力取单次价格）。
+- 预留额由 [EstimateReserve](../internal/pricing/pricing.go) 按准入锁定的价格快照计算。Chat/Responses 入口的输入估算由 [IR.EstimateInputTokensWithRaw](../internal/protocol/ir/ir.go) 取语义估算（图片采用固定视觉预算且同消息多段工具结果共享 `call_id` 只计一次）与剔除图片 URL 字节后的原始正文下界之较大值，既避免 base64 图片膨胀误杀准入，又防止 `response_format.json_schema` 等同协议透传字段绕过预留；embedding/rerank 入口沿用请求体字节数 / 3；输出估算取 `max_tokens`（chat/responses 未指定时取 4096，并在 `enforce_balance` 开启时向转发请求注入对应输出上限使预留与实际转发一致；embedding/rerank 输出估算为 0，按次能力取单次价格），总估算超出 53 位安全整数上限时在建账前直接返回 400 `invalid_request`。
 - `need_load` 务实冷加载：Go 侧按 `consumer_id` 走 `singleflight`，在**同一 PG 只读快照（`REPEATABLE READ, READ ONLY`）**中读取钱包 `balance`/`version`、`status='running'` 的预留额，以及 **1.2b 已终态但尚无 `wallet_entries` 扣费流水的应扣额**（`admitting` 行不统一加总），经 [`load_wallet.lua`](../internal/admission/lua/load_wallet.lua) 原子“仅在 `balance` 仍缺失时安装”，不覆盖并发新写入的现存 `p:<rid>`，也不复活已结算项，随后重试准入。
 - TPM 和余额是同一个模式：准入时按估算扣，结束时按实际补差（至多一次）。
 - 拒绝时返回 429（`consumer_concurrency`、`tpm_exceeded`，后者带向上取整秒且不少于 1 秒的 `Retry-After`）或 402（`insufficient_balance`），错误体用 OpenAI 错误格式。

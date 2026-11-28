@@ -707,8 +707,10 @@ async def test_grep_literal_spans_new_chunks_and_cites_match_start(
 
 
 async def test_read_outline_returns_contiguous_sections_and_checks_version(
-    client, settings
+    client, knowledge, authorization, settings, monkeypatch
 ):
+    from kb_service import documents as kb_documents
+
     async with await psycopg.AsyncConnection.connect(settings.database_url) as db:
         doc = await seed_document(db, "runbooks/redis.md")
         await seed_version(
@@ -745,6 +747,31 @@ async def test_read_outline_returns_contiguous_sections_and_checks_version(
         ("", 4, 4, None, None),
     ]
 
+    # Paginated outline respects MAX_OUTLINE_ENTRIES and resumes cleanly via next_chunk + version_seq.
+    monkeypatch.setattr(kb_documents, "MAX_OUTLINE_ENTRIES", 2)
+    page1 = await client(
+        "Read", pb.ReadRequest(uri="kb://runbooks/redis.md", outline=True)
+    )
+    assert [(e.heading_path, e.chunk_start) for e in page1.outline] == [
+        ("Overview", 0),
+        ("Overview > Memory", 2),
+    ]
+    assert page1.next_chunk == 3
+    page2 = await client(
+        "Read",
+        pb.ReadRequest(
+            uri="kb://runbooks/redis.md",
+            outline=True,
+            from_chunk=page1.next_chunk,
+            version_seq=page1.version_seq,
+        ),
+    )
+    assert [(e.heading_path, e.chunk_start) for e in page2.outline] == [
+        ("Overview", 3),
+        ("", 4),
+    ]
+    assert not page2.HasField("next_chunk")
+
     with pytest.raises(grpc.aio.AioRpcError) as err:
         await client(
             "Read",
@@ -753,3 +780,14 @@ async def test_read_outline_returns_contiguous_sections_and_checks_version(
             ),
         )
     assert err.value.code() == grpc.StatusCode.FAILED_PRECONDITION
+
+    # Statement timeout enforces the RPC deadline while a table lock blocks reads.
+    async with await psycopg.AsyncConnection.connect(settings.database_url) as db:
+        await db.execute("LOCK TABLE kb.chunks IN ACCESS EXCLUSIVE MODE")
+        with pytest.raises(grpc.aio.AioRpcError) as timeout_err:
+            await knowledge.Read(
+                pb.ReadRequest(uri="kb://runbooks/redis.md", outline=True),
+                metadata=authorization,
+                timeout=0.4,
+            )
+        assert timeout_err.value.code() == grpc.StatusCode.DEADLINE_EXCEEDED

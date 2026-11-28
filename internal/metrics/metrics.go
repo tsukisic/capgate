@@ -171,8 +171,16 @@ func (m *Metrics) IncKBSearch(reranked bool, degradeReason string) {
 	if m == nil {
 		return
 	}
-	if degradeReason == "" {
-		degradeReason = "none"
+	m.kbSearchTotal.WithLabelValues(strconv.FormatBool(reranked), normalizeDegradeReason(degradeReason)).Inc()
+}
+
+func normalizeDegradeReason(reason string) string {
+	switch reason {
+	case "":
+		return "none"
+	case "disabled", "unconfigured", "timeout", "busy", "unauthorized", "forbidden", "upstream_error", "invalid_response":
+		return reason
+	default:
+		return "other"
 	}
-	m.kbSearchTotal.WithLabelValues(strconv.FormatBool(reranked), degradeReason).Inc()
 }

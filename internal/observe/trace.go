@@ -35,6 +35,7 @@ const (
 	kindEmbedding = "embedding"
 	kindRerank    = "rerank"
 	kindIngest    = "ingest"
+	kindTool      = "tool"
 )
 
 // AttemptSummary is one upstream attempt of a trace request.
@@ -275,9 +276,10 @@ func BuildTrace(ctx context.Context, db *gorm.DB, traceID, projectID string) (*T
 		case kindChat:
 			detail.Cost.LLMCost += valueOf(row.Cost)
 		case kindEmbedding, kindRerank:
-			if isIngestSubcall(row, rowsByID) {
+			switch classifySubcallCost(row, rowsByID) {
+			case subcallIngest:
 				detail.Cost.IngestSubcallCost += valueOf(row.Cost)
-			} else {
+			case subcallRetrieval:
 				detail.Cost.RetrievalSubcallCost += valueOf(row.Cost)
 			}
 		}
@@ -438,15 +440,33 @@ func (set *deliveredSet) classify(citations []Citation) []CitationTrace {
 	return result
 }
 
-func isIngestSubcall(row traceRequestRow, byID map[string]traceRequestRow) bool {
+type subcallRole int
+
+const (
+	subcallStandalone subcallRole = iota
+	subcallRetrieval
+	subcallIngest
+)
+
+// classifySubcallCost attributes an embedding/rerank call to ingest or
+// retrieval only when its parent request is present in the trace. Standalone
+// direct /v1/embeddings or /v1/rerank calls stay in TotalCost without
+// inflating retrieval_subcall_cost.
+func classifySubcallCost(row traceRequestRow, byID map[string]traceRequestRow) subcallRole {
 	if row.ParentRequestID == nil {
-		return false
+		return subcallStandalone
 	}
 	parent, ok := byID[*row.ParentRequestID]
 	if !ok {
-		return false
+		return subcallStandalone
 	}
-	return parent.Kind == kindIngest || parent.Capability == "save_knowledge" || parent.Capability == "kb-ingest"
+	if parent.Kind == kindIngest || parent.Capability == "save_knowledge" || parent.Capability == "kb-ingest" {
+		return subcallIngest
+	}
+	if parent.Kind == kindTool {
+		return subcallRetrieval
+	}
+	return subcallStandalone
 }
 
 func utc(value *time.Time) *time.Time {

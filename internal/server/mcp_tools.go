@@ -286,10 +286,14 @@ func (tools knowledgeTools) read(ctx context.Context, in readDocumentInput) (str
 	}
 	if in.Outline {
 		response, err := tools.client.Read(ctx, &pb.ReadRequest{
-			Uri: uri, VersionSeq: in.VersionSeq, Outline: true,
+			Uri: uri, FromChunk: from, VersionSeq: in.VersionSeq, Outline: true,
 		})
 		if err != nil {
 			return "", nil, err
+		}
+		// An older KB service ignores the unknown outline field and returns chunks.
+		if len(response.Outline) == 0 && len(response.Chunks) > 0 {
+			return "", nil, status.Error(codes.Unimplemented, "knowledge service does not support outline mode; call read_document without outline=true")
 		}
 		version := knowledgeVersion(response.VersionSeq)
 		outline := make([]kbOutlineEntry, 0, len(response.Outline))
@@ -327,13 +331,19 @@ func (tools knowledgeTools) read(ctx context.Context, in readDocumentInput) (str
 		}
 		if len(outline) == 0 {
 			text.WriteString("No indexed chunks in this document.")
+		} else if response.NextChunk != nil {
+			fmt.Fprintf(&text, "Continue outline with read_document using uri=%q, outline=true, from_chunk=%d", uri, *response.NextChunk)
+			if version != nil {
+				fmt.Fprintf(&text, ", version_seq=%d", *version)
+			}
+			text.WriteByte('.')
 		} else {
 			fmt.Fprintf(&text, "Use read_document with uri=%q to read a section.", uri+"#chunk-N")
 		}
 		// An outline returns headings and chunk ranges only, not passage text, so it
 		// does not record delivered evidence ranges for citation traceability.
 		return strings.TrimRight(text.String(), "\n"), map[string]any{
-			"outline": outline, "version_seq": version,
+			"outline": outline, "next_chunk": response.NextChunk, "version_seq": version,
 		}, nil
 	}
 	request := &pb.ReadRequest{Uri: uri, FromChunk: from, MaxChars: in.MaxChars, VersionSeq: in.VersionSeq}

@@ -205,6 +205,7 @@ func Build(r ir.Request) ([]byte, error) {
 	w := request{
 		ReasoningEffort:   r.ReasoningEffort,
 		Model:             r.Model,
+		PromptCacheKey:    r.PromptCacheKey,
 		Stream:            r.Stream,
 		MaxTokens:         r.MaxTokens,
 		Temperature:       r.Temperature,

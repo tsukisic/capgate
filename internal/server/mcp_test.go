@@ -101,8 +101,16 @@ func (s mcpTestKnowledge) Read(ctx context.Context, req *pb.ReadRequest) (*pb.Re
 		return nil, status.Error(codes.FailedPrecondition, "document changed to version 2; read again from chunk 0")
 	}
 	if req.GetOutline() {
+		if req.GetFromChunk() == 99 {
+			// Simulate an older KB service that ignores outline=true and returns chunks.
+			return &pb.ReadResponse{
+				Chunks:     []*pb.DocumentChunk{{Uri: req.Uri, HeadingPath: "设计", Text: "Legacy chunk"}},
+				VersionSeq: 2,
+			}, nil
+		}
 		return &pb.ReadResponse{
 			VersionSeq: 2,
+			NextChunk:  new(uint32(5)),
 			Outline: []*pb.OutlineEntry{
 				{HeadingPath: "概览", ChunkStart: 0, ChunkEnd: 1, PageStart: new(uint32(1)), PageEnd: new(uint32(1))},
 				{HeadingPath: "概览 > 设计", ChunkStart: 2, ChunkEnd: 4, PageStart: new(uint32(2)), PageEnd: new(uint32(3))},
@@ -366,10 +374,14 @@ func TestMCPKnowledge(t *testing.T) {
 		call.RequestOK, uri+"#chunk-0", `"next_chunk":1`)
 	assertCall("read_document", strings.Replace(readArgs, `"version_seq":2`, `"version_seq":1`, 1),
 		call.RequestRejected, "read again from chunk 0")
-	// L1 outline mode returns section-to-chunk ranges without recording delivered passage evidence.
+	// L1 outline mode returns section-to-chunk ranges with continuation hint without recording delivered passage evidence.
 	outlineReqID, _ := assertCall("read_document", `{"uri":"`+uri+`","outline":true}`,
-		call.RequestOK, "chunks 2-4 (p.2-3)  概览 > 设计",
-		`"heading_path":"概览 \u003e 设计"`, `"chunk_start":2`, `"chunk_end":4`, `"version_seq":2`,
+		call.RequestOK, "Continue outline with read_document using uri=\""+uri+"\", outline=true, from_chunk=5, version_seq=2.",
+		`"heading_path":"概览 \u003e 设计"`, `"chunk_start":2`, `"chunk_end":4`, `"next_chunk":5`, `"version_seq":2`,
+	)
+	// An older KB service ignoring outline=true and returning chunks must surface an explicit version mismatch error.
+	assertCall("read_document", `{"uri":"`+uri+`","outline":true,"from_chunk":99}`,
+		call.RequestUpstreamFailed, "does not implement this tool's RPC",
 	)
 	var obsCount int64
 	if err := accounting.DB().Raw(`SELECT COUNT(*) FROM gw.request_observations WHERE request_id = ?`, outlineReqID).Scan(&obsCount).Error; err != nil {

@@ -171,19 +171,28 @@ func (r Request) AffinityFingerprint() string {
 
 // EstimateInputTokens returns a conservative semantic input token estimate over
 // the parsed IR messages and tool definitions. Images use a fixed visual token
-// budget rather than raw base64 byte length.
+// budget rather than raw base64 byte length, and shared tool-result call IDs
+// are counted once per distinct ID within a message.
 func (r Request) EstimateInputTokens() int64 {
 	var total int64
 	for _, m := range r.Messages {
 		total += messageOverheadTokens
+		var lastResultCallID string
 		for _, p := range m.Parts {
 			switch p.Kind {
 			case PartImage:
 				total += imageTokenEstimate
 			case PartToolCall:
-				total += partOverheadTokens + estimateTextTokens(p.Name) + estimateTextTokens(string(p.Args))
+				total += partOverheadTokens +
+					estimateTextTokens(p.CallID) +
+					estimateTextTokens(p.Name) +
+					estimateTextTokens(string(p.Args))
 			case PartToolResult:
-				total += partOverheadTokens + estimateTextTokens(p.CallID) + estimateTextTokens(p.Text)
+				total += partOverheadTokens + estimateTextTokens(p.Text)
+				if p.CallID != "" && p.CallID != lastResultCallID {
+					total += estimateTextTokens(p.CallID)
+					lastResultCallID = p.CallID
+				}
 			default:
 				total += estimateTextTokens(p.Text)
 			}
@@ -199,6 +208,30 @@ func (r Request) EstimateInputTokens() int64 {
 		return 1
 	}
 	return total
+}
+
+// EstimateInputTokensWithRaw combines semantic IR estimation with a raw-body
+// floor that excludes base64 image URL bytes and substitutes imageTokenEstimate
+// per image. This prevents base64 image inflation while ensuring same-protocol
+// passthrough fields outside IR (such as response_format.json_schema or
+// Responses text.format) cannot bypass TPM or wallet reservation.
+func (r Request) EstimateInputTokensWithRaw(rawBodyBytes int64) int64 {
+	irEst := r.EstimateInputTokens()
+	if rawBodyBytes <= 0 {
+		return irEst
+	}
+	var imageCount, imageURLBytes int64
+	for _, m := range r.Messages {
+		for _, p := range m.Parts {
+			if p.Kind == PartImage {
+				imageCount++
+				imageURLBytes += int64(len(p.URL))
+			}
+		}
+	}
+	nonImageBytes := max(rawBodyBytes-imageURLBytes, 0)
+	rawFloor := nonImageBytes/3 + imageCount*imageTokenEstimate
+	return max(irEst, rawFloor)
 }
 
 func estimateTextTokens(s string) int64 {

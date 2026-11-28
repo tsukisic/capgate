@@ -146,4 +146,86 @@ func TestEstimateInputTokensIgnoresBase64ImageBloat(t *testing.T) {
 	if got < 1000 || got > 2000 {
 		t.Fatalf("EstimateInputTokens with 2MiB base64 image = %d, want bounded ~1000-2000", got)
 	}
+	gotWithRaw := req.EstimateInputTokensWithRaw(int64(len(largeBase64)) + 200)
+	if gotWithRaw < 1000 || gotWithRaw > 2000 {
+		t.Fatalf("EstimateInputTokensWithRaw with 2MiB base64 image = %d, want bounded ~1000-2000", gotWithRaw)
+	}
+
+	// Large unmapped passthrough fields (e.g. response_format.json_schema) must
+	// still be accounted for by EstimateInputTokensWithRaw.
+	shortReq := ir.Request{
+		Model:    "chat-default",
+		Messages: []ir.Message{{Role: ir.RoleUser, Parts: []ir.Part{{Kind: ir.PartText, Text: "hi"}}}},
+	}
+	const schemaBytes = 150 * 1024
+	if est := shortReq.EstimateInputTokensWithRaw(schemaBytes); est < schemaBytes/3 {
+		t.Fatalf("EstimateInputTokensWithRaw(%d) = %d, expected >= %d for unmapped passthrough payload", schemaBytes, est, schemaBytes/3)
+	}
+}
+
+func TestEstimateInputTokensDeduplicatesToolResultCallIDAndCountsToolCallID(t *testing.T) {
+	longID := strings.Repeat("id", 300) // 600 ASCII chars -> 200 tokens
+	singlePart := ir.Request{
+		Messages: []ir.Message{{
+			Role:  ir.RoleTool,
+			Parts: ir.ToolResultParts([]ir.Part{{Kind: ir.PartText, Text: "a"}}, longID),
+		}},
+	}
+	manyParts := ir.Request{
+		Messages: []ir.Message{{
+			Role: ir.RoleTool,
+			Parts: ir.ToolResultParts([]ir.Part{
+				{Kind: ir.PartText, Text: "a"},
+				{Kind: ir.PartText, Text: "b"},
+				{Kind: ir.PartText, Text: "c"},
+				{Kind: ir.PartText, Text: "d"},
+				{Kind: ir.PartText, Text: "e"},
+			}, longID),
+		}},
+	}
+	diff := manyParts.EstimateInputTokens() - singlePart.EstimateInputTokens()
+	// 4 extra 1-char parts should add only ~20 tokens (overhead + 1 token each), not 4 * 200.
+	if diff > 40 {
+		t.Fatalf("shared tool_result call_id counted repeatedly: single=%d many=%d diff=%d",
+			singlePart.EstimateInputTokens(), manyParts.EstimateInputTokens(), diff)
+	}
+
+	withCallID := ir.Request{
+		Messages: []ir.Message{{
+			Role:  ir.RoleAssistant,
+			Parts: []ir.Part{{Kind: ir.PartToolCall, CallID: longID, Name: "fn", Args: json.RawMessage(`{}`)}},
+		}},
+	}
+	withoutCallID := ir.Request{
+		Messages: []ir.Message{{
+			Role:  ir.RoleAssistant,
+			Parts: []ir.Part{{Kind: ir.PartToolCall, Name: "fn", Args: json.RawMessage(`{}`)}},
+		}},
+	}
+	if withCallID.EstimateInputTokens()-withoutCallID.EstimateInputTokens() < 150 {
+		t.Fatalf("PartToolCall.CallID not counted: with=%d without=%d",
+			withCallID.EstimateInputTokens(), withoutCallID.EstimateInputTokens())
+	}
+}
+
+func TestCrossProtocolBuildPreservesPromptCacheKey(t *testing.T) {
+	req := ir.Request{
+		Model:          "m1",
+		PromptCacheKey: "cache-session-42",
+		Messages:       []ir.Message{{Role: ir.RoleUser, Parts: []ir.Part{{Kind: ir.PartText, Text: "hi"}}}},
+	}
+	chatBody, err := chat.Build(req)
+	if err != nil {
+		t.Fatalf("chat.Build: %v", err)
+	}
+	if !strings.Contains(string(chatBody), `"prompt_cache_key":"cache-session-42"`) {
+		t.Fatalf("chat.Build dropped prompt_cache_key: %s", chatBody)
+	}
+	respBody, err := responses.Build(req)
+	if err != nil {
+		t.Fatalf("responses.Build: %v", err)
+	}
+	if !strings.Contains(string(respBody), `"prompt_cache_key":"cache-session-42"`) {
+		t.Fatalf("responses.Build dropped prompt_cache_key: %s", respBody)
+	}
 }

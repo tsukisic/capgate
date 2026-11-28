@@ -22,6 +22,7 @@ import (
 	"github.com/tsukisic/gateway/internal/ledger"
 	"github.com/tsukisic/gateway/internal/metrics"
 	"github.com/tsukisic/gateway/internal/observe"
+	"github.com/tsukisic/gateway/internal/pricing"
 	"github.com/tsukisic/gateway/internal/protocol"
 	"github.com/tsukisic/gateway/internal/proxy"
 	"github.com/tsukisic/gateway/internal/requestid"
@@ -183,7 +184,7 @@ func (v *V1) handleAdmittedCall(c *gin.Context, body []byte, request proxy.Reque
 	inputEst := int64(len(body)) / 3
 	var maxOutputTokens int64
 	if request.Protocol == protocol.ProtocolChat || request.Protocol == protocol.ProtocolResponses {
-		inputEst = request.IR.EstimateInputTokens()
+		inputEst = request.IR.EstimateInputTokensWithRaw(int64(len(body)))
 		if request.IR.MaxTokens > 0 {
 			maxOutputTokens = int64(request.IR.MaxTokens)
 		} else {
@@ -195,6 +196,10 @@ func (v *V1) handleAdmittedCall(c *gin.Context, body []byte, request proxy.Reque
 				}
 			}
 		}
+	}
+	if inputEst < 0 || maxOutputTokens < 0 || inputEst > pricing.MaxSafeAmount || maxOutputTokens > pricing.MaxSafeAmount-inputEst {
+		protocol.WriteError(c.Writer, http.StatusBadRequest, "invalid_request", "estimated tokens exceed safe limit")
+		return
 	}
 	estTokens := inputEst + maxOutputTokens
 	reserveAmount, err := price.EstimateReserve(inputEst, maxOutputTokens)
@@ -272,7 +277,7 @@ func (v *V1) handleAdmittedCall(c *gin.Context, body []byte, request proxy.Reque
 		return
 	}
 
-	candidates, affKey, preferred, hasPreferred := v.resolveAffinity(ctx, principal, request, capability, traceID)
+	candidates, affKey, preferred, hasPreferred := v.resolveAffinity(leaseCtx, principal, request, capability, traceID)
 	outcome := v.forwarder.DispatchCandidates(c.Writer, c.Request.WithContext(leaseCtx), invocation, candidates, request)
 	lease.Release()
 	affinityHit := v.finishAffinity(ctx, principal, invocation, outcome, affKey, preferred, hasPreferred)
@@ -359,7 +364,7 @@ func (v *V1) resolveAffinity(ctx context.Context, principal identity.Principal, 
 	if request.Protocol != protocol.ProtocolChat && request.Protocol != protocol.ProtocolResponses {
 		return capability.Candidates, "", affinity.Target{}, false
 	}
-	key := affinity.Key(request.IR.PromptCacheKey, traceID, request.IR.AffinityFingerprint())
+	key := affinity.KeyFunc(request.IR.PromptCacheKey, traceID, request.IR.AffinityFingerprint)
 	if key == "" {
 		return capability.Candidates, "", affinity.Target{}, false
 	}

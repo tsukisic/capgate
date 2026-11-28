@@ -309,4 +309,17 @@ func TestSoftAffinitySharedAcrossInstancesViaRedisAndImageTokenEstimate(t *testi
 	if recImg.Code != http.StatusOK {
 		t.Fatalf("base64 image request unexpectedly rejected: %d %s", recImg.Code, recImg.Body.String())
 	}
+
+	// Oversized max_tokens exceeding safe integer bounds must return 400 invalid_request
+	// before creating a ledger row, rather than failing later as 503 admission_unavailable.
+	recHuge := send(gwA, "huge-max-tokens", map[string]any{
+		"model":      "chat-default",
+		"max_tokens": (1 << 53),
+		"messages": []map[string]any{
+			{"role": "user", "content": "hi"},
+		},
+	})
+	if recHuge.Code != http.StatusBadRequest || !strings.Contains(recHuge.Body.String(), "invalid_request") {
+		t.Fatalf("oversized max_tokens = %d %s, want 400 invalid_request", recHuge.Code, recHuge.Body.String())
+	}
 }

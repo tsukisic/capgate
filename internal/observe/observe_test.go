@@ -176,6 +176,8 @@ func TestBuildTraceAggregation(t *testing.T) {
 	// An embedding child of save_knowledge is billed as ingest_subcall_cost, not retrieval_subcall_cost.
 	insertRequest(t, db, requestFixture{id: "save1", project: project, trace: traceID, kind: "tool", capability: "save_knowledge", status: "ok", started: base.Add(6500 * time.Millisecond)})
 	insertRequest(t, db, requestFixture{id: "e3", parent: new("save1"), project: project, trace: traceID, kind: "embedding", capability: "embed-default", status: "ok", started: base.Add(6800 * time.Millisecond), cost: 40})
+	// A direct /v1/embeddings call without a parent stays in TotalCost without inflating retrieval or ingest subcall costs.
+	insertRequest(t, db, requestFixture{id: "e4", project: project, trace: traceID, kind: "embedding", capability: "embed-default", status: "ok", started: base.Add(6900 * time.Millisecond), cost: 25})
 	// A same-named trace in another project must never leak into this aggregate.
 	insertRequest(t, db, requestFixture{id: "b1", project: "beta", trace: traceID, kind: "chat", status: "ok", started: base.Add(7 * time.Second), cost: 999})
 
@@ -190,7 +192,7 @@ func TestBuildTraceAggregation(t *testing.T) {
 	for _, request := range detail.Requests {
 		ids = append(ids, request.ID)
 	}
-	want := []string{"s1", "s2", "g1", "t1", "t2", "e1", "e2", "save1", "e3"}
+	want := []string{"s1", "s2", "g1", "t1", "t2", "e1", "e2", "save1", "e3", "e4"}
 	if len(ids) != len(want) {
 		t.Fatalf("requests = %v, want %v", ids, want)
 	}
@@ -200,7 +202,7 @@ func TestBuildTraceAggregation(t *testing.T) {
 		}
 	}
 
-	if detail.Cost != (TraceCost{TotalCost: 420, LLMCost: 300, RetrievalSubcallCost: 80, IngestSubcallCost: 40}) {
+	if detail.Cost != (TraceCost{TotalCost: 445, LLMCost: 300, RetrievalSubcallCost: 80, IngestSubcallCost: 40}) {
 		t.Fatalf("cost = %+v", detail.Cost)
 	}
 	if detail.Retrieval.SearchCalls != 2 || detail.Retrieval.DuplicateSearches != 1 ||

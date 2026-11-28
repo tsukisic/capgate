@@ -57,5 +57,6 @@ func NewRedisClient(cfg config.RedisConfig) (*redis.Client, error) {
 	opts.DialTimeout = cfg.DialTimeout
 	opts.ReadTimeout = cfg.ReadTimeout
 	opts.WriteTimeout = cfg.WriteTimeout
+	opts.ContextTimeoutEnabled = true
 	return redis.NewClient(opts), nil
 }
