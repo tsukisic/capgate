@@ -152,6 +152,7 @@ curl -N localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 | `internal/config` | YAML、环境变量覆盖、类型解析与边界校验 |
 | `internal/call` | 调用、尝试与结构化 Outcome 契约 |
 | `internal/route` | 能力名到候选列表的静态路由 |
+| `internal/affinity` | 基于 `prompt_cache_key` / `trace_id` / IR 前缀指纹的软前缀缓存亲和提示（单机 LRU + 多实例 Redis fail-open） |
 | `internal/protocol` | Chat、Responses、embedding、rerank 协议名与 /v1 共用的 JSON 错误写出 |
 | `internal/protocol/ir` | 两种协议共享的请求、内容、事件、用量与按 Index 累积的 Collector |
 | `internal/protocol/chat` | Chat 请求 parse/build、SSE decode/encode、流式与非流式客户端输出 |

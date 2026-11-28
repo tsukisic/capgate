@@ -28,8 +28,12 @@ type Request struct {
 	ProtocolIn      *protocol.Protocol `json:"protocol_in"`
 	Stream          bool               `json:"stream"`
 	Status          call.RequestStatus `json:"status"`
+	RejectReason    *string            `json:"reject_reason"`
 	InputTokens     *int64             `json:"input_tokens"`
+	CachedTokens    *int64             `json:"cached_tokens"`
+	ReasoningTokens *int64             `json:"reasoning_tokens"`
 	OutputTokens    *int64             `json:"output_tokens"`
+	Cost            *int64             `json:"cost"`
 	UsageStatus     *string            `json:"usage_status"`
 	FirstOutputMs   *int64             `json:"first_output_ms"`
 	DurationMs      *int64             `json:"duration_ms"`

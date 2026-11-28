@@ -20,6 +20,8 @@ import (
 	pb "github.com/tsukisic/gateway/internal/gen/knowledge/v1"
 	"github.com/tsukisic/gateway/internal/identity"
 	"github.com/tsukisic/gateway/internal/ledger"
+	"github.com/tsukisic/gateway/internal/metrics"
+	"github.com/tsukisic/gateway/internal/observe"
 	"github.com/tsukisic/gateway/internal/pg/pgtest"
 	"github.com/tsukisic/gateway/internal/protocol"
 	"github.com/tsukisic/gateway/internal/tools/kb"
@@ -92,11 +94,23 @@ func (s mcpTestKnowledge) Read(ctx context.Context, req *pb.ReadRequest) (*pb.Re
 	if err := checkKBContext(ctx); err != nil {
 		return nil, err
 	}
-	if req.Uri != "kb://"+testKBPath || req.GetMaxChars() != 64 {
+	if req.Uri != "kb://"+testKBPath {
 		return nil, status.Error(codes.InvalidArgument, "unexpected read arguments")
 	}
 	if req.GetVersionSeq() == 1 {
 		return nil, status.Error(codes.FailedPrecondition, "document changed to version 2; read again from chunk 0")
+	}
+	if req.GetOutline() {
+		return &pb.ReadResponse{
+			VersionSeq: 2,
+			Outline: []*pb.OutlineEntry{
+				{HeadingPath: "概览", ChunkStart: 0, ChunkEnd: 1, PageStart: new(uint32(1)), PageEnd: new(uint32(1))},
+				{HeadingPath: "概览 > 设计", ChunkStart: 2, ChunkEnd: 4, PageStart: new(uint32(2)), PageEnd: new(uint32(3))},
+			},
+		}, nil
+	}
+	if req.GetMaxChars() != 64 {
+		return nil, status.Error(codes.InvalidArgument, "unexpected read arguments")
 	}
 	if req.GetVersionSeq() != 2 || (req.GetFromChunk() != 3 && (req.FromChunk == nil || req.GetFromChunk() != 0)) {
 		return nil, status.Error(codes.InvalidArgument, "unexpected continuation")
@@ -195,8 +209,10 @@ func TestMCPKnowledge(t *testing.T) {
 	t.Cleanup(func() { _ = client.Close() })
 
 	log := slog.New(slog.DiscardHandler)
-	router := New(log, nil)
-	RegisterMCP(router.Group("/mcp", Authenticate(identity.DefaultResolver{StaticToken: "door"})), client, accounting, log)
+	m := metrics.New()
+	router := NewWithMetrics(log, nil, m)
+	recorder := observe.NewRecorder(accounting.DB(), log)
+	registerMCP(router.Group("/mcp", Authenticate(identity.DefaultResolver{StaticToken: "door"})), client, accounting, log, nil, nil, recorder, m)
 	ctx := t.Context()
 	const listBody = `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`
 	post := func(body, auth string, want int) *httptest.ResponseRecorder {
@@ -213,8 +229,19 @@ func TestMCPKnowledge(t *testing.T) {
 	req := mcpPost(ctx, "/mcp", "2025-11-25", listBody)
 	req.Header.Set("Accept", "application/json")
 	serveKB(t, router, req, http.StatusBadRequest)
-	post(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}`,
+	initRec := post(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}`,
 		"Bearer door", http.StatusOK)
+	var initResp struct {
+		Result struct {
+			Instructions string `json:"instructions"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(initRec.Body.Bytes(), &initResp); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(initResp.Result.Instructions, "outline=true") || !strings.Contains(initResp.Result.Instructions, "kb://<path>#chunk-N") {
+		t.Fatalf("unexpected initialize instructions: %q", initResp.Result.Instructions)
+	}
 	w := post(listBody, "Bearer door", http.StatusOK)
 	var listing struct {
 		Result mcp.ListToolsResult
@@ -225,6 +252,17 @@ func TestMCPKnowledge(t *testing.T) {
 	var names []string
 	for _, tool := range listing.Result.Tools {
 		names = append(names, tool.Name)
+		if tool.Name == "save_knowledge" {
+			if tool.Annotations == nil || tool.Annotations.ReadOnlyHint || tool.Annotations.OpenWorldHint == nil || *tool.Annotations.OpenWorldHint {
+				t.Fatalf("unexpected save_knowledge annotations: %+v", tool.Annotations)
+			}
+			continue
+		}
+		if tool.Annotations == nil || !tool.Annotations.ReadOnlyHint || !tool.Annotations.IdempotentHint ||
+			tool.Annotations.DestructiveHint == nil || *tool.Annotations.DestructiveHint ||
+			tool.Annotations.OpenWorldHint == nil || *tool.Annotations.OpenWorldHint {
+			t.Fatalf("incomplete read-only annotations on %s: %+v", tool.Name, tool.Annotations)
+		}
 	}
 	if !slices.Equal(names, []string{"get_job_status", "grep_knowledge", "list_knowledge", "read_document", "save_knowledge", "search_knowledge"}) {
 		t.Fatalf("unexpected tools: %v", names)
@@ -328,6 +366,26 @@ func TestMCPKnowledge(t *testing.T) {
 		call.RequestOK, uri+"#chunk-0", `"next_chunk":1`)
 	assertCall("read_document", strings.Replace(readArgs, `"version_seq":2`, `"version_seq":1`, 1),
 		call.RequestRejected, "read again from chunk 0")
+	// L1 outline mode returns section-to-chunk ranges without recording delivered passage evidence.
+	outlineReqID, _ := assertCall("read_document", `{"uri":"`+uri+`","outline":true}`,
+		call.RequestOK, "chunks 2-4 (p.2-3)  概览 > 设计",
+		`"heading_path":"概览 \u003e 设计"`, `"chunk_start":2`, `"chunk_end":4`, `"version_seq":2`,
+	)
+	var obsCount int64
+	if err := accounting.DB().Raw(`SELECT COUNT(*) FROM gw.request_observations WHERE request_id = ?`, outlineReqID).Scan(&obsCount).Error; err != nil {
+		t.Fatal(err)
+	}
+	if obsCount != 0 {
+		t.Fatalf("outline call should not record delivered chunk evidence, got %d observations", obsCount)
+	}
+	// Verify search metrics expose rerank and degrade_reason labels.
+	metricsRec := httptest.NewRecorder()
+	router.ServeHTTP(metricsRec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	metricsBody := metricsRec.Body.String()
+	if !strings.Contains(metricsBody, `gateway_kb_search_total{degrade_reason="unconfigured",reranked="false"} 1`) ||
+		!strings.Contains(metricsBody, `gateway_kb_search_total{degrade_reason="none",reranked="true"} 1`) {
+		t.Fatalf("missing expected gateway_kb_search_total metrics:\n%s", metricsBody)
+	}
 	assertCall("search_knowledge", `{"query":"slow"}`, call.RequestUpstreamFailed, "timed out")
 	assertCall("get_job_status", `{"job_id":"failed-job"}`, call.RequestOK, "is failed. Error: parse failed")
 	assertCall("get_job_status", `{"job_id":"running-job"}`, call.RequestOK, "is running.", `"version_seq":null`)

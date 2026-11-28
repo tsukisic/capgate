@@ -657,7 +657,7 @@ func TestKBAndMCPDelegationInjectionAndSlots(t *testing.T) {
 
 	router := New(log, nil)
 	load := loadEntitlement(db, log)
-	registerMCP(router.Group("/mcp", Authenticate(staticResolver), load), client, accounting, log, signer, slots, nil)
+	registerMCP(router.Group("/mcp", Authenticate(staticResolver), load), client, accounting, log, signer, slots, nil, nil)
 	registerKB(router.Group("/api/kb", Authenticate(staticResolver), load), client, accounting, log, signer, slots)
 
 	const validTraceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
@@ -892,7 +892,7 @@ func TestMCPSearchDelegationRoundTripNoDeadlock(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = client.Close() })
 
-	registerMCP(router.Group("/mcp", Authenticate(v1Resolver), load), client, accounting, log, signer, slots, nil)
+	registerMCP(router.Group("/mcp", Authenticate(v1Resolver), load), client, accounting, log, signer, slots, nil, nil)
 
 	req := mcpPost(t.Context(), "/mcp", "2025-11-25", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_knowledge","arguments":{"query":"hello"}}}`)
 	req.Header.Set("Authorization", "Bearer alice-key")

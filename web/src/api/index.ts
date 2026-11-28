@@ -1,4 +1,5 @@
 export type RequestStatus =
+  | "admitting"
   | "running"
   | "ok"
   | "rejected"
@@ -27,8 +28,12 @@ export interface Request {
   protocol_in: string | null;
   stream: boolean;
   status: RequestStatus;
+  reject_reason: string | null;
   input_tokens: number | null;
+  cached_tokens: number | null;
+  reasoning_tokens: number | null;
   output_tokens: number | null;
+  cost: number | null;
   usage_status: UsageStatus;
   first_output_ms: number | null;
   duration_ms: number | null;

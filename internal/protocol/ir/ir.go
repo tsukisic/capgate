@@ -2,8 +2,13 @@
 package ir
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"hash"
+	"strconv"
 	"strings"
 )
 
@@ -76,6 +81,7 @@ type ReasoningEffort string
 type Request struct {
 	ReasoningEffort   ReasoningEffort
 	Model             string
+	PromptCacheKey    string
 	Messages          []Message
 	Tools             []Tool
 	ToolChoice        *ToolChoice
@@ -84,6 +90,170 @@ type Request struct {
 	TopP              *float64
 	ParallelToolCalls *bool
 	Stream            bool
+}
+
+const (
+	// imageTokenEstimate bounds visual token reservation so base64 image payloads
+	// are not mistaken for hundreds of thousands of text tokens during admission.
+	imageTokenEstimate    int64 = 1000
+	messageOverheadTokens int64 = 4
+	toolOverheadTokens    int64 = 8
+	partOverheadTokens    int64 = 4
+)
+
+// InToolLoop reports whether the request ends with a tool result message,
+// meaning the caller is mid-turn returning tool outputs to the model.
+func (r Request) InToolLoop() bool {
+	if len(r.Messages) == 0 {
+		return false
+	}
+	last := r.Messages[len(r.Messages)-1]
+	if last.Role == RoleTool {
+		return true
+	}
+	for _, p := range last.Parts {
+		if p.Kind == PartToolResult {
+			return true
+		}
+	}
+	return false
+}
+
+// AffinityFingerprint derives a protocol-agnostic, 16-hex-char SHA-256 prefix
+// fingerprint from the stable conversation prefix (system messages, tool
+// definitions, and the first user message). Clients that do not send an
+// explicit prompt_cache_key or X-Trace-Id still map consecutive turns of the
+// same conversation to the same fingerprint across Chat and Responses.
+func (r Request) AffinityFingerprint() string {
+	h := sha256.New()
+	hasContent := false
+	for _, m := range r.Messages {
+		if m.Role != RoleSystem {
+			continue
+		}
+		hasContent = true
+		writeHashTag(h, "sys")
+		for _, p := range m.Parts {
+			writeHashPart(h, p)
+		}
+	}
+	for _, t := range r.Tools {
+		hasContent = true
+		writeHashTag(h, "tool")
+		writeHashField(h, t.Name)
+		writeHashField(h, t.Description)
+		writeHashField(h, compactJSON(t.Parameters))
+		if t.Strict == nil {
+			writeHashField(h, "nil")
+		} else if *t.Strict {
+			writeHashField(h, "true")
+		} else {
+			writeHashField(h, "false")
+		}
+	}
+	for _, m := range r.Messages {
+		if m.Role != RoleUser {
+			continue
+		}
+		hasContent = true
+		writeHashTag(h, "u0")
+		for _, p := range m.Parts {
+			writeHashPart(h, p)
+		}
+		break
+	}
+	if !hasContent {
+		return ""
+	}
+	sum := h.Sum(nil)
+	return hex.EncodeToString(sum[:8])
+}
+
+// EstimateInputTokens returns a conservative semantic input token estimate over
+// the parsed IR messages and tool definitions. Images use a fixed visual token
+// budget rather than raw base64 byte length.
+func (r Request) EstimateInputTokens() int64 {
+	var total int64
+	for _, m := range r.Messages {
+		total += messageOverheadTokens
+		for _, p := range m.Parts {
+			switch p.Kind {
+			case PartImage:
+				total += imageTokenEstimate
+			case PartToolCall:
+				total += partOverheadTokens + estimateTextTokens(p.Name) + estimateTextTokens(string(p.Args))
+			case PartToolResult:
+				total += partOverheadTokens + estimateTextTokens(p.CallID) + estimateTextTokens(p.Text)
+			default:
+				total += estimateTextTokens(p.Text)
+			}
+		}
+	}
+	for _, t := range r.Tools {
+		total += toolOverheadTokens +
+			estimateTextTokens(t.Name) +
+			estimateTextTokens(t.Description) +
+			estimateTextTokens(string(t.Parameters))
+	}
+	if total == 0 && len(r.Messages) > 0 {
+		return 1
+	}
+	return total
+}
+
+func estimateTextTokens(s string) int64 {
+	if s == "" {
+		return 0
+	}
+	var asciiBytes, nonASCIIRunes int64
+	for _, r := range s {
+		if r < 0x80 {
+			asciiBytes++
+		} else {
+			nonASCIIRunes++
+		}
+	}
+	return (asciiBytes+2)/3 + nonASCIIRunes
+}
+
+func writeHashTag(h hash.Hash, tag string) {
+	_, _ = h.Write([]byte(tag))
+	_, _ = h.Write([]byte{0})
+}
+
+func writeHashField(h hash.Hash, value string) {
+	_, _ = h.Write([]byte(strconv.Itoa(len(value))))
+	_, _ = h.Write([]byte{':'})
+	_, _ = h.Write([]byte(value))
+	_, _ = h.Write([]byte{0})
+}
+
+func writeHashPart(h hash.Hash, p Part) {
+	writeHashField(h, string(p.Kind))
+	switch p.Kind {
+	case PartImage:
+		writeHashField(h, p.URL)
+	case PartToolCall:
+		writeHashField(h, p.CallID)
+		writeHashField(h, p.Name)
+		writeHashField(h, compactJSON(p.Args))
+	case PartToolResult:
+		writeHashField(h, p.CallID)
+		writeHashField(h, p.Text)
+	default:
+		writeHashField(h, p.Text)
+	}
+}
+
+func compactJSON(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var buf bytes.Buffer
+	if err := json.Compact(&buf, raw); err != nil {
+		return strings.TrimSpace(string(raw))
+	}
+	return buf.String()
 }
 
 type EventKind int

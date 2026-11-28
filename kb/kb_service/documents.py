@@ -424,6 +424,8 @@ class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
                 grpc.StatusCode.INVALID_ARGUMENT, "expected kb://<path>"
             )
         await validate_path(path, context)
+        if request.outline:
+            return await self._read_outline(auth, path, request, context)
         budget = (
             request.max_chars if request.HasField("max_chars") else DEFAULT_READ_CHARS
         )
@@ -499,6 +501,85 @@ class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
             if not found_document:
                 await context.abort(
                     grpc.StatusCode.NOT_FOUND, "active document not found"
+                )
+        return response
+
+    async def _read_outline(self, auth, path: str, request, context):
+        response = pb.ReadResponse()
+        async with self.database(context) as db:
+            await db.execute(
+                "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
+            )
+            cursor = await db.execute(
+                """
+                SELECT d.tags, v.id, v.seq
+                FROM kb.documents AS d
+                JOIN kb.document_versions AS v ON v.id = d.active_version_id
+                WHERE d.project_id = %s AND d.path = %s AND d.deleted_at IS NULL
+                  AND d.active_version_id IS NOT NULL
+                """,
+                (auth.project_id, path),
+            )
+            doc = await cursor.fetchone()
+            if doc is None:
+                await context.abort(
+                    grpc.StatusCode.NOT_FOUND, "active document not found"
+                )
+            doc_tags, version_id, seq = doc
+            if not can_read_document(auth.acl.read, path, doc_tags):
+                await context.abort(
+                    grpc.StatusCode.PERMISSION_DENIED, "read access denied"
+                )
+            if request.HasField("version_seq") and request.version_seq != seq:
+                await context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"document changed to version {seq}; read again from chunk 0",
+                )
+            response.version_seq = seq
+            outline_cursor = await db.execute(
+                """
+                WITH ordered AS (
+                    SELECT ord,
+                           COALESCE(heading_path, '') AS heading_path,
+                           page_start,
+                           page_end,
+                           CASE
+                               WHEN LAG(COALESCE(heading_path, '')) OVER (ORDER BY ord)
+                                    IS NOT DISTINCT FROM COALESCE(heading_path, '')
+                               THEN 0 ELSE 1
+                           END AS is_new
+                    FROM kb.chunks
+                    WHERE version_id = %s
+                ),
+                grouped AS (
+                    SELECT ord, heading_path, page_start, page_end,
+                           SUM(is_new) OVER (ORDER BY ord) AS grp
+                    FROM ordered
+                )
+                SELECT heading_path,
+                       MIN(ord) AS chunk_start,
+                       MAX(ord) AS chunk_end,
+                       MIN(page_start) AS page_start,
+                       MAX(page_end) AS page_end
+                FROM grouped
+                GROUP BY grp, heading_path
+                ORDER BY chunk_start
+                """,
+                (version_id,),
+            )
+            async for (
+                heading_path,
+                chunk_start,
+                chunk_end,
+                page_start,
+                page_end,
+            ) in outline_cursor:
+                response.outline.add(
+                    heading_path=heading_path,
+                    chunk_start=chunk_start,
+                    chunk_end=chunk_end,
+                    page_start=page_start,
+                    page_end=page_end,
                 )
         return response
 

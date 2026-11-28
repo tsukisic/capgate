@@ -95,27 +95,33 @@ func TestCitationExtractorSkipsReasoningAndToolArgs(t *testing.T) {
 }
 
 type requestFixture struct {
-	id       string
-	project  string
-	trace    string
-	kind     string
-	status   string
-	started  time.Time
-	cost     int64
-	input     *int64
-	cached    *int64
-	reasoning *int64
-	toolCall  *string
+	id         string
+	parent     *string
+	project    string
+	trace      string
+	kind       string
+	capability string
+	status     string
+	started    time.Time
+	cost       int64
+	input      *int64
+	cached     *int64
+	reasoning  *int64
+	toolCall   *string
 }
 
 func insertRequest(t *testing.T, db *gorm.DB, f requestFixture) {
 	t.Helper()
+	capability := f.capability
+	if capability == "" {
+		capability = f.kind
+	}
 	finished := f.started.Add(time.Second)
 	err := db.Exec(`INSERT INTO gw.requests
-		(id, trace_id, project_id, consumer_id, caller_id, kind, capability, status,
+		(id, parent_request_id, trace_id, project_id, consumer_id, caller_id, kind, capability, status,
 		 started_at, finished_at, input_tokens, output_tokens, usage_status, cost, cached_tokens, reasoning_tokens, tool_call_id)
-		VALUES (?, ?, ?, 'me', 'me', ?, ?, ?, ?, ?, ?, 0, 'reported', ?, ?, ?, ?)`,
-		f.id, f.trace, f.project, f.kind, f.kind, f.status, f.started, finished,
+		VALUES (?, ?, ?, ?, 'me', 'me', ?, ?, ?, ?, ?, ?, 0, 'reported', ?, ?, ?, ?)`,
+		f.id, f.parent, f.trace, f.project, f.kind, capability, f.status, f.started, finished,
 		f.input, f.cost, f.cached, f.reasoning, f.toolCall).Error
 	if err != nil {
 		t.Fatal(err)
@@ -164,9 +170,12 @@ func TestBuildTraceAggregation(t *testing.T) {
 		},
 	})
 	insertRequest(t, db, requestFixture{id: "t2", project: project, trace: traceID, kind: "chat", status: "ok", started: base.Add(4 * time.Second), cost: 200, input: &input, cached: &cached, reasoning: &reasoning})
-	recorder.Record(t.Context(), "t2", KindLLMTurn, &TurnPayload{Upstream: "up", Model: "m"})
-	insertRequest(t, db, requestFixture{id: "e1", project: project, trace: traceID, kind: "embedding", status: "ok", started: base.Add(5 * time.Second), cost: 30})
-	insertRequest(t, db, requestFixture{id: "e2", project: project, trace: traceID, kind: "rerank", status: "ok", started: base.Add(6 * time.Second), cost: 50})
+	recorder.Record(t.Context(), "t2", KindLLMTurn, &TurnPayload{Upstream: "up", Model: "m", AffinityHit: true, InToolLoop: true})
+	insertRequest(t, db, requestFixture{id: "e1", parent: new("s1"), project: project, trace: traceID, kind: "embedding", capability: "embed-default", status: "ok", started: base.Add(5 * time.Second), cost: 30})
+	insertRequest(t, db, requestFixture{id: "e2", parent: new("s1"), project: project, trace: traceID, kind: "rerank", capability: "rerank-default", status: "ok", started: base.Add(6 * time.Second), cost: 50})
+	// An embedding child of save_knowledge is billed as ingest_subcall_cost, not retrieval_subcall_cost.
+	insertRequest(t, db, requestFixture{id: "save1", project: project, trace: traceID, kind: "tool", capability: "save_knowledge", status: "ok", started: base.Add(6500 * time.Millisecond)})
+	insertRequest(t, db, requestFixture{id: "e3", parent: new("save1"), project: project, trace: traceID, kind: "embedding", capability: "embed-default", status: "ok", started: base.Add(6800 * time.Millisecond), cost: 40})
 	// A same-named trace in another project must never leak into this aggregate.
 	insertRequest(t, db, requestFixture{id: "b1", project: "beta", trace: traceID, kind: "chat", status: "ok", started: base.Add(7 * time.Second), cost: 999})
 
@@ -181,7 +190,7 @@ func TestBuildTraceAggregation(t *testing.T) {
 	for _, request := range detail.Requests {
 		ids = append(ids, request.ID)
 	}
-	want := []string{"s1", "s2", "g1", "t1", "t2", "e1", "e2"}
+	want := []string{"s1", "s2", "g1", "t1", "t2", "e1", "e2", "save1", "e3"}
 	if len(ids) != len(want) {
 		t.Fatalf("requests = %v, want %v", ids, want)
 	}
@@ -191,7 +200,7 @@ func TestBuildTraceAggregation(t *testing.T) {
 		}
 	}
 
-	if detail.Cost != (TraceCost{TotalCost: 380, LLMCost: 300, RetrievalSubcallCost: 80}) {
+	if detail.Cost != (TraceCost{TotalCost: 420, LLMCost: 300, RetrievalSubcallCost: 80, IngestSubcallCost: 40}) {
 		t.Fatalf("cost = %+v", detail.Cost)
 	}
 	if detail.Retrieval.SearchCalls != 2 || detail.Retrieval.DuplicateSearches != 1 ||
@@ -236,6 +245,10 @@ func TestBuildTraceAggregation(t *testing.T) {
 	}
 	if detail.Requests[4].ReasoningTokens == nil || *detail.Requests[4].ReasoningTokens != 120 {
 		t.Fatalf("reasoning_tokens = %+v, want 120", detail.Requests[4].ReasoningTokens)
+	}
+	if detail.Requests[4].Observation == nil || detail.Requests[4].Observation.Turn == nil ||
+		!detail.Requests[4].Observation.Turn.AffinityHit || !detail.Requests[4].Observation.Turn.InToolLoop {
+		t.Fatalf("turn2 affinity/tool-loop observation = %+v", detail.Requests[4].Observation)
 	}
 	if detail.Requests[5].Observation != nil {
 		t.Fatalf("retrieval subcall has no observation: %+v", detail.Requests[5].Observation)

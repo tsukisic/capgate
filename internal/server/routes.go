@@ -9,6 +9,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/tsukisic/gateway/internal/admin"
 	"github.com/tsukisic/gateway/internal/admission"
+	"github.com/tsukisic/gateway/internal/affinity"
 	"github.com/tsukisic/gateway/internal/config"
 	"github.com/tsukisic/gateway/internal/consumerslots"
 	"github.com/tsukisic/gateway/internal/delegation"
@@ -183,13 +184,18 @@ func RegisterRoutesWithOptions(router *gin.Engine, cfg config.Config, db *gorm.D
 	}
 	registerKB(kbRoutes, knowledge, accounting, log, signer, slots)
 	recorder := observe.NewRecorder(db, log)
-	registerMCP(mcpRoutes, knowledge, accounting, log, signer, slots, recorder)
+	registerMCP(mcpRoutes, knowledge, accounting, log, signer, slots, recorder, opts.Metrics)
 
 	forwarder := proxy.New(upstreamslots.New(cfg.Upstreams))
 	if admitter != nil {
 		forwarder.WithLeaseSlots(admitter.UpstreamSlots(cfg.Upstreams))
 	}
-	v1 := NewV1(log, route.New(cfg), forwarder, accounting).WithConsumerSlots(slots).WithObserver(recorder)
+	affinityStore := affinity.New(opts.Redis, affinity.Config{}, log)
+	v1 := NewV1(log, route.New(cfg), forwarder, accounting).
+		WithConsumerSlots(slots).
+		WithObserver(recorder).
+		WithAffinity(affinityStore).
+		WithMetrics(opts.Metrics)
 	if multiTenant && admitter != nil {
 		v1.WithAdmission(admitter).WithAsyncSettlement(asyncSettlement)
 	}

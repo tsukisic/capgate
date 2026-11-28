@@ -75,6 +75,7 @@ type streamOptions struct {
 type request struct {
 	ReasoningEffort     ir.ReasoningEffort `json:"reasoning_effort,omitempty"`
 	Model               string             `json:"model"`
+	PromptCacheKey      string             `json:"prompt_cache_key,omitempty"`
 	Messages            []message          `json:"messages"`
 	Tools               []toolDef          `json:"tools,omitempty"`
 	ToolChoice          json.RawMessage    `json:"tool_choice,omitempty"`

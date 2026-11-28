@@ -13,12 +13,14 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/tsukisic/gateway/internal/admission"
+	"github.com/tsukisic/gateway/internal/affinity"
 	"github.com/tsukisic/gateway/internal/call"
 	"github.com/tsukisic/gateway/internal/config"
 	"github.com/tsukisic/gateway/internal/consumerslots"
 	"github.com/tsukisic/gateway/internal/entitlement"
 	"github.com/tsukisic/gateway/internal/identity"
 	"github.com/tsukisic/gateway/internal/ledger"
+	"github.com/tsukisic/gateway/internal/metrics"
 	"github.com/tsukisic/gateway/internal/observe"
 	"github.com/tsukisic/gateway/internal/protocol"
 	"github.com/tsukisic/gateway/internal/proxy"
@@ -37,6 +39,8 @@ type V1 struct {
 	forwarder       *proxy.Proxy
 	accounting      *ledger.Ledger
 	observer        *observe.Recorder
+	affinity        *affinity.Store
+	metrics         *metrics.Metrics
 	slots           consumerslots.ConsumerSlots
 	admission       *admission.Admission
 	asyncSettlement bool
@@ -64,6 +68,18 @@ func (v *V1) WithAsyncSettlement(enabled bool) *V1 {
 // WithObserver attaches the best-effort side-channel observation recorder.
 func (v *V1) WithObserver(recorder *observe.Recorder) *V1 {
 	v.observer = recorder
+	return v
+}
+
+// WithAffinity attaches the soft prompt-cache affinity store.
+func (v *V1) WithAffinity(store *affinity.Store) *V1 {
+	v.affinity = store
+	return v
+}
+
+// WithMetrics attaches bounded-cardinality Prometheus instrumentation.
+func (v *V1) WithMetrics(m *metrics.Metrics) *V1 {
+	v.metrics = m
 	return v
 }
 
@@ -135,20 +151,25 @@ func (v *V1) handleCall(parse func([]byte) (proxy.Request, string, error)) gin.H
 			defer release()
 		}
 		price := capability.Price
+		principal := identity.FromContext(ctx)
+		traceID := resolveTraceID(c.Request)
 		invocation := call.Call{
 			ID: requestid.FromContext(ctx), Protocol: request.Protocol,
 			Capability: request.IR.Model, Stream: request.IR.Stream, StartedAt: time.Now(),
 		}
-		if err := v.accounting.Start(ctx, invocation, identity.FromContext(ctx), c.GetHeader("X-Client"), resolveTraceID(c.Request)); err != nil {
+		if err := v.accounting.Start(ctx, invocation, principal, c.GetHeader("X-Client"), traceID); err != nil {
 			v.log.Error("ledger start", "request_id", invocation.ID, "error", err)
 			protocol.WriteError(c.Writer, http.StatusServiceUnavailable, "ledger_unavailable", "ledger_unavailable")
 			return
 		}
-		outcome := v.forwarder.DispatchCandidates(c.Writer, c.Request, invocation, capability.Candidates, request)
+		candidates, affKey, preferred, hasPreferred := v.resolveAffinity(ctx, principal, request, capability, traceID)
+		outcome := v.forwarder.DispatchCandidates(c.Writer, c.Request, invocation, candidates, request)
+		affinityHit := v.finishAffinity(ctx, principal, invocation, outcome, affKey, preferred, hasPreferred)
+		v.recordCallMetrics(invocation, outcome)
 		if err := v.accounting.Finish(invocation, outcome, price); err != nil {
 			v.log.Error("ledger finish", "request_id", invocation.ID, "error", err)
 		}
-		v.observeTurn(ctx, invocation, outcome)
+		v.observeTurn(ctx, invocation, outcome, affinityHit, request.IR.InToolLoop())
 		v.log.InfoContext(context.WithoutCancel(ctx), "call", "request_id", invocation.ID, "capability", invocation.Capability, "status", outcome.RequestStatus())
 	}
 }
@@ -156,11 +177,13 @@ func (v *V1) handleCall(parse func([]byte) (proxy.Request, string, error)) gin.H
 func (v *V1) handleAdmittedCall(c *gin.Context, body []byte, request proxy.Request, capability route.Capability, access *entitlement.Snapshot) {
 	ctx := c.Request.Context()
 	principal := identity.FromContext(ctx)
+	traceID := resolveTraceID(c.Request)
 	price := capability.Price
 
 	inputEst := int64(len(body)) / 3
 	var maxOutputTokens int64
 	if request.Protocol == protocol.ProtocolChat || request.Protocol == protocol.ProtocolResponses {
+		inputEst = request.IR.EstimateInputTokens()
 		if request.IR.MaxTokens > 0 {
 			maxOutputTokens = int64(request.IR.MaxTokens)
 		} else {
@@ -194,7 +217,7 @@ func (v *V1) handleAdmittedCall(c *gin.Context, body []byte, request proxy.Reque
 		ReservedAmount: reserveAmount,
 		StartedAt:      time.Now(),
 	}
-	if err := v.accounting.StartAdmitting(ctx, invocation, principal, c.GetHeader("X-Client"), resolveTraceID(c.Request)); err != nil {
+	if err := v.accounting.StartAdmitting(ctx, invocation, principal, c.GetHeader("X-Client"), traceID); err != nil {
 		v.log.Error("ledger start admitting", "request_id", invocation.ID, "error", err)
 		protocol.WriteError(c.Writer, http.StatusServiceUnavailable, "ledger_unavailable", "ledger_unavailable")
 		return
@@ -249,14 +272,17 @@ func (v *V1) handleAdmittedCall(c *gin.Context, body []byte, request proxy.Reque
 		return
 	}
 
-	outcome := v.forwarder.DispatchCandidates(c.Writer, c.Request.WithContext(leaseCtx), invocation, capability.Candidates, request)
+	candidates, affKey, preferred, hasPreferred := v.resolveAffinity(ctx, principal, request, capability, traceID)
+	outcome := v.forwarder.DispatchCandidates(c.Writer, c.Request.WithContext(leaseCtx), invocation, candidates, request)
 	lease.Release()
+	affinityHit := v.finishAffinity(ctx, principal, invocation, outcome, affKey, preferred, hasPreferred)
+	v.recordCallMetrics(invocation, outcome)
 
 	finishRes, finishErr := v.accounting.FinishWithResult(invocation, outcome, price)
 	if finishErr != nil {
 		v.log.Error("ledger finish", "request_id", invocation.ID, "error", finishErr)
 	}
-	v.observeTurn(ctx, invocation, outcome)
+	v.observeTurn(ctx, invocation, outcome, affinityHit, request.IR.InToolLoop())
 	if finishRes.Won {
 		var actualCost int64
 		if finishRes.Cost != nil && *finishRes.Cost > 0 {
@@ -300,7 +326,7 @@ func (v *V1) handleAdmittedCall(c *gin.Context, body []byte, request proxy.Reque
 
 // observeTurn records the delivered candidate of a chat or responses turn. It
 // runs after the ledger terminal write and never changes the request result.
-func (v *V1) observeTurn(ctx context.Context, invocation call.Call, outcome call.Outcome) {
+func (v *V1) observeTurn(ctx context.Context, invocation call.Call, outcome call.Outcome, affinityHit, inToolLoop bool) {
 	if v.observer == nil {
 		return
 	}
@@ -314,12 +340,68 @@ func (v *V1) observeTurn(ctx context.Context, invocation call.Call, outcome call
 	default:
 		return
 	}
-	payload := observe.TurnPayload{Citations: outcome.Citations}
+	payload := observe.TurnPayload{
+		AffinityHit: affinityHit,
+		InToolLoop:  inToolLoop,
+		Citations:   outcome.Citations,
+	}
 	if last := len(outcome.Attempts) - 1; last >= 0 {
 		payload.Upstream = outcome.Attempts[last].Upstream
 		payload.Model = outcome.Attempts[last].Model
 	}
 	v.observer.Record(ctx, invocation.ID, observe.KindLLMTurn, payload)
+}
+
+func (v *V1) resolveAffinity(ctx context.Context, principal identity.Principal, request proxy.Request, capability route.Capability, traceID string) ([]route.Candidate, string, affinity.Target, bool) {
+	if v.affinity == nil || len(capability.Candidates) <= 1 {
+		return capability.Candidates, "", affinity.Target{}, false
+	}
+	if request.Protocol != protocol.ProtocolChat && request.Protocol != protocol.ProtocolResponses {
+		return capability.Candidates, "", affinity.Target{}, false
+	}
+	key := affinity.Key(request.IR.PromptCacheKey, traceID, request.IR.AffinityFingerprint())
+	if key == "" {
+		return capability.Candidates, "", affinity.Target{}, false
+	}
+	target, ok := v.affinity.Lookup(ctx, principal.ConsumerID, request.IR.Model, key)
+	if !ok {
+		return capability.Candidates, key, affinity.Target{}, false
+	}
+	reordered, matched := affinity.Reorder(capability.Candidates, target)
+	if !matched {
+		return capability.Candidates, key, affinity.Target{}, false
+	}
+	return reordered, key, target, true
+}
+
+func (v *V1) finishAffinity(ctx context.Context, principal identity.Principal, invocation call.Call, outcome call.Outcome, key string, preferred affinity.Target, hasPreferred bool) bool {
+	if v.affinity == nil || key == "" || len(outcome.Attempts) == 0 {
+		return false
+	}
+	last := outcome.Attempts[len(outcome.Attempts)-1]
+	status := outcome.RequestStatus()
+	delivered := status == call.RequestOK || status == call.RequestBrokenAfterOutput
+	hit := hasPreferred && delivered && last.Upstream == preferred.Upstream && last.Model == preferred.Model
+	if status == call.RequestOK {
+		v.affinity.Remember(ctx, principal.ConsumerID, invocation.Capability, key, affinity.Target{
+			Upstream: last.Upstream,
+			Model:    last.Model,
+		})
+	}
+	return hit
+}
+
+func (v *V1) recordCallMetrics(invocation call.Call, outcome call.Outcome) {
+	if v.metrics == nil {
+		return
+	}
+	for _, attempt := range outcome.Attempts {
+		_, attemptOutcome, _ := attempt.Terminal()
+		v.metrics.IncUpstreamAttempt(attempt.Upstream, string(attemptOutcome))
+	}
+	if outcome.FirstOutputAt != nil {
+		v.metrics.ObserveFirstOutput(invocation.Capability, outcome.FirstOutputAt.Sub(invocation.StartedAt))
+	}
 }
 
 func (v *V1) rejectAdmittingBestEffort(ctx context.Context, id, reason string) {

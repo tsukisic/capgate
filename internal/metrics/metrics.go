@@ -23,6 +23,9 @@ type Metrics struct {
 	apiKeyCacheTotal          *prometheus.CounterVec
 	leaseRenewTotal           *prometheus.CounterVec
 	walletColdLoadTotal       *prometheus.CounterVec
+	upstreamAttemptsTotal     *prometheus.CounterVec
+	firstOutputDuration       *prometheus.HistogramVec
+	kbSearchTotal             *prometheus.CounterVec
 }
 
 func New() *Metrics {
@@ -62,6 +65,19 @@ func New() *Metrics {
 			Name: "gateway_wallet_cold_load_total",
 			Help: "Redis wallet cold-load outcomes.",
 		}, []string{"result"}),
+		upstreamAttemptsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gateway_upstream_attempts_total",
+			Help: "Upstream candidate attempts by upstream ID and terminal outcome.",
+		}, []string{"upstream", "outcome"}),
+		firstOutputDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "gateway_first_output_seconds",
+			Help:    "Time from request start to first effective output by capability.",
+			Buckets: []float64{0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30},
+		}, []string{"capability"}),
+		kbSearchTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gateway_kb_search_total",
+			Help: "Knowledge search calls by rerank status and degrade reason.",
+		}, []string{"reranked", "degrade_reason"}),
 	}
 	reg.MustRegister(
 		m.requestsTotal,
@@ -72,6 +88,9 @@ func New() *Metrics {
 		m.apiKeyCacheTotal,
 		m.leaseRenewTotal,
 		m.walletColdLoadTotal,
+		m.upstreamAttemptsTotal,
+		m.firstOutputDuration,
+		m.kbSearchTotal,
 	)
 	return m
 }
@@ -132,4 +151,28 @@ func (m *Metrics) IncWalletColdLoad(result string) {
 		return
 	}
 	m.walletColdLoadTotal.WithLabelValues(result).Inc()
+}
+
+func (m *Metrics) IncUpstreamAttempt(upstream, outcome string) {
+	if m == nil {
+		return
+	}
+	m.upstreamAttemptsTotal.WithLabelValues(upstream, outcome).Inc()
+}
+
+func (m *Metrics) ObserveFirstOutput(capability string, d time.Duration) {
+	if m == nil || d < 0 {
+		return
+	}
+	m.firstOutputDuration.WithLabelValues(capability).Observe(d.Seconds())
+}
+
+func (m *Metrics) IncKBSearch(reranked bool, degradeReason string) {
+	if m == nil {
+		return
+	}
+	if degradeReason == "" {
+		degradeReason = "none"
+	}
+	m.kbSearchTotal.WithLabelValues(strconv.FormatBool(reranked), degradeReason).Inc()
 }
