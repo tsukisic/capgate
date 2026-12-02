@@ -704,3 +704,90 @@ async def test_grep_literal_spans_new_chunks_and_cites_match_start(
     assert (match.line, match.hit_chunk, match.version_seq) == (body, 0, 1)
     (short,) = (await client("Grep", pb.GrepRequest(pattern="丁", scope=path))).matches
     assert (short.line, short.hit_chunk) == (body, 1)
+
+
+async def test_read_outline_returns_contiguous_sections_and_checks_version(
+    client, knowledge, authorization, settings, monkeypatch
+):
+    from kb_service import documents as kb_documents
+
+    async with await psycopg.AsyncConnection.connect(settings.database_url) as db:
+        doc = await seed_document(db, "runbooks/redis.md")
+        await seed_version(
+            db,
+            doc,
+            [
+                block("intro a", heading="Overview", page=1),
+                block("intro b", heading="Overview", page=2),
+                block("arch", heading="Overview > Memory", page=3),
+                block("repeated", heading="Overview", page=4),
+                block("tail", heading="", page=None),
+            ],
+        )
+
+    res = await client(
+        "Read", pb.ReadRequest(uri="kb://runbooks/redis.md", outline=True)
+    )
+    assert res.version_seq == 1
+    assert list(res.chunks) == []
+    assert not res.HasField("next_chunk")
+    assert [
+        (
+            e.heading_path,
+            e.chunk_start,
+            e.chunk_end,
+            e.page_start if e.HasField("page_start") else None,
+            e.page_end if e.HasField("page_end") else None,
+        )
+        for e in res.outline
+    ] == [
+        ("Overview", 0, 1, 1, 2),
+        ("Overview > Memory", 2, 2, 3, 3),
+        ("Overview", 3, 3, 4, 4),
+        ("", 4, 4, None, None),
+    ]
+
+    # Paginated outline respects MAX_OUTLINE_ENTRIES and resumes cleanly via next_chunk + version_seq.
+    monkeypatch.setattr(kb_documents, "MAX_OUTLINE_ENTRIES", 2)
+    page1 = await client(
+        "Read", pb.ReadRequest(uri="kb://runbooks/redis.md", outline=True)
+    )
+    assert [(e.heading_path, e.chunk_start) for e in page1.outline] == [
+        ("Overview", 0),
+        ("Overview > Memory", 2),
+    ]
+    assert page1.next_chunk == 3
+    page2 = await client(
+        "Read",
+        pb.ReadRequest(
+            uri="kb://runbooks/redis.md",
+            outline=True,
+            from_chunk=page1.next_chunk,
+            version_seq=page1.version_seq,
+        ),
+    )
+    assert [(e.heading_path, e.chunk_start) for e in page2.outline] == [
+        ("Overview", 3),
+        ("", 4),
+    ]
+    assert not page2.HasField("next_chunk")
+
+    with pytest.raises(grpc.aio.AioRpcError) as err:
+        await client(
+            "Read",
+            pb.ReadRequest(
+                uri="kb://runbooks/redis.md", outline=True, version_seq=99
+            ),
+        )
+    assert err.value.code() == grpc.StatusCode.FAILED_PRECONDITION
+
+    # Statement timeout enforces the RPC deadline while a table lock blocks reads.
+    async with await psycopg.AsyncConnection.connect(settings.database_url) as db:
+        await db.execute("LOCK TABLE kb.chunks IN ACCESS EXCLUSIVE MODE")
+        with pytest.raises(grpc.aio.AioRpcError) as timeout_err:
+            await knowledge.Read(
+                pb.ReadRequest(uri="kb://runbooks/redis.md", outline=True),
+                metadata=authorization,
+                timeout=0.4,
+            )
+        assert timeout_err.value.code() == grpc.StatusCode.DEADLINE_EXCEEDED

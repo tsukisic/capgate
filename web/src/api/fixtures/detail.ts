@@ -28,10 +28,12 @@ export default {
   ],
   "children": [
     {
+      "cached_tokens": null,
       "caller_id": "svc:kb",
       "capability": "embed-default",
       "client": "kb",
       "consumer_id": "me",
+      "cost": 0,
       "duration_ms": 1000,
       "finished_at": "2026-01-01T00:00:03Z",
       "first_output_ms": null,
@@ -42,6 +44,8 @@ export default {
       "parent_request_id": "c",
       "project_id": "default",
       "protocol_in": "embedding",
+      "reasoning_tokens": null,
+      "reject_reason": null,
       "started_at": "2026-01-01T00:00:02Z",
       "status": "upstream_failed",
       "stream": false,
@@ -50,10 +54,12 @@ export default {
     }
   ],
   "request": {
+    "cached_tokens": null,
     "caller_id": "me",
     "capability": "chat-default",
     "client": "pi",
     "consumer_id": "me",
+    "cost": null,
     "duration_ms": 1000,
     "finished_at": "2026-01-01T00:00:01Z",
     "first_output_ms": 0,
@@ -64,6 +70,8 @@ export default {
     "parent_request_id": null,
     "project_id": "default",
     "protocol_in": "chat",
+    "reasoning_tokens": null,
+    "reject_reason": null,
     "started_at": "2026-01-01T00:00:00Z",
     "status": "ok",
     "stream": false,

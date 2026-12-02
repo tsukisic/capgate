@@ -971,3 +971,81 @@ async def test_rerank_window_acl_narrowing_drops_candidates(api_key_env):
     assert headers["X-Parent-Request-Id"] == "p-acl"
     assert headers["X-On-Behalf-Of"] == tok
     assert body["documents"] == ["Recovery\nredis recovery"]
+
+
+async def test_read_outline_enforces_acl_and_project_isolation(api_key_env):
+    stub = api_key_env["stub"]
+    api_settings = api_key_env["settings"]
+    cur_priv = api_key_env["cur_priv"]
+
+    async with await psycopg.AsyncConnection.connect(api_settings.database_url) as db:
+        alpha_doc = await seed_document(
+            db, "docs/guide.md", tags=["ops"], project="alpha"
+        )
+        await seed_version(
+            db,
+            alpha_doc,
+            [
+                block("a", heading="Section A"),
+                block("b", heading="Section B"),
+            ],
+        )
+
+    allowed_tok = mint_token(
+        cur_priv,
+        sub="alice",
+        pid="alpha",
+        rid="p-outline-ok",
+        acl={
+            "read": {
+                "mode": ACL_EXPLICIT,
+                "rules": [{"prefix": "docs/", "tags": ["ops"]}],
+            },
+            "write": {"mode": ACL_DENY_ALL},
+        },
+    )
+    ok_res = await stub.Read(
+        pb.ReadRequest(uri="kb://docs/guide.md", outline=True),
+        metadata=make_metadata(api_settings.service_token, allowed_tok),
+        timeout=5,
+    )
+    assert [(e.heading_path, e.chunk_start, e.chunk_end) for e in ok_res.outline] == [
+        ("Section A", 0, 0),
+        ("Section B", 1, 1),
+    ]
+
+    denied_tok = mint_token(
+        cur_priv,
+        sub="bob",
+        pid="alpha",
+        rid="p-outline-deny",
+        acl={
+            "read": {
+                "mode": ACL_EXPLICIT,
+                "rules": [{"prefix": "docs/", "tags": ["finance"]}],
+            },
+            "write": {"mode": ACL_DENY_ALL},
+        },
+    )
+    with pytest.raises(grpc.aio.AioRpcError) as denied_err:
+        await stub.Read(
+            pb.ReadRequest(uri="kb://docs/guide.md", outline=True),
+            metadata=make_metadata(api_settings.service_token, denied_tok),
+            timeout=5,
+        )
+    assert denied_err.value.code() == grpc.StatusCode.PERMISSION_DENIED
+
+    other_proj_tok = mint_token(
+        cur_priv,
+        sub="carol",
+        pid="beta",
+        rid="p-outline-beta",
+        acl={"read": {"mode": ACL_UNRESTRICTED}, "write": {"mode": ACL_DENY_ALL}},
+    )
+    with pytest.raises(grpc.aio.AioRpcError) as other_err:
+        await stub.Read(
+            pb.ReadRequest(uri="kb://docs/guide.md", outline=True),
+            metadata=make_metadata(api_settings.service_token, other_proj_tok),
+            timeout=5,
+        )
+    assert other_err.value.code() == grpc.StatusCode.NOT_FOUND

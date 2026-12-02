@@ -66,9 +66,11 @@ type ToolPayload struct {
 
 // TurnPayload is the stored payload of one delivered model turn.
 type TurnPayload struct {
-	Upstream  string     `json:"upstream"`
-	Model     string     `json:"model"`
-	Citations []Citation `json:"citations"`
+	Upstream    string     `json:"upstream"`
+	Model       string     `json:"model"`
+	AffinityHit bool       `json:"affinity_hit,omitempty"`
+	InToolLoop  bool       `json:"in_tool_loop,omitempty"`
+	Citations   []Citation `json:"citations"`
 }
 
 // ToolCallIdentified lets the MCP middleware attach the per-call tool call ID

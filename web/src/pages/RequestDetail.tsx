@@ -21,6 +21,7 @@ export default function Detail({
           能力: r.capability,
           种类: r.kind,
           状态: r.status,
+          拒绝原因: r.reject_reason,
           输入协议: r.protocol_in,
           流式: r.stream ? "是" : "否",
           开始时间: date(r.started_at),
@@ -28,7 +29,10 @@ export default function Detail({
           首包耗时: ms(r.first_output_ms),
           耗时: ms(r.duration_ms),
           "输入 token": r.input_tokens,
+          "缓存 token": r.cached_tokens,
+          "推理 token": r.reasoning_tokens,
           "输出 token": r.output_tokens,
+          "费用 (μ)": r.cost,
           用量状态: r.usage_status,
         }).map(([k, v]) => (
           <div key={k}>

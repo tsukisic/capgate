@@ -17,8 +17,9 @@ type Request struct {
 }
 
 type requestWire struct {
-	Model        string          `json:"model"`
-	Instructions string          `json:"instructions"`
+	Model          string          `json:"model"`
+	PromptCacheKey string          `json:"prompt_cache_key"`
+	Instructions   string          `json:"instructions"`
 	Input        json.RawMessage `json:"input"`
 	Previous     json.RawMessage `json:"previous_response_id"`
 	Tools        []tool          `json:"tools"`
@@ -82,7 +83,7 @@ func Parse(data []byte) (Request, error) {
 	if len(w.Previous) > 0 && string(w.Previous) != "null" {
 		return r, fmt.Errorf("previous_response_id: %w", ErrUnsupportedFeature)
 	}
-	r.IR = ir.Request{Model: w.Model, Stream: w.Stream, MaxTokens: w.MaxTokens, Temperature: w.Temperature, TopP: w.TopP, ParallelToolCalls: w.Parallel, ReasoningEffort: w.Reasoning.Effort}
+	r.IR = ir.Request{Model: w.Model, PromptCacheKey: w.PromptCacheKey, Stream: w.Stream, MaxTokens: w.MaxTokens, Temperature: w.Temperature, TopP: w.TopP, ParallelToolCalls: w.Parallel, ReasoningEffort: w.Reasoning.Effort}
 	messages, err := parseInput(w.Input)
 	if err != nil {
 		return r, err

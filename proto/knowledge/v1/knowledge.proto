@@ -104,13 +104,25 @@ message ReadRequest {
   // Continue in this version. FAILED_PRECONDITION when it is no longer the
   // active version, so the caller restarts instead of mixing two versions.
   optional uint32 version_seq = 4;
+  // When true, return the structural section-to-chunk outline (L1) instead of
+  // chunk text bodies.
+  bool outline = 5;
+}
+
+message OutlineEntry {
+  string heading_path = 1;
+  uint32 chunk_start = 2;
+  uint32 chunk_end = 3;
+  optional uint32 page_start = 4;
+  optional uint32 page_end = 5;
 }
 
 message ReadResponse {
   repeated DocumentChunk chunks = 1;
   optional uint32 next_chunk = 2;
-  // Active version the chunks were read from.
+  // Active version the chunks or outline were read from.
   uint32 version_seq = 3;
+  repeated OutlineEntry outline = 4;
 }
 
 message ListRequest {

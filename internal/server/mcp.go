@@ -17,12 +17,19 @@ import (
 	"github.com/tsukisic/gateway/internal/entitlement"
 	"github.com/tsukisic/gateway/internal/identity"
 	"github.com/tsukisic/gateway/internal/ledger"
+	"github.com/tsukisic/gateway/internal/metrics"
 	"github.com/tsukisic/gateway/internal/observe"
 	"github.com/tsukisic/gateway/internal/requestid"
 	"github.com/tsukisic/gateway/internal/tools/kb"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
+
+const mcpServerInstructions = "Knowledge base over kb:// virtual paths. Follow progressive disclosure: " +
+	"call list_knowledge (L0) to discover directories and documents, use search_knowledge or grep_knowledge to locate hits, " +
+	"call read_document with outline=true (L1) to inspect a long document's section-to-chunk map before reading chunks, " +
+	"and call read_document (L2) to read specific chunk ranges. " +
+	"When citing retrieved knowledge in your answer, include verbatim kb://<path>#chunk-N references so citations remain traceable."
 
 type knowledgeTools struct {
 	client     *kb.Client
@@ -32,14 +39,19 @@ type knowledgeTools struct {
 	signer     *delegation.Signer
 	slots      consumerslots.ConsumerSlots
 	observer   *observe.Recorder
+	metrics    *metrics.Metrics
 }
 
 func RegisterMCP(r *gin.RouterGroup, client *kb.Client, accounting *ledger.Ledger, log *slog.Logger) {
-	registerMCP(r, client, accounting, log, nil, nil, nil)
+	registerMCP(r, client, accounting, log, nil, nil, nil, nil)
 }
 
-func registerMCP(r *gin.RouterGroup, client *kb.Client, accounting *ledger.Ledger, log *slog.Logger, signer *delegation.Signer, slots consumerslots.ConsumerSlots, observer *observe.Recorder) {
-	options := &mcp.ServerOptions{Logger: log, SchemaCache: &mcp.SchemaCache{}}
+func registerMCP(r *gin.RouterGroup, client *kb.Client, accounting *ledger.Ledger, log *slog.Logger, signer *delegation.Signer, slots consumerslots.ConsumerSlots, observer *observe.Recorder, m *metrics.Metrics) {
+	options := &mcp.ServerOptions{
+		Instructions: mcpServerInstructions,
+		Logger:       log,
+		SchemaCache:  &mcp.SchemaCache{},
+	}
 	handler := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
 		tools := knowledgeTools{
 			client: client, accounting: accounting, log: log,
@@ -47,6 +59,7 @@ func registerMCP(r *gin.RouterGroup, client *kb.Client, accounting *ledger.Ledge
 			signer:   signer,
 			slots:    slots,
 			observer: observer,
+			metrics:  m,
 		}
 		server := mcp.NewServer(&mcp.Implementation{Name: "gateway"}, options)
 		tools.register(server)

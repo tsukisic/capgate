@@ -47,7 +47,18 @@ func (tools knowledgeTools) allows(name string) bool {
 }
 
 func (tools knowledgeTools) register(server *mcp.Server) {
-	readOnly := &mcp.ToolAnnotations{ReadOnlyHint: true}
+	// MCP clients treat omitted destructiveHint and openWorldHint as true by default,
+	// so read-only tools explicitly advertise non-destructive, idempotent, closed-world access.
+	falseHint := false
+	readOnly := &mcp.ToolAnnotations{
+		ReadOnlyHint:    true,
+		DestructiveHint: &falseHint,
+		IdempotentHint:  true,
+		OpenWorldHint:   &falseHint,
+	}
+	closedWrite := &mcp.ToolAnnotations{
+		OpenWorldHint: &falseHint,
+	}
 	addKnowledgeTool(tools, server, &mcp.Tool{
 		Name: searchKnowledge, Description: "Search the knowledge base for relevant passages. Use grep_knowledge for exact text and read_document to expand a citation.",
 		Annotations: readOnly,
@@ -57,7 +68,7 @@ func (tools knowledgeTools) register(server *mcp.Server) {
 		Annotations: readOnly,
 	}, tools.grep)
 	addKnowledgeTool(tools, server, &mcp.Tool{
-		Name: readDocument, Description: "Read consecutive whole chunks from a kb:// citation. Use next_chunk and version_seq to continue in the same version.",
+		Name: readDocument, Description: "Read consecutive whole chunks from a kb:// citation, or set outline=true to inspect the document's section-to-chunk map (L1) first. Use next_chunk and version_seq to continue in the same version.",
 		Annotations: readOnly,
 	}, tools.read)
 	addKnowledgeTool(tools, server, &mcp.Tool{
@@ -66,6 +77,7 @@ func (tools knowledgeTools) register(server *mcp.Server) {
 	}, tools.list)
 	addKnowledgeTool(tools, server, &mcp.Tool{
 		Name: saveKnowledge, Description: "Submit a Markdown note for indexing. Saving to the same path creates a new version.",
+		Annotations: closedWrite,
 	}, tools.save)
 	addKnowledgeTool(tools, server, &mcp.Tool{
 		Name: getJobStatus, Description: "Check an indexing job started by save_knowledge. Returns pending, running, done or failed, with the resulting version and any error.",
@@ -156,6 +168,7 @@ func (tools knowledgeTools) search(ctx context.Context, in searchKnowledgeInput)
 	delivered := make([]observe.DeliveredRange, 0, len(response.Results))
 	// diagnostics.reranked is authoritative; the legacy top-level field mirrors it.
 	diagnostics := searchDiagnostics(response)
+	tools.metrics.IncKBSearch(diagnostics.Reranked, diagnostics.DegradeReason)
 	var text strings.Builder
 	for _, result := range response.Results {
 		chunk := projectKBChunk(result.Chunk)
@@ -240,6 +253,15 @@ type readDocumentInput struct {
 	FromChunk  *uint32 `json:"from_chunk,omitempty" jsonschema:"Zero-based starting chunk. Overrides the URI fragment."`
 	MaxChars   *uint32 `json:"max_chars,omitempty" jsonschema:"Character budget, defaults to 4000. The first chunk is always returned whole."`
 	VersionSeq *uint32 `json:"version_seq,omitempty" jsonschema:"Version from the previous response when continuing a read."`
+	Outline    bool    `json:"outline,omitempty" jsonschema:"When true, return the document's section-to-chunk outline (L1) instead of chunk text."`
+}
+
+type kbOutlineEntry struct {
+	HeadingPath string  `json:"heading_path"`
+	ChunkStart  uint32  `json:"chunk_start"`
+	ChunkEnd    uint32  `json:"chunk_end"`
+	PageStart   *uint32 `json:"page_start"`
+	PageEnd     *uint32 `json:"page_end"`
 }
 
 func (tools knowledgeTools) read(ctx context.Context, in readDocumentInput) (string, any, error) {
@@ -261,6 +283,68 @@ func (tools knowledgeTools) read(ctx context.Context, in readDocumentInput) (str
 	ctx, err := tools.delegateContext(ctx, delegation.CapsNone(), false)
 	if err != nil {
 		return "", nil, err
+	}
+	if in.Outline {
+		response, err := tools.client.Read(ctx, &pb.ReadRequest{
+			Uri: uri, FromChunk: from, VersionSeq: in.VersionSeq, Outline: true,
+		})
+		if err != nil {
+			return "", nil, err
+		}
+		// An older KB service ignores the unknown outline field and returns chunks.
+		if len(response.Outline) == 0 && len(response.Chunks) > 0 {
+			return "", nil, status.Error(codes.Unimplemented, "knowledge service does not support outline mode; call read_document without outline=true")
+		}
+		version := knowledgeVersion(response.VersionSeq)
+		outline := make([]kbOutlineEntry, 0, len(response.Outline))
+		var text strings.Builder
+		if version != nil {
+			fmt.Fprintf(&text, "Outline of %s (version %d):\n", uri, *version)
+		} else {
+			fmt.Fprintf(&text, "Outline of %s:\n", uri)
+		}
+		for _, entry := range response.Outline {
+			outline = append(outline, kbOutlineEntry{
+				HeadingPath: entry.HeadingPath,
+				ChunkStart:  entry.ChunkStart,
+				ChunkEnd:    entry.ChunkEnd,
+				PageStart:   entry.PageStart,
+				PageEnd:     entry.PageEnd,
+			})
+			span := fmt.Sprintf("chunk %d", entry.ChunkStart)
+			if entry.ChunkEnd > entry.ChunkStart {
+				span = fmt.Sprintf("chunks %d-%d", entry.ChunkStart, entry.ChunkEnd)
+			}
+			pages := ""
+			if entry.PageStart != nil && entry.PageEnd != nil {
+				if *entry.PageStart == *entry.PageEnd {
+					pages = fmt.Sprintf(" (p.%d)", *entry.PageStart)
+				} else {
+					pages = fmt.Sprintf(" (p.%d-%d)", *entry.PageStart, *entry.PageEnd)
+				}
+			}
+			heading := entry.HeadingPath
+			if heading == "" {
+				heading = "(untitled)"
+			}
+			fmt.Fprintf(&text, "- %s%s  %s\n", span, pages, heading)
+		}
+		if len(outline) == 0 {
+			text.WriteString("No indexed chunks in this document.")
+		} else if response.NextChunk != nil {
+			fmt.Fprintf(&text, "Continue outline with read_document using uri=%q, outline=true, from_chunk=%d", uri, *response.NextChunk)
+			if version != nil {
+				fmt.Fprintf(&text, ", version_seq=%d", *version)
+			}
+			text.WriteByte('.')
+		} else {
+			fmt.Fprintf(&text, "Use read_document with uri=%q to read a section.", uri+"#chunk-N")
+		}
+		// An outline returns headings and chunk ranges only, not passage text, so it
+		// does not record delivered evidence ranges for citation traceability.
+		return strings.TrimRight(text.String(), "\n"), map[string]any{
+			"outline": outline, "next_chunk": response.NextChunk, "version_seq": version,
+		}, nil
 	}
 	request := &pb.ReadRequest{Uri: uri, FromChunk: from, MaxChars: in.MaxChars, VersionSeq: in.VersionSeq}
 	response, err := tools.client.Read(ctx, request)

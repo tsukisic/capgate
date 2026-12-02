@@ -28,6 +28,7 @@ func Parse(data []byte) (ir.Request, error) {
 	r := ir.Request{
 		ReasoningEffort:   wire.ReasoningEffort,
 		Model:             wire.Model,
+		PromptCacheKey:    wire.PromptCacheKey,
 		Stream:            wire.Stream,
 		MaxTokens:         wire.MaxTokens,
 		Temperature:       wire.Temperature,
@@ -204,6 +205,7 @@ func Build(r ir.Request) ([]byte, error) {
 	w := request{
 		ReasoningEffort:   r.ReasoningEffort,
 		Model:             r.Model,
+		PromptCacheKey:    r.PromptCacheKey,
 		Stream:            r.Stream,
 		MaxTokens:         r.MaxTokens,
 		Temperature:       r.Temperature,

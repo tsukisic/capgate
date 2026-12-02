@@ -658,7 +658,10 @@ type ReadRequest struct {
 	MaxChars  *uint32                `protobuf:"varint,3,opt,name=max_chars,json=maxChars,proto3,oneof" json:"max_chars,omitempty"`
 	// Continue in this version. FAILED_PRECONDITION when it is no longer the
 	// active version, so the caller restarts instead of mixing two versions.
-	VersionSeq    *uint32 `protobuf:"varint,4,opt,name=version_seq,json=versionSeq,proto3,oneof" json:"version_seq,omitempty"`
+	VersionSeq *uint32 `protobuf:"varint,4,opt,name=version_seq,json=versionSeq,proto3,oneof" json:"version_seq,omitempty"`
+	// When true, return the structural section-to-chunk outline (L1) instead of
+	// chunk text bodies.
+	Outline       bool `protobuf:"varint,5,opt,name=outline,proto3" json:"outline,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -721,19 +724,103 @@ func (x *ReadRequest) GetVersionSeq() uint32 {
 	return 0
 }
 
+func (x *ReadRequest) GetOutline() bool {
+	if x != nil {
+		return x.Outline
+	}
+	return false
+}
+
+type OutlineEntry struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	HeadingPath   string                 `protobuf:"bytes,1,opt,name=heading_path,json=headingPath,proto3" json:"heading_path,omitempty"`
+	ChunkStart    uint32                 `protobuf:"varint,2,opt,name=chunk_start,json=chunkStart,proto3" json:"chunk_start,omitempty"`
+	ChunkEnd      uint32                 `protobuf:"varint,3,opt,name=chunk_end,json=chunkEnd,proto3" json:"chunk_end,omitempty"`
+	PageStart     *uint32                `protobuf:"varint,4,opt,name=page_start,json=pageStart,proto3,oneof" json:"page_start,omitempty"`
+	PageEnd       *uint32                `protobuf:"varint,5,opt,name=page_end,json=pageEnd,proto3,oneof" json:"page_end,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *OutlineEntry) Reset() {
+	*x = OutlineEntry{}
+	mi := &file_knowledge_v1_knowledge_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *OutlineEntry) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*OutlineEntry) ProtoMessage() {}
+
+func (x *OutlineEntry) ProtoReflect() protoreflect.Message {
+	mi := &file_knowledge_v1_knowledge_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use OutlineEntry.ProtoReflect.Descriptor instead.
+func (*OutlineEntry) Descriptor() ([]byte, []int) {
+	return file_knowledge_v1_knowledge_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *OutlineEntry) GetHeadingPath() string {
+	if x != nil {
+		return x.HeadingPath
+	}
+	return ""
+}
+
+func (x *OutlineEntry) GetChunkStart() uint32 {
+	if x != nil {
+		return x.ChunkStart
+	}
+	return 0
+}
+
+func (x *OutlineEntry) GetChunkEnd() uint32 {
+	if x != nil {
+		return x.ChunkEnd
+	}
+	return 0
+}
+
+func (x *OutlineEntry) GetPageStart() uint32 {
+	if x != nil && x.PageStart != nil {
+		return *x.PageStart
+	}
+	return 0
+}
+
+func (x *OutlineEntry) GetPageEnd() uint32 {
+	if x != nil && x.PageEnd != nil {
+		return *x.PageEnd
+	}
+	return 0
+}
+
 type ReadResponse struct {
 	state     protoimpl.MessageState `protogen:"open.v1"`
 	Chunks    []*DocumentChunk       `protobuf:"bytes,1,rep,name=chunks,proto3" json:"chunks,omitempty"`
 	NextChunk *uint32                `protobuf:"varint,2,opt,name=next_chunk,json=nextChunk,proto3,oneof" json:"next_chunk,omitempty"`
-	// Active version the chunks were read from.
-	VersionSeq    uint32 `protobuf:"varint,3,opt,name=version_seq,json=versionSeq,proto3" json:"version_seq,omitempty"`
+	// Active version the chunks or outline were read from.
+	VersionSeq    uint32          `protobuf:"varint,3,opt,name=version_seq,json=versionSeq,proto3" json:"version_seq,omitempty"`
+	Outline       []*OutlineEntry `protobuf:"bytes,4,rep,name=outline,proto3" json:"outline,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ReadResponse) Reset() {
 	*x = ReadResponse{}
-	mi := &file_knowledge_v1_knowledge_proto_msgTypes[9]
+	mi := &file_knowledge_v1_knowledge_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -745,7 +832,7 @@ func (x *ReadResponse) String() string {
 func (*ReadResponse) ProtoMessage() {}
 
 func (x *ReadResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_knowledge_v1_knowledge_proto_msgTypes[9]
+	mi := &file_knowledge_v1_knowledge_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -758,7 +845,7 @@ func (x *ReadResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReadResponse.ProtoReflect.Descriptor instead.
 func (*ReadResponse) Descriptor() ([]byte, []int) {
-	return file_knowledge_v1_knowledge_proto_rawDescGZIP(), []int{9}
+	return file_knowledge_v1_knowledge_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *ReadResponse) GetChunks() []*DocumentChunk {
@@ -782,6 +869,13 @@ func (x *ReadResponse) GetVersionSeq() uint32 {
 	return 0
 }
 
+func (x *ReadResponse) GetOutline() []*OutlineEntry {
+	if x != nil {
+		return x.Outline
+	}
+	return nil
+}
+
 type ListRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Prefix        *string                `protobuf:"bytes,1,opt,name=prefix,proto3,oneof" json:"prefix,omitempty"`
@@ -792,7 +886,7 @@ type ListRequest struct {
 
 func (x *ListRequest) Reset() {
 	*x = ListRequest{}
-	mi := &file_knowledge_v1_knowledge_proto_msgTypes[10]
+	mi := &file_knowledge_v1_knowledge_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -804,7 +898,7 @@ func (x *ListRequest) String() string {
 func (*ListRequest) ProtoMessage() {}
 
 func (x *ListRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_knowledge_v1_knowledge_proto_msgTypes[10]
+	mi := &file_knowledge_v1_knowledge_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -817,7 +911,7 @@ func (x *ListRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListRequest.ProtoReflect.Descriptor instead.
 func (*ListRequest) Descriptor() ([]byte, []int) {
-	return file_knowledge_v1_knowledge_proto_rawDescGZIP(), []int{10}
+	return file_knowledge_v1_knowledge_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *ListRequest) GetPrefix() string {
@@ -853,7 +947,7 @@ type Document struct {
 
 func (x *Document) Reset() {
 	*x = Document{}
-	mi := &file_knowledge_v1_knowledge_proto_msgTypes[11]
+	mi := &file_knowledge_v1_knowledge_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -865,7 +959,7 @@ func (x *Document) String() string {
 func (*Document) ProtoMessage() {}
 
 func (x *Document) ProtoReflect() protoreflect.Message {
-	mi := &file_knowledge_v1_knowledge_proto_msgTypes[11]
+	mi := &file_knowledge_v1_knowledge_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -878,7 +972,7 @@ func (x *Document) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Document.ProtoReflect.Descriptor instead.
 func (*Document) Descriptor() ([]byte, []int) {
-	return file_knowledge_v1_knowledge_proto_rawDescGZIP(), []int{11}
+	return file_knowledge_v1_knowledge_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *Document) GetPath() string {
@@ -963,7 +1057,7 @@ type ListResponse struct {
 
 func (x *ListResponse) Reset() {
 	*x = ListResponse{}
-	mi := &file_knowledge_v1_knowledge_proto_msgTypes[12]
+	mi := &file_knowledge_v1_knowledge_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -975,7 +1069,7 @@ func (x *ListResponse) String() string {
 func (*ListResponse) ProtoMessage() {}
 
 func (x *ListResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_knowledge_v1_knowledge_proto_msgTypes[12]
+	mi := &file_knowledge_v1_knowledge_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -988,7 +1082,7 @@ func (x *ListResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListResponse.ProtoReflect.Descriptor instead.
 func (*ListResponse) Descriptor() ([]byte, []int) {
-	return file_knowledge_v1_knowledge_proto_rawDescGZIP(), []int{12}
+	return file_knowledge_v1_knowledge_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *ListResponse) GetDirectories() []string {
@@ -1020,7 +1114,7 @@ type CreateDocumentMetadata struct {
 
 func (x *CreateDocumentMetadata) Reset() {
 	*x = CreateDocumentMetadata{}
-	mi := &file_knowledge_v1_knowledge_proto_msgTypes[13]
+	mi := &file_knowledge_v1_knowledge_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1032,7 +1126,7 @@ func (x *CreateDocumentMetadata) String() string {
 func (*CreateDocumentMetadata) ProtoMessage() {}
 
 func (x *CreateDocumentMetadata) ProtoReflect() protoreflect.Message {
-	mi := &file_knowledge_v1_knowledge_proto_msgTypes[13]
+	mi := &file_knowledge_v1_knowledge_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1045,7 +1139,7 @@ func (x *CreateDocumentMetadata) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateDocumentMetadata.ProtoReflect.Descriptor instead.
 func (*CreateDocumentMetadata) Descriptor() ([]byte, []int) {
-	return file_knowledge_v1_knowledge_proto_rawDescGZIP(), []int{13}
+	return file_knowledge_v1_knowledge_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *CreateDocumentMetadata) GetPath() string {
@@ -1106,7 +1200,7 @@ type CreateDocumentRequest struct {
 
 func (x *CreateDocumentRequest) Reset() {
 	*x = CreateDocumentRequest{}
-	mi := &file_knowledge_v1_knowledge_proto_msgTypes[14]
+	mi := &file_knowledge_v1_knowledge_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1118,7 +1212,7 @@ func (x *CreateDocumentRequest) String() string {
 func (*CreateDocumentRequest) ProtoMessage() {}
 
 func (x *CreateDocumentRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_knowledge_v1_knowledge_proto_msgTypes[14]
+	mi := &file_knowledge_v1_knowledge_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1131,7 +1225,7 @@ func (x *CreateDocumentRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateDocumentRequest.ProtoReflect.Descriptor instead.
 func (*CreateDocumentRequest) Descriptor() ([]byte, []int) {
-	return file_knowledge_v1_knowledge_proto_rawDescGZIP(), []int{14}
+	return file_knowledge_v1_knowledge_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *CreateDocumentRequest) GetPart() isCreateDocumentRequest_Part {
@@ -1184,7 +1278,7 @@ type CreateDocumentResponse struct {
 
 func (x *CreateDocumentResponse) Reset() {
 	*x = CreateDocumentResponse{}
-	mi := &file_knowledge_v1_knowledge_proto_msgTypes[15]
+	mi := &file_knowledge_v1_knowledge_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1196,7 +1290,7 @@ func (x *CreateDocumentResponse) String() string {
 func (*CreateDocumentResponse) ProtoMessage() {}
 
 func (x *CreateDocumentResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_knowledge_v1_knowledge_proto_msgTypes[15]
+	mi := &file_knowledge_v1_knowledge_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1209,7 +1303,7 @@ func (x *CreateDocumentResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateDocumentResponse.ProtoReflect.Descriptor instead.
 func (*CreateDocumentResponse) Descriptor() ([]byte, []int) {
-	return file_knowledge_v1_knowledge_proto_rawDescGZIP(), []int{15}
+	return file_knowledge_v1_knowledge_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *CreateDocumentResponse) GetJobId() string {
@@ -1228,7 +1322,7 @@ type GetJobRequest struct {
 
 func (x *GetJobRequest) Reset() {
 	*x = GetJobRequest{}
-	mi := &file_knowledge_v1_knowledge_proto_msgTypes[16]
+	mi := &file_knowledge_v1_knowledge_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1240,7 +1334,7 @@ func (x *GetJobRequest) String() string {
 func (*GetJobRequest) ProtoMessage() {}
 
 func (x *GetJobRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_knowledge_v1_knowledge_proto_msgTypes[16]
+	mi := &file_knowledge_v1_knowledge_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1253,7 +1347,7 @@ func (x *GetJobRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetJobRequest.ProtoReflect.Descriptor instead.
 func (*GetJobRequest) Descriptor() ([]byte, []int) {
-	return file_knowledge_v1_knowledge_proto_rawDescGZIP(), []int{16}
+	return file_knowledge_v1_knowledge_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *GetJobRequest) GetJobId() string {
@@ -1277,7 +1371,7 @@ type GetJobResponse struct {
 
 func (x *GetJobResponse) Reset() {
 	*x = GetJobResponse{}
-	mi := &file_knowledge_v1_knowledge_proto_msgTypes[17]
+	mi := &file_knowledge_v1_knowledge_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1289,7 +1383,7 @@ func (x *GetJobResponse) String() string {
 func (*GetJobResponse) ProtoMessage() {}
 
 func (x *GetJobResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_knowledge_v1_knowledge_proto_msgTypes[17]
+	mi := &file_knowledge_v1_knowledge_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1302,7 +1396,7 @@ func (x *GetJobResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetJobResponse.ProtoReflect.Descriptor instead.
 func (*GetJobResponse) Descriptor() ([]byte, []int) {
-	return file_knowledge_v1_knowledge_proto_rawDescGZIP(), []int{17}
+	return file_knowledge_v1_knowledge_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *GetJobResponse) GetJobId() string {
@@ -1349,7 +1443,7 @@ type DeleteDocumentRequest struct {
 
 func (x *DeleteDocumentRequest) Reset() {
 	*x = DeleteDocumentRequest{}
-	mi := &file_knowledge_v1_knowledge_proto_msgTypes[18]
+	mi := &file_knowledge_v1_knowledge_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1361,7 +1455,7 @@ func (x *DeleteDocumentRequest) String() string {
 func (*DeleteDocumentRequest) ProtoMessage() {}
 
 func (x *DeleteDocumentRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_knowledge_v1_knowledge_proto_msgTypes[18]
+	mi := &file_knowledge_v1_knowledge_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1374,7 +1468,7 @@ func (x *DeleteDocumentRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteDocumentRequest.ProtoReflect.Descriptor instead.
 func (*DeleteDocumentRequest) Descriptor() ([]byte, []int) {
-	return file_knowledge_v1_knowledge_proto_rawDescGZIP(), []int{18}
+	return file_knowledge_v1_knowledge_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *DeleteDocumentRequest) GetPath() string {
@@ -1392,7 +1486,7 @@ type DeleteDocumentResponse struct {
 
 func (x *DeleteDocumentResponse) Reset() {
 	*x = DeleteDocumentResponse{}
-	mi := &file_knowledge_v1_knowledge_proto_msgTypes[19]
+	mi := &file_knowledge_v1_knowledge_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1404,7 +1498,7 @@ func (x *DeleteDocumentResponse) String() string {
 func (*DeleteDocumentResponse) ProtoMessage() {}
 
 func (x *DeleteDocumentResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_knowledge_v1_knowledge_proto_msgTypes[19]
+	mi := &file_knowledge_v1_knowledge_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1417,7 +1511,7 @@ func (x *DeleteDocumentResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteDocumentResponse.ProtoReflect.Descriptor instead.
 func (*DeleteDocumentResponse) Descriptor() ([]byte, []int) {
-	return file_knowledge_v1_knowledge_proto_rawDescGZIP(), []int{19}
+	return file_knowledge_v1_knowledge_proto_rawDescGZIP(), []int{20}
 }
 
 type UpdateTagsRequest struct {
@@ -1431,7 +1525,7 @@ type UpdateTagsRequest struct {
 
 func (x *UpdateTagsRequest) Reset() {
 	*x = UpdateTagsRequest{}
-	mi := &file_knowledge_v1_knowledge_proto_msgTypes[20]
+	mi := &file_knowledge_v1_knowledge_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1443,7 +1537,7 @@ func (x *UpdateTagsRequest) String() string {
 func (*UpdateTagsRequest) ProtoMessage() {}
 
 func (x *UpdateTagsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_knowledge_v1_knowledge_proto_msgTypes[20]
+	mi := &file_knowledge_v1_knowledge_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1456,7 +1550,7 @@ func (x *UpdateTagsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateTagsRequest.ProtoReflect.Descriptor instead.
 func (*UpdateTagsRequest) Descriptor() ([]byte, []int) {
-	return file_knowledge_v1_knowledge_proto_rawDescGZIP(), []int{20}
+	return file_knowledge_v1_knowledge_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *UpdateTagsRequest) GetPath() string {
@@ -1481,7 +1575,7 @@ type UpdateTagsResponse struct {
 
 func (x *UpdateTagsResponse) Reset() {
 	*x = UpdateTagsResponse{}
-	mi := &file_knowledge_v1_knowledge_proto_msgTypes[21]
+	mi := &file_knowledge_v1_knowledge_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1493,7 +1587,7 @@ func (x *UpdateTagsResponse) String() string {
 func (*UpdateTagsResponse) ProtoMessage() {}
 
 func (x *UpdateTagsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_knowledge_v1_knowledge_proto_msgTypes[21]
+	mi := &file_knowledge_v1_knowledge_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1506,7 +1600,7 @@ func (x *UpdateTagsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateTagsResponse.ProtoReflect.Descriptor instead.
 func (*UpdateTagsResponse) Descriptor() ([]byte, []int) {
-	return file_knowledge_v1_knowledge_proto_rawDescGZIP(), []int{21}
+	return file_knowledge_v1_knowledge_proto_rawDescGZIP(), []int{22}
 }
 
 var File_knowledge_v1_knowledge_proto protoreflect.FileDescriptor
@@ -1564,24 +1658,36 @@ const file_knowledge_v1_knowledge_proto_rawDesc = "" +
 	"\vversion_seq\x18\x04 \x01(\rR\n" +
 	"versionSeq\"A\n" +
 	"\fGrepResponse\x121\n" +
-	"\amatches\x18\x01 \x03(\v2\x17.knowledge.v1.GrepMatchR\amatches\"\xb8\x01\n" +
+	"\amatches\x18\x01 \x03(\v2\x17.knowledge.v1.GrepMatchR\amatches\"\xd2\x01\n" +
 	"\vReadRequest\x12\x10\n" +
 	"\x03uri\x18\x01 \x01(\tR\x03uri\x12\"\n" +
 	"\n" +
 	"from_chunk\x18\x02 \x01(\rH\x00R\tfromChunk\x88\x01\x01\x12 \n" +
 	"\tmax_chars\x18\x03 \x01(\rH\x01R\bmaxChars\x88\x01\x01\x12$\n" +
 	"\vversion_seq\x18\x04 \x01(\rH\x02R\n" +
-	"versionSeq\x88\x01\x01B\r\n" +
+	"versionSeq\x88\x01\x01\x12\x18\n" +
+	"\aoutline\x18\x05 \x01(\bR\aoutlineB\r\n" +
 	"\v_from_chunkB\f\n" +
 	"\n" +
 	"_max_charsB\x0e\n" +
-	"\f_version_seq\"\x97\x01\n" +
+	"\f_version_seq\"\xcf\x01\n" +
+	"\fOutlineEntry\x12!\n" +
+	"\fheading_path\x18\x01 \x01(\tR\vheadingPath\x12\x1f\n" +
+	"\vchunk_start\x18\x02 \x01(\rR\n" +
+	"chunkStart\x12\x1b\n" +
+	"\tchunk_end\x18\x03 \x01(\rR\bchunkEnd\x12\"\n" +
+	"\n" +
+	"page_start\x18\x04 \x01(\rH\x00R\tpageStart\x88\x01\x01\x12\x1e\n" +
+	"\bpage_end\x18\x05 \x01(\rH\x01R\apageEnd\x88\x01\x01B\r\n" +
+	"\v_page_startB\v\n" +
+	"\t_page_end\"\xcd\x01\n" +
 	"\fReadResponse\x123\n" +
 	"\x06chunks\x18\x01 \x03(\v2\x1b.knowledge.v1.DocumentChunkR\x06chunks\x12\"\n" +
 	"\n" +
 	"next_chunk\x18\x02 \x01(\rH\x00R\tnextChunk\x88\x01\x01\x12\x1f\n" +
 	"\vversion_seq\x18\x03 \x01(\rR\n" +
-	"versionSeqB\r\n" +
+	"versionSeq\x124\n" +
+	"\aoutline\x18\x04 \x03(\v2\x1a.knowledge.v1.OutlineEntryR\aoutlineB\r\n" +
 	"\v_next_chunk\"I\n" +
 	"\vListRequest\x12\x1b\n" +
 	"\x06prefix\x18\x01 \x01(\tH\x00R\x06prefix\x88\x01\x01\x12\x12\n" +
@@ -1671,7 +1777,7 @@ func file_knowledge_v1_knowledge_proto_rawDescGZIP() []byte {
 }
 
 var file_knowledge_v1_knowledge_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_knowledge_v1_knowledge_proto_msgTypes = make([]protoimpl.MessageInfo, 22)
+var file_knowledge_v1_knowledge_proto_msgTypes = make([]protoimpl.MessageInfo, 23)
 var file_knowledge_v1_knowledge_proto_goTypes = []any{
 	(JobState)(0),                  // 0: knowledge.v1.JobState
 	(*SearchRequest)(nil),          // 1: knowledge.v1.SearchRequest
@@ -1683,20 +1789,21 @@ var file_knowledge_v1_knowledge_proto_goTypes = []any{
 	(*GrepMatch)(nil),              // 7: knowledge.v1.GrepMatch
 	(*GrepResponse)(nil),           // 8: knowledge.v1.GrepResponse
 	(*ReadRequest)(nil),            // 9: knowledge.v1.ReadRequest
-	(*ReadResponse)(nil),           // 10: knowledge.v1.ReadResponse
-	(*ListRequest)(nil),            // 11: knowledge.v1.ListRequest
-	(*Document)(nil),               // 12: knowledge.v1.Document
-	(*ListResponse)(nil),           // 13: knowledge.v1.ListResponse
-	(*CreateDocumentMetadata)(nil), // 14: knowledge.v1.CreateDocumentMetadata
-	(*CreateDocumentRequest)(nil),  // 15: knowledge.v1.CreateDocumentRequest
-	(*CreateDocumentResponse)(nil), // 16: knowledge.v1.CreateDocumentResponse
-	(*GetJobRequest)(nil),          // 17: knowledge.v1.GetJobRequest
-	(*GetJobResponse)(nil),         // 18: knowledge.v1.GetJobResponse
-	(*DeleteDocumentRequest)(nil),  // 19: knowledge.v1.DeleteDocumentRequest
-	(*DeleteDocumentResponse)(nil), // 20: knowledge.v1.DeleteDocumentResponse
-	(*UpdateTagsRequest)(nil),      // 21: knowledge.v1.UpdateTagsRequest
-	(*UpdateTagsResponse)(nil),     // 22: knowledge.v1.UpdateTagsResponse
-	(*timestamppb.Timestamp)(nil),  // 23: google.protobuf.Timestamp
+	(*OutlineEntry)(nil),           // 10: knowledge.v1.OutlineEntry
+	(*ReadResponse)(nil),           // 11: knowledge.v1.ReadResponse
+	(*ListRequest)(nil),            // 12: knowledge.v1.ListRequest
+	(*Document)(nil),               // 13: knowledge.v1.Document
+	(*ListResponse)(nil),           // 14: knowledge.v1.ListResponse
+	(*CreateDocumentMetadata)(nil), // 15: knowledge.v1.CreateDocumentMetadata
+	(*CreateDocumentRequest)(nil),  // 16: knowledge.v1.CreateDocumentRequest
+	(*CreateDocumentResponse)(nil), // 17: knowledge.v1.CreateDocumentResponse
+	(*GetJobRequest)(nil),          // 18: knowledge.v1.GetJobRequest
+	(*GetJobResponse)(nil),         // 19: knowledge.v1.GetJobResponse
+	(*DeleteDocumentRequest)(nil),  // 20: knowledge.v1.DeleteDocumentRequest
+	(*DeleteDocumentResponse)(nil), // 21: knowledge.v1.DeleteDocumentResponse
+	(*UpdateTagsRequest)(nil),      // 22: knowledge.v1.UpdateTagsRequest
+	(*UpdateTagsResponse)(nil),     // 23: knowledge.v1.UpdateTagsResponse
+	(*timestamppb.Timestamp)(nil),  // 24: google.protobuf.Timestamp
 }
 var file_knowledge_v1_knowledge_proto_depIdxs = []int32{
 	5,  // 0: knowledge.v1.SearchResult.chunk:type_name -> knowledge.v1.DocumentChunk
@@ -1704,32 +1811,33 @@ var file_knowledge_v1_knowledge_proto_depIdxs = []int32{
 	4,  // 2: knowledge.v1.SearchResponse.diagnostics:type_name -> knowledge.v1.SearchDiagnostics
 	7,  // 3: knowledge.v1.GrepResponse.matches:type_name -> knowledge.v1.GrepMatch
 	5,  // 4: knowledge.v1.ReadResponse.chunks:type_name -> knowledge.v1.DocumentChunk
-	23, // 5: knowledge.v1.Document.updated_at:type_name -> google.protobuf.Timestamp
-	0,  // 6: knowledge.v1.Document.latest_job_state:type_name -> knowledge.v1.JobState
-	12, // 7: knowledge.v1.ListResponse.documents:type_name -> knowledge.v1.Document
-	14, // 8: knowledge.v1.CreateDocumentRequest.metadata:type_name -> knowledge.v1.CreateDocumentMetadata
-	0,  // 9: knowledge.v1.GetJobResponse.state:type_name -> knowledge.v1.JobState
-	1,  // 10: knowledge.v1.Knowledge.Search:input_type -> knowledge.v1.SearchRequest
-	6,  // 11: knowledge.v1.Knowledge.Grep:input_type -> knowledge.v1.GrepRequest
-	9,  // 12: knowledge.v1.Knowledge.Read:input_type -> knowledge.v1.ReadRequest
-	11, // 13: knowledge.v1.Knowledge.List:input_type -> knowledge.v1.ListRequest
-	15, // 14: knowledge.v1.Knowledge.CreateDocument:input_type -> knowledge.v1.CreateDocumentRequest
-	17, // 15: knowledge.v1.Knowledge.GetJob:input_type -> knowledge.v1.GetJobRequest
-	19, // 16: knowledge.v1.Knowledge.DeleteDocument:input_type -> knowledge.v1.DeleteDocumentRequest
-	21, // 17: knowledge.v1.Knowledge.UpdateTags:input_type -> knowledge.v1.UpdateTagsRequest
-	3,  // 18: knowledge.v1.Knowledge.Search:output_type -> knowledge.v1.SearchResponse
-	8,  // 19: knowledge.v1.Knowledge.Grep:output_type -> knowledge.v1.GrepResponse
-	10, // 20: knowledge.v1.Knowledge.Read:output_type -> knowledge.v1.ReadResponse
-	13, // 21: knowledge.v1.Knowledge.List:output_type -> knowledge.v1.ListResponse
-	16, // 22: knowledge.v1.Knowledge.CreateDocument:output_type -> knowledge.v1.CreateDocumentResponse
-	18, // 23: knowledge.v1.Knowledge.GetJob:output_type -> knowledge.v1.GetJobResponse
-	20, // 24: knowledge.v1.Knowledge.DeleteDocument:output_type -> knowledge.v1.DeleteDocumentResponse
-	22, // 25: knowledge.v1.Knowledge.UpdateTags:output_type -> knowledge.v1.UpdateTagsResponse
-	18, // [18:26] is the sub-list for method output_type
-	10, // [10:18] is the sub-list for method input_type
-	10, // [10:10] is the sub-list for extension type_name
-	10, // [10:10] is the sub-list for extension extendee
-	0,  // [0:10] is the sub-list for field type_name
+	10, // 5: knowledge.v1.ReadResponse.outline:type_name -> knowledge.v1.OutlineEntry
+	24, // 6: knowledge.v1.Document.updated_at:type_name -> google.protobuf.Timestamp
+	0,  // 7: knowledge.v1.Document.latest_job_state:type_name -> knowledge.v1.JobState
+	13, // 8: knowledge.v1.ListResponse.documents:type_name -> knowledge.v1.Document
+	15, // 9: knowledge.v1.CreateDocumentRequest.metadata:type_name -> knowledge.v1.CreateDocumentMetadata
+	0,  // 10: knowledge.v1.GetJobResponse.state:type_name -> knowledge.v1.JobState
+	1,  // 11: knowledge.v1.Knowledge.Search:input_type -> knowledge.v1.SearchRequest
+	6,  // 12: knowledge.v1.Knowledge.Grep:input_type -> knowledge.v1.GrepRequest
+	9,  // 13: knowledge.v1.Knowledge.Read:input_type -> knowledge.v1.ReadRequest
+	12, // 14: knowledge.v1.Knowledge.List:input_type -> knowledge.v1.ListRequest
+	16, // 15: knowledge.v1.Knowledge.CreateDocument:input_type -> knowledge.v1.CreateDocumentRequest
+	18, // 16: knowledge.v1.Knowledge.GetJob:input_type -> knowledge.v1.GetJobRequest
+	20, // 17: knowledge.v1.Knowledge.DeleteDocument:input_type -> knowledge.v1.DeleteDocumentRequest
+	22, // 18: knowledge.v1.Knowledge.UpdateTags:input_type -> knowledge.v1.UpdateTagsRequest
+	3,  // 19: knowledge.v1.Knowledge.Search:output_type -> knowledge.v1.SearchResponse
+	8,  // 20: knowledge.v1.Knowledge.Grep:output_type -> knowledge.v1.GrepResponse
+	11, // 21: knowledge.v1.Knowledge.Read:output_type -> knowledge.v1.ReadResponse
+	14, // 22: knowledge.v1.Knowledge.List:output_type -> knowledge.v1.ListResponse
+	17, // 23: knowledge.v1.Knowledge.CreateDocument:output_type -> knowledge.v1.CreateDocumentResponse
+	19, // 24: knowledge.v1.Knowledge.GetJob:output_type -> knowledge.v1.GetJobResponse
+	21, // 25: knowledge.v1.Knowledge.DeleteDocument:output_type -> knowledge.v1.DeleteDocumentResponse
+	23, // 26: knowledge.v1.Knowledge.UpdateTags:output_type -> knowledge.v1.UpdateTagsResponse
+	19, // [19:27] is the sub-list for method output_type
+	11, // [11:19] is the sub-list for method input_type
+	11, // [11:11] is the sub-list for extension type_name
+	11, // [11:11] is the sub-list for extension extendee
+	0,  // [0:11] is the sub-list for field type_name
 }
 
 func init() { file_knowledge_v1_knowledge_proto_init() }
@@ -1744,19 +1852,20 @@ func file_knowledge_v1_knowledge_proto_init() {
 	file_knowledge_v1_knowledge_proto_msgTypes[9].OneofWrappers = []any{}
 	file_knowledge_v1_knowledge_proto_msgTypes[10].OneofWrappers = []any{}
 	file_knowledge_v1_knowledge_proto_msgTypes[11].OneofWrappers = []any{}
-	file_knowledge_v1_knowledge_proto_msgTypes[13].OneofWrappers = []any{}
-	file_knowledge_v1_knowledge_proto_msgTypes[14].OneofWrappers = []any{
+	file_knowledge_v1_knowledge_proto_msgTypes[12].OneofWrappers = []any{}
+	file_knowledge_v1_knowledge_proto_msgTypes[14].OneofWrappers = []any{}
+	file_knowledge_v1_knowledge_proto_msgTypes[15].OneofWrappers = []any{
 		(*CreateDocumentRequest_Metadata)(nil),
 		(*CreateDocumentRequest_Data)(nil),
 	}
-	file_knowledge_v1_knowledge_proto_msgTypes[17].OneofWrappers = []any{}
+	file_knowledge_v1_knowledge_proto_msgTypes[18].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_knowledge_v1_knowledge_proto_rawDesc), len(file_knowledge_v1_knowledge_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   22,
+			NumMessages:   23,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

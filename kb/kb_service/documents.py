@@ -25,11 +25,19 @@ from .config import Settings
 from .embeddings import EmbeddingError, Embeddings, QueryTooLarge
 from .parsers import ParseError, source_type
 from .rerank import DEGRADE_DISABLED, DEGRADE_UNCONFIGURED, Rerank, RerankError
-from .retrieval import OverlapUnavailable, grep, load, recall
+from .retrieval import (
+    OverlapUnavailable,
+    grep,
+    load,
+    recall,
+    set_statement_timeout,
+)
 
 logger = logging.getLogger(__name__)
 DEFAULT_READ_CHARS = 4000
 MAX_READ_BYTES = 3 * 1024 * 1024
+MAX_OUTLINE_ENTRIES = 200
+MAX_OUTLINE_BYTES = 256 * 1024
 RETRIEVAL_TIMEOUT_SECONDS = 15
 MAX_PATTERN_CHARS = 1000
 JOB_STATES = {
@@ -424,6 +432,8 @@ class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
                 grpc.StatusCode.INVALID_ARGUMENT, "expected kb://<path>"
             )
         await validate_path(path, context)
+        if request.outline:
+            return await self._read_outline(auth, path, request, context)
         budget = (
             request.max_chars if request.HasField("max_chars") else DEFAULT_READ_CHARS
         )
@@ -500,6 +510,102 @@ class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
                 await context.abort(
                     grpc.StatusCode.NOT_FOUND, "active document not found"
                 )
+        return response
+
+    async def _read_outline(self, auth, path: str, request, context):
+        response = pb.ReadResponse()
+        from_chunk = request.from_chunk if request.HasField("from_chunk") else 0
+        async with (
+            retrieval_deadline(context) as deadline,
+            self.database(context) as db,
+        ):
+            await db.execute(
+                "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
+            )
+            await set_statement_timeout(db, deadline)
+            cursor = await db.execute(
+                """
+                SELECT d.tags, v.id, v.seq
+                FROM kb.documents AS d
+                JOIN kb.document_versions AS v ON v.id = d.active_version_id
+                WHERE d.project_id = %s AND d.path = %s AND d.deleted_at IS NULL
+                  AND d.active_version_id IS NOT NULL
+                """,
+                (auth.project_id, path),
+            )
+            doc = await cursor.fetchone()
+            if doc is None:
+                await context.abort(
+                    grpc.StatusCode.NOT_FOUND, "active document not found"
+                )
+            doc_tags, version_id, seq = doc
+            if not can_read_document(auth.acl.read, path, doc_tags):
+                await context.abort(
+                    grpc.StatusCode.PERMISSION_DENIED, "read access denied"
+                )
+            if request.HasField("version_seq") and request.version_seq != seq:
+                await context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"document changed to version {seq}; read again from chunk 0",
+                )
+            response.version_seq = seq
+            await set_statement_timeout(db, deadline)
+            outline_cursor = await db.execute(
+                """
+                WITH ordered AS (
+                    SELECT ord,
+                           COALESCE(heading_path, '') AS heading_path,
+                           page_start,
+                           page_end,
+                           CASE
+                               WHEN LAG(COALESCE(heading_path, '')) OVER (ORDER BY ord)
+                                    IS NOT DISTINCT FROM COALESCE(heading_path, '')
+                               THEN 0 ELSE 1
+                           END AS is_new
+                    FROM kb.chunks
+                    WHERE version_id = %s
+                ),
+                grouped AS (
+                    SELECT ord, heading_path, page_start, page_end,
+                           SUM(is_new) OVER (ORDER BY ord) AS grp
+                    FROM ordered
+                )
+                SELECT heading_path,
+                       MIN(ord) AS chunk_start,
+                       MAX(ord) AS chunk_end,
+                       MIN(page_start) AS page_start,
+                       MAX(page_end) AS page_end
+                FROM grouped
+                GROUP BY grp, heading_path
+                HAVING MIN(ord) >= %s
+                ORDER BY chunk_start
+                LIMIT %s
+                """,
+                (version_id, from_chunk, MAX_OUTLINE_ENTRIES + 1),
+            )
+            bytes_left = MAX_OUTLINE_BYTES
+            async for (
+                heading_path,
+                chunk_start,
+                chunk_end,
+                page_start,
+                page_end,
+            ) in outline_cursor:
+                entry = pb.OutlineEntry(
+                    heading_path=heading_path,
+                    chunk_start=chunk_start,
+                    chunk_end=chunk_end,
+                    page_start=page_start,
+                    page_end=page_end,
+                )
+                wire_size = entry.ByteSize() + 8
+                if len(response.outline) >= MAX_OUTLINE_ENTRIES or (
+                    response.outline and wire_size > bytes_left
+                ):
+                    response.next_chunk = chunk_start
+                    break
+                response.outline.append(entry)
+                bytes_left -= wire_size
         return response
 
     async def List(self, request, context):

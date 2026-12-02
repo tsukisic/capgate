@@ -34,6 +34,8 @@ const (
 	kindChat      = "chat"
 	kindEmbedding = "embedding"
 	kindRerank    = "rerank"
+	kindIngest    = "ingest"
+	kindTool      = "tool"
 )
 
 // AttemptSummary is one upstream attempt of a trace request.
@@ -93,6 +95,7 @@ type TraceCost struct {
 	TotalCost            int64 `json:"total_cost"`
 	LLMCost              int64 `json:"llm_cost"`
 	RetrievalSubcallCost int64 `json:"retrieval_subcall_cost"`
+	IngestSubcallCost    int64 `json:"ingest_subcall_cost"`
 }
 
 // CacheStat aggregates provider-reported cache usage for one delivered
@@ -252,6 +255,11 @@ func BuildTrace(ctx context.Context, db *gorm.DB, traceID, projectID string) (*T
 	cacheByModel := make(map[[2]string]*CacheStat)
 	cacheOrder := make([][2]string, 0, len(rows))
 
+	rowsByID := make(map[string]traceRequestRow, len(rows))
+	for _, row := range rows {
+		rowsByID[row.ID] = row
+	}
+
 	for _, row := range rows {
 		request := TraceRequest{
 			ID: row.ID, ParentRequestID: row.ParentRequestID, ToolCallID: row.ToolCallID,
@@ -268,7 +276,12 @@ func BuildTrace(ctx context.Context, db *gorm.DB, traceID, projectID string) (*T
 		case kindChat:
 			detail.Cost.LLMCost += valueOf(row.Cost)
 		case kindEmbedding, kindRerank:
-			detail.Cost.RetrievalSubcallCost += valueOf(row.Cost)
+			switch classifySubcallCost(row, rowsByID) {
+			case subcallIngest:
+				detail.Cost.IngestSubcallCost += valueOf(row.Cost)
+			case subcallRetrieval:
+				detail.Cost.RetrievalSubcallCost += valueOf(row.Cost)
+			}
 		}
 
 		if observation, ok := observationByRequest[row.ID]; ok {
@@ -425,6 +438,35 @@ func (set *deliveredSet) classify(citations []Citation) []CitationTrace {
 		result = append(result, CitationTrace{URI: citation.URI, Chunk: citation.Chunk, Status: status})
 	}
 	return result
+}
+
+type subcallRole int
+
+const (
+	subcallStandalone subcallRole = iota
+	subcallRetrieval
+	subcallIngest
+)
+
+// classifySubcallCost attributes an embedding/rerank call to ingest or
+// retrieval only when its parent request is present in the trace. Standalone
+// direct /v1/embeddings or /v1/rerank calls stay in TotalCost without
+// inflating retrieval_subcall_cost.
+func classifySubcallCost(row traceRequestRow, byID map[string]traceRequestRow) subcallRole {
+	if row.ParentRequestID == nil {
+		return subcallStandalone
+	}
+	parent, ok := byID[*row.ParentRequestID]
+	if !ok {
+		return subcallStandalone
+	}
+	if parent.Kind == kindIngest || parent.Capability == "save_knowledge" || parent.Capability == "kb-ingest" {
+		return subcallIngest
+	}
+	if parent.Kind == kindTool {
+		return subcallRetrieval
+	}
+	return subcallStandalone
 }
 
 func utc(value *time.Time) *time.Time {
