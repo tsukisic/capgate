@@ -86,8 +86,8 @@ type TraceRequest struct {
 	CachedTokens    *int64            `json:"cached_tokens"`
 	ReasoningTokens *int64            `json:"reasoning_tokens"`
 	Cost            *int64            `json:"cost"`
-	Attempts        []AttemptSummary  `json:"attempts"`
-	Observation     *TraceObservation `json:"observation"`
+	Attempts        []AttemptSummary  `json:"attempts" gorm:"-"`
+	Observation     *TraceObservation `json:"observation" gorm:"-"`
 }
 
 // TraceCost sums micro-unit cost by role.
@@ -146,37 +146,15 @@ type TraceDetail struct {
 }
 
 type traceRequestRow struct {
-	ID              string
-	ParentRequestID *string
-	ProjectID       string
-	ToolCallID      *string
-	Kind            string
-	Capability      string
-	Status          string
-	ProtocolIn      *string
-	StartedAt       time.Time
-	FinishedAt      *time.Time
-	InputTokens     *int64
-	OutputTokens    *int64
-	CachedTokens    *int64
-	ReasoningTokens *int64
-	Cost            *int64
+	TraceRequest
+	ProjectID string
 }
 
 func (traceRequestRow) TableName() string { return "gw.requests" }
 
 type traceAttemptRow struct {
-	RequestID     string
-	Seq           int
-	UpstreamID    string
-	UpstreamModel *string
-	ProtocolOut   *string
-	Outcome       string
-	HTTPStatus    *int
-	Error         *string
-	FirstByteMs   *int64
-	DurationMs    *int64
-	StartedAt     time.Time
+	AttemptSummary
+	RequestID string
 }
 
 func (traceAttemptRow) TableName() string { return "gw.attempts" }
@@ -233,12 +211,9 @@ func BuildTrace(ctx context.Context, db *gorm.DB, traceID, projectID string) (*T
 
 	attemptsByRequest := make(map[string][]AttemptSummary, len(attempts))
 	for _, attempt := range attempts {
-		attemptsByRequest[attempt.RequestID] = append(attemptsByRequest[attempt.RequestID], AttemptSummary{
-			Seq: attempt.Seq, UpstreamID: attempt.UpstreamID, UpstreamModel: attempt.UpstreamModel,
-			ProtocolOut: attempt.ProtocolOut, Outcome: attempt.Outcome, HTTPStatus: attempt.HTTPStatus,
-			Error: attempt.Error, FirstByteMs: attempt.FirstByteMs, DurationMs: attempt.DurationMs,
-			StartedAt: attempt.StartedAt.UTC(),
-		})
+		summary := attempt.AttemptSummary
+		summary.StartedAt = summary.StartedAt.UTC()
+		attemptsByRequest[attempt.RequestID] = append(attemptsByRequest[attempt.RequestID], summary)
 	}
 	observationByRequest := make(map[string]traceObservationRow, len(observations))
 	for _, observation := range observations {
@@ -261,13 +236,10 @@ func BuildTrace(ctx context.Context, db *gorm.DB, traceID, projectID string) (*T
 	}
 
 	for _, row := range rows {
-		request := TraceRequest{
-			ID: row.ID, ParentRequestID: row.ParentRequestID, ToolCallID: row.ToolCallID,
-			Kind: row.Kind, Capability: row.Capability, Status: row.Status,
-			ProtocolIn: row.ProtocolIn, StartedAt: row.StartedAt.UTC(), FinishedAt: utc(row.FinishedAt),
-			InputTokens: row.InputTokens, OutputTokens: row.OutputTokens, CachedTokens: row.CachedTokens,
-			ReasoningTokens: row.ReasoningTokens, Cost: row.Cost, Attempts: attemptsByRequest[row.ID],
-		}
+		request := row.TraceRequest
+		request.StartedAt = request.StartedAt.UTC()
+		request.FinishedAt = utc(request.FinishedAt)
+		request.Attempts = attemptsByRequest[row.ID]
 		if request.Attempts == nil {
 			request.Attempts = []AttemptSummary{}
 		}

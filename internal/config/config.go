@@ -209,40 +209,47 @@ func Load(path string) (Config, error) {
 	var cfg Config
 	v := viper.New()
 	v.SetConfigFile(path)
-	v.SetDefault("auth.mode", AuthSingleUser)
-	v.SetDefault("lifecycle.max_request_duration", "30m")
-	v.SetDefault("lifecycle.sweep_interval", "1m")
-	v.SetDefault("lifecycle.sweep_grace", "2m")
-	v.SetDefault("lifecycle.admitting_timeout", "2m")
-	v.SetDefault("lifecycle.readiness_wait", "5s")
-	v.SetDefault("lifecycle.drain_timeout", "120s")
-	v.SetDefault("redis.dial_timeout", "2s")
-	v.SetDefault("redis.read_timeout", "2s")
-	v.SetDefault("redis.write_timeout", "2s")
-	v.SetDefault("redis.lease_ttl", "30s")
-	v.SetDefault("redis.renew_interval", "10s")
-	v.SetDefault("redis.entitlement_l1_ttl", "30s")
-	v.SetDefault("redis.entitlement_l1_size", 4096)
-	v.SetDefault("redis.entitlement_l2_ttl", "10m")
-	v.SetDefault("redis.negative_key_ttl", "60s")
-	v.SetDefault("redis.negative_key_max_entries", 10000)
-	v.SetDefault("redis.pg_fallback_timeout", "2s")
-	v.SetDefault("settlement.mode", SettlementSync)
-	v.SetDefault("kafka.brokers", []string{})
-	v.SetDefault("kafka.usage_topic", "usage.v1")
-	v.SetDefault("kafka.usage_dlq_topic", "usage.v1.dlq")
-	v.SetDefault("kafka.entitlement_topic", "entitlement.v1")
-	v.SetDefault("kafka.produce_timeout", "5s")
-	v.SetDefault("kafka.client_id", "gateway")
-	v.SetDefault("worker.relay_interval", "100ms")
-	v.SetDefault("worker.relay_batch_size", 200)
-	v.SetDefault("worker.outbox_retention", "168h")
-	v.SetDefault("worker.settle_group", "gw-settler")
-	v.SetDefault("worker.rollup_group", "gw-rollup")
-	v.SetDefault("worker.settle_batch_size", 200)
-	v.SetDefault("worker.reconcile_interval", "1m")
-	v.SetDefault("worker.health_listen", ":8081")
-	v.SetDefault("worker.topic_partitions", 3)
+	redisDefaults := RedisConfig{}.WithDefaults()
+	kafkaDefaults := KafkaConfig{}.WithDefaults()
+	workerDefaults := WorkerConfig{}.WithDefaults()
+	for key, val := range map[string]any{
+		"auth.mode":                      AuthSingleUser,
+		"lifecycle.max_request_duration": "30m",
+		"lifecycle.sweep_interval":       "1m",
+		"lifecycle.sweep_grace":          "2m",
+		"lifecycle.admitting_timeout":    "2m",
+		"lifecycle.readiness_wait":       "5s",
+		"lifecycle.drain_timeout":        "120s",
+		"redis.dial_timeout":             redisDefaults.DialTimeout,
+		"redis.read_timeout":             redisDefaults.ReadTimeout,
+		"redis.write_timeout":            redisDefaults.WriteTimeout,
+		"redis.lease_ttl":                redisDefaults.LeaseTTL,
+		"redis.renew_interval":           redisDefaults.RenewInterval,
+		"redis.entitlement_l1_ttl":       redisDefaults.EntitlementL1TTL,
+		"redis.entitlement_l1_size":      redisDefaults.EntitlementL1Size,
+		"redis.entitlement_l2_ttl":       redisDefaults.EntitlementL2TTL,
+		"redis.negative_key_ttl":         redisDefaults.NegativeKeyTTL,
+		"redis.negative_key_max_entries": redisDefaults.NegativeKeyMaxEntries,
+		"redis.pg_fallback_timeout":      redisDefaults.PGFallbackTimeout,
+		"settlement.mode":                SettlementSync,
+		"kafka.brokers":                  []string{},
+		"kafka.usage_topic":              kafkaDefaults.UsageTopic,
+		"kafka.usage_dlq_topic":          kafkaDefaults.UsageDLQTopic,
+		"kafka.entitlement_topic":        kafkaDefaults.EntitlementTopic,
+		"kafka.produce_timeout":          kafkaDefaults.ProduceTimeout,
+		"kafka.client_id":                kafkaDefaults.ClientID,
+		"worker.relay_interval":          workerDefaults.RelayInterval,
+		"worker.relay_batch_size":        workerDefaults.RelayBatchSize,
+		"worker.outbox_retention":        workerDefaults.OutboxRetention,
+		"worker.settle_group":            workerDefaults.SettleGroup,
+		"worker.rollup_group":            workerDefaults.RollupGroup,
+		"worker.settle_batch_size":       workerDefaults.SettleBatchSize,
+		"worker.reconcile_interval":      workerDefaults.ReconcileInterval,
+		"worker.health_listen":           ":8081",
+		"worker.topic_partitions":        workerDefaults.TopicPartitions,
+	} {
+		v.SetDefault(key, val)
+	}
 	v.SetEnvPrefix("GW")
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
 	v.AllowEmptyEnv(true)
@@ -345,17 +352,76 @@ func loadDelegationKeys(cfg *Config) error {
 	return nil
 }
 
+func checkListenAddr(field, addr string) error {
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("%s: expected host:port", field)
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 {
+		return fmt.Errorf("%s: port must be 1..65535", field)
+	}
+	return nil
+}
+
+func checkHostPort(field, addr string) error {
+	host, port, err := net.SplitHostPort(addr)
+	n, portErr := strconv.Atoi(port)
+	if err != nil || host == "" || strings.ContainsAny(host, "/?#@ \t\r\n") || portErr != nil || n < 1 || n > 65535 {
+		return fmt.Errorf("%s: expected host:port", field)
+	}
+	return nil
+}
+
+func checkNoWhitespace(fields ...struct{ name, value string }) error {
+	for _, f := range fields {
+		if f.value == "" || strings.ContainsAny(f.value, " \t\r\n") {
+			return fmt.Errorf("%s: must be non-empty without whitespace", f.name)
+		}
+	}
+	return nil
+}
+
+type durationRule struct {
+	field      string
+	val, maxD  time.Duration
+	allowZero  bool
+	boundLabel string
+}
+
+func checkDurations(rules ...durationRule) error {
+	for _, r := range rules {
+		if r.allowZero {
+			if r.val < 0 || r.val > r.maxD {
+				return fmt.Errorf("%s: must be 0..%s", r.field, r.boundLabel)
+			}
+		} else if r.val <= 0 || r.val > r.maxD {
+			return fmt.Errorf("%s: must be positive and <=%s", r.field, r.boundLabel)
+		}
+	}
+	return nil
+}
+
+type intRangeRule struct {
+	field      string
+	val, limit int
+}
+
+func checkPositiveInts(rules ...intRangeRule) error {
+	for _, r := range rules {
+		if r.val <= 0 || r.val > r.limit {
+			return fmt.Errorf("%s: must be 1..%d", r.field, r.limit)
+		}
+	}
+	return nil
+}
+
 func (c Config) validate() error {
 	if c.InstanceID != "" && strings.ContainsAny(c.InstanceID, " \t\r\n") {
 		return fmt.Errorf("instance_id: must not contain whitespace")
 	}
-	_, port, err := net.SplitHostPort(c.Listen)
-	if err != nil {
-		return fmt.Errorf("listen: expected host:port")
-	}
-	n, err := strconv.Atoi(port)
-	if err != nil || n < 1 || n > 65535 {
-		return fmt.Errorf("listen: port must be 1..65535")
+	if err := checkListenAddr("listen", c.Listen); err != nil {
+		return err
 	}
 	u, err := url.Parse(c.Database.URL)
 	if err != nil || u.Hostname() == "" || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
@@ -365,44 +431,27 @@ func (c Config) validate() error {
 		return err
 	}
 	if address := c.KB.Address; address != "" {
-		host, port, err := net.SplitHostPort(address)
-		number, portErr := strconv.Atoi(port)
-		if err != nil || host == "" || strings.ContainsAny(host, "/?#@ \t\r\n") || portErr != nil || number < 1 || number > 65535 {
-			return fmt.Errorf("kb.address: expected host:port")
+		if err := checkHostPort("kb.address", address); err != nil {
+			return err
 		}
 		if c.Auth.KBServiceTokenEnv == "" {
 			return fmt.Errorf("auth.kb_service_token_env: required when kb.address is set")
 		}
 	}
-	if c.Lifecycle.MaxRequestDuration <= 0 || c.Lifecycle.MaxRequestDuration > 24*time.Hour {
-		return fmt.Errorf("lifecycle.max_request_duration: must be positive and <=24h")
-	}
-	if c.Lifecycle.SweepInterval <= 0 || c.Lifecycle.SweepInterval > time.Hour {
-		return fmt.Errorf("lifecycle.sweep_interval: must be positive and <=1h")
-	}
-	if c.Lifecycle.SweepGrace < 0 || c.Lifecycle.SweepGrace > time.Hour {
-		return fmt.Errorf("lifecycle.sweep_grace: must be 0..1h")
-	}
-	if c.Lifecycle.AdmittingTimeout <= 0 || c.Lifecycle.AdmittingTimeout > time.Hour {
-		return fmt.Errorf("lifecycle.admitting_timeout: must be positive and <=1h")
-	}
-	if c.Lifecycle.ReadinessWait < 0 || c.Lifecycle.ReadinessWait > time.Minute {
-		return fmt.Errorf("lifecycle.readiness_wait: must be 0..1m")
-	}
-	if c.Lifecycle.DrainTimeout <= 0 || c.Lifecycle.DrainTimeout > time.Hour {
-		return fmt.Errorf("lifecycle.drain_timeout: must be positive and <=1h")
-	}
-	if err := c.validateRedis(); err != nil {
+	if err := checkDurations(
+		durationRule{"lifecycle.max_request_duration", c.Lifecycle.MaxRequestDuration, 24 * time.Hour, false, "24h"},
+		durationRule{"lifecycle.sweep_interval", c.Lifecycle.SweepInterval, time.Hour, false, "1h"},
+		durationRule{"lifecycle.sweep_grace", c.Lifecycle.SweepGrace, time.Hour, true, "1h"},
+		durationRule{"lifecycle.admitting_timeout", c.Lifecycle.AdmittingTimeout, time.Hour, false, "1h"},
+		durationRule{"lifecycle.readiness_wait", c.Lifecycle.ReadinessWait, time.Minute, true, "1m"},
+		durationRule{"lifecycle.drain_timeout", c.Lifecycle.DrainTimeout, time.Hour, false, "1h"},
+	); err != nil {
 		return err
 	}
-	if err := c.validateSettlement(); err != nil {
-		return err
-	}
-	if err := c.validateKafka(); err != nil {
-		return err
-	}
-	if err := c.validateWorker(); err != nil {
-		return err
+	for _, fn := range []func() error{c.validateRedis, c.validateSettlement, c.validateKafka, c.validateWorker} {
+		if err := fn(); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -452,65 +501,45 @@ func (c Config) validateSettlement() error {
 func (c Config) validateKafka() error {
 	k := c.Kafka
 	for i, broker := range k.Brokers {
-		host, portStr, err := net.SplitHostPort(broker)
-		port, portErr := strconv.Atoi(portStr)
-		if err != nil || host == "" || strings.ContainsAny(host, "/?#@ \t\r\n") || portErr != nil || port < 1 || port > 65535 {
-			return fmt.Errorf("kafka.brokers[%d]: expected host:port", i)
+		if err := checkHostPort(fmt.Sprintf("kafka.brokers[%d]", i), broker); err != nil {
+			return err
 		}
 	}
-	for _, field := range []struct{ name, value string }{
-		{"kafka.usage_topic", k.UsageTopic},
-		{"kafka.usage_dlq_topic", k.UsageDLQTopic},
-		{"kafka.entitlement_topic", k.EntitlementTopic},
-		{"kafka.client_id", k.ClientID},
-	} {
-		if field.value == "" || strings.ContainsAny(field.value, " \t\r\n") {
-			return fmt.Errorf("%s: must be non-empty without whitespace", field.name)
-		}
+	if err := checkNoWhitespace(
+		struct{ name, value string }{"kafka.usage_topic", k.UsageTopic},
+		struct{ name, value string }{"kafka.usage_dlq_topic", k.UsageDLQTopic},
+		struct{ name, value string }{"kafka.entitlement_topic", k.EntitlementTopic},
+		struct{ name, value string }{"kafka.client_id", k.ClientID},
+	); err != nil {
+		return err
 	}
-	if k.ProduceTimeout <= 0 || k.ProduceTimeout > time.Minute {
-		return fmt.Errorf("kafka.produce_timeout: must be positive and <=1m")
-	}
-	return nil
+	return checkDurations(durationRule{"kafka.produce_timeout", k.ProduceTimeout, time.Minute, false, "1m"})
 }
 
 func (c Config) validateWorker() error {
 	w := c.Worker
-	if w.RelayInterval <= 0 || w.RelayInterval > time.Minute {
-		return fmt.Errorf("worker.relay_interval: must be positive and <=1m")
+	if err := checkDurations(
+		durationRule{"worker.relay_interval", w.RelayInterval, time.Minute, false, "1m"},
+		durationRule{"worker.outbox_retention", w.OutboxRetention, 365 * 24 * time.Hour, true, "8760h"},
+		durationRule{"worker.reconcile_interval", w.ReconcileInterval, time.Hour, false, "1h"},
+	); err != nil {
+		return err
 	}
-	if w.RelayBatchSize <= 0 || w.RelayBatchSize > 10_000 {
-		return fmt.Errorf("worker.relay_batch_size: must be 1..10000")
+	if err := checkPositiveInts(
+		intRangeRule{"worker.relay_batch_size", w.RelayBatchSize, 10_000},
+		intRangeRule{"worker.settle_batch_size", w.SettleBatchSize, 10_000},
+		intRangeRule{"worker.topic_partitions", int(w.TopicPartitions), 1024},
+	); err != nil {
+		return err
 	}
-	if w.OutboxRetention < 0 || w.OutboxRetention > 365*24*time.Hour {
-		return fmt.Errorf("worker.outbox_retention: must be 0..8760h")
-	}
-	for _, field := range []struct{ name, value string }{
-		{"worker.settle_group", w.SettleGroup},
-		{"worker.rollup_group", w.RollupGroup},
-	} {
-		if field.value == "" || strings.ContainsAny(field.value, " \t\r\n") {
-			return fmt.Errorf("%s: must be non-empty without whitespace", field.name)
-		}
-	}
-	if w.SettleBatchSize <= 0 || w.SettleBatchSize > 10_000 {
-		return fmt.Errorf("worker.settle_batch_size: must be 1..10000")
-	}
-	if w.ReconcileInterval <= 0 || w.ReconcileInterval > time.Hour {
-		return fmt.Errorf("worker.reconcile_interval: must be positive and <=1h")
+	if err := checkNoWhitespace(
+		struct{ name, value string }{"worker.settle_group", w.SettleGroup},
+		struct{ name, value string }{"worker.rollup_group", w.RollupGroup},
+	); err != nil {
+		return err
 	}
 	if w.HealthListen != "" {
-		_, port, err := net.SplitHostPort(w.HealthListen)
-		if err != nil {
-			return fmt.Errorf("worker.health_listen: expected host:port")
-		}
-		n, err := strconv.Atoi(port)
-		if err != nil || n < 1 || n > 65535 {
-			return fmt.Errorf("worker.health_listen: port must be 1..65535")
-		}
-	}
-	if w.TopicPartitions <= 0 || w.TopicPartitions > 1024 {
-		return fmt.Errorf("worker.topic_partitions: must be 1..1024")
+		return checkListenAddr("worker.health_listen", w.HealthListen)
 	}
 	return nil
 }
@@ -529,40 +558,25 @@ func (c Config) validateRedis() error {
 			}
 		}
 	}
-	if r.DialTimeout <= 0 || r.DialTimeout > time.Minute {
-		return fmt.Errorf("redis.dial_timeout: must be positive and <=1m")
-	}
-	if r.ReadTimeout <= 0 || r.ReadTimeout > time.Minute {
-		return fmt.Errorf("redis.read_timeout: must be positive and <=1m")
-	}
-	if r.WriteTimeout <= 0 || r.WriteTimeout > time.Minute {
-		return fmt.Errorf("redis.write_timeout: must be positive and <=1m")
-	}
-	if r.LeaseTTL <= 0 || r.LeaseTTL > 10*time.Minute {
-		return fmt.Errorf("redis.lease_ttl: must be positive and <=10m")
+	if err := checkDurations(
+		durationRule{"redis.dial_timeout", r.DialTimeout, time.Minute, false, "1m"},
+		durationRule{"redis.read_timeout", r.ReadTimeout, time.Minute, false, "1m"},
+		durationRule{"redis.write_timeout", r.WriteTimeout, time.Minute, false, "1m"},
+		durationRule{"redis.lease_ttl", r.LeaseTTL, 10 * time.Minute, false, "10m"},
+		durationRule{"redis.entitlement_l1_ttl", r.EntitlementL1TTL, time.Hour, false, "1h"},
+		durationRule{"redis.entitlement_l2_ttl", r.EntitlementL2TTL, 24 * time.Hour, false, "24h"},
+		durationRule{"redis.negative_key_ttl", r.NegativeKeyTTL, time.Hour, false, "1h"},
+		durationRule{"redis.pg_fallback_timeout", r.PGFallbackTimeout, time.Minute, false, "1m"},
+	); err != nil {
+		return err
 	}
 	if r.RenewInterval <= 0 || r.RenewInterval >= r.LeaseTTL {
 		return fmt.Errorf("redis.renew_interval: must be positive and < redis.lease_ttl")
 	}
-	if r.EntitlementL1TTL <= 0 || r.EntitlementL1TTL > time.Hour {
-		return fmt.Errorf("redis.entitlement_l1_ttl: must be positive and <=1h")
-	}
-	if r.EntitlementL1Size <= 0 || r.EntitlementL1Size > 1_000_000 {
-		return fmt.Errorf("redis.entitlement_l1_size: must be 1..1000000")
-	}
-	if r.EntitlementL2TTL <= 0 || r.EntitlementL2TTL > 24*time.Hour {
-		return fmt.Errorf("redis.entitlement_l2_ttl: must be positive and <=24h")
-	}
-	if r.NegativeKeyTTL <= 0 || r.NegativeKeyTTL > time.Hour {
-		return fmt.Errorf("redis.negative_key_ttl: must be positive and <=1h")
-	}
-	if r.NegativeKeyMaxEntries <= 0 || r.NegativeKeyMaxEntries > 10_000_000 {
-		return fmt.Errorf("redis.negative_key_max_entries: must be 1..10000000")
-	}
-	if r.PGFallbackTimeout <= 0 || r.PGFallbackTimeout > time.Minute {
-		return fmt.Errorf("redis.pg_fallback_timeout: must be positive and <=1m")
-	}
-	return nil
+	return checkPositiveInts(
+		intRangeRule{"redis.entitlement_l1_size", r.EntitlementL1Size, 1_000_000},
+		intRangeRule{"redis.negative_key_max_entries", r.NegativeKeyMaxEntries, 10_000_000},
+	)
 }
 
 type Upstream struct {
