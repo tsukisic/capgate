@@ -12,6 +12,7 @@ import (
 	"github.com/tsukisic/gateway/internal/call"
 	"github.com/tsukisic/gateway/internal/config"
 	"github.com/tsukisic/gateway/internal/identity"
+	"github.com/tsukisic/gateway/internal/pg"
 	"github.com/tsukisic/gateway/internal/pricing"
 	"github.com/tsukisic/gateway/internal/protocol"
 	"gorm.io/gorm"
@@ -40,11 +41,6 @@ type SettlementEvent struct {
 	FinishedAt      time.Time
 }
 
-// SettlementHook executes inside the winning terminal transaction (synchronous
-// wallet debit in v1.2a, transactional outbox insert in v1.2b). Returning an
-// error rolls back the terminal state transition and attempts.
-type SettlementHook func(tx *gorm.DB, event SettlementEvent) error
-
 // SettlementResult captures the wallet state produced by a synchronous
 // transactional settlement so post-commit hooks can refresh Redis monotonically.
 type SettlementResult struct {
@@ -53,9 +49,11 @@ type SettlementResult struct {
 	Applied bool
 }
 
-// TransactionalSettlementHook executes inside the winning terminal transaction
-// and returns the committed wallet snapshot when a charge was applied.
-type TransactionalSettlementHook func(tx *gorm.DB, event SettlementEvent) (SettlementResult, error)
+// SettlementHook executes inside the winning terminal transaction (synchronous
+// wallet debit in sync mode, transactional outbox insert in async mode) and
+// returns the committed wallet snapshot when a charge was applied. Returning an
+// error rolls back the terminal state transition and attempts.
+type SettlementHook func(tx *gorm.DB, event SettlementEvent) (SettlementResult, error)
 
 // PostSweepHook executes after a Sweep PostgreSQL transaction commits.
 type PostSweepHook func(ctx context.Context, event SettlementEvent, res SettlementResult)
@@ -77,7 +75,6 @@ type Ledger struct {
 	db        *gorm.DB
 	hookMu    sync.RWMutex
 	settle    SettlementHook
-	settleRes TransactionalSettlementHook
 	postSweep PostSweepHook
 
 	// Package-internal test synchronization points invoked while holding the row lock.
@@ -94,16 +91,6 @@ func (l *Ledger) DB() *gorm.DB { return l.db }
 func (l *Ledger) SetSettlementHook(hook SettlementHook) {
 	l.hookMu.Lock()
 	l.settle = hook
-	l.settleRes = nil
-	l.hookMu.Unlock()
-}
-
-// SetTransactionalSettlementHook installs a settlement hook that returns the
-// post-charge wallet balance and version.
-func (l *Ledger) SetTransactionalSettlementHook(hook TransactionalSettlementHook) {
-	l.hookMu.Lock()
-	l.settleRes = hook
-	l.settle = nil
 	l.hookMu.Unlock()
 }
 
@@ -120,11 +107,11 @@ func (l *Ledger) WithSettlementHook(hook SettlementHook) *Ledger {
 	return l
 }
 
-func (l *Ledger) settlementHooks() (SettlementHook, TransactionalSettlementHook, PostSweepHook) {
+func (l *Ledger) settlementHooks() (SettlementHook, PostSweepHook) {
 	l.hookMu.RLock()
-	hook, hookRes, postSweep := l.settle, l.settleRes, l.postSweep
+	hook, postSweep := l.settle, l.postSweep
 	l.hookMu.RUnlock()
-	return hook, hookRes, postSweep
+	return hook, postSweep
 }
 
 func (l *Ledger) Owner(ctx context.Context, id string) (project, consumer string, err error) {
@@ -271,7 +258,7 @@ func (l *Ledger) finish(c call.Call, out call.Outcome, status call.RequestStatus
 	}
 	firstOutputMs := milliseconds(c.StartedAt, out.FirstOutputAt)
 	durationMs := out.EndedAt.Sub(c.StartedAt).Milliseconds()
-	hook, hookRes, _ := l.settlementHooks()
+	hook, _ := l.settlementHooks()
 
 	var result FinishResult
 	err := l.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -346,13 +333,9 @@ func (l *Ledger) finish(c call.Call, out call.Outcome, status call.RequestStatus
 			if outputTokens != nil {
 				ev.OutputTokens = *outputTokens
 			}
-			if hookRes != nil {
-				settled, err = hookRes(tx, ev)
+			if hook != nil {
+				settled, err = hook(tx, ev)
 				if err != nil {
-					return err
-				}
-			} else if hook != nil {
-				if err := hook(tx, ev); err != nil {
 					return err
 				}
 			}
@@ -390,29 +373,19 @@ func (l *Ledger) Sweep(ctx context.Context, runningCutoff time.Time) error {
 // preventing concurrent worker instances from scanning the same overdue rows.
 // When another instance already holds the lock, it returns Skipped: true without error.
 func (l *Ledger) SweepWithAdvisoryLock(ctx context.Context, admittingCutoff, runningCutoff time.Time) (SweepResult, error) {
-	sqlDB, err := l.db.DB()
+	var result SweepResult
+	locked, err := pg.WithAdvisoryLock(ctx, l.db, sweepAdvisoryLockKey, WriteTimeout, func(lockCtx context.Context) error {
+		var sweepErr error
+		result, sweepErr = l.SweepWithCutoffs(lockCtx, admittingCutoff, runningCutoff)
+		return sweepErr
+	})
 	if err != nil {
-		return SweepResult{}, err
-	}
-	conn, err := sqlDB.Conn(ctx)
-	if err != nil {
-		return SweepResult{}, err
-	}
-	defer func() { _ = conn.Close() }()
-
-	var locked bool
-	if err := conn.QueryRowContext(ctx, tryAdvisoryLockSQL, sweepAdvisoryLockKey).Scan(&locked); err != nil {
 		return SweepResult{}, err
 	}
 	if !locked {
 		return SweepResult{Skipped: true}, nil
 	}
-	defer func() {
-		unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), WriteTimeout)
-		defer cancel()
-		_, _ = conn.ExecContext(unlockCtx, advisoryUnlockSQL, sweepAdvisoryLockKey)
-	}()
-	return l.SweepWithCutoffs(ctx, admittingCutoff, runningCutoff)
+	return result, nil
 }
 
 // SweepWithCutoffs abandons overdue admitting rows (at zero cost) and overdue
@@ -440,7 +413,7 @@ func (l *Ledger) SweepWithCutoffs(ctx context.Context, admittingCutoff, runningC
 }
 
 func (l *Ledger) sweepAdmitting(ctx context.Context, cutoff time.Time) (int, error) {
-	_, _, postSweep := l.settlementHooks()
+	_, postSweep := l.settlementHooks()
 	total := 0
 	for {
 		var ids []string
@@ -478,7 +451,7 @@ func (l *Ledger) sweepAdmitting(ctx context.Context, cutoff time.Time) (int, err
 }
 
 func (l *Ledger) sweepRunning(ctx context.Context, cutoff time.Time) (int, error) {
-	hook, hookRes, postSweep := l.settlementHooks()
+	hook, postSweep := l.settlementHooks()
 	total := 0
 	for {
 		var ids []string
@@ -491,7 +464,7 @@ func (l *Ledger) sweepRunning(ctx context.Context, cutoff time.Time) (int, error
 		var batchErrs []error
 		progressed := false
 		for _, id := range ids {
-			won, err := l.sweepRunningOne(ctx, id, hook, hookRes, postSweep)
+			won, err := l.sweepRunningOne(ctx, id, hook, postSweep)
 			if err != nil {
 				batchErrs = append(batchErrs, err)
 				continue
@@ -507,7 +480,7 @@ func (l *Ledger) sweepRunning(ctx context.Context, cutoff time.Time) (int, error
 	}
 }
 
-func (l *Ledger) sweepRunningOne(ctx context.Context, id string, hook SettlementHook, hookRes TransactionalSettlementHook, postSweep PostSweepHook) (bool, error) {
+func (l *Ledger) sweepRunningOne(ctx context.Context, id string, hook SettlementHook, postSweep PostSweepHook) (bool, error) {
 	won := false
 	var ev SettlementEvent
 	var settled SettlementResult
@@ -536,16 +509,10 @@ func (l *Ledger) sweepRunningOne(ctx context.Context, id string, hook Settlement
 			Cost:        reservedAmount,
 			FinishedAt:  finishedAt.UTC(),
 		}
-		if reservedAmount > 0 {
-			if hookRes != nil {
-				settled, err = hookRes(tx, ev)
-				if err != nil {
-					return err
-				}
-			} else if hook != nil {
-				if err := hook(tx, ev); err != nil {
-					return err
-				}
+		if reservedAmount > 0 && hook != nil {
+			settled, err = hook(tx, ev)
+			if err != nil {
+				return err
 			}
 		}
 		won = true

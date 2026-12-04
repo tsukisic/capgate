@@ -289,8 +289,13 @@ func TestSweepWithAdvisoryLockSkipsConcurrentWorker(t *testing.T) {
 	}
 	defer func() { _ = holder.Close() }()
 
+	const (
+		tryLockSQL = `SELECT pg_try_advisory_lock($1)`
+		unlockSQL  = `SELECT pg_advisory_unlock($1)`
+	)
+
 	var locked bool
-	if err := holder.QueryRowContext(ctx, tryAdvisoryLockSQL, sweepAdvisoryLockKey).Scan(&locked); err != nil || !locked {
+	if err := holder.QueryRowContext(ctx, tryLockSQL, sweepAdvisoryLockKey).Scan(&locked); err != nil || !locked {
 		t.Fatalf("holder failed to acquire sweep advisory lock: locked=%t err=%v", locked, err)
 	}
 
@@ -301,7 +306,7 @@ func TestSweepWithAdvisoryLockSkipsConcurrentWorker(t *testing.T) {
 	}
 
 	// Release lock on the same dedicated connection.
-	if _, err := holder.ExecContext(ctx, advisoryUnlockSQL, sweepAdvisoryLockKey); err != nil {
+	if _, err := holder.ExecContext(ctx, unlockSQL, sweepAdvisoryLockKey); err != nil {
 		t.Fatal(err)
 	}
 
@@ -312,8 +317,8 @@ func TestSweepWithAdvisoryLockSkipsConcurrentWorker(t *testing.T) {
 	}
 
 	// Verify lock was released by acquiring it again on holder.
-	if err := holder.QueryRowContext(ctx, tryAdvisoryLockSQL, sweepAdvisoryLockKey).Scan(&locked); err != nil || !locked {
+	if err := holder.QueryRowContext(ctx, tryLockSQL, sweepAdvisoryLockKey).Scan(&locked); err != nil || !locked {
 		t.Fatalf("sweep advisory lock was not released: locked=%t err=%v", locked, err)
 	}
-	_, _ = holder.ExecContext(ctx, advisoryUnlockSQL, sweepAdvisoryLockKey)
+	_, _ = holder.ExecContext(ctx, unlockSQL, sweepAdvisoryLockKey)
 }

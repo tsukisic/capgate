@@ -116,7 +116,7 @@ func RegisterRoutesWithOptions(router *gin.Engine, cfg config.Config, db *gorm.D
 	usageTopic := cfg.Kafka.WithDefaults().UsageTopic
 	if multiTenant {
 		if asyncSettlement {
-			accounting.SetTransactionalSettlementHook(func(tx *gorm.DB, event ledger.SettlementEvent) (ledger.SettlementResult, error) {
+			accounting.SetSettlementHook(func(tx *gorm.DB, event ledger.SettlementEvent) (ledger.SettlementResult, error) {
 				payload := outbox.UsageEvent{
 					EventID:         outbox.NewEventID(),
 					RequestID:       event.RequestID,
@@ -137,7 +137,7 @@ func RegisterRoutesWithOptions(router *gin.Engine, cfg config.Config, db *gorm.D
 				return ledger.SettlementResult{}, nil
 			})
 		} else {
-			accounting.SetTransactionalSettlementHook(func(tx *gorm.DB, event ledger.SettlementEvent) (ledger.SettlementResult, error) {
+			accounting.SetSettlementHook(func(tx *gorm.DB, event ledger.SettlementEvent) (ledger.SettlementResult, error) {
 				res, err := wallet.ChargeTx(tx, event.ConsumerID, event.RequestID, event.Cost)
 				if err != nil {
 					return ledger.SettlementResult{}, err

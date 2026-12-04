@@ -71,7 +71,7 @@ func configureWorkerLedger(accounting *ledger.Ledger, admitter *admission.Admiss
 	asyncSettlement := cfg.Settlement.EffectiveMode() == config.SettlementAsync
 	usageTopic := cfg.Kafka.WithDefaults().UsageTopic
 	if asyncSettlement {
-		accounting.SetTransactionalSettlementHook(func(tx *gorm.DB, event ledger.SettlementEvent) (ledger.SettlementResult, error) {
+		accounting.SetSettlementHook(func(tx *gorm.DB, event ledger.SettlementEvent) (ledger.SettlementResult, error) {
 			payload := outbox.UsageEvent{
 				EventID:         outbox.NewEventID(),
 				RequestID:       event.RequestID,
@@ -92,7 +92,7 @@ func configureWorkerLedger(accounting *ledger.Ledger, admitter *admission.Admiss
 			return ledger.SettlementResult{}, nil
 		})
 	} else {
-		accounting.SetTransactionalSettlementHook(func(tx *gorm.DB, event ledger.SettlementEvent) (ledger.SettlementResult, error) {
+		accounting.SetSettlementHook(func(tx *gorm.DB, event ledger.SettlementEvent) (ledger.SettlementResult, error) {
 			res, err := wallet.ChargeTx(tx, event.ConsumerID, event.RequestID, event.Cost)
 			if err != nil {
 				return ledger.SettlementResult{}, err

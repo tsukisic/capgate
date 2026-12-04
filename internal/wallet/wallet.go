@@ -11,6 +11,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/tsukisic/gateway/internal/pg"
 	"github.com/tsukisic/gateway/internal/pricing"
 	"gorm.io/gorm"
 )
@@ -215,7 +216,7 @@ func Balance(ctx context.Context, db *gorm.DB, consumerID string) (BalanceSnapsh
 // VerifyInvariant checks balance == COALESCE(SUM(amount), 0) within a single
 // repeatable-read snapshot for consumerID.
 func VerifyInvariant(ctx context.Context, db *gorm.DB, consumerID string) (balance, entriesSum int64, ok bool, err error) {
-	err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err = pg.ReadOnlySnapshotTx(ctx, db, func(tx *gorm.DB) error {
 		if err := tx.Raw(`SELECT balance FROM gw.wallets WHERE consumer_id = ?`, consumerID).Row().Scan(&balance); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return ErrNotFound
@@ -227,6 +228,6 @@ func VerifyInvariant(ctx context.Context, db *gorm.DB, consumerID string) (balan
 		}
 		ok = balance == entriesSum
 		return nil
-	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	})
 	return balance, entriesSum, ok, err
 }

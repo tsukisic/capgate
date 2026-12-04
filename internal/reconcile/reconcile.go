@@ -116,18 +116,13 @@ func (r *Reconciler) Check(ctx context.Context) (Report, error) {
 // connection borrowed from the underlying *sql.DB, executes a repair pass, and
 // unlocks on the same connection before returning it to the pool.
 func (r *Reconciler) RunOnce(ctx context.Context) (Report, error) {
-	sqlDB, err := r.db.DB()
+	var report Report
+	locked, err := pg.WithAdvisoryLock(ctx, r.db, AdvisoryLockKey, unlockTimeout, func(lockCtx context.Context) error {
+		var runErr error
+		report, runErr = r.run(lockCtx, true)
+		return runErr
+	})
 	if err != nil {
-		return Report{}, err
-	}
-	conn, err := sqlDB.Conn(ctx)
-	if err != nil {
-		return Report{}, err
-	}
-	defer func() { _ = conn.Close() }()
-
-	var locked bool
-	if err := conn.QueryRowContext(ctx, tryAdvisoryLockSQL, AdvisoryLockKey).Scan(&locked); err != nil {
 		return Report{}, err
 	}
 	if !locked {
@@ -137,13 +132,7 @@ func (r *Reconciler) RunOnce(ctx context.Context) (Report, error) {
 			BalanceDiscrepancies: make([]BalanceDiscrepancy, 0),
 		}, nil
 	}
-	defer func() {
-		unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unlockTimeout)
-		defer cancel()
-		_, _ = conn.ExecContext(unlockCtx, advisoryUnlockSQL, AdvisoryLockKey)
-	}()
-
-	return r.run(ctx, true)
+	return report, nil
 }
 
 // Run executes RunOnce periodically until ctx is canceled.
@@ -198,7 +187,7 @@ func (r *Reconciler) run(ctx context.Context, repair bool) (Report, error) {
 	// Read PostgreSQL wallet, request, outbox, and DLQ counts within a single
 	// REPEATABLE READ READ ONLY snapshot so concurrent settlements cannot produce
 	// false balance discrepancies.
-	if err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	if err := pg.ReadOnlySnapshotTx(ctx, r.db, func(tx *gorm.DB) error {
 		rows, err := tx.Raw(balanceDiscrepanciesSQL).Rows()
 		if err != nil {
 			return err
@@ -229,7 +218,7 @@ func (r *Reconciler) run(ctx context.Context, repair bool) (Report, error) {
 			return err
 		}
 		return nil
-	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}); err != nil {
+	}); err != nil {
 		return Report{}, err
 	}
 

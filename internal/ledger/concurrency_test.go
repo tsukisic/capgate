@@ -18,9 +18,9 @@ import (
 )
 
 func attachWalletCharge(l *Ledger) *Ledger {
-	return l.WithSettlementHook(func(tx *gorm.DB, event SettlementEvent) error {
-		_, err := wallet.ChargeTx(tx, event.ConsumerID, event.RequestID, event.Cost)
-		return err
+	return l.WithSettlementHook(func(tx *gorm.DB, event SettlementEvent) (SettlementResult, error) {
+		res, err := wallet.ChargeTx(tx, event.ConsumerID, event.RequestID, event.Cost)
+		return SettlementResult{Balance: res.Balance, Version: res.Version, Applied: res.Applied}, err
 	})
 }
 
@@ -509,8 +509,8 @@ func TestRejectAdmittingDuplicateFinishAndHookRollback(t *testing.T) {
 
 	t.Run("settlement hook error rolls back request status and attempts", func(t *testing.T) {
 		boom := errors.New("settlement failure")
-		l := New(db).WithSettlementHook(func(_ *gorm.DB, _ SettlementEvent) error {
-			return boom
+		l := New(db).WithSettlementHook(func(_ *gorm.DB, _ SettlementEvent) (SettlementResult, error) {
+			return SettlementResult{}, boom
 		})
 		price := pricing.NewSnapshot(pricing.Rates{Currency: "CNY", PerCall: 100})
 		c := call.Call{ID: "hook-rollback", Protocol: protocol.ProtocolChat, Capability: "chat-default", StartedAt: now}

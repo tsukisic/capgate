@@ -1,10 +1,5 @@
 package reconcile
 
-const (
-	tryAdvisoryLockSQL = `SELECT pg_try_advisory_lock($1)`
-	advisoryUnlockSQL  = `SELECT pg_advisory_unlock($1)`
-)
-
 const balanceDiscrepanciesSQL = `
 SELECT w.consumer_id,
        w.balance AS wallet_balance,

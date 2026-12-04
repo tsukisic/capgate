@@ -22,6 +22,7 @@ import (
 	"github.com/tsukisic/gateway/internal/ledger"
 	"github.com/tsukisic/gateway/internal/metrics"
 	"github.com/tsukisic/gateway/internal/observe"
+	"github.com/tsukisic/gateway/internal/pg"
 	"github.com/tsukisic/gateway/internal/pricing"
 	"github.com/tsukisic/gateway/internal/protocol"
 	"github.com/tsukisic/gateway/internal/proxy"
@@ -297,32 +298,21 @@ func (v *V1) handleAdmittedCall(c *gin.Context, body []byte, request proxy.Reque
 		if outcome.Usage != nil {
 			actualTokens = max(outcome.Usage.PromptTokens+outcome.Usage.CompletionTokens, outcome.Usage.TotalTokens, 0)
 		}
-		completeCtx, completeCancel := context.WithTimeout(context.WithoutCancel(ctx), ledger.WriteTimeout)
-		if v.asyncSettlement && actualCost > 0 {
-			hadReserve := reserveAmount > 0
-			if hadReserve || (tpm > 0 && actualTokens >= 0) {
-				if _, finErr := v.admission.Finalize(
-					completeCtx, principal.ConsumerID, invocation.ID,
-					actualCost, tpm, estTokens, actualTokens, hadReserve,
-				); finErr != nil {
-					v.log.Warn("redis post-finish finalize failed", "request_id", invocation.ID, "error", finErr)
-				}
-			}
-		} else {
-			if compErr := v.admission.Complete(completeCtx, admission.CompleteParams{
-				ConsumerID:      principal.ConsumerID,
-				RequestID:       invocation.ID,
-				ReservedAmount:  reserveAmount,
-				ActualCost:      actualCost,
-				TPM:             tpm,
-				EstimatedTokens: estTokens,
-				ActualTokens:    actualTokens,
-				NewBalance:      finishRes.Settlement.Balance,
-				NewVersion:      finishRes.Settlement.Version,
-				BalanceApplied:  finishRes.Settlement.Applied,
-			}); compErr != nil {
-				v.log.Warn("redis post-finish settle failed", "request_id", invocation.ID, "error", compErr)
-			}
+		completeCtx, completeCancel := pg.DetachedTimeout(ctx, ledger.WriteTimeout)
+		if compErr := v.admission.Complete(completeCtx, admission.CompleteParams{
+			ConsumerID:      principal.ConsumerID,
+			RequestID:       invocation.ID,
+			ReservedAmount:  reserveAmount,
+			ActualCost:      actualCost,
+			TPM:             tpm,
+			EstimatedTokens: estTokens,
+			ActualTokens:    actualTokens,
+			NewBalance:      finishRes.Settlement.Balance,
+			NewVersion:      finishRes.Settlement.Version,
+			BalanceApplied:  finishRes.Settlement.Applied,
+			AsyncSettlement: v.asyncSettlement,
+		}); compErr != nil {
+			v.log.Warn("redis post-finish complete failed", "request_id", invocation.ID, "async", v.asyncSettlement, "error", compErr)
 		}
 		completeCancel()
 	}

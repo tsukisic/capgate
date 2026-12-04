@@ -3,7 +3,6 @@ package admission
 import (
 	"context"
 	"crypto/rand"
-	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -14,6 +13,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/tsukisic/gateway/internal/config"
 	"github.com/tsukisic/gateway/internal/metrics"
+	"github.com/tsukisic/gateway/internal/pg"
 	"github.com/tsukisic/gateway/internal/pricing"
 	"golang.org/x/sync/singleflight"
 	"gorm.io/gorm"
@@ -71,6 +71,44 @@ type CompleteParams struct {
 	NewBalance      int64
 	NewVersion      int64
 	BalanceApplied  bool
+	AsyncSettlement bool
+}
+
+// CompletionPlan explicitly enumerates the independent post-finish Redis actions
+// derived from CompleteParams. Finalize and Settle remain independent booleans
+// (not a mutually exclusive enum) so synchronous completion still attempts
+// Settle after a Finalize error (settle.lua can remove reserved: entries).
+type CompletionPlan struct {
+	RunFinalize bool
+	HadReserve  bool
+	RunSettle   bool
+	SettleRIDs  []string
+	Balance     int64
+	Version     int64
+}
+
+// PlanCompletion evaluates the post-finish Redis action truth table for params.
+func PlanCompletion(params CompleteParams) CompletionPlan {
+	hadReserve := params.ReservedAmount > 0
+	plan := CompletionPlan{
+		RunFinalize: hadReserve || (params.TPM > 0 && params.ActualTokens >= 0),
+		HadReserve:  hadReserve,
+	}
+	if params.AsyncSettlement && params.ActualCost > 0 {
+		// Async positive charges stay in finalized:<cost> until the settler worker settles them.
+		return plan
+	}
+	if hadReserve || params.BalanceApplied {
+		plan.RunSettle = true
+		if hadReserve {
+			plan.SettleRIDs = []string{params.RequestID}
+		}
+		if params.BalanceApplied {
+			plan.Balance = params.NewBalance
+			plan.Version = params.NewVersion
+		}
+	}
+	return plan
 }
 
 type Admission struct {
@@ -273,7 +311,7 @@ func (a *Admission) LoadWallet(ctx context.Context, consumerID string) error {
 		}
 		var items []pendingItem
 
-		err := a.db.WithContext(loadCtx).Transaction(func(tx *gorm.DB) error {
+		err := pg.ReadOnlySnapshotTx(loadCtx, a.db, func(tx *gorm.DB) error {
 			if err := tx.Raw(`SELECT balance, version FROM gw.wallets WHERE consumer_id = ?`, consumerID).
 				Row().Scan(&balance, &version); err != nil {
 				return err
@@ -323,7 +361,7 @@ func (a *Admission) LoadWallet(ctx context.Context, consumerID string) error {
 				items = append(items, pendingItem{id: id, state: "finalized:" + strconv.FormatInt(cost, 10)})
 			}
 			return finRows.Err()
-		}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+		})
 		if err != nil {
 			a.metrics.IncWalletColdLoad("error")
 			return nil, err
@@ -449,26 +487,18 @@ func (a *Admission) RefreshBalance(ctx context.Context, consumerID string, newBa
 	return a.Settle(ctx, consumerID, nil, newBalance, newVersion)
 }
 
-// Complete applies post-finish TPM adjustment (via finalize.lua) and clears p:<rid>
-// while refreshing balance/version when a charge was applied (via settle.lua).
+// Complete applies post-finish TPM adjustment (via finalize.lua) and, when planned,
+// clears p:<rid> while monotonically refreshing balance/version (via settle.lua).
 func (a *Admission) Complete(ctx context.Context, params CompleteParams) error {
+	plan := PlanCompletion(params)
 	var errs []error
-	hadReserve := params.ReservedAmount > 0
-	if hadReserve || (params.TPM > 0 && params.ActualTokens >= 0) {
-		if _, err := a.Finalize(ctx, params.ConsumerID, params.RequestID, params.ActualCost, params.TPM, params.EstimatedTokens, params.ActualTokens, hadReserve); err != nil {
+	if plan.RunFinalize {
+		if _, err := a.Finalize(ctx, params.ConsumerID, params.RequestID, params.ActualCost, params.TPM, params.EstimatedTokens, params.ActualTokens, plan.HadReserve); err != nil {
 			errs = append(errs, err)
 		}
 	}
-	if hadReserve || params.BalanceApplied {
-		var rids []string
-		if hadReserve {
-			rids = []string{params.RequestID}
-		}
-		var bal, ver int64
-		if params.BalanceApplied {
-			bal, ver = params.NewBalance, params.NewVersion
-		}
-		if err := a.Settle(ctx, params.ConsumerID, rids, bal, ver); err != nil {
+	if plan.RunSettle {
+		if err := a.Settle(ctx, params.ConsumerID, plan.SettleRIDs, plan.Balance, plan.Version); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -490,6 +520,25 @@ func (a *Admission) CancelReservation(ctx context.Context, consumerID, requestID
 	})
 }
 
+func (a *Admission) acquireManagedLease(ctx context.Context, redisKey string, limit int, denyMetric, scope string) (context.Context, func(), bool, error) {
+	if limit <= 0 {
+		a.metrics.IncAdmission(denyMetric)
+		return ctx, nil, false, nil
+	}
+	leaseID := rand.Text()
+	acquired, err := a.AcquireLease(ctx, redisKey, leaseID, limit)
+	if err != nil {
+		a.metrics.IncAdmission("unavailable")
+		return ctx, nil, false, fmt.Errorf("%w: %w", ErrUnavailable, err)
+	}
+	if !acquired {
+		a.metrics.IncAdmission(denyMetric)
+		return ctx, nil, false, nil
+	}
+	lease := a.startLease(ctx, redisKey, leaseID, scope)
+	return lease.Context(), lease.Release, true, nil
+}
+
 // UpstreamSlots returns a proxy.UpstreamLeaseSlots adapter backed by Redis lease:up:{uid}.
 func (a *Admission) UpstreamSlots(upstreams []config.Upstream) *UpstreamLeaseAdapter {
 	limits := make(map[string]int, len(upstreams))
@@ -506,24 +555,7 @@ type UpstreamLeaseAdapter struct {
 }
 
 func (u *UpstreamLeaseAdapter) AcquireUpstream(ctx context.Context, upstream string) (context.Context, func(), bool, error) {
-	limit := u.limits[upstream]
-	if limit <= 0 {
-		u.admission.metrics.IncAdmission("upstream_capacity")
-		return ctx, nil, false, nil
-	}
-	leaseID := rand.Text()
-	key := UpstreamLeaseKey(upstream)
-	acquired, err := u.admission.AcquireLease(ctx, key, leaseID, limit)
-	if err != nil {
-		u.admission.metrics.IncAdmission("unavailable")
-		return ctx, nil, false, fmt.Errorf("%w: %w", ErrUnavailable, err)
-	}
-	if !acquired {
-		u.admission.metrics.IncAdmission("upstream_capacity")
-		return ctx, nil, false, nil
-	}
-	lease := u.admission.startLease(ctx, key, leaseID, "upstream")
-	return lease.Context(), lease.Release, true, nil
+	return u.admission.acquireManagedLease(ctx, UpstreamLeaseKey(upstream), u.limits[upstream], "upstream_capacity", "upstream")
 }
 
 // ConsumerSlots returns a consumerslots.LeaseSlots adapter backed by Redis lease:c:{cid}.
@@ -545,24 +577,12 @@ func (c *ConsumerLeaseAdapter) TryAcquire(ctx context.Context, key string, limit
 }
 
 func (c *ConsumerLeaseAdapter) AcquireLease(ctx context.Context, key string, limit int, scope string) (context.Context, func(), bool, error) {
-	if key == "" || limit <= 0 {
-		c.admission.metrics.IncAdmission(string(ReasonConsumerConcurrency))
-		return ctx, nil, false, nil
-	}
-	leaseID := rand.Text()
-	redisKey := ConsumerLeaseKey(key)
-	acquired, err := c.admission.AcquireLease(ctx, redisKey, leaseID, limit)
-	if err != nil {
-		c.admission.metrics.IncAdmission("unavailable")
-		return ctx, nil, false, fmt.Errorf("%w: %w", ErrUnavailable, err)
-	}
-	if !acquired {
+	if key == "" {
 		c.admission.metrics.IncAdmission(string(ReasonConsumerConcurrency))
 		return ctx, nil, false, nil
 	}
 	if scope == "" {
 		scope = "consumer"
 	}
-	lease := c.admission.startLease(ctx, redisKey, leaseID, scope)
-	return lease.Context(), lease.Release, true, nil
+	return c.admission.acquireManagedLease(ctx, ConsumerLeaseKey(key), limit, string(ReasonConsumerConcurrency), scope)
 }
