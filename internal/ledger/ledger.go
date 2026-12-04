@@ -380,7 +380,7 @@ func (l *Ledger) SweepWithAdvisoryLock(ctx context.Context, admittingCutoff, run
 		return sweepErr
 	})
 	if err != nil {
-		return SweepResult{}, err
+		return result, err
 	}
 	if !locked {
 		return SweepResult{Skipped: true}, nil
