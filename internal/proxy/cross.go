@@ -67,8 +67,7 @@ func (p *Proxy) forwardCrossProtocol(r *http.Request, candidate route.Candidate,
 			if upstreamFailed {
 				return call.StatusUpstreamError
 			}
-			status := readFailure(err, idle)
-			return status
+			return classifyStreamReadFailure(err, idle)
 		}
 		if err := output.Close(); err != nil {
 			return call.StatusClientWriteError
@@ -85,8 +84,10 @@ func (p *Proxy) forwardCrossProtocol(r *http.Request, candidate route.Candidate,
 	return out
 }
 
-// readFailure names why reading the upstream event stream stopped early.
-func readFailure(err error, idle *idleTimer) call.Status {
+// classifyStreamReadFailure is the single classifier mapping upstream SSE read
+// termination causes (line too long, frame too large, idle timeout, broken stream)
+// to call.Status across both same-protocol and cross-protocol streams.
+func classifyStreamReadFailure(err error, idle *idleTimer) call.Status {
 	switch {
 	case errors.Is(err, bufio.ErrTooLong):
 		return call.StatusSSELineTooLarge

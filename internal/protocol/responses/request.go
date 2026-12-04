@@ -66,10 +66,6 @@ type namedToolChoice struct {
 	Name string `json:"name"`
 }
 
-type customArguments struct {
-	Input string `json:"input"`
-}
-
 // Parse maps Responses wire fields directly to the protocol-neutral request.
 func Parse(data []byte) (Request, error) {
 	var w requestWire
@@ -214,7 +210,7 @@ func parseCall(it inputItem) (ir.Part, error) {
 	}
 	args := json.RawMessage(it.Arguments)
 	if it.Type == "custom_tool_call" {
-		args, _ = json.Marshal(customArguments{Input: it.Input})
+		args = encodeCustomInput(it.Input)
 	} else if len(args) == 0 {
 		args = json.RawMessage(`{}`)
 	}
@@ -232,11 +228,7 @@ func parseTool(t tool) (ir.Tool, error) {
 		return ir.Tool{}, fmt.Errorf("name: required")
 	}
 	if t.Type == "custom" {
-		t.Parameters = json.RawMessage(`{"type":"object","properties":{"input":{"type":"string"}},"required":["input"],"additionalProperties":false}`)
-		t.Description += "\nPass the complete free-form tool input in the input string."
-		if len(t.Format) > 0 {
-			t.Description += "\nInput format: " + string(t.Format)
-		}
+		adaptCustomTool(&t)
 	}
 	return ir.Tool{Name: t.Name, Description: t.Description, Parameters: t.Parameters, Strict: t.Strict}, nil
 }
