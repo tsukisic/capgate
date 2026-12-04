@@ -2,10 +2,10 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/tsukisic/gateway/internal/delegation"
@@ -124,32 +124,14 @@ func searchDiagnostics(response *pb.SearchResponse) knowledgeSearchDiagnostics {
 }
 
 func (tools knowledgeTools) delegateContext(ctx context.Context, caps []string, ingest bool) (context.Context, error) {
-	if tools.access == nil {
-		return ctx, nil
-	}
-	if tools.signer == nil {
-		return nil, status.Error(codes.Internal, "delegation signer is not configured")
-	}
-	now := time.Now()
-	expiresAt := tools.client.DeadlineFor(ctx, now).Add(delegation.SearchGrace)
-	if ingest {
-		expiresAt = now.Add(delegation.IngestTTL)
-	}
-	principal := identity.FromContext(ctx)
-	token, err := tools.signer.Sign(delegation.IssueParams{
-		ConsumerID:  principal.ConsumerID,
-		ProjectID:   principal.ProjectID,
-		RequestID:   requestid.FromContext(ctx),
-		TraceID:     traceIDFromContext(ctx),
-		ACL:         delegation.ACLFromGrants(tools.access.Grants),
-		Caps:        caps,
-		PermVersion: delegation.PermVersion{Consumer: principal.ConsumerVersion, Plan: principal.PlanVersion},
-		ExpiresAt:   expiresAt,
-	})
+	delegated, err := signDelegationContext(ctx, tools.client, tools.signer, tools.access, traceIDFromContext(ctx), caps, ingest)
 	if err != nil {
+		if errors.Is(err, errDelegationSignerUnconfigured) {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
 		return nil, status.Error(codes.Internal, "failed to sign delegation token")
 	}
-	return delegation.WithToken(ctx, token), nil
+	return delegated, nil
 }
 
 func (tools knowledgeTools) search(ctx context.Context, in searchKnowledgeInput) (string, any, error) {

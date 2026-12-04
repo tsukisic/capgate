@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/tsukisic/gateway/internal/healthprobe"
 )
 
 func TestHealthzAndStatsReset(t *testing.T) {
@@ -27,8 +29,8 @@ func TestHealthzAndStatsReset(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("healthz status = %d, want 200", resp.StatusCode)
 	}
-	if err := probeHealth(context.Background(), srv.URL+"/healthz"); err != nil {
-		t.Fatalf("probeHealth failed: %v", err)
+	if err := healthprobe.Probe(context.Background(), srv.URL+"/healthz"); err != nil {
+		t.Fatalf("healthprobe.Probe failed: %v", err)
 	}
 
 	// Trigger concurrent requests to verify peak_in_flight tracking.

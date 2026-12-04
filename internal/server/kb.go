@@ -24,7 +24,6 @@ import (
 	"github.com/tsukisic/gateway/internal/requestid"
 	"github.com/tsukisic/gateway/internal/tools/kb"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
@@ -78,36 +77,17 @@ func registerKB(r *gin.RouterGroup, client *kb.Client, accounting *ledger.Ledger
 
 func (api kbAPI) delegateContext(c *gin.Context, caps []string, ingest bool) (context.Context, bool) {
 	ctx := c.Request.Context()
-	access := entitlement.FromContext(ctx)
-	if access == nil {
-		return ctx, true
-	}
-	if api.signer == nil {
-		kbError(c, http.StatusInternalServerError, "delegation signer is not configured")
-		return nil, false
-	}
-	now := time.Now()
-	expiresAt := api.client.DeadlineFor(ctx, now).Add(delegation.SearchGrace)
-	if ingest {
-		expiresAt = now.Add(delegation.IngestTTL)
-	}
-	principal := identity.FromContext(ctx)
-	token, err := api.signer.Sign(delegation.IssueParams{
-		ConsumerID:  principal.ConsumerID,
-		ProjectID:   principal.ProjectID,
-		RequestID:   requestid.FromContext(ctx),
-		TraceID:     resolveTraceID(c.Request),
-		ACL:         delegation.ACLFromGrants(access.Grants),
-		Caps:        caps,
-		PermVersion: delegation.PermVersion{Consumer: principal.ConsumerVersion, Plan: principal.PlanVersion},
-		ExpiresAt:   expiresAt,
-	})
+	delegated, err := signDelegationContext(ctx, api.client, api.signer, entitlement.FromContext(ctx), resolveTraceID(c.Request), caps, ingest)
 	if err != nil {
-		api.log.Error("sign delegation token", "request_id", requestid.FromContext(ctx), "error", err)
-		kbError(c, http.StatusInternalServerError, "failed to sign delegation token")
+		if errors.Is(err, errDelegationSignerUnconfigured) {
+			kbError(c, http.StatusInternalServerError, err.Error())
+		} else {
+			api.log.Error("sign delegation token", "request_id", requestid.FromContext(ctx), "error", err)
+			kbError(c, http.StatusInternalServerError, "failed to sign delegation token")
+		}
 		return nil, false
 	}
-	return delegation.WithToken(ctx, token), true
+	return delegated, true
 }
 
 type kbDocument struct {
@@ -234,16 +214,7 @@ func (api kbAPI) upload(c *gin.Context) {
 		ContentType:     new(header.Header.Get("Content-Type")),
 		ParentRequestId: invocation.ID, ConsumerId: &principal.ConsumerID,
 	}, file)
-	state := call.RequestOK
-	switch status.Code(err) {
-	case codes.OK:
-	case codes.InvalidArgument, codes.ResourceExhausted, codes.PermissionDenied, codes.Unauthenticated:
-		state = call.RequestRejected
-	case codes.Canceled:
-		state = call.RequestClientCanceled
-	default:
-		state = call.RequestUpstreamFailed
-	}
+	state := ingestRequestStatus(err)
 	if finishErr := api.accounting.FinishWithoutAttempts(invocation, state, time.Now()); finishErr != nil {
 		api.log.Error("ledger finish", "request_id", invocation.ID, "error", finishErr)
 	}
@@ -382,27 +353,7 @@ func kbError(c *gin.Context, code int, message string) {
 
 func (api kbAPI) rpcError(c *gin.Context, err error) {
 	rpc := status.Convert(err)
-	code, message := http.StatusBadGateway, "knowledge service failed"
-	switch rpc.Code() {
-	case codes.InvalidArgument:
-		code, message = http.StatusBadRequest, rpc.Message()
-	case codes.Unauthenticated:
-		code, message = http.StatusUnauthorized, rpc.Message()
-	case codes.PermissionDenied:
-		code, message = http.StatusForbidden, rpc.Message()
-	case codes.NotFound:
-		code, message = http.StatusNotFound, rpc.Message()
-	case codes.ResourceExhausted:
-		if c.Request.Method == http.MethodPost {
-			code, message = http.StatusRequestEntityTooLarge, "upload exceeds 10 MiB"
-		}
-	case codes.Unavailable:
-		code, message = http.StatusServiceUnavailable, "knowledge service unavailable"
-	case codes.DeadlineExceeded:
-		code, message = http.StatusGatewayTimeout, "knowledge service deadline exceeded"
-	case codes.Canceled:
-		code, message = http.StatusServiceUnavailable, "knowledge request canceled"
-	}
+	code, message := httpGRPCError(c.Request.Method, rpc)
 	if code >= 500 {
 		api.log.Warn("knowledge RPC failed", "request_id", requestid.FromContext(c.Request.Context()), "grpc_code", rpc.Code().String())
 	}

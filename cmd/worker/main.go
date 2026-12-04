@@ -17,6 +17,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/tsukisic/gateway/internal/admission"
 	"github.com/tsukisic/gateway/internal/config"
+	"github.com/tsukisic/gateway/internal/healthprobe"
 	"github.com/tsukisic/gateway/internal/ledger"
 	"github.com/tsukisic/gateway/internal/metrics"
 	"github.com/tsukisic/gateway/internal/outbox"
@@ -24,8 +25,7 @@ import (
 	"github.com/tsukisic/gateway/internal/reconcile"
 	"github.com/tsukisic/gateway/internal/rollup"
 	"github.com/tsukisic/gateway/internal/settle"
-	"github.com/tsukisic/gateway/internal/wallet"
-	"gorm.io/gorm"
+	"github.com/tsukisic/gateway/internal/settlement"
 )
 
 const (
@@ -65,64 +65,6 @@ func ensureTopicsWithRetry(ctx context.Context, kafkaCfg config.KafkaConfig, par
 		}
 	}
 	return fmt.Errorf("ensure kafka topics after %d attempts: %w", topicEnsureAttempts, lastErr)
-}
-
-func configureWorkerLedger(accounting *ledger.Ledger, admitter *admission.Admission, cfg config.Config, log *slog.Logger) {
-	asyncSettlement := cfg.Settlement.EffectiveMode() == config.SettlementAsync
-	usageTopic := cfg.Kafka.WithDefaults().UsageTopic
-	if asyncSettlement {
-		accounting.SetSettlementHook(func(tx *gorm.DB, event ledger.SettlementEvent) (ledger.SettlementResult, error) {
-			payload := outbox.UsageEvent{
-				EventID:         outbox.NewEventID(),
-				RequestID:       event.RequestID,
-				ConsumerID:      event.ConsumerID,
-				Capability:      event.Capability,
-				Kind:            event.Kind,
-				InputTokens:     event.InputTokens,
-				CachedTokens:    event.CachedTokens,
-				ReasoningTokens: event.ReasoningTokens,
-				OutputTokens:    event.OutputTokens,
-				UsageStatus:     event.UsageStatus,
-				Cost:            event.Cost,
-				FinishedAt:      event.FinishedAt.UTC(),
-			}
-			if err := outbox.InsertTx(tx, usageTopic, event.ConsumerID, payload); err != nil {
-				return ledger.SettlementResult{}, err
-			}
-			return ledger.SettlementResult{}, nil
-		})
-	} else {
-		accounting.SetSettlementHook(func(tx *gorm.DB, event ledger.SettlementEvent) (ledger.SettlementResult, error) {
-			res, err := wallet.ChargeTx(tx, event.ConsumerID, event.RequestID, event.Cost)
-			if err != nil {
-				return ledger.SettlementResult{}, err
-			}
-			return ledger.SettlementResult{
-				Balance: res.Balance,
-				Version: res.Version,
-				Applied: res.Applied,
-			}, nil
-		})
-	}
-	if admitter != nil {
-		accounting.SetPostSweepHook(func(ctx context.Context, event ledger.SettlementEvent, res ledger.SettlementResult) {
-			settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ledger.WriteTimeout)
-			defer cancel()
-			if asyncSettlement && event.Cost > 0 {
-				if _, err := admitter.Finalize(settleCtx, event.ConsumerID, event.RequestID, event.Cost, 0, 0, -1, true); err != nil {
-					log.Warn("worker redis post-sweep finalize failed", "request_id", event.RequestID, "consumer_id", event.ConsumerID, "error", err)
-				}
-				return
-			}
-			var bal, ver int64
-			if res.Applied {
-				bal, ver = res.Balance, res.Version
-			}
-			if err := admitter.Settle(settleCtx, event.ConsumerID, []string{event.RequestID}, bal, ver); err != nil {
-				log.Warn("worker redis post-sweep settle failed", "request_id", event.RequestID, "consumer_id", event.ConsumerID, "error", err)
-			}
-		})
-	}
 }
 
 func startHealthServer(addr string, checks []func(context.Context) error, log *slog.Logger) (*http.Server, <-chan error) {
@@ -240,7 +182,7 @@ func run(configPath string, log *slog.Logger) error {
 	defer aggregator.Close()
 
 	accounting := ledger.New(db)
-	configureWorkerLedger(accounting, admitter, cfg, log)
+	settlement.ConfigureLedger(accounting, admitter, cfg, log)
 
 	reconciler := reconcile.New(db, rdb, admitter, reconcile.Config{}, log)
 
@@ -297,31 +239,13 @@ func run(configPath string, log *slog.Logger) error {
 	return runErr
 }
 
-func probeHealth(ctx context.Context, rawURL string) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return err
-	}
-	client := &http.Client{Timeout: 2 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	_, _ = io.Copy(io.Discard, resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("healthcheck returned status %d", resp.StatusCode)
-	}
-	return nil
-}
-
 func main() {
 	configPath := flag.String("config", "config.yaml", "path to config file")
 	healthcheckURL := flag.String("healthcheck-url", "", "probe HTTP URL and exit 0 on 200")
 	flag.Parse()
 	if *healthcheckURL != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		err := probeHealth(ctx, *healthcheckURL)
+		err := healthprobe.Probe(ctx, *healthcheckURL)
 		cancel()
 		if err != nil {
 			os.Exit(1)

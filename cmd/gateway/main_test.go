@@ -13,6 +13,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/tsukisic/gateway/internal/call"
+	"github.com/tsukisic/gateway/internal/healthprobe"
 	"github.com/tsukisic/gateway/internal/server"
 )
 
@@ -77,7 +78,7 @@ func TestProbeHealth(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer okSrv.Close()
-	if err := probeHealth(context.Background(), okSrv.URL); err != nil {
+	if err := healthprobe.Probe(context.Background(), okSrv.URL); err != nil {
 		t.Fatalf("expected 200 probe to succeed, got: %v", err)
 	}
 
@@ -85,11 +86,11 @@ func TestProbeHealth(t *testing.T) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
 	defer failSrv.Close()
-	if err := probeHealth(context.Background(), failSrv.URL); err == nil {
+	if err := healthprobe.Probe(context.Background(), failSrv.URL); err == nil {
 		t.Fatal("expected 503 probe to fail")
 	}
 
-	if err := probeHealth(context.Background(), "http://127.0.0.1:1"); err == nil {
+	if err := healthprobe.Probe(context.Background(), "http://127.0.0.1:1"); err == nil {
 		t.Fatal("expected unreachable probe to fail")
 	}
 }
