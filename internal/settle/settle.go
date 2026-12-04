@@ -9,14 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"maps"
 	"slices"
-	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/tsukisic/gateway/internal/admission"
 	"github.com/tsukisic/gateway/internal/config"
+	"github.com/tsukisic/gateway/internal/kafkaconsumer"
 	"github.com/tsukisic/gateway/internal/outbox"
 	"github.com/tsukisic/gateway/internal/pg"
 	"github.com/tsukisic/gateway/internal/pricing"
@@ -96,25 +95,17 @@ func (c Config) withDefaults() Config {
 	return c
 }
 
-type topicPartition struct {
-	topic     string
-	partition int32
-}
-
 // Settler consumes usage.v1 per-partition serially, applies batch CTE wallet debits,
 // repairs Redis via settle.lua, routes deterministic bad data to DLQ, and commits
 // only the contiguous completed offset prefix per partition.
 type Settler struct {
 	db             *gorm.DB
 	admitter       *admission.Admission
-	consumer       *kgo.Client
+	consumer       *kafkaconsumer.PartitionConsumer
 	dlqProducer    outbox.Producer
 	ownedDLQClient *kgo.Client
 	cfg            Config
 	log            *slog.Logger
-
-	mu      sync.Mutex
-	pending map[topicPartition][]*kgo.Record
 }
 
 // New creates a Settler backed by real Kafka consumer and DLQ producer clients.
@@ -132,7 +123,6 @@ func New(db *gorm.DB, admitter *admission.Admission, cfg Config, log *slog.Logge
 		admitter: admitter,
 		cfg:      cfg,
 		log:      log,
-		pending:  make(map[topicPartition][]*kgo.Record),
 	}
 
 	if cfg.DLQProducer != nil {
@@ -146,15 +136,16 @@ func New(db *gorm.DB, admitter *admission.Admission, cfg Config, log *slog.Logge
 		s.ownedDLQClient = dlqClient
 	}
 
-	consumer, err := kgo.NewClient(
-		kgo.SeedBrokers(cfg.Kafka.Brokers...),
-		kgo.ClientID(cfg.Kafka.ClientID+"-settler"),
-		kgo.ConsumerGroup(cfg.Group),
-		kgo.ConsumeTopics(cfg.Kafka.UsageTopic),
-		kgo.DisableAutoCommit(),
-		kgo.OnPartitionsRevoked(s.onPartitionsRevoked),
-		kgo.OnPartitionsLost(s.onPartitionsLost),
-	)
+	consumer, err := kafkaconsumer.New(kafkaconsumer.Config{
+		Name:          "settler",
+		Brokers:       cfg.Kafka.Brokers,
+		ClientID:      cfg.Kafka.ClientID + "-settler",
+		Group:         cfg.Group,
+		Topic:         cfg.Kafka.UsageTopic,
+		BatchSize:     cfg.BatchSize,
+		RetryBackoff:  cfg.RetryBackoff,
+		CommitTimeout: cfg.CommitTimeout,
+	}, s.ProcessPartition, log)
 	if err != nil {
 		if s.ownedDLQClient != nil {
 			s.ownedDLQClient.Close()
@@ -178,7 +169,6 @@ func NewProcessor(db *gorm.DB, admitter *admission.Admission, dlqProducer outbox
 		dlqProducer: dlqProducer,
 		cfg:         cfg,
 		log:         log,
-		pending:     make(map[topicPartition][]*kgo.Record),
 	}
 }
 
@@ -189,27 +179,6 @@ func (s *Settler) Close() {
 	}
 	if s.ownedDLQClient != nil {
 		s.ownedDLQClient.Close()
-	}
-}
-
-func (s *Settler) onPartitionsRevoked(ctx context.Context, cl *kgo.Client, revoked map[string][]int32) {
-	s.dropPending(revoked)
-	if err := cl.CommitMarkedOffsets(ctx); err != nil {
-		s.log.Warn("settler commit marked offsets on revoke failed", "error", err)
-	}
-}
-
-func (s *Settler) onPartitionsLost(_ context.Context, _ *kgo.Client, lost map[string][]int32) {
-	s.dropPending(lost)
-}
-
-func (s *Settler) dropPending(partitions map[string][]int32) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for topic, parts := range partitions {
-		for _, p := range parts {
-			delete(s.pending, topicPartition{topic: topic, partition: p})
-		}
 	}
 }
 
@@ -263,22 +232,6 @@ func ApplyBatchCTE(ctx context.Context, db *gorm.DB, events []outbox.UsageEvent)
 		return BatchResult{}, err
 	}
 	return result, nil
-}
-
-// ContiguousCompletedPrefix returns the last record in the contiguous completed prefix
-// starting from index 0, and the index of the first incomplete record (or len(records)
-// when all records completed).
-func ContiguousCompletedPrefix(records []*kgo.Record, completed []bool) (*kgo.Record, int) {
-	var prefix *kgo.Record
-	next := 0
-	for i, rec := range records {
-		if i >= len(completed) || !completed[i] {
-			break
-		}
-		prefix = rec
-		next = i + 1
-	}
-	return prefix, next
 }
 
 type parsedCandidate struct {
@@ -344,7 +297,7 @@ func (s *Settler) ProcessPartition(ctx context.Context, records []*kgo.Record) (
 		completed[bad.idx] = true
 	}
 
-	prefix, next := ContiguousCompletedPrefix(records, completed)
+	prefix, next := kafkaconsumer.ContiguousCompletedPrefix(records, completed)
 	if next < len(records) {
 		pending = slices.Clone(records[next:])
 	}
@@ -557,129 +510,15 @@ func (s *Settler) persistDLQ(ctx context.Context, rec *kgo.Record, reason string
 	return nil
 }
 
-func (s *Settler) hasPending() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return len(s.pending) > 0
-}
-
 // PollOnce retries any pending partitions and polls one batch of records from Kafka,
 // committing only the contiguous completed prefix for each partition.
 func (s *Settler) PollOnce(ctx context.Context) (processed int, err error) {
-	var errs []error
-	if n, retryErr := s.retryPending(ctx); retryErr != nil {
-		errs = append(errs, retryErr)
-		processed += n
-	} else {
-		processed += n
-	}
-
-	// Bound PollRecords when any partition is paused awaiting retry so a topic
-	// where all assigned partitions are paused cannot block retryPending forever.
-	pollCtx := ctx
-	if s.hasPending() {
-		var pollCancel context.CancelFunc
-		pollCtx, pollCancel = context.WithTimeout(ctx, s.cfg.RetryBackoff)
-		defer pollCancel()
-	}
-
-	fetches := s.consumer.PollRecords(pollCtx, s.cfg.BatchSize)
-	if fetches.IsClientClosed() {
-		return processed, errors.Join(errs...)
-	}
-	fetches.EachError(func(topic string, partition int32, fetchErr error) {
-		if !errors.Is(fetchErr, context.Canceled) && !errors.Is(fetchErr, context.DeadlineExceeded) {
-			errs = append(errs, fmt.Errorf("fetch %s[%d]: %w", topic, partition, fetchErr))
-		}
-	})
-
-	fetches.EachPartition(func(p kgo.FetchTopicPartition) {
-		if len(p.Records) == 0 {
-			return
-		}
-		tp := topicPartition{topic: p.Topic, partition: p.Partition}
-		// Detach batch execution from poll cancellation so a SIGTERM finishes
-		// the already-polled batch and commits its contiguous prefix cleanly.
-		batchCtx, batchCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*s.cfg.CommitTimeout)
-		prefix, pending, pErr := s.ProcessPartition(batchCtx, p.Records)
-		batchCancel()
-		if prefix != nil {
-			commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.cfg.CommitTimeout)
-			if cErr := s.consumer.CommitRecords(commitCtx, prefix); cErr != nil {
-				errs = append(errs, fmt.Errorf("commit %s[%d]@%d: %w", p.Topic, p.Partition, prefix.Offset+1, cErr))
-			} else {
-				processed++
-			}
-			cancel()
-		}
-		if len(pending) > 0 {
-			s.mu.Lock()
-			s.pending[tp] = pending
-			s.mu.Unlock()
-			s.consumer.PauseFetchPartitions(map[string][]int32{p.Topic: {p.Partition}})
-		}
-		if pErr != nil {
-			errs = append(errs, pErr)
-		}
-	})
-	return processed, errors.Join(errs...)
-}
-
-func (s *Settler) retryPending(ctx context.Context) (int, error) {
-	s.mu.Lock()
-	if len(s.pending) == 0 {
-		s.mu.Unlock()
-		return 0, nil
-	}
-	snapshot := make(map[topicPartition][]*kgo.Record, len(s.pending))
-	maps.Copy(snapshot, s.pending)
-	s.mu.Unlock()
-
-	var errs []error
-	processed := 0
-	for tp, recs := range snapshot {
-		prefix, remaining, pErr := s.ProcessPartition(ctx, recs)
-		if prefix != nil {
-			commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.cfg.CommitTimeout)
-			if cErr := s.consumer.CommitRecords(commitCtx, prefix); cErr != nil {
-				errs = append(errs, fmt.Errorf("commit retry %s[%d]@%d: %w", tp.topic, tp.partition, prefix.Offset+1, cErr))
-			} else {
-				processed++
-			}
-			cancel()
-		}
-		if len(remaining) == 0 {
-			s.mu.Lock()
-			delete(s.pending, tp)
-			s.mu.Unlock()
-			s.consumer.ResumeFetchPartitions(map[string][]int32{tp.topic: {tp.partition}})
-		} else {
-			s.mu.Lock()
-			s.pending[tp] = remaining
-			s.mu.Unlock()
-		}
-		if pErr != nil {
-			errs = append(errs, pErr)
-		}
-	}
-	return processed, errors.Join(errs...)
+	return s.consumer.PollOnce(ctx)
 }
 
 // Run loops PollOnce until ctx is canceled, backing off on transient errors.
 func (s *Settler) Run(ctx context.Context) {
-	for ctx.Err() == nil {
-		_, err := s.PollOnce(ctx)
-		if err != nil && ctx.Err() == nil {
-			s.log.Error("settler batch failed; will retry", "error", err)
-			timer := time.NewTimer(s.cfg.RetryBackoff)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return
-			case <-timer.C:
-			}
-		}
-	}
+	s.consumer.Run(ctx)
 }
 
 func parseAndValidateUsage(raw []byte) (outbox.UsageEvent, string) {
