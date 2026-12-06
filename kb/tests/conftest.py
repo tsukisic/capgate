@@ -89,16 +89,16 @@ def database_url():
         "--publish",
         "127.0.0.1::5432",
         "--env",
-        "POSTGRES_USER=gw",
+        "POSTGRES_USER=capgate",
         "--env",
-        "POSTGRES_PASSWORD=gw",
+        "POSTGRES_PASSWORD=capgate",
         "--env",
-        "POSTGRES_DB=gw",
+        "POSTGRES_DB=capgate",
         POSTGRES_IMAGE,
     )
     try:
         address = docker("port", container, "5432/tcp")
-        url = f"postgresql://gw:gw@{address}/gw?sslmode=disable"
+        url = f"postgresql://capgate:capgate@{address}/capgate?sslmode=disable"
         deadline = time.monotonic() + 60
         while True:
             try:

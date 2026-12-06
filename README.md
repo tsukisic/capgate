@@ -1,4 +1,4 @@
-# gateway
+# CapGate
 
 用 Go 写的 AI 能力网关。Agent 循环留在客户端，循环要调用的、有成本的能力挂在网关后面：模型经 OpenAI Chat Completions 与 Responses 两种协议入口调用，可以互相转换；知识库等工具经 MCP 暴露。每次调用都留下记录，可以在控制面板查看。
 
@@ -20,14 +20,14 @@ open http://localhost:8080/ui
 curl -i localhost:8080/healthz
 curl -i localhost:8080/readyz
 docker compose -f deploy/docker-compose.yml exec kb python -m kb_service.healthcheck
-docker compose -f deploy/docker-compose.yml exec postgres psql -U gw -d gw -c 'table gw.projects'
+docker compose -f deploy/docker-compose.yml exec postgres psql -U capgate -d capgate -c 'table capgate.projects'
 ```
 
-Compose 等 ParadeDB（PG 17）健康，依次执行 `gw` 与 `kb` 迁移，再启动网关和知识库。数据库保存在 `pgdata` 卷中，知识库原文件存储目录挂载 `kbdata` 卷。网关经 Compose 网络连接 `kb:50051`，知识库 gRPC 端口只在该网络内监听。网关管理调用与知识库回调使用同一个内部服务令牌。网关与知识库就绪后，打开面板的「文档」上传 Markdown、纯文本、HTML 或带文字层的 PDF。任务进入 `done` 后，可以预览生效版本的切块、标题路径与可用页码。容器内使用镜像附带的 `config.example.yaml`，运行配置可挂载到 `/app/config.yaml`；`deploy/.env` 可选，供运行时环境变量使用。开发库用户名和密码均为 `gw`，数据库端口只绑定本机。
+Compose 等 ParadeDB（PG 17）健康，依次执行 `capgate` 与 `kb` 迁移，再启动网关和知识库。数据库保存在 `pgdata` 卷中，知识库原文件存储目录挂载 `kbdata` 卷。网关经 Compose 网络连接 `kb:50051`，知识库 gRPC 端口只在该网络内监听。网关管理调用与知识库回调使用同一个内部服务令牌。网关与知识库就绪后，打开面板的「文档」上传 Markdown、纯文本、HTML 或带文字层的 PDF。任务进入 `done` 后，可以预览生效版本的切块、标题路径与可用页码。容器内使用镜像附带的 `config.example.yaml`，运行配置可挂载到 `/app/config.yaml`；`deploy/.env` 可选，供运行时环境变量使用。开发库用户名和密码均为 `gw`，数据库端口只绑定本机。
 
 ### 双实例分布式运行（Redis + Kafka + Worker + Nginx）
 
-需要验证多实例共享准入、异步批量结算、水位广播、定时对账与负载均衡排空时，使用独立的 [deploy/docker-compose.distributed.yml](deploy/docker-compose.distributed.yml)（保持单机 `deploy/docker-compose.yml` 零改动），启动 `postgres`、`redis`（`--maxmemory-policy noeviction`）、单节点 KRaft `kafka`（`apache/kafka:3.9.1`，默认 3 分区）、`migrate`、`worker`（启动自动建 topic、运行 `Relay`/`Settler`/`Rollup`/`Sweep`/`Reconcile` 并通过 `/app/worker -healthcheck-url=http://127.0.0.1:8081/readyz` 做就绪检查）、`gw-a`/`gw-b`（注入 `GW_INSTANCE_ID` 与 `GW_SETTLEMENT_MODE=async`）及 `nginx`（关闭流式缓冲、通过 `/app/gateway -healthcheck-url=http://127.0.0.1:8080/readyz` 就绪探针摘除）：
+需要验证多实例共享准入、异步批量结算、水位广播、定时对账与负载均衡排空时，使用独立的 [deploy/docker-compose.distributed.yml](deploy/docker-compose.distributed.yml)（保持单机 `deploy/docker-compose.yml` 零改动），启动 `postgres`、`redis`（`--maxmemory-policy noeviction`）、单节点 KRaft `kafka`（`apache/kafka:3.9.1`，默认 3 分区）、`migrate`、`worker`（启动自动建 topic、运行 `Relay`/`Settler`/`Rollup`/`Sweep`/`Reconcile` 并通过 `/app/worker -healthcheck-url=http://127.0.0.1:8081/readyz` 做就绪检查）、`capgate-a`/`capgate-b`（注入 `CAPGATE_INSTANCE_ID` 与 `CAPGATE_SETTLEMENT_MODE=async`）及 `nginx`（关闭流式缓冲、通过 `/app/capgate -healthcheck-url=http://127.0.0.1:8080/readyz` 就绪探针摘除）：
 
 ```bash
 docker compose -f deploy/docker-compose.distributed.yml up --build -d
@@ -36,7 +36,7 @@ curl -i http://127.0.0.1:8080/readyz
 curl -i http://127.0.0.1:8080/admin/reconcile
 ```
 
-可选环境变量：`GW_CONFIG_PATH` 覆盖挂载到 `/app/config.yaml` 的配置文件路径，`GW_SETTLEMENT_MODE`（默认 `async`，可切回 `sync` 对照）、`GW_KAFKA_BROKERS`（默认 `kafka:9092`）、`GW_DISTRIBUTED_PORT`（默认 `8080`）、`GW_PG_PORT`（默认 `5432`）、`GW_BENCHSTUB_PORT`（默认 `19090`）调整运行参数与宿主机监听端口。附加 `--profile bench` 可同步拉起本地可控压测桩 `benchstub`（`cmd/benchstub`）以在压测中剥离外网抖动。
+可选环境变量：`CAPGATE_CONFIG_PATH` 覆盖挂载到 `/app/config.yaml` 的配置文件路径，`CAPGATE_SETTLEMENT_MODE`（默认 `async`，可切回 `sync` 对照）、`CAPGATE_KAFKA_BROKERS`（默认 `kafka:9092`）、`CAPGATE_DISTRIBUTED_PORT`（默认 `8080`）、`CAPGATE_PG_PORT`（默认 `5432`）、`CAPGATE_BENCHSTUB_PORT`（默认 `19090`）调整运行参数与宿主机监听端口。附加 `--profile bench` 可同步拉起本地可控压测桩 `benchstub`（`cmd/benchstub`）以在压测中剥离外网抖动。
 
 ### 从 0.3.0 升级到 0.4.0
 
@@ -68,9 +68,9 @@ curl --retry 10 --retry-connrefused -fsS http://localhost:8080/readyz
 docker compose -p "$new_project" -f deploy/docker-compose.yml exec kb python -m kb_service.healthcheck
 ```
 
-恢复会保留 `public.goose_version_gw`，这样 `migrate` 从旧库的网关迁移位置继续，再执行知识库迁移。网关就绪后可在 `/admin/requests` 查看旧记录。保留备份和旧卷，回退时先停止新项目，再用原 0.3.0 Compose 文件和项目名启动旧服务。回退后旧库的请求历史截止于导出时刻。无需保留数据的开发环境可以直接用新项目名初始化，再启动服务。
+恢复会保留 `public.goose_version_capgate`，这样 `migrate` 从旧库的网关迁移位置继续，再执行知识库迁移。网关就绪后可在 `/admin/requests` 查看旧记录。保留备份和旧卷，回退时先停止新项目，再用原 0.3.0 Compose 文件和项目名启动旧服务。回退后旧库的请求历史截止于导出时刻。无需保留数据的开发环境可以直接用新项目名初始化，再启动服务。
 
-继续挂载自定义的 0.3.0 网关配置时，在现有 `auth` 中加上 `kb_service_token_env: GW_KB_SERVICE_TOKEN`。再按 [配置示例](config.example.yaml) 加入 `protocol: embedding` 的上游，以及使用该上游的 `embed-default` 能力，配置可达的 1024 维 embedding 模型。如果只运行模型网关，可继续使用原 0.3.0 配置，用 `GW_KB_ADDRESS= docker compose -p "$new_project" -f deploy/docker-compose.yml up -d --build gateway` 清空知识库地址并只启动网关及其迁移依赖。
+继续挂载自定义的 0.3.0 网关配置时，在现有 `auth` 中加上 `kb_service_token_env: CAPGATE_KB_SERVICE_TOKEN`。再按 [配置示例](config.example.yaml) 加入 `protocol: embedding` 的上游，以及使用该上游的 `embed-default` 能力，配置可达的 1024 维 embedding 模型。如果只运行模型网关，可继续使用原 0.3.0 配置，用 `CAPGATE_KB_ADDRESS= docker compose -p "$new_project" -f deploy/docker-compose.yml up -d --build gateway` 清空知识库地址并只启动网关及其迁移依赖。
 
 ### 从 0.4.0 升级到 1.0.0
 
@@ -86,13 +86,13 @@ docker compose -p "$new_project" -f deploy/docker-compose.yml exec kb python -m 
 
 ### 从 1.1.0 升级到 1.2.0
 
-沿用 1.1.0 的 Compose 项目名、`pgdata` 和 `kbdata` 两个卷，执行 `docker compose -f deploy/docker-compose.yml up -d --build` 即可。`migrate` 依次追加 `migrations/00005_wallets.sql`（创建 `gw.wallets`、`gw.wallet_entries`，为存量消费者回填 `0` 余额钱包并建立两段态清扫部分索引）与 `migrations/00006_outbox_rollup.sql`（创建 `gw.outbox`、`gw.usage_daily`、`gw.processed_events`、`gw.dlq_messages`、`gw.entitlement_epoch_seq` 及 `consumers`/`plans` 的 `entitlement_epoch` 列）。
+沿用 1.1.0 的 Compose 项目名、`pgdata` 和 `kbdata` 两个卷，执行 `docker compose -f deploy/docker-compose.yml up -d --build` 即可。`migrate` 依次追加 `migrations/00005_wallets.sql`（创建 `capgate.wallets`、`capgate.wallet_entries`，为存量消费者回填 `0` 余额钱包并建立两段态清扫部分索引）与 `migrations/00006_outbox_rollup.sql`（创建 `capgate.outbox`、`capgate.usage_daily`、`capgate.processed_events`、`capgate.dlq_messages`、`capgate.entitlement_epoch_seq` 及 `consumers`/`plans` 的 `entitlement_epoch` 列）。
 
 默认 `auth.mode=single_user` 与 `settlement.mode=sync`（未配置 `redis.url` / `kafka.brokers`）下既有单机配置无需改动即可继续运行；如需启用 Redis 分布式准入与 Kafka 异步批量结算，按 [config.example.yaml](config.example.yaml) 或 [deploy/docker-compose.distributed.yml](deploy/docker-compose.distributed.yml) 配置 Redis（须启用 `--maxmemory-policy noeviction`）、Kafka 与 `cmd/worker`。回退时直接启动 1.1.0 服务即可，保留已追加的向后兼容表与列。
 
 ### 从 1.2.0 升级到 1.3.0
 
-沿用 1.2.0 的 Compose 项目名、`pgdata` 和 `kbdata` 两个卷，执行 `docker compose -f deploy/docker-compose.yml up -d --build` 即可。`migrate` 追加 `migrations/00007_request_observations.sql`（创建 4 列旁路观测表 `gw.request_observations`，并为内置 `default` 套餐追加 `get_job_status` 能力）。
+沿用 1.2.0 的 Compose 项目名、`pgdata` 和 `kbdata` 两个卷，执行 `docker compose -f deploy/docker-compose.yml up -d --build` 即可。`migrate` 追加 `migrations/00007_request_observations.sql`（创建 4 列旁路观测表 `capgate.request_observations`，并为内置 `default` 套餐追加 `get_job_status` 能力）。
 
 既有 1.2.0 配置无需修改即可继续运行：知识库默认开启重排（`KB_RERANK_ENABLED=true`、`KB_RERANK_MODEL=rerank-default`），未配置 `rerank-default` 或重排上游不可达时检索自动降级回 RRF 顺序并在 `search_knowledge` 的 `diagnostics.degrade_reason` 记录原因；如需启用重排，按 [配置示例](config.example.yaml) 配置 `rerank-default` 能力。多租户模式下需给存量自定义套餐放行 `get_job_status` 时通过 `PUT /admin/plans/{id}` 更新能力集。回退时直接启动 1.2.0 服务即可，保留已追加的向后兼容旁路表。
 
@@ -102,19 +102,19 @@ docker compose -p "$new_project" -f deploy/docker-compose.yml exec kb python -m 
 mise install
 cp config.example.yaml config.yaml
 docker compose -f deploy/docker-compose.yml up -d postgres migrate
-export GW_DATABASE_URL='postgres://gw:gw@127.0.0.1:5432/gw?sslmode=disable'
-export GW_KB_SERVICE_TOKEN=local-kb-development
-mise exec -- go run ./cmd/gateway
+export CAPGATE_DATABASE_URL='postgres://capgate:capgate@127.0.0.1:5432/capgate?sslmode=disable'
+export CAPGATE_KB_SERVICE_TOKEN=local-kb-development
+mise exec -- go run ./cmd/capgate
 ```
 
-`GW_LISTEN`、`GW_INSTANCE_ID`（留空时运行时自动生成唯一实例 ID 用于 `entitlement.v1` 独立消费组 `gw-<instance_id>`）、`GW_DATABASE_URL`、`GW_REDIS_URL`（以及 `GW_REDIS_*` 租约与缓存调优项）、`GW_SETTLEMENT_MODE`、`GW_KAFKA_BROKERS`（以及 `GW_KAFKA_*` / `GW_WORKER_*` 异步结算与 worker 调优项）、`GW_AUTH_STATIC_TOKEN`、`GW_AUTH_MODE`、`GW_AUTH_ADMIN_TOKEN_ENV`、`GW_AUTH_DELEGATION_PRIVATE_KEY_ENV`、`GW_AUTH_DELEGATION_KEY_ID`、`GW_AUTH_DELEGATION_OLD_PUBLIC_KEYS_ENV`、`GW_KB_ADDRESS` 覆盖 YAML 对应字段，空环境变量也参与覆盖。启动校验失败会退出并报告字段名。默认 `auth.mode=single_user`，`auth.static_token` 保护 `/v1/*`、`/mcp`、`/admin/*` 与 `/api/kb/*`，使用 `Authorization: Bearer <token>`；留空时放行并归属 default/me。`X-Client` 与 `X-Trace-Id`（缺省兼容解析 W3C `traceparent`）写入请求记录。`/healthz` 检查进程存活，`/readyz` 在两秒内检查 PostgreSQL（配置 Redis 时同步检查 Redis），`/metrics` 暴露 Prometheus 指标。响应头 `X-Request-Id` 与请求 context、JSON 请求日志共享新生成的 ID。
+`CAPGATE_LISTEN`、`CAPGATE_INSTANCE_ID`（留空时运行时自动生成唯一实例 ID 用于 `entitlement.v1` 独立消费组 `capgate-<instance_id>`）、`CAPGATE_DATABASE_URL`、`CAPGATE_REDIS_URL`（以及 `CAPGATE_REDIS_*` 租约与缓存调优项）、`CAPGATE_SETTLEMENT_MODE`、`CAPGATE_KAFKA_BROKERS`（以及 `CAPGATE_KAFKA_*` / `CAPGATE_WORKER_*` 异步结算与 worker 调优项）、`CAPGATE_AUTH_STATIC_TOKEN`、`CAPGATE_AUTH_MODE`、`CAPGATE_AUTH_ADMIN_TOKEN_ENV`、`CAPGATE_AUTH_DELEGATION_PRIVATE_KEY_ENV`、`CAPGATE_AUTH_DELEGATION_KEY_ID`、`CAPGATE_AUTH_DELEGATION_OLD_PUBLIC_KEYS_ENV`、`CAPGATE_KB_ADDRESS` 覆盖 YAML 对应字段，空环境变量也参与覆盖。启动校验失败会退出并报告字段名。默认 `auth.mode=single_user`，`auth.static_token` 保护 `/v1/*`、`/mcp`、`/admin/*` 与 `/api/kb/*`，使用 `Authorization: Bearer <token>`；留空时放行并归属 default/me。`X-Client` 与 `X-Trace-Id`（缺省兼容解析 W3C `traceparent`）写入请求记录。`/healthz` 检查进程存活，`/readyz` 在两秒内检查 PostgreSQL（配置 Redis 时同步检查 Redis），`/metrics` 暴露 Prometheus 指标。响应头 `X-Request-Id` 与请求 context、JSON 请求日志共享新生成的 ID。
 
 多租户模式设置 `auth.mode: api_key`，将 `auth.admin_token_env` 指向保存管理员凭证的环境变量，并配置 `auth.delegation`（私钥环境变量 `private_key_env`、当前 `key_id` 与可选轮换期旧公钥映射环境变量 `old_public_keys_env`）。管理员凭证与知识库服务令牌分别配置。管理员通过 [`/admin` JSON API](docs/DESIGN.md#104-admin-只读接口-v10json-管理接口-v11-起) 创建项目、套餐和消费者，然后为消费者签发 API Key。
 
-执行上述命令后，在另一个终端启动本地知识库进程。知识库进程使用 `KB_DATABASE_URL`、`KB_SERVICE_TOKEN`、`KB_STORAGE_DIR` 和 `KB_GATEWAY_URL`。`KB_LISTEN` 默认是 `127.0.0.1:50051`。多租户模式下额外设置 `KB_AUTH_MODE=api_key` 与 `KB_DELEGATION_PUBLIC_KEYS`（JSON 对象映射 `kid -> PKIX PEM/base64 Ed25519 公钥`，支持轮换期多公钥）；默认 `single_user` 零配置向后兼容。gRPC 请求（含健康检查）在 metadata 中发送 `authorization: Bearer <令牌>`，多租户业务 RPC 额外携带网关签发的 `x-delegation` 委托令牌。Compose 在未设置 `KB_SERVICE_TOKEN` 时使用开发令牌 `local-kb-development`，门锁启用时网关拒绝该值。配置门锁时，在运行 Compose 的环境中设置自选的 `KB_SERVICE_TOKEN`，Compose 把同一个值传给两端。直接运行网关时，`kb.address` 默认指向本地知识库，`GW_KB_SERVICE_TOKEN` 必须与知识库的 `KB_SERVICE_TOKEN` 相同。仅启用模型网关时，将 `kb.address` 与 `auth.kb_service_token_env` 留空。
+执行上述命令后，在另一个终端启动本地知识库进程。知识库进程使用 `KB_DATABASE_URL`、`KB_SERVICE_TOKEN`、`KB_STORAGE_DIR` 和 `KB_GATEWAY_URL`。`KB_LISTEN` 默认是 `127.0.0.1:50051`。多租户模式下额外设置 `KB_AUTH_MODE=api_key` 与 `KB_DELEGATION_PUBLIC_KEYS`（JSON 对象映射 `kid -> PKIX PEM/base64 Ed25519 公钥`，支持轮换期多公钥）；默认 `single_user` 零配置向后兼容。gRPC 请求（含健康检查）在 metadata 中发送 `authorization: Bearer <令牌>`，多租户业务 RPC 额外携带网关签发的 `x-delegation` 委托令牌。Compose 在未设置 `KB_SERVICE_TOKEN` 时使用开发令牌 `local-kb-development`，门锁启用时网关拒绝该值。配置门锁时，在运行 Compose 的环境中设置自选的 `KB_SERVICE_TOKEN`，Compose 把同一个值传给两端。直接运行网关时，`kb.address` 默认指向本地知识库，`CAPGATE_KB_SERVICE_TOKEN` 必须与知识库的 `KB_SERVICE_TOKEN` 相同。仅启用模型网关时，将 `kb.address` 与 `auth.kb_service_token_env` 留空。
 
 ```bash
-export KB_DATABASE_URL='postgres://gw:gw@127.0.0.1:5432/gw?sslmode=disable'
+export KB_DATABASE_URL='postgres://capgate:capgate@127.0.0.1:5432/capgate?sslmode=disable'
 export KB_SERVICE_TOKEN=local-kb-development
 export KB_STORAGE_DIR=./kbdata
 export KB_GATEWAY_URL=http://127.0.0.1:8080
@@ -133,7 +133,7 @@ PYTHONPATH=kb:kb/generated mise exec -- uv run --project kb --locked python -m k
 
 `embed-default` 经非流式 `POST /v1/embeddings` 调用 1024 维的 `BAAI/bge-m3`，`rerank-default` 经非流式 `POST /v1/rerank` 调用 `BAAI/bge-reranker-v2-m3`。示例的 `base_url` 面向 Compose：网关容器经 `host.docker.internal` 访问宿主机端口（Compose 为网关声明了 `host-gateway` 映射，Linux 上同样可用）；直接在宿主机运行网关时改为 `127.0.0.1`。示例的 BGE 上游未设 `api_key_env`，网关不发送 `Authorization`；服务开启鉴权时为该上游设置 `api_key_env` 并注入对应环境变量。`GET /v1/models` 列出能力名（多租户模式按套餐过滤），调用入口按能力种类与套餐校验模型。
 
-启用知识库回调时，将 `auth.kb_service_token_env` 设为保存内部服务令牌的环境变量名，例如 `GW_KB_SERVICE_TOKEN`。网关启动时读取令牌。启用门锁后，服务令牌必须是有别于门锁和开发默认值的非空值。门锁令牌供外部客户端与面板使用，内部服务令牌供 gRPC 和知识库回调使用。知识库回调时用该令牌做 Bearer 认证，并传入 `X-Parent-Request-Id`。请求详情可查看归属、调用方、尝试结果及子请求，父子请求 ID 均可点击跳转。
+启用知识库回调时，将 `auth.kb_service_token_env` 设为保存内部服务令牌的环境变量名，例如 `CAPGATE_KB_SERVICE_TOKEN`。网关启动时读取令牌。启用门锁后，服务令牌必须是有别于门锁和开发默认值的非空值。门锁令牌供外部客户端与面板使用，内部服务令牌供 gRPC 和知识库回调使用。知识库回调时用该令牌做 Bearer 认证，并传入 `X-Parent-Request-Id`。请求详情可查看归属、调用方、尝试结果及子请求，父子请求 ID 均可点击跳转。
 
 代理按候选顺序最多尝试三次。首个有效内容前暂存响应，连接失败、429、5xx 或提前断流等故障触发回退，400 等上游请求错误直接返回。流式有效内容提交后发生断流时，代理按客户端协议发送错误帧。每个上游 ID 的 `max_concurrency` 限制进程内在途尝试数。容量满时跳过该候选，全部候选因容量满跳过时返回 429 `upstream_capacity`。
 
@@ -146,7 +146,7 @@ curl -N localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 
 | 路径 | 职责 |
 | --- | --- |
-| `cmd/gateway` | 配置、日志、连接池、`entitlement.v1` 广播订阅、HTTP 服务的显式组装、`-healthcheck-url` 探针子模式与停机 |
+| `cmd/capgate` | 配置、日志、连接池、`entitlement.v1` 广播订阅、HTTP 服务的显式组装、`-healthcheck-url` 探针子模式与停机 |
 | `cmd/worker` | 启动自动建 topic，运行 Outbox Relay、分区串行批量 CTE 结算（Settler）、日汇总（Rollup）、带 `pg_try_advisory_lock` 的请求清扫与每分钟对账、轻量 `/healthz`/`/readyz` 监听及优雅停机 |
 | `cmd/benchstub` | 仅标准库的本地可控压测桩（Chat/Responses SSE 与非流式、embedding、rerank、延迟覆盖与 `/stats` 并发统计） |
 | `internal/config` | YAML、环境变量覆盖、类型解析与边界校验 |
@@ -174,12 +174,12 @@ curl -N localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 | `internal/outbox` | 事务 Outbox 写入、`usage.v1` 与 `entitlement.v1` 事件契约、幂等 Kafka producer 与 `FOR UPDATE SKIP LOCKED` Relay |
 | `internal/outbox/kafkatest` | 测试启动单节点 KRaft Kafka 容器与 topic 初始化助手 |
 | `internal/settle` | 按分区串行批量 CTE 钱包结算、`settle.lua` Redis 修复、连续前缀提交与确定性 DLQ |
-| `internal/rollup` | 独立消费组去重（`gw.processed_events`）累加 `gw.usage_daily` 与管理查询 |
+| `internal/rollup` | 独立消费组去重（`capgate.processed_events`）累加 `capgate.usage_daily` 与管理查询 |
 | `internal/reconcile` | 独立连接 `pg_try_advisory_lock` 防重扫对账任务（账实差、未结算终态、outbox 积压、DLQ 计数与 `SCAN` + `settle.lua` Redis 修复） |
 | `internal/requestid` | 请求 ID 的 context 存取 |
 | `internal/admin` | 请求列表、含子请求的详情、能力只读、日汇总与对账查询（`/admin/reconcile`）及多租户管理（含事务性 `entitlement.v1` 出站、幂等充值、单条 DLQ 精确重放）JSON 接口，以及按项目隔离的 `GET /admin/traces/{trace_id}` 联合聚合 |
 | `internal/ledger` | 请求与尝试持久化、两段态与终态乐观锁、事务内结算钩子与带 `pg_try_advisory_lock` 的过期清扫 |
-| `internal/observe` | 请求结束后的旁路观测写入（`gw.request_observations`）、流式 `kb://` 引用提取与按 `trace_id` 的 `/v1 × /mcp` 联合聚合 |
+| `internal/observe` | 请求结束后的旁路观测写入（`capgate.request_observations`）、流式 `kb://` 引用提取与按 `trace_id` 的 `/v1 × /mcp` 联合聚合 |
 | `internal/pg` | 单个 GORM 连接池 |
 | `internal/pg/pgtest` | 测试启动真实 PostgreSQL 并执行迁移 |
 | `internal/ui` | 嵌入静态资源、SPA 深层路径回落与 /ui 挂载 |
@@ -199,14 +199,14 @@ curl -N localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 
 ## 知识库 MCP 接入
 
-Agent 连接 `http://127.0.0.1:8080/mcp`，使用 Streamable HTTP。启用门锁时，将门锁令牌放入客户端进程的 `GW_MCP_TOKEN` 环境变量。知识库工具及其返回字段见 [工具契约](docs/DESIGN.md#64-工具设计-v10任务查询与结构化诊断-v13)。
+Agent 连接 `http://127.0.0.1:8080/mcp`，使用 Streamable HTTP。启用门锁时，将门锁令牌放入客户端进程的 `CAPGATE_MCP_TOKEN` 环境变量。知识库工具及其返回字段见 [工具契约](docs/DESIGN.md#64-工具设计-v10任务查询与结构化诊断-v13)。
 
 **pi 1.5.2** 在终端设置独立配置目录。已配置模型的 pi 实例可在自己的配置目录内执行同一个 `pi mcp add` 命令。
 
 ```bash
 export PI_CODING_AGENT_DIR="$(mktemp -d)"
 pi mcp add gateway --url http://127.0.0.1:8080/mcp \
-  --bearer-token-env-var GW_MCP_TOKEN --exposure direct
+  --bearer-token-env-var CAPGATE_MCP_TOKEN --exposure direct
 pi mcp list
 ```
 
@@ -215,7 +215,7 @@ pi mcp list
 ```toml
 [mcp_servers.gateway]
 url = "http://127.0.0.1:8080/mcp"
-bearer_token_env_var = "GW_MCP_TOKEN"
+bearer_token_env_var = "CAPGATE_MCP_TOKEN"
 ```
 
 运行 `codex --profile gw-kb mcp get gateway` 查看配置，随后用 `codex --profile gw-kb` 启动。仅测试 MCP 时也可先将 `CODEX_HOME` 指向一个独立目录，再将 profile 放在该目录。门锁留空时，pi 可省略 `--bearer-token-env-var`，Codex 可省略 `bearer_token_env_var`。

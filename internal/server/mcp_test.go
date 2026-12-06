@@ -16,15 +16,15 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/tsukisic/gateway/internal/call"
-	pb "github.com/tsukisic/gateway/internal/gen/knowledge/v1"
-	"github.com/tsukisic/gateway/internal/identity"
-	"github.com/tsukisic/gateway/internal/ledger"
-	"github.com/tsukisic/gateway/internal/metrics"
-	"github.com/tsukisic/gateway/internal/observe"
-	"github.com/tsukisic/gateway/internal/pg/pgtest"
-	"github.com/tsukisic/gateway/internal/protocol"
-	"github.com/tsukisic/gateway/internal/tools/kb"
+	"github.com/tsukisic/capgate/internal/call"
+	pb "github.com/tsukisic/capgate/internal/gen/knowledge/v1"
+	"github.com/tsukisic/capgate/internal/identity"
+	"github.com/tsukisic/capgate/internal/ledger"
+	"github.com/tsukisic/capgate/internal/metrics"
+	"github.com/tsukisic/capgate/internal/observe"
+	"github.com/tsukisic/capgate/internal/pg/pgtest"
+	"github.com/tsukisic/capgate/internal/protocol"
+	"github.com/tsukisic/capgate/internal/tools/kb"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -384,7 +384,7 @@ func TestMCPKnowledge(t *testing.T) {
 		call.RequestUpstreamFailed, "does not implement this tool's RPC",
 	)
 	var obsCount int64
-	if err := accounting.DB().Raw(`SELECT COUNT(*) FROM gw.request_observations WHERE request_id = ?`, outlineReqID).Scan(&obsCount).Error; err != nil {
+	if err := accounting.DB().Raw(`SELECT COUNT(*) FROM capgate.request_observations WHERE request_id = ?`, outlineReqID).Scan(&obsCount).Error; err != nil {
 		t.Fatal(err)
 	}
 	if obsCount != 0 {

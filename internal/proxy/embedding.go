@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"time"
 
-	"github.com/tsukisic/gateway/internal/call"
+	"github.com/tsukisic/capgate/internal/call"
 )
 
 func observeEmbedding(body []byte, attempt *call.Attempt) bool {

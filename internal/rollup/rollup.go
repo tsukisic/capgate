@@ -1,5 +1,5 @@
 // Package rollup consumes usage.v1 in an independent consumer group,
-// deduplicates events via gw.processed_events, and aggregates daily usage into gw.usage_daily.
+// deduplicates events via capgate.processed_events, and aggregates daily usage into capgate.usage_daily.
 package rollup
 
 import (
@@ -12,16 +12,16 @@ import (
 	"slices"
 	"time"
 
-	"github.com/tsukisic/gateway/internal/config"
-	"github.com/tsukisic/gateway/internal/kafkaconsumer"
-	"github.com/tsukisic/gateway/internal/outbox"
-	"github.com/tsukisic/gateway/internal/pg"
-	"github.com/tsukisic/gateway/internal/pricing"
+	"github.com/tsukisic/capgate/internal/config"
+	"github.com/tsukisic/capgate/internal/kafkaconsumer"
+	"github.com/tsukisic/capgate/internal/outbox"
+	"github.com/tsukisic/capgate/internal/pg"
+	"github.com/tsukisic/capgate/internal/pricing"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"gorm.io/gorm"
 )
 
-// DailyUsage represents one aggregated row from gw.usage_daily.
+// DailyUsage represents one aggregated row from capgate.usage_daily.
 type DailyUsage struct {
 	ConsumerID   string `json:"consumer_id"`
 	Day          string `json:"day"`
@@ -32,11 +32,11 @@ type DailyUsage struct {
 	Cost         int64  `json:"cost"`
 }
 
-// QueryDaily reads aggregated usage rows from gw.usage_daily filtered by optional consumerID and day (YYYY-MM-DD).
+// QueryDaily reads aggregated usage rows from capgate.usage_daily filtered by optional consumerID and day (YYYY-MM-DD).
 func QueryDaily(ctx context.Context, db *gorm.DB, consumerID, day string) ([]DailyUsage, error) {
 	query := `
 SELECT consumer_id, to_char(day, 'YYYY-MM-DD') AS day, capability, calls, input_tokens, output_tokens, cost
-FROM gw.usage_daily
+FROM capgate.usage_daily
 WHERE 1=1`
 	var args []any
 	if consumerID != "" {
@@ -81,7 +81,7 @@ type Config struct {
 func (c Config) withDefaults() Config {
 	c.Kafka = c.Kafka.WithDefaults()
 	if c.Group == "" {
-		c.Group = "gw-rollup"
+		c.Group = "capgate-rollup"
 	}
 	if c.BatchSize <= 0 {
 		c.BatchSize = 200
@@ -95,7 +95,7 @@ func (c Config) withDefaults() Config {
 	return c
 }
 
-// Rollup aggregates usage.v1 into gw.usage_daily with event_id deduplication and
+// Rollup aggregates usage.v1 into capgate.usage_daily with event_id deduplication and
 // contiguous per-partition manual offset commits.
 type Rollup struct {
 	db       *gorm.DB
@@ -144,8 +144,8 @@ func (r *Rollup) Close() {
 	}
 }
 
-// ApplyBatch deduplicates events against gw.processed_events for group and upserts
-// only newly seen events into gw.usage_daily inside one PostgreSQL transaction.
+// ApplyBatch deduplicates events against capgate.processed_events for group and upserts
+// only newly seen events into capgate.usage_daily inside one PostgreSQL transaction.
 func ApplyBatch(ctx context.Context, db *gorm.DB, group string, events []outbox.UsageEvent) (int, error) {
 	if len(events) == 0 {
 		return 0, nil

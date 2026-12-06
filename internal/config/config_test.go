@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gateway/internal/protocol"
+	"github.com/tsukisic/capgate/internal/protocol"
 )
 
 func TestLoad(t *testing.T) {
@@ -19,11 +19,11 @@ func TestLoad(t *testing.T) {
 	if err := os.WriteFile(file, []byte("listen: ':8080'\ndatabase:\n  url: postgres://file:5432/db\nauth:\n  static_token: file-token\nlifecycle:\n  max_request_duration: 20m\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("GW_LISTEN", ":9090")
-	t.Setenv("GW_DATABASE_URL", "postgres://env:5432/db")
-	t.Setenv("GW_AUTH_STATIC_TOKEN", "local-test-token")
-	t.Setenv("GW_LIFECYCLE_MAX_REQUEST_DURATION", "1s")
-	t.Setenv("GW_LIFECYCLE_DRAIN_TIMEOUT", "1s")
+	t.Setenv("CAPGATE_LISTEN", ":9090")
+	t.Setenv("CAPGATE_DATABASE_URL", "postgres://env:5432/db")
+	t.Setenv("CAPGATE_AUTH_STATIC_TOKEN", "local-test-token")
+	t.Setenv("CAPGATE_LIFECYCLE_MAX_REQUEST_DURATION", "1s")
+	t.Setenv("CAPGATE_LIFECYCLE_DRAIN_TIMEOUT", "1s")
 	cfg, err := Load(file)
 	if err != nil {
 		t.Fatal(err)
@@ -35,15 +35,15 @@ func TestLoad(t *testing.T) {
 		cfg.Lifecycle.SweepGrace != 2*time.Minute || cfg.Lifecycle.AdmittingTimeout != 2*time.Minute {
 		t.Fatalf("lifecycle values: %+v", cfg.Lifecycle)
 	}
-	t.Setenv("GW_AUTH_STATIC_TOKEN", "")
+	t.Setenv("CAPGATE_AUTH_STATIC_TOKEN", "")
 	cfg, err = Load(file)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if cfg.Auth.StaticToken != "" {
-		t.Fatal("empty GW_AUTH_STATIC_TOKEN did not override the file")
+		t.Fatal("empty CAPGATE_AUTH_STATIC_TOKEN did not override the file")
 	}
-	for _, tc := range []struct{ key, value, field string }{{"GW_DATABASE_URL", "", "database.url"}, {"GW_LISTEN", "bad", "listen"}} {
+	for _, tc := range []struct{ key, value, field string }{{"CAPGATE_DATABASE_URL", "", "database.url"}, {"CAPGATE_LISTEN", "bad", "listen"}} {
 		t.Run(tc.field, func(t *testing.T) {
 			t.Setenv(tc.key, tc.value)
 			_, err := Load(file)
@@ -103,7 +103,7 @@ func TestKBServiceToken(t *testing.T) {
 		{"development token without door", "", "local-kb-development", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("GW_AUTH_STATIC_TOKEN", tc.door)
+			t.Setenv("CAPGATE_AUTH_STATIC_TOKEN", tc.door)
 			t.Setenv("TEST_KB_SERVICE_TOKEN", tc.token)
 			cfg, err := Load(file)
 			if tc.wantError != "" {
@@ -127,19 +127,19 @@ func TestKBAddress(t *testing.T) {
 	}
 	t.Setenv("TEST_KB_SERVICE_TOKEN", "service-only")
 	for _, address := range []string{"", "kb:50051", "[::1]:50051"} {
-		t.Setenv("GW_KB_ADDRESS", address)
+		t.Setenv("CAPGATE_KB_ADDRESS", address)
 		cfg, err := Load(file)
 		if err != nil || cfg.KB.Address != address {
 			t.Fatalf("address %q: got %q, %v", address, cfg.KB.Address, err)
 		}
 	}
 	for _, address := range []string{"http://kb:50051", ":50051", "kb:65536"} {
-		t.Setenv("GW_KB_ADDRESS", address)
+		t.Setenv("CAPGATE_KB_ADDRESS", address)
 		if _, err := Load(file); err == nil || !strings.Contains(err.Error(), "kb.address") {
 			t.Fatalf("address %q: want kb.address validation error, got %v", address, err)
 		}
 	}
-	t.Setenv("GW_KB_ADDRESS", "kb:50051")
+	t.Setenv("CAPGATE_KB_ADDRESS", "kb:50051")
 	body = strings.ReplaceAll(body, "  kb_service_token_env: TEST_KB_SERVICE_TOKEN", "  kb_service_token_env: ''")
 	if err := os.WriteFile(file, []byte(body), 0600); err != nil {
 		t.Fatal(err)
@@ -196,11 +196,11 @@ func TestLoadAPIKeyAuth(t *testing.T) {
 		{"api_key", "TEST_ADMIN_TOKEN", "k1", "TEST_DELEGATION_PRIV", "TEST_DELEGATION_OLD_PUBS", ""},
 	} {
 		t.Run(tc.mode+"/"+tc.env+"/"+tc.kid+"/"+tc.privEnv, func(t *testing.T) {
-			t.Setenv("GW_AUTH_MODE", tc.mode)
-			t.Setenv("GW_AUTH_ADMIN_TOKEN_ENV", tc.env)
-			t.Setenv("GW_AUTH_DELEGATION_KEY_ID", tc.kid)
-			t.Setenv("GW_AUTH_DELEGATION_PRIVATE_KEY_ENV", tc.privEnv)
-			t.Setenv("GW_AUTH_DELEGATION_OLD_PUBLIC_KEYS_ENV", tc.oldEnv)
+			t.Setenv("CAPGATE_AUTH_MODE", tc.mode)
+			t.Setenv("CAPGATE_AUTH_ADMIN_TOKEN_ENV", tc.env)
+			t.Setenv("CAPGATE_AUTH_DELEGATION_KEY_ID", tc.kid)
+			t.Setenv("CAPGATE_AUTH_DELEGATION_PRIVATE_KEY_ENV", tc.privEnv)
+			t.Setenv("CAPGATE_AUTH_DELEGATION_OLD_PUBLIC_KEYS_ENV", tc.oldEnv)
 			cfg, err := Load(file)
 			if tc.want != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.want) {
@@ -219,10 +219,10 @@ func TestLoadAPIKeyAuth(t *testing.T) {
 		})
 	}
 	t.Run("api_key rejects development KB service token", func(t *testing.T) {
-		t.Setenv("GW_AUTH_MODE", AuthAPIKey)
-		t.Setenv("GW_AUTH_ADMIN_TOKEN_ENV", "TEST_ADMIN_TOKEN")
-		t.Setenv("GW_AUTH_DELEGATION_KEY_ID", "k1")
-		t.Setenv("GW_AUTH_DELEGATION_PRIVATE_KEY_ENV", "TEST_DELEGATION_PRIV")
+		t.Setenv("CAPGATE_AUTH_MODE", AuthAPIKey)
+		t.Setenv("CAPGATE_AUTH_ADMIN_TOKEN_ENV", "TEST_ADMIN_TOKEN")
+		t.Setenv("CAPGATE_AUTH_DELEGATION_KEY_ID", "k1")
+		t.Setenv("CAPGATE_AUTH_DELEGATION_PRIVATE_KEY_ENV", "TEST_DELEGATION_PRIV")
 		t.Setenv("TEST_SERVICE_TOKEN", DevelopmentKBServiceToken)
 		if _, err := Load(file); err == nil || !strings.Contains(err.Error(), "KB_SERVICE_TOKEN") {
 			t.Fatalf("expected development KB service token rejection, got %v", err)
@@ -230,10 +230,10 @@ func TestLoadAPIKeyAuth(t *testing.T) {
 	})
 	t.Run("api_key rejects invalid delegation key without leaking secret", func(t *testing.T) {
 		const fakeSecret = "super-secret-invalid-key-material"
-		t.Setenv("GW_AUTH_MODE", AuthAPIKey)
-		t.Setenv("GW_AUTH_ADMIN_TOKEN_ENV", "TEST_ADMIN_TOKEN")
-		t.Setenv("GW_AUTH_DELEGATION_KEY_ID", "k1")
-		t.Setenv("GW_AUTH_DELEGATION_PRIVATE_KEY_ENV", "TEST_BAD_DELEGATION_PRIV")
+		t.Setenv("CAPGATE_AUTH_MODE", AuthAPIKey)
+		t.Setenv("CAPGATE_AUTH_ADMIN_TOKEN_ENV", "TEST_ADMIN_TOKEN")
+		t.Setenv("CAPGATE_AUTH_DELEGATION_KEY_ID", "k1")
+		t.Setenv("CAPGATE_AUTH_DELEGATION_PRIVATE_KEY_ENV", "TEST_BAD_DELEGATION_PRIV")
 		t.Setenv("TEST_BAD_DELEGATION_PRIV", fakeSecret)
 		_, err := Load(file)
 		if err == nil || !strings.Contains(err.Error(), "auth.delegation.private_key_env") || strings.Contains(err.Error(), fakeSecret) {
@@ -242,18 +242,18 @@ func TestLoadAPIKeyAuth(t *testing.T) {
 	})
 	t.Run("api_key rejects colliding old kid", func(t *testing.T) {
 		colliding, _ := json.Marshal(map[string]string{"k1": base64.StdEncoding.EncodeToString(oldPub)})
-		t.Setenv("GW_AUTH_MODE", AuthAPIKey)
-		t.Setenv("GW_AUTH_ADMIN_TOKEN_ENV", "TEST_ADMIN_TOKEN")
-		t.Setenv("GW_AUTH_DELEGATION_KEY_ID", "k1")
-		t.Setenv("GW_AUTH_DELEGATION_PRIVATE_KEY_ENV", "TEST_DELEGATION_PRIV")
-		t.Setenv("GW_AUTH_DELEGATION_OLD_PUBLIC_KEYS_ENV", "TEST_COLLIDING_OLD")
+		t.Setenv("CAPGATE_AUTH_MODE", AuthAPIKey)
+		t.Setenv("CAPGATE_AUTH_ADMIN_TOKEN_ENV", "TEST_ADMIN_TOKEN")
+		t.Setenv("CAPGATE_AUTH_DELEGATION_KEY_ID", "k1")
+		t.Setenv("CAPGATE_AUTH_DELEGATION_PRIVATE_KEY_ENV", "TEST_DELEGATION_PRIV")
+		t.Setenv("CAPGATE_AUTH_DELEGATION_OLD_PUBLIC_KEYS_ENV", "TEST_COLLIDING_OLD")
 		t.Setenv("TEST_COLLIDING_OLD", string(colliding))
 		if _, err := Load(file); err == nil || !strings.Contains(err.Error(), "duplicates") {
 			t.Fatalf("expected duplicate kid rejection, got %v", err)
 		}
 	})
 	t.Run("example config starts in single_user without delegation keys", func(t *testing.T) {
-		t.Setenv("GW_KB_SERVICE_TOKEN", DevelopmentKBServiceToken)
+		t.Setenv("CAPGATE_KB_SERVICE_TOKEN", DevelopmentKBServiceToken)
 		cfg, err := Load(filepath.Join("..", "..", "config.example.yaml"))
 		if err != nil || cfg.Auth.Mode != AuthSingleUser {
 			t.Fatalf("example config failed to load: %+v, %v", cfg.Auth, err)
@@ -398,10 +398,10 @@ func TestRedisConfigValidationAndEnv(t *testing.T) {
 		if err := os.WriteFile(file, []byte(base), 0600); err != nil {
 			t.Fatal(err)
 		}
-		t.Setenv("GW_REDIS_URL", "rediss://redis.internal:6380/1")
-		t.Setenv("GW_REDIS_LEASE_TTL", "45s")
-		t.Setenv("GW_REDIS_RENEW_INTERVAL", "15s")
-		t.Setenv("GW_REDIS_NEGATIVE_KEY_MAX_ENTRIES", "500")
+		t.Setenv("CAPGATE_REDIS_URL", "rediss://redis.internal:6380/1")
+		t.Setenv("CAPGATE_REDIS_LEASE_TTL", "45s")
+		t.Setenv("CAPGATE_REDIS_RENEW_INTERVAL", "15s")
+		t.Setenv("CAPGATE_REDIS_NEGATIVE_KEY_MAX_ENTRIES", "500")
 		cfg, err := Load(file)
 		if err != nil {
 			t.Fatal(err)
@@ -459,12 +459,12 @@ func TestSettlementKafkaWorkerConfigValidationAndEnv(t *testing.T) {
 			cfg.Kafka.UsageDLQTopic != "usage.v1.dlq" ||
 			cfg.Kafka.EntitlementTopic != "entitlement.v1" ||
 			cfg.Kafka.ProduceTimeout != 5*time.Second ||
-			cfg.Kafka.ClientID != "gateway" ||
+			cfg.Kafka.ClientID != "capgate" ||
 			cfg.Worker.RelayInterval != 100*time.Millisecond ||
 			cfg.Worker.RelayBatchSize != 200 ||
 			cfg.Worker.OutboxRetention != 168*time.Hour ||
-			cfg.Worker.SettleGroup != "gw-settler" ||
-			cfg.Worker.RollupGroup != "gw-rollup" ||
+			cfg.Worker.SettleGroup != "capgate-settler" ||
+			cfg.Worker.RollupGroup != "capgate-rollup" ||
 			cfg.Worker.SettleBatchSize != 200 ||
 			cfg.Worker.ReconcileInterval != time.Minute ||
 			cfg.Worker.HealthListen != ":8081" ||
@@ -478,20 +478,20 @@ func TestSettlementKafkaWorkerConfigValidationAndEnv(t *testing.T) {
 		if err := os.WriteFile(file, []byte(base), 0600); err != nil {
 			t.Fatal(err)
 		}
-		t.Setenv("GW_SETTLEMENT_MODE", "async")
-		t.Setenv("GW_KAFKA_BROKERS", "kafka-1:9092, kafka-2:9093")
-		t.Setenv("GW_KAFKA_USAGE_TOPIC", "custom.usage.v1")
-		t.Setenv("GW_KAFKA_USAGE_DLQ_TOPIC", "custom.usage.v1.dlq")
-		t.Setenv("GW_KAFKA_PRODUCE_TIMEOUT", "8s")
-		t.Setenv("GW_WORKER_RELAY_INTERVAL", "250ms")
-		t.Setenv("GW_WORKER_RELAY_BATCH_SIZE", "50")
-		t.Setenv("GW_WORKER_OUTBOX_RETENTION", "24h")
-		t.Setenv("GW_WORKER_SETTLE_GROUP", "custom-settler")
-		t.Setenv("GW_WORKER_ROLLUP_GROUP", "custom-rollup")
-		t.Setenv("GW_WORKER_SETTLE_BATCH_SIZE", "100")
-		t.Setenv("GW_WORKER_RECONCILE_INTERVAL", "30s")
-		t.Setenv("GW_WORKER_HEALTH_LISTEN", "127.0.0.1:18081")
-		t.Setenv("GW_WORKER_TOPIC_PARTITIONS", "6")
+		t.Setenv("CAPGATE_SETTLEMENT_MODE", "async")
+		t.Setenv("CAPGATE_KAFKA_BROKERS", "kafka-1:9092, kafka-2:9093")
+		t.Setenv("CAPGATE_KAFKA_USAGE_TOPIC", "custom.usage.v1")
+		t.Setenv("CAPGATE_KAFKA_USAGE_DLQ_TOPIC", "custom.usage.v1.dlq")
+		t.Setenv("CAPGATE_KAFKA_PRODUCE_TIMEOUT", "8s")
+		t.Setenv("CAPGATE_WORKER_RELAY_INTERVAL", "250ms")
+		t.Setenv("CAPGATE_WORKER_RELAY_BATCH_SIZE", "50")
+		t.Setenv("CAPGATE_WORKER_OUTBOX_RETENTION", "24h")
+		t.Setenv("CAPGATE_WORKER_SETTLE_GROUP", "custom-settler")
+		t.Setenv("CAPGATE_WORKER_ROLLUP_GROUP", "custom-rollup")
+		t.Setenv("CAPGATE_WORKER_SETTLE_BATCH_SIZE", "100")
+		t.Setenv("CAPGATE_WORKER_RECONCILE_INTERVAL", "30s")
+		t.Setenv("CAPGATE_WORKER_HEALTH_LISTEN", "127.0.0.1:18081")
+		t.Setenv("CAPGATE_WORKER_TOPIC_PARTITIONS", "6")
 
 		cfg, err := Load(file)
 		if err != nil {
@@ -516,19 +516,19 @@ func TestSettlementKafkaWorkerConfigValidationAndEnv(t *testing.T) {
 			t.Fatalf("env override mismatch: settlement=%+v kafka=%+v worker=%+v", cfg.Settlement, cfg.Kafka, cfg.Worker)
 		}
 
-		t.Setenv("GW_WORKER_HEALTH_LISTEN", "")
+		t.Setenv("CAPGATE_WORKER_HEALTH_LISTEN", "")
 		cfg, err = Load(file)
 		if err != nil || cfg.Worker.HealthListen != "" {
-			t.Fatalf("empty GW_WORKER_HEALTH_LISTEN should disable health server, got %q err=%v", cfg.Worker.HealthListen, err)
+			t.Fatalf("empty CAPGATE_WORKER_HEALTH_LISTEN should disable health server, got %q err=%v", cfg.Worker.HealthListen, err)
 		}
 
-		t.Setenv("GW_KAFKA_BROKERS", "")
+		t.Setenv("CAPGATE_KAFKA_BROKERS", "")
 		cfg, err = Load(file)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if len(cfg.Kafka.Brokers) != 0 {
-			t.Fatalf("empty GW_KAFKA_BROKERS should clear brokers, got %v", cfg.Kafka.Brokers)
+			t.Fatalf("empty CAPGATE_KAFKA_BROKERS should clear brokers, got %v", cfg.Kafka.Brokers)
 		}
 	})
 
@@ -550,16 +550,16 @@ func TestSettlementKafkaWorkerConfigValidationAndEnv(t *testing.T) {
 			t.Fatalf("unexpected generated EffectiveInstanceID values: %q, %q", id1, id2)
 		}
 
-		t.Setenv("GW_INSTANCE_ID", "gw-a")
+		t.Setenv("CAPGATE_INSTANCE_ID", "gw-a")
 		cfg, err = Load(file)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if cfg.InstanceID != "gw-a" || cfg.EffectiveInstanceID() != "gw-a" {
-			t.Fatalf("GW_INSTANCE_ID override failed: instance_id=%q effective=%q", cfg.InstanceID, cfg.EffectiveInstanceID())
+			t.Fatalf("CAPGATE_INSTANCE_ID override failed: instance_id=%q effective=%q", cfg.InstanceID, cfg.EffectiveInstanceID())
 		}
 
-		t.Setenv("GW_INSTANCE_ID", "bad instance")
+		t.Setenv("CAPGATE_INSTANCE_ID", "bad instance")
 		if _, err := Load(file); err == nil || !strings.Contains(err.Error(), "instance_id") {
 			t.Fatalf("expected instance_id validation error, got %v", err)
 		}

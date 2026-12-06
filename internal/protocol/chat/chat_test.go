@@ -11,8 +11,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tsukisic/gateway/internal/protocol/chat"
-	"github.com/tsukisic/gateway/internal/protocol/ir"
+	"github.com/tsukisic/capgate/internal/protocol/chat"
+	"github.com/tsukisic/capgate/internal/protocol/ir"
 )
 
 func read(t *testing.T, name string) []byte {

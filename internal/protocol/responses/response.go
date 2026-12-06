@@ -6,7 +6,7 @@ import (
 	"io"
 	"strings"
 
-	"github.com/tsukisic/gateway/internal/protocol/ir"
+	"github.com/tsukisic/capgate/internal/protocol/ir"
 )
 
 type itemKind string

@@ -9,12 +9,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/tsukisic/gateway/internal/call"
-	"github.com/tsukisic/gateway/internal/config"
-	"github.com/tsukisic/gateway/internal/identity"
-	"github.com/tsukisic/gateway/internal/pg"
-	"github.com/tsukisic/gateway/internal/pricing"
-	"github.com/tsukisic/gateway/internal/protocol"
+	"github.com/tsukisic/capgate/internal/call"
+	"github.com/tsukisic/capgate/internal/config"
+	"github.com/tsukisic/capgate/internal/identity"
+	"github.com/tsukisic/capgate/internal/pg"
+	"github.com/tsukisic/capgate/internal/pricing"
+	"github.com/tsukisic/capgate/internal/protocol"
 	"gorm.io/gorm"
 )
 

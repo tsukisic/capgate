@@ -6,8 +6,8 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/tsukisic/gateway/internal/protocol/chat"
-	"github.com/tsukisic/gateway/internal/protocol/ir"
+	"github.com/tsukisic/capgate/internal/protocol/chat"
+	"github.com/tsukisic/capgate/internal/protocol/ir"
 )
 
 func TestBuildHistory(t *testing.T) {

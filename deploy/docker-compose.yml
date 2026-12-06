@@ -2,15 +2,15 @@ services:
   postgres:
     image: paradedb/paradedb:v0.26.0-pg17
     environment:
-      POSTGRES_USER: gw
-      POSTGRES_PASSWORD: gw
-      POSTGRES_DB: gw
+      POSTGRES_USER: capgate
+      POSTGRES_PASSWORD: capgate
+      POSTGRES_DB: capgate
     ports:
       - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U gw -d gw"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U capgate -d capgate"]
       interval: 2s
       timeout: 3s
       retries: 30
@@ -19,8 +19,8 @@ services:
       context: ..
       dockerfile: deploy/migrate.Dockerfile
     environment:
-      GW_DATABASE_URL: postgres://gw:gw@postgres:5432/gw?sslmode=disable
-      KB_DATABASE_URL: postgres://gw:gw@postgres:5432/gw?sslmode=disable
+      CAPGATE_DATABASE_URL: postgres://capgate:capgate@postgres:5432/capgate?sslmode=disable
+      KB_DATABASE_URL: postgres://capgate:capgate@postgres:5432/capgate?sslmode=disable
     depends_on:
       postgres:
         condition: service_healthy
@@ -29,11 +29,11 @@ services:
       context: ..
       dockerfile: deploy/kb.Dockerfile
     environment:
-      KB_DATABASE_URL: postgres://gw:gw@postgres:5432/gw?sslmode=disable
+      KB_DATABASE_URL: postgres://capgate:capgate@postgres:5432/capgate?sslmode=disable
       # 开发默认值与 internal/config 的 DevelopmentKBServiceToken 一致；设置门锁时必须改用自己的令牌。
       KB_SERVICE_TOKEN: ${KB_SERVICE_TOKEN:-local-kb-development}
       KB_STORAGE_DIR: /data
-      KB_GATEWAY_URL: http://gateway:8080
+      KB_GATEWAY_URL: http://capgate:8080
       KB_LISTEN: 0.0.0.0:50051
       KB_AUTH_MODE: ${KB_AUTH_MODE:-single_user}
       KB_DELEGATION_PUBLIC_KEYS: ${KB_DELEGATION_PUBLIC_KEYS:-}
@@ -49,7 +49,7 @@ services:
       interval: 2s
       timeout: 3s
       retries: 30
-  gateway:
+  capgate:
     stop_grace_period: 135s
     build:
       context: ..
@@ -58,10 +58,10 @@ services:
       - path: .env
         required: false
     environment:
-      GW_DATABASE_URL: postgres://gw:gw@postgres:5432/gw?sslmode=disable
+      CAPGATE_DATABASE_URL: postgres://capgate:capgate@postgres:5432/capgate?sslmode=disable
       GIN_MODE: release
-      GW_KB_ADDRESS: ${GW_KB_ADDRESS-kb:50051}
-      GW_KB_SERVICE_TOKEN: ${KB_SERVICE_TOKEN:-local-kb-development}
+      CAPGATE_KB_ADDRESS: ${CAPGATE_KB_ADDRESS-kb:50051}
+      CAPGATE_KB_SERVICE_TOKEN: ${KB_SERVICE_TOKEN:-local-kb-development}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:

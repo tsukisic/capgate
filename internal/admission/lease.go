@@ -5,7 +5,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/tsukisic/gateway/internal/call"
+	"github.com/tsukisic/capgate/internal/call"
 )
 
 // Lease represents an active Redis ZSET concurrency lease with background renewal.

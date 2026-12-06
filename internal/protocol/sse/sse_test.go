@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tsukisic/gateway/internal/protocol/sse"
+	"github.com/tsukisic/capgate/internal/protocol/sse"
 )
 
 func TestFrames(t *testing.T) {

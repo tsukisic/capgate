@@ -5,11 +5,11 @@ type requestRow struct {
 	ReservedAmount int64
 }
 
-func (requestRow) TableName() string { return "gw.requests" }
+func (requestRow) TableName() string { return "capgate.requests" }
 
 type attemptRow struct {
 	Attempt
 	RequestID string
 }
 
-func (attemptRow) TableName() string { return "gw.attempts" }
+func (attemptRow) TableName() string { return "capgate.attempts" }

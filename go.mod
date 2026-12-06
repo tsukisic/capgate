@@ -1,4 +1,4 @@
-module github.com/tsukisic/gateway
+module github.com/tsukisic/capgate
 
 go 1.27.1
 

@@ -70,7 +70,7 @@ export function App({
     <div className="layout">
       <aside>
         <a className="brand" href="/ui/">
-          Gateway
+          CapGate
         </a>
         <nav aria-label="主导航">
           <a

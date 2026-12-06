@@ -8,10 +8,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gateway/internal/config"
-	"github.com/tsukisic/gateway/internal/outbox"
-	"github.com/tsukisic/gateway/internal/outbox/kafkatest"
-	"github.com/tsukisic/gateway/internal/pg/pgtest"
+	"github.com/tsukisic/capgate/internal/config"
+	"github.com/tsukisic/capgate/internal/outbox"
+	"github.com/tsukisic/capgate/internal/outbox/kafkatest"
+	"github.com/tsukisic/capgate/internal/pg/pgtest"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"gorm.io/gorm"
 )
@@ -60,7 +60,7 @@ func TestRelayPublishRollbackAndCleanup(t *testing.T) {
 		t.Fatalf("expected rollback on produce failure: n=%d err=%v", n, err)
 	}
 	var unpublished int64
-	if err := db.Raw(`SELECT count(*) FROM gw.outbox WHERE published_at IS NULL`).Scan(&unpublished).Error; err != nil || unpublished != 1 {
+	if err := db.Raw(`SELECT count(*) FROM capgate.outbox WHERE published_at IS NULL`).Scan(&unpublished).Error; err != nil || unpublished != 1 {
 		t.Fatalf("unpublished after rollback=%d, err=%v", unpublished, err)
 	}
 
@@ -76,7 +76,7 @@ func TestRelayPublishRollbackAndCleanup(t *testing.T) {
 	if err != nil || n != 1 {
 		t.Fatalf("RelayOnce: n=%d err=%v", n, err)
 	}
-	if err := db.Raw(`SELECT count(*) FROM gw.outbox WHERE published_at IS NULL`).Scan(&unpublished).Error; err != nil || unpublished != 0 {
+	if err := db.Raw(`SELECT count(*) FROM capgate.outbox WHERE published_at IS NULL`).Scan(&unpublished).Error; err != nil || unpublished != 0 {
 		t.Fatalf("unpublished after success=%d, err=%v", unpublished, err)
 	}
 
@@ -105,7 +105,7 @@ func TestRelayPublishRollbackAndCleanup(t *testing.T) {
 	}
 
 	// CleanupPublishedBefore removes only old published rows.
-	if err := db.Exec(`UPDATE gw.outbox SET published_at = now() - interval '8 days'`).Error; err != nil {
+	if err := db.Exec(`UPDATE capgate.outbox SET published_at = now() - interval '8 days'`).Error; err != nil {
 		t.Fatal(err)
 	}
 	if err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -118,7 +118,7 @@ func TestRelayPublishRollbackAndCleanup(t *testing.T) {
 		t.Fatalf("CleanupPublished: deleted=%d err=%v", deleted, err)
 	}
 	var remaining int64
-	if err := db.Raw(`SELECT count(*) FROM gw.outbox`).Scan(&remaining).Error; err != nil || remaining != 1 {
+	if err := db.Raw(`SELECT count(*) FROM capgate.outbox`).Scan(&remaining).Error; err != nil || remaining != 1 {
 		t.Fatalf("remaining outbox=%d (want 1), err=%v", remaining, err)
 	}
 }

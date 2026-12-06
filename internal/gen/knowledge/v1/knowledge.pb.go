@@ -1762,7 +1762,7 @@ const file_knowledge_v1_knowledge_proto_rawDesc = "" +
 	"\x06GetJob\x12\x1b.knowledge.v1.GetJobRequest\x1a\x1c.knowledge.v1.GetJobResponse\x12[\n" +
 	"\x0eDeleteDocument\x12#.knowledge.v1.DeleteDocumentRequest\x1a$.knowledge.v1.DeleteDocumentResponse\x12O\n" +
 	"\n" +
-	"UpdateTags\x12\x1f.knowledge.v1.UpdateTagsRequest\x1a .knowledge.v1.UpdateTagsResponseBCZAgithub.com/tsukisic/gateway/internal/gen/knowledge/v1;knowledgev1b\x06proto3"
+	"UpdateTags\x12\x1f.knowledge.v1.UpdateTagsRequest\x1a .knowledge.v1.UpdateTagsResponseBCZAgithub.com/tsukisic/capgate/internal/gen/knowledge/v1;knowledgev1b\x06proto3"
 
 var (
 	file_knowledge_v1_knowledge_proto_rawDescOnce sync.Once

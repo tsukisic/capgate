@@ -11,17 +11,17 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gateway/internal/admin"
-	"github.com/tsukisic/gateway/internal/call"
-	"github.com/tsukisic/gateway/internal/config"
-	"github.com/tsukisic/gateway/internal/identity"
-	"github.com/tsukisic/gateway/internal/ledger"
-	"github.com/tsukisic/gateway/internal/pg/pgtest"
-	"github.com/tsukisic/gateway/internal/pricing"
-	"github.com/tsukisic/gateway/internal/protocol"
-	"github.com/tsukisic/gateway/internal/proxy"
-	"github.com/tsukisic/gateway/internal/route"
-	"github.com/tsukisic/gateway/internal/upstreamslots"
+	"github.com/tsukisic/capgate/internal/admin"
+	"github.com/tsukisic/capgate/internal/call"
+	"github.com/tsukisic/capgate/internal/config"
+	"github.com/tsukisic/capgate/internal/identity"
+	"github.com/tsukisic/capgate/internal/ledger"
+	"github.com/tsukisic/capgate/internal/pg/pgtest"
+	"github.com/tsukisic/capgate/internal/pricing"
+	"github.com/tsukisic/capgate/internal/protocol"
+	"github.com/tsukisic/capgate/internal/proxy"
+	"github.com/tsukisic/capgate/internal/route"
+	"github.com/tsukisic/capgate/internal/upstreamslots"
 )
 
 func TestEmbeddings(t *testing.T) {

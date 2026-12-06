@@ -13,17 +13,17 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
-	"github.com/tsukisic/gateway/internal/admission"
-	"github.com/tsukisic/gateway/internal/config"
-	"github.com/tsukisic/gateway/internal/entitlement"
-	"github.com/tsukisic/gateway/internal/healthprobe"
-	"github.com/tsukisic/gateway/internal/identity"
-	"github.com/tsukisic/gateway/internal/ledger"
-	"github.com/tsukisic/gateway/internal/metrics"
-	"github.com/tsukisic/gateway/internal/pg"
-	"github.com/tsukisic/gateway/internal/server"
-	"github.com/tsukisic/gateway/internal/tools/kb"
-	"github.com/tsukisic/gateway/internal/ui"
+	"github.com/tsukisic/capgate/internal/admission"
+	"github.com/tsukisic/capgate/internal/config"
+	"github.com/tsukisic/capgate/internal/entitlement"
+	"github.com/tsukisic/capgate/internal/healthprobe"
+	"github.com/tsukisic/capgate/internal/identity"
+	"github.com/tsukisic/capgate/internal/ledger"
+	"github.com/tsukisic/capgate/internal/metrics"
+	"github.com/tsukisic/capgate/internal/pg"
+	"github.com/tsukisic/capgate/internal/server"
+	"github.com/tsukisic/capgate/internal/tools/kb"
+	"github.com/tsukisic/capgate/internal/ui"
 )
 
 func run(log *slog.Logger) error {

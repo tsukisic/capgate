@@ -7,11 +7,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gateway/internal/call"
-	"github.com/tsukisic/gateway/internal/identity"
-	"github.com/tsukisic/gateway/internal/pg/pgtest"
-	"github.com/tsukisic/gateway/internal/pricing"
-	"github.com/tsukisic/gateway/internal/protocol"
+	"github.com/tsukisic/capgate/internal/call"
+	"github.com/tsukisic/capgate/internal/identity"
+	"github.com/tsukisic/capgate/internal/pg/pgtest"
+	"github.com/tsukisic/capgate/internal/pricing"
+	"github.com/tsukisic/capgate/internal/protocol"
 )
 
 func TestPersistenceColumns(t *testing.T) {
@@ -25,8 +25,8 @@ func TestPersistenceColumns(t *testing.T) {
 	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	principal := identity.Principal{ProjectID: "project", ConsumerID: "consumer"}
 
-	const requestSQL = "SELECT to_jsonb(r) FROM gw.requests r WHERE id = $1"
-	const attemptSQL = "SELECT to_jsonb(a) FROM gw.attempts a WHERE request_id = $1 AND seq = $2"
+	const requestSQL = "SELECT to_jsonb(r) FROM capgate.requests r WHERE id = $1"
+	const attemptSQL = "SELECT to_jsonb(a) FROM capgate.attempts a WHERE request_id = $1 AND seq = $2"
 
 	// Compare whole database rows independently of the ledger's read mapping.
 	t.Run("chat protocol and reported zero usage", func(t *testing.T) {
@@ -84,7 +84,7 @@ func TestPersistenceColumns(t *testing.T) {
 		}
 		// Seed values so the assertions detect a skipped NULL or zero update.
 		if _, err := pool.ExecContext(ctx, `
-			UPDATE gw.requests SET input_tokens = 3, output_tokens = 7, cached_tokens = 2, reasoning_tokens = 5,
+			UPDATE capgate.requests SET input_tokens = 3, output_tokens = 7, cached_tokens = 2, reasoning_tokens = 5,
 			  usage_status = 'reported', first_output_ms = 12, duration_ms = 50
 			WHERE id = $1
 		`, c.ID); err != nil {

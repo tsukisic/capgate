@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gateway/internal/delegation"
-	pb "github.com/tsukisic/gateway/internal/gen/knowledge/v1"
+	"github.com/tsukisic/capgate/internal/delegation"
+	pb "github.com/tsukisic/capgate/internal/gen/knowledge/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
 )

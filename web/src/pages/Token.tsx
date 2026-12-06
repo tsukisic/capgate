@@ -5,7 +5,7 @@ export default function Token({ onConnect }: { onConnect: () => void }) {
       onSubmit={(e) => {
         e.preventDefault();
         const token = new FormData(e.currentTarget).get("token") as string;
-        localStorage.setItem("gateway-token", token);
+        localStorage.setItem("capgate-token", token);
         onConnect();
       }}
     >

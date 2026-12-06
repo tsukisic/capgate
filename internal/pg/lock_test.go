@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gateway/internal/pg"
-	"github.com/tsukisic/gateway/internal/pg/pgtest"
+	"github.com/tsukisic/capgate/internal/pg"
+	"github.com/tsukisic/capgate/internal/pg/pgtest"
 )
 
 func TestWithAdvisoryLockContentionAndCancelUnlock(t *testing.T) {

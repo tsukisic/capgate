@@ -11,7 +11,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.hazmat.primitives.serialization import load_pem_public_key
 from psycopg import sql
 
-ISSUER = "gw"
+ISSUER = "capgate"
 AUDIENCE_KB = "svc:kb"
 DELEGATION_METADATA_KEY = "x-delegation"
 

@@ -4,8 +4,8 @@ package route
 import (
 	"slices"
 
-	"github.com/tsukisic/gateway/internal/config"
-	"github.com/tsukisic/gateway/internal/pricing"
+	"github.com/tsukisic/capgate/internal/config"
+	"github.com/tsukisic/capgate/internal/pricing"
 )
 
 type Candidate struct {

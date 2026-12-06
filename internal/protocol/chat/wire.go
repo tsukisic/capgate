@@ -2,7 +2,7 @@ package chat
 
 import (
 	"encoding/json"
-	"github.com/tsukisic/gateway/internal/protocol/ir"
+	"github.com/tsukisic/capgate/internal/protocol/ir"
 )
 
 type functionDef struct {

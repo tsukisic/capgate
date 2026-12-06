@@ -6,33 +6,33 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gateway/internal/admission"
-	"github.com/tsukisic/gateway/internal/admission/redistest"
-	"github.com/tsukisic/gateway/internal/call"
-	"github.com/tsukisic/gateway/internal/config"
-	"github.com/tsukisic/gateway/internal/identity"
-	"github.com/tsukisic/gateway/internal/ledger"
-	"github.com/tsukisic/gateway/internal/metrics"
-	"github.com/tsukisic/gateway/internal/outbox"
-	"github.com/tsukisic/gateway/internal/pg/pgtest"
-	"github.com/tsukisic/gateway/internal/protocol"
-	"github.com/tsukisic/gateway/internal/reconcile"
-	"github.com/tsukisic/gateway/internal/wallet"
+	"github.com/tsukisic/capgate/internal/admission"
+	"github.com/tsukisic/capgate/internal/admission/redistest"
+	"github.com/tsukisic/capgate/internal/call"
+	"github.com/tsukisic/capgate/internal/config"
+	"github.com/tsukisic/capgate/internal/identity"
+	"github.com/tsukisic/capgate/internal/ledger"
+	"github.com/tsukisic/capgate/internal/metrics"
+	"github.com/tsukisic/capgate/internal/outbox"
+	"github.com/tsukisic/capgate/internal/pg/pgtest"
+	"github.com/tsukisic/capgate/internal/protocol"
+	"github.com/tsukisic/capgate/internal/reconcile"
+	"github.com/tsukisic/capgate/internal/wallet"
 	"gorm.io/gorm"
 )
 
 func seedConsumer(t *testing.T, db *gorm.DB, consumerID string, balance int64) {
 	t.Helper()
-	if err := db.Exec(`INSERT INTO gw.projects (id, name) VALUES ('p1', 'P1') ON CONFLICT DO NOTHING`).Error; err != nil {
+	if err := db.Exec(`INSERT INTO capgate.projects (id, name) VALUES ('p1', 'P1') ON CONFLICT DO NOTHING`).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Exec(`INSERT INTO gw.plans (id, project_id, name, capabilities, max_concurrency, enforce_balance) VALUES ('plan1', 'p1', 'Plan1', '{}'::jsonb, 4, true) ON CONFLICT DO NOTHING`).Error; err != nil {
+	if err := db.Exec(`INSERT INTO capgate.plans (id, project_id, name, capabilities, max_concurrency, enforce_balance) VALUES ('plan1', 'p1', 'Plan1', '{}'::jsonb, 4, true) ON CONFLICT DO NOTHING`).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Exec(`INSERT INTO gw.consumers (id, project_id, plan_id, kind, name) VALUES (?, 'p1', 'plan1', 'end_user', ?) ON CONFLICT DO NOTHING`, consumerID, consumerID).Error; err != nil {
+	if err := db.Exec(`INSERT INTO capgate.consumers (id, project_id, plan_id, kind, name) VALUES (?, 'p1', 'plan1', 'end_user', ?) ON CONFLICT DO NOTHING`, consumerID, consumerID).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Exec(`INSERT INTO gw.wallets (consumer_id, balance) VALUES (?, 0) ON CONFLICT DO NOTHING`, consumerID).Error; err != nil {
+	if err := db.Exec(`INSERT INTO capgate.wallets (consumer_id, balance) VALUES (?, 0) ON CONFLICT DO NOTHING`, consumerID).Error; err != nil {
 		t.Fatal(err)
 	}
 	if balance > 0 {
@@ -117,20 +117,20 @@ func TestReconcileDetectsInvariantsAndRepairsRedisViaSettleLua(t *testing.T) {
 	if _, err := wallet.ChargeTx(db, "alice", "req-settled", 300); err != nil {
 		t.Fatal(err)
 	}
-	// 2. Zero-cost terminal request in gw.requests (rejected, cost=0) with leftover p:req-zero in Redis.
+	// 2. Zero-cost terminal request in capgate.requests (rejected, cost=0) with leftover p:req-zero in Redis.
 	if err := accounting.StartAdmitting(ctx, call.Call{ID: "req-zero", Protocol: protocol.ProtocolChat, Capability: "chat", ReservedAmount: 100, StartedAt: time.Now()}, pAlice, "", ""); err != nil {
 		t.Fatal(err)
 	}
 	if won, err := accounting.RejectAdmitting(ctx, "req-zero", "test"); err != nil || !won {
 		t.Fatalf("reject req-zero: won=%t err=%v", won, err)
 	}
-	// 3. Running in-flight request in gw.requests must NOT be deleted by reconcile.
+	// 3. Running in-flight request in capgate.requests must NOT be deleted by reconcile.
 	if err := accounting.Start(ctx, call.Call{ID: "req-running", Protocol: protocol.ProtocolChat, Capability: "chat", ReservedAmount: 200, StartedAt: time.Now()}, pAlice, "", ""); err != nil {
 		t.Fatal(err)
 	}
 	// 4. Unsettled terminal charged request (no wallet_entries row yet) must be counted and NOT deleted.
 	if err := db.Exec(`
-		INSERT INTO gw.requests (id, project_id, consumer_id, caller_id, kind, capability, stream, status, reserved_amount, cost, started_at, finished_at)
+		INSERT INTO capgate.requests (id, project_id, consumer_id, caller_id, kind, capability, stream, status, reserved_amount, cost, started_at, finished_at)
 		VALUES ('req-unsettled', 'p1', 'alice', 'alice', 'chat', 'chat', false, 'ok', 150, 150, now(), now())`).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +150,7 @@ func TestReconcileDetectsInvariantsAndRepairsRedisViaSettleLua(t *testing.T) {
 		t.Fatal(err)
 	}
 	// 7. Create a PG balance discrepancy on bob to verify detection (will fix later).
-	if err := db.Exec(`UPDATE gw.wallets SET balance = balance + 77 WHERE consumer_id = 'bob'`).Error; err != nil {
+	if err := db.Exec(`UPDATE capgate.wallets SET balance = balance + 77 WHERE consumer_id = 'bob'`).Error; err != nil {
 		t.Fatal(err)
 	}
 	// 8. Insert 1 unpublished outbox row and 2 DLQ rows (1 unreplayed, 1 replayed).
@@ -158,10 +158,10 @@ func TestReconcileDetectsInvariantsAndRepairsRedisViaSettleLua(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := db.Exec(`
-		INSERT INTO gw.dlq_messages (dlq_topic, source_topic, source_partition, source_offset, consumer_group, message_key, payload, reason, replayed_at)
+		INSERT INTO capgate.dlq_messages (dlq_topic, source_topic, source_partition, source_offset, consumer_group, message_key, payload, reason, replayed_at)
 		VALUES
-			('usage.v1.dlq', 'usage.v1', 0, 1, 'gw-settler', 'alice', '{}', 'bad', NULL),
-			('usage.v1.dlq', 'usage.v1', 0, 2, 'gw-settler', 'alice', '{}', 'bad', now())`).Error; err != nil {
+			('usage.v1.dlq', 'usage.v1', 0, 1, 'capgate-settler', 'alice', '{}', 'bad', NULL),
+			('usage.v1.dlq', 'usage.v1', 0, 2, 'capgate-settler', 'alice', '{}', 'bad', now())`).Error; err != nil {
 		t.Fatal(err)
 	}
 
@@ -246,16 +246,16 @@ func TestReconcileDetectsInvariantsAndRepairsRedisViaSettleLua(t *testing.T) {
 	}
 
 	// Resolve remaining discrepancies (bob wallet fix, settle req-unsettled, finish req-running with cost=0, publish outbox).
-	if err := db.Exec(`UPDATE gw.wallets SET balance = balance - 77, version = version + 1 WHERE consumer_id = 'bob'`).Error; err != nil {
+	if err := db.Exec(`UPDATE capgate.wallets SET balance = balance - 77, version = version + 1 WHERE consumer_id = 'bob'`).Error; err != nil {
 		t.Fatal(err)
 	}
 	if _, err := wallet.ChargeTx(db, "alice", "req-unsettled", 150); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Exec(`UPDATE gw.requests SET status = 'ok', cost = 0, finished_at = now() WHERE id = 'req-running'`).Error; err != nil {
+	if err := db.Exec(`UPDATE capgate.requests SET status = 'ok', cost = 0, finished_at = now() WHERE id = 'req-running'`).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Exec(`UPDATE gw.outbox SET published_at = now() WHERE published_at IS NULL`).Error; err != nil {
+	if err := db.Exec(`UPDATE capgate.outbox SET published_at = now() WHERE published_at IS NULL`).Error; err != nil {
 		t.Fatal(err)
 	}
 

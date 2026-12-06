@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"slices"
 
-	"github.com/tsukisic/gateway/internal/identity"
+	"github.com/tsukisic/capgate/internal/identity"
 	"gorm.io/gorm"
 )
 
@@ -64,7 +64,7 @@ func (s *Snapshot) AllowsTool(name, mode string) bool {
 }
 
 const grantsSubquerySQL = `COALESCE((SELECT jsonb_agg(jsonb_build_object('mode', g.mode, 'prefix', g.prefix, 'tag', g.tag))
-		                 FROM gw.kb_grants g WHERE g.consumer_id = c.id AND g.project_id = c.project_id),
+		                 FROM capgate.kb_grants g WHERE g.consumer_id = c.id AND g.project_id = c.project_id),
 		                '[]'::jsonb) AS grants`
 
 type planColumns struct {
@@ -105,8 +105,8 @@ func Load(ctx context.Context, db *gorm.DB, principal identity.Principal) (*Snap
 		SELECT p.capabilities, p.max_concurrency, p.tpm, p.enforce_balance,
 		       `+grantsSubquerySQL+`,
 		       GREATEST(c.entitlement_epoch, p.entitlement_epoch) AS entitlement_epoch
-		FROM gw.consumers c
-		JOIN gw.plans p ON p.id = c.plan_id AND p.project_id = c.project_id
+		FROM capgate.consumers c
+		JOIN capgate.plans p ON p.id = c.plan_id AND p.project_id = c.project_id
 		WHERE c.id = ? AND c.project_id = ? AND c.version = ? AND p.id = ? AND p.version = ?
 		  AND c.disabled_at IS NULL`,
 		principal.ConsumerID, principal.ProjectID, principal.ConsumerVersion,
@@ -128,10 +128,10 @@ func LoadDelegated(ctx context.Context, db *gorm.DB, projectID, consumerID strin
 		SELECT c.plan_id, p.capabilities, p.max_concurrency, p.tpm, p.enforce_balance,
 		       `+grantsSubquerySQL+`,
 		       sp.max_concurrency AS service_max_concurrency
-		FROM gw.consumers c
-		JOIN gw.plans p ON p.id = c.plan_id AND p.project_id = c.project_id
-		JOIN gw.consumers sc ON sc.id = ? AND sc.disabled_at IS NULL AND sc.kind = 'service'
-		JOIN gw.plans sp ON sp.id = sc.plan_id AND sp.project_id = sc.project_id
+		FROM capgate.consumers c
+		JOIN capgate.plans p ON p.id = c.plan_id AND p.project_id = c.project_id
+		JOIN capgate.consumers sc ON sc.id = ? AND sc.disabled_at IS NULL AND sc.kind = 'service'
+		JOIN capgate.plans sp ON sp.id = sc.plan_id AND sp.project_id = sc.project_id
 		WHERE c.id = ? AND c.project_id = ? AND c.version = ? AND p.version = ?
 		  AND c.disabled_at IS NULL AND c.kind IN ('client', 'end_user')`,
 		serviceID, consumerID, projectID, consumerVersion, planVersion).Row().Scan(

@@ -12,22 +12,22 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/tsukisic/gateway/internal/admission"
-	"github.com/tsukisic/gateway/internal/affinity"
-	"github.com/tsukisic/gateway/internal/call"
-	"github.com/tsukisic/gateway/internal/config"
-	"github.com/tsukisic/gateway/internal/consumerslots"
-	"github.com/tsukisic/gateway/internal/entitlement"
-	"github.com/tsukisic/gateway/internal/identity"
-	"github.com/tsukisic/gateway/internal/ledger"
-	"github.com/tsukisic/gateway/internal/metrics"
-	"github.com/tsukisic/gateway/internal/observe"
-	"github.com/tsukisic/gateway/internal/pg"
-	"github.com/tsukisic/gateway/internal/pricing"
-	"github.com/tsukisic/gateway/internal/protocol"
-	"github.com/tsukisic/gateway/internal/proxy"
-	"github.com/tsukisic/gateway/internal/requestid"
-	"github.com/tsukisic/gateway/internal/route"
+	"github.com/tsukisic/capgate/internal/admission"
+	"github.com/tsukisic/capgate/internal/affinity"
+	"github.com/tsukisic/capgate/internal/call"
+	"github.com/tsukisic/capgate/internal/config"
+	"github.com/tsukisic/capgate/internal/consumerslots"
+	"github.com/tsukisic/capgate/internal/entitlement"
+	"github.com/tsukisic/capgate/internal/identity"
+	"github.com/tsukisic/capgate/internal/ledger"
+	"github.com/tsukisic/capgate/internal/metrics"
+	"github.com/tsukisic/capgate/internal/observe"
+	"github.com/tsukisic/capgate/internal/pg"
+	"github.com/tsukisic/capgate/internal/pricing"
+	"github.com/tsukisic/capgate/internal/protocol"
+	"github.com/tsukisic/capgate/internal/proxy"
+	"github.com/tsukisic/capgate/internal/requestid"
+	"github.com/tsukisic/capgate/internal/route"
 )
 
 const (
@@ -102,7 +102,7 @@ func (v *V1) registerModels(r *gin.RouterGroup) {
 			if access != nil && !access.AllowsCapability(name) {
 				continue
 			}
-			models = append(models, map[string]string{"id": name, "object": "model", "owned_by": "gateway"})
+			models = append(models, map[string]string{"id": name, "object": "model", "owned_by": "capgate"})
 		}
 		c.JSON(http.StatusOK, gin.H{"object": "list", "data": models})
 	})

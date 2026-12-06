@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gateway/internal/healthprobe"
+	"github.com/tsukisic/capgate/internal/healthprobe"
 )
 
 func TestHealthzAndStatsReset(t *testing.T) {

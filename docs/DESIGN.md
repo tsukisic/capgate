@@ -112,7 +112,7 @@ gw 实例                                 Redis                    PostgreSQL   
 
 进程：
 
-- `cmd/gateway`：对外入口，v1.2 起部署两个实例 `gw-a` 和 `gw-b`。控制面板静态资源打包在这个二进制里。
+- `cmd/capgate`：对外入口，v1.2 起部署两个实例 `gw-a` 和 `gw-b`。控制面板静态资源打包在这个二进制里。
 - `cmd/worker`（v1.2）：outbox relay、settler、rollup、请求清扫与每分钟对账，支持多实例（清扫与对账由 `pg_try_advisory_lock` 防重扫）。v1.2 之前清扫在网关进程内定时执行。
 - [`cmd/benchstub`](../cmd/benchstub/main.go)（v1.2）：仅标准库的本地可控 SSE 压测桩，支持 Chat/Responses、embedding、rerank、延迟覆盖与 `/stats` 峰值并发计数，用于压测中剥离外网抖动与上游限流，测量网关附加延迟与同步/异步结算对照；日常功能验收与 Agentic RAG 评测使用真实上游。
 - `kb/`（Python）：知识库服务，包含 gRPC 服务端和入库 worker，经网关 `/v1` 调用 embedding 与 rerank。
@@ -122,10 +122,10 @@ gw 实例                                 Redis                    PostgreSQL   
 ### 3.1 健康检查与优雅停机 [v1.0；配合负载均衡排空 v1.2]
 
 - `/healthz`：进程存活即返回 200，供容器重启策略使用。
-- `/readyz`：0.1.0 检查 PG，探测超时为 2s；PG 可达返回 200，否则返回 503。0.1.0 排空时返回 503；v1.2 起在配置 `redis.url` 后同时探测 Redis，任一不可达返回 503（实现见 [基础设施路由](../internal/server/server.go) 与 [网关入口](../cmd/gateway/main.go)）。
+- `/readyz`：0.1.0 检查 PG，探测超时为 2s；PG 可达返回 200，否则返回 503。0.1.0 排空时返回 503；v1.2 起在配置 `redis.url` 后同时探测 Redis，任一不可达返回 503（实现见 [基础设施路由](../internal/server/server.go) 与 [网关入口](../cmd/capgate/main.go)）。
 - `/metrics`：v1.2 起暴露有限基数 Prometheus 指标（请求计数/耗时、准入结果、权益与 API Key 缓存、租约续期与失租、钱包冷加载，以及上游尝试结果、首包耗时与知识库重排降级计数，见 [指标包](../internal/metrics/metrics.go)）。
 
-HTTP 生命周期由 [server.Lifecycle](../internal/server/lifecycle.go) 持有排空状态、请求时限、根 context 和在途 handler 计数；[shutdown](../cmd/gateway/main.go) 按以下顺序协调停机。关闭连接后继续等待 handler 的独立限时记账完成，随后关闭连接池。
+HTTP 生命周期由 [server.Lifecycle](../internal/server/lifecycle.go) 持有排空状态、请求时限、根 context 和在途 handler 计数；[shutdown](../cmd/capgate/main.go) 按以下顺序协调停机。关闭连接后继续等待 handler 的独立限时记账完成，随后关闭连接池。
 
 网关收到 SIGTERM 后按顺序执行：
 
@@ -134,7 +134,7 @@ HTTP 生命周期由 [server.Lifecycle](../internal/server/lifecycle.go) 持有�
 3. 超过排空上限（默认 120s）后取消剩余请求的 `context`，已输出的请求按断流记为 `broken_after_output`，尚未输出的记为 `upstream_failed`。
 4. 0.1.0 等待 handler 完成独立限时记账后关闭 PG；清扫任务随停机取消并等待退出。0.3.0 的上游槽由候选循环随尝试退出释放。v1.2 由 Redis 租约接替；`async` 模式下请求清扫由 [cmd/worker](../cmd/worker/main.go) 统一接管，worker 暴露轻量健康监听（`worker.health_listen`，默认 `:8081`，提供 `/healthz` 与检查 PG/Redis 的 `/readyz`）供 `-healthcheck-url` 探针检查，停机时停止拉取、完成当前 `Relay`/`Settler`/`Rollup`/`Sweep`/`Reconcile` 批次并按分区连续完成前缀提交 offset 后退出。
 
-[配置示例](../config.example.yaml) 维护生命周期默认值，[配置校验](../internal/config/) 维护允许范围。v1.2 起清扫年龄须留出 `max_request_duration + 落账宽限`，避免与正常结束的写库窗口冲突。Compose 的停机宽限覆盖就绪等待和排空时限；自定义这两个时限时同步调整 [单机 Compose](../deploy/docker-compose.yml) 与 [双实例分布式 Compose](../deploy/docker-compose.distributed.yml) 的宽限。distroless 网关与 worker 容器分别通过 [网关入口](../cmd/gateway/main.go) 与 [Worker 入口](../cmd/worker/main.go) 的 `-healthcheck-url` 探针子模式探测 `/readyz`，配合 [Nginx 配置](../deploy/nginx.conf)（关闭流式缓冲、仅在连接失败时切换实例）完成双实例负载均衡与排空。
+[配置示例](../config.example.yaml) 维护生命周期默认值，[配置校验](../internal/config/) 维护允许范围。v1.2 起清扫年龄须留出 `max_request_duration + 落账宽限`，避免与正常结束的写库窗口冲突。Compose 的停机宽限覆盖就绪等待和排空时限；自定义这两个时限时同步调整 [单机 Compose](../deploy/docker-compose.yml) 与 [双实例分布式 Compose](../deploy/docker-compose.distributed.yml) 的宽限。distroless 网关与 worker 容器分别通过 [网关入口](../cmd/capgate/main.go) 与 [Worker 入口](../cmd/worker/main.go) 的 `-healthcheck-url` 探针子模式探测 `/readyz`，配合 [Nginx 配置](../deploy/nginx.conf)（关闭流式缓冲、仅在连接失败时切换实例）完成双实例负载均衡与排空。
 
 ## 4. 协议层 [v1.0]
 
@@ -242,7 +242,7 @@ Command Code 的 deepseek/deepseek-v4-flash 接受任意名称 custom 工具：e
 | 实现 | 读取 | 找不到或失效时 |
 | --- | --- | --- |
 | `single_user`（v1.0） | 配置了 `auth.static_token` 时校验 `Authorization: Bearer <token>`；否则放行 | 令牌不符返回 401；通过后返回默认项目 `default` 的默认用户 `me`，`X-Client` 只写进请求记录 |
-| `api_key`（v1.1） | `Authorization: Bearer <key>`，sha256 后查 `gw.api_keys` | 401；已撤销的 Key 或被禁用的消费者同样拒绝 |
+| `api_key`（v1.1） | `Authorization: Bearer <key>`，sha256 后查 `capgate.api_keys` | 401；已撤销的 Key 或被禁用的消费者同样拒绝 |
 | `jwt`（第二阶段） | 校验产品方 JWKS，`sub` 映射 consumer，套餐取 claim | 401 |
 
 v1.1 起：
@@ -255,7 +255,7 @@ v1.1 起：
 
 权益 = 套餐能力与配额 + consumer 状态（是否禁用）+ Key 状态 + 文档授权。配置 `redis.url` 且处于 `api_key` 模式时启用两级缓存（未配置时直查 PG）：读取顺序为进程内 L1 LRU（继承 L2 剩余 TTL，上限 30s ±10%）→ L2 Redis `ent:{consumer_id}`（TTL 10min ±10%）→ PG（设明确查询超时 `redis.pg_fallback_timeout` 以确保水位保留期覆盖在途回填），每实例每键经 `singleflight` 合并回源。实现见 [两级权益缓存](../internal/entitlement/cache.go)、[API Key 缓存与有界负缓存](../internal/identity/cache.go)、[负缓存淘汰脚本](../internal/identity/lua/neg_key_set.lua)（通过 `key:neg:lru` 在 `noeviction` 下维持严格容量上限）、[本地水位与回写守卫](../internal/identity/watermark.go)及 [L2 守卫脚本](../internal/identity/lua/cache_set_if_fresh.lua)。
 
-管理员在 [管理写入接口](../internal/admin/access.go) 修改套餐、禁用消费者、撤销 Key 或变更 `kb_grants` 时，在同一 PG 事务里从独立序列 `gw.entitlement_epoch_seq` 递增单调 `entitlement_epoch`（与钱包 `gw.wallets.version` 严格分离）并写入 `entitlement.v1` outbox 事件。每个持有 L1 缓存的网关实例由 [cmd/gateway](../cmd/gateway/main.go) 启动 [权益广播订阅器](../internal/entitlement/subscriber.go)，以独立 consumer group（`gw-<instance_id>`，可通过 `instance_id` / `GW_INSTANCE_ID` 指定或自动生成唯一标识）消费该 topic。收到事件后，**不裸 `DEL` 删空缓存，而是经 [水位推进脚本](../internal/entitlement/lua/advance_watermark.lua) 原子推高保留期 `≥ L2 TTL`（且覆盖 `+10%` 抖动与在途 PG 回源超时）的 `ent:wm:{scope}` 水位、淘汰低于水位的 L2/L1 旧缓存并推进进程内本地水位**；L1 与 L2 的回写逻辑（`cache_set_if_fresh.lua` + 锁内本地水位校验）仅在全部关联水位 `<= incoming_epoch` 时才允许写入，防止“删缓存后在途旧读携带旧版本回填复活已撤销 Key”。
+管理员在 [管理写入接口](../internal/admin/access.go) 修改套餐、禁用消费者、撤销 Key 或变更 `kb_grants` 时，在同一 PG 事务里从独立序列 `capgate.entitlement_epoch_seq` 递增单调 `entitlement_epoch`（与钱包 `capgate.wallets.version` 严格分离）并写入 `entitlement.v1` outbox 事件。每个持有 L1 缓存的网关实例由 [cmd/capgate](../cmd/capgate/main.go) 启动 [权益广播订阅器](../internal/entitlement/subscriber.go)，以独立 consumer group（`gw-<instance_id>`，可通过 `instance_id` / `CAPGATE_INSTANCE_ID` 指定或自动生成唯一标识）消费该 topic。收到事件后，**不裸 `DEL` 删空缓存，而是经 [水位推进脚本](../internal/entitlement/lua/advance_watermark.lua) 原子推高保留期 `≥ L2 TTL`（且覆盖 `+10%` 抖动与在途 PG 回源超时）的 `ent:wm:{scope}` 水位、淘汰低于水位的 L2/L1 旧缓存并推进进程内本地水位**；L1 与 L2 的回写逻辑（`cache_set_if_fresh.lua` + 锁内本地水位校验）仅在全部关联水位 `<= incoming_epoch` 时才允许写入，防止“删缓存后在途旧读携带旧版本回填复活已撤销 Key”。
 
 - 正常撤权生效延迟 = outbox relay 延迟 + Kafka 消费延迟，跨双实例均在 1 秒内生效。
 - Kafka 不可用时，撤权上界按从禁用提交起算的 L1/L2 真实剩余 TTL 如实界定（L1 继承 L2 剩余 TTL，不额外延长有效期）；强安全边界的委托回调（[LoadDelegated](../internal/entitlement/entitlement.go)）直查 PG 权威状态，不依赖异步广播。
@@ -415,13 +415,13 @@ API Key 明文仅在签发时返回，数据库保存 SHA-256 摘要和供识别
 
 请求与尝试表见 [请求迁移](../migrations/00002_requests.sql)。0.4.0 的上传账本以 `kind=ingest` 记录任务提交结果。知识库的 embedding 子请求通过 `parent_request_id` 关联上传请求，`caller_id` 写 `svc:kb`，项目与消费者继承父请求。普通请求的 `caller_id` 取消费者 ID。按父请求读取直接子请求使用 [父请求索引](../migrations/00003_requests_parent_index.sql)。`cost` 随请求终态写入，计费契约见 [模型](#61-模型-v10rerank-与微单位计费-v11)。`reserved_amount` 供 v1.2 预留与结算使用。`trace_id` 优先取 `X-Trace-Id`，缺省时兼容解析 W3C `traceparent`。
 
-`requests.status` 在 v1.0 使用 `running | ok | rejected | upstream_failed | broken_after_output | client_canceled | abandoned`，v1.2 起新增 `admitting` 区分“正在申请准入”与“已获准发上游”；`attempts.outcome` 使用 `ok | retryable_error | fatal_error | timeout | broken_after_output | canceled`。v1.2 起 `Finish` 与 `Sweep` 事务首句均按预期前态执行 `UPDATE gw.requests ... WHERE id = $1 AND status = <预期前态> RETURNING ...`，仅赢家继续写入 `attempts` 并触发事务内结算钩子（1.2a 同步扣费接入 [wallet.ChargeTx](../internal/wallet/wallet.go)，1.2b 切换为写 `gw.outbox`），输家立即退出或回滚，杜绝双算与脏尝试；实现见 [账本写入](../internal/ledger/ledger.go) 与 [条件更新 SQL](../internal/ledger/queries.go)。
+`requests.status` 在 v1.0 使用 `running | ok | rejected | upstream_failed | broken_after_output | client_canceled | abandoned`，v1.2 起新增 `admitting` 区分“正在申请准入”与“已获准发上游”；`attempts.outcome` 使用 `ok | retryable_error | fatal_error | timeout | broken_after_output | canceled`。v1.2 起 `Finish` 与 `Sweep` 事务首句均按预期前态执行 `UPDATE capgate.requests ... WHERE id = $1 AND status = <预期前态> RETURNING ...`，仅赢家继续写入 `attempts` 并触发事务内结算钩子（1.2a 同步扣费接入 [wallet.ChargeTx](../internal/wallet/wallet.go)，1.2b 切换为写 `capgate.outbox`），输家立即退出或回滚，杜绝双算与脏尝试；实现见 [账本写入](../internal/ledger/ledger.go) 与 [条件更新 SQL](../internal/ledger/queries.go)。
 
-钱包表 `gw.wallets`、不可变流水表 `gw.wallet_entries`、存量消费者 `0` 余额回填与两段态清扫部分索引定义见 [钱包迁移](../migrations/00005_wallets.sql)，幂等充值、同事务扣费与账实不变量校验见 [钱包包](../internal/wallet/wallet.go)。新建消费者在 [管理写入](../internal/admin/access.go) 同一事务内初始化 `0` 余额钱包。`gw.wallet_entries` 按 `request_id` 唯一保证单请求至多扣费一次，按 `(consumer_id, idempotency_key)` 唯一保证充值幂等。
+钱包表 `capgate.wallets`、不可变流水表 `capgate.wallet_entries`、存量消费者 `0` 余额回填与两段态清扫部分索引定义见 [钱包迁移](../migrations/00005_wallets.sql)，幂等充值、同事务扣费与账实不变量校验见 [钱包包](../internal/wallet/wallet.go)。新建消费者在 [管理写入](../internal/admin/access.go) 同一事务内初始化 `0` 余额钱包。`capgate.wallet_entries` 按 `request_id` 唯一保证单请求至多扣费一次，按 `(consumer_id, idempotency_key)` 唯一保证充值幂等。
 
-事务发件箱表 `gw.outbox`（带未发布部分索引 `gw_outbox_unpublished_idx`）、日汇总表 `gw.usage_daily`、非幂等消费去重表 `gw.processed_events`、确定性死信审计表 `gw.dlq_messages`（按 `(source_topic, source_partition, source_offset, consumer_group)` 唯一保障重放幂等）以及权益单调序号 `gw.entitlement_epoch_seq` 与 `consumers`/`plans` 的 `entitlement_epoch` 列定义见 [Outbox 与日汇总迁移](../migrations/00006_outbox_rollup.sql)。
+事务发件箱表 `capgate.outbox`（带未发布部分索引 `gw_outbox_unpublished_idx`）、日汇总表 `capgate.usage_daily`、非幂等消费去重表 `capgate.processed_events`、确定性死信审计表 `capgate.dlq_messages`（按 `(source_topic, source_partition, source_offset, consumer_group)` 唯一保障重放幂等）以及权益单调序号 `capgate.entitlement_epoch_seq` 与 `consumers`/`plans` 的 `entitlement_epoch` 列定义见 [Outbox 与日汇总迁移](../migrations/00006_outbox_rollup.sql)。
 
-旁路观测摘要表 `gw.request_observations` 及内置默认套餐补齐 `get_job_status` 定义见 [旁路观测迁移](../migrations/00007_request_observations.sql)；请求结束后的最佳努力写入、流式 `kb://` 引用提取与 Trace 聚合实现见 [旁路观测包](../internal/observe/observe.go)、[引用提取器](../internal/observe/citation.go) 与 [Trace 聚合](../internal/observe/trace.go)，管理查询入口见 [只读管理接口](../internal/admin/admin.go)（`GET /admin/traces/{trace_id}`）。
+旁路观测摘要表 `capgate.request_observations` 及内置默认套餐补齐 `get_job_status` 定义见 [旁路观测迁移](../migrations/00007_request_observations.sql)；请求结束后的最佳努力写入、流式 `kb://` 引用提取与 Trace 聚合实现见 [旁路观测包](../internal/observe/observe.go)、[引用提取器](../internal/observe/citation.go) 与 [Trace 聚合](../internal/observe/trace.go)，管理查询入口见 [只读管理接口](../internal/admin/admin.go)（`GET /admin/traces/{trace_id}`）。
 
 账本只记元数据、token 数、金额与结构化引用句柄，不存提示词、回答正文与工具完整参数。
 
@@ -556,7 +556,7 @@ aff:{global}:val     HASH   软前缀缓存亲和目标（field=member → upstr
 ### 9.2 为什么结算走异步
 
 - **热路径只做追加写**：请求结束仅条件更新自己的 `requests` 行并插入 outbox 行，各请求之间无跨请求钱包行锁竞争。
-- **热点钱包合并更新**：按 `consumer_id` 分区后，同一消费者的事件在单个 settler 内串行处理，一批事件合并成一次 `UPDATE gw.wallets`。
+- **热点钱包合并更新**：按 `consumer_id` 分区后，同一消费者的事件在单个 settler 内串行处理，一批事件合并成一次 `UPDATE capgate.wallets`。
 - **下游独立扩展**：日汇总、告警、外部 webhook 可挂独立 consumer group 重放，网关代码不变。
 
 ### 9.3 Relay
@@ -570,18 +570,18 @@ aff:{global}:val     HASH   软前缀缓存亲和目标（field=member → upstr
 
 实现见 [批量 CTE 结算与死信处理](../internal/settle/settle.go)与 [SQL 定义](../internal/settle/queries.go)，单条死信精确重放与审计见 [管理写入](../internal/admin/access.go)。
 
-1. 每次 poll 按分区串行批处理：对 `cost > 0` 的合法事件在单个 PG 事务内执行批量 CTE（`ON CONFLICT (request_id) DO NOTHING` 去重插流水 → 按 `consumer_id` `GROUP BY` 汇总 → 合并更新 `gw.wallets`），断言 `updated_wallets == expected_wallets` 且 `applied_total == expected_total`；缺失钱包或外键违例时整笔回滚，并精准识别批内坏消息送入 DLQ 后对其余合法事件重新执行批量 CTE。
+1. 每次 poll 按分区串行批处理：对 `cost > 0` 的合法事件在单个 PG 事务内执行批量 CTE（`ON CONFLICT (request_id) DO NOTHING` 去重插流水 → 按 `consumer_id` `GROUP BY` 汇总 → 合并更新 `capgate.wallets`），断言 `updated_wallets == expected_wallets` 且 `applied_total == expected_total`；缺失钱包或外键违例时整笔回滚，并精准识别批内坏消息送入 DLQ 后对其余合法事件重新执行批量 CTE。
 2. PG 提交后对**输入批次涉及的每个有效 `(consumer_id, rid)`**（包括本批全部重复导致 `RETURNING` 为空的情形），读取最新 `balance`/`version` 并执行共用 `settle.lua`（第 8.3 节）。
 3. **按每分区连续处理完的前缀提交 Kafka offset**（rebalance 时释放已撤回分区的待重试队列并仅提交仍持有分区的已完成前缀；绝不在某条记录失败时把同分区后续 offset 一并提交导致丢消息）。
 
 **错误分级与精简死信**：
 - **暂时性错误**（PG/Redis 抖动、超时）：不提交该分区失败记录及之后的 offset，暂停该分区拉取并退避重试。
-- **确定性/永久性错误**（payload 畸形、字段缺失、金额越界、消费者或钱包不存在）：不盲重试，直接将原消息连同错误原因、原 `topic/partition/offset` 与 `consumer_group` 写入 `usage.v1.dlq`（`acks=all`）并幂等落库 `gw.dlq_messages`，**确认 DLQ 持久化完成后再推进源分区 offset**，防止分区队头阻塞。
-- 管理面仅提供按原消息身份精确单条重放与审计（`POST /admin/dlq/{topic}/messages/{id}/replay`，同事务重写 `gw.outbox` 并递增 `replay_count`，靠 `request_id` 幂等），不做整 topic 一键重放。`/admin/reconcile` 暴露死信数。
+- **确定性/永久性错误**（payload 畸形、字段缺失、金额越界、消费者或钱包不存在）：不盲重试，直接将原消息连同错误原因、原 `topic/partition/offset` 与 `consumer_group` 写入 `usage.v1.dlq`（`acks=all`）并幂等落库 `capgate.dlq_messages`，**确认 DLQ 持久化完成后再推进源分区 offset**，防止分区队头阻塞。
+- 管理面仅提供按原消息身份精确单条重放与审计（`POST /admin/dlq/{topic}/messages/{id}/replay`，同事务重写 `capgate.outbox` 并递增 `replay_count`，靠 `request_id` 幂等），不做整 topic 一键重放。`/admin/reconcile` 暴露死信数。
 
 ### 9.5 Rollup
 
-实现见 [日汇总消费与查询](../internal/rollup/rollup.go)与 [SQL 定义](../internal/rollup/queries.go)，管理查询接口见 [只读管理接口](../internal/admin/admin.go)（`GET /admin/usage?consumer_id=&day=`）。独立消费组使用 `gw.processed_events(consumer_group, event_id)` 去重后按 UTC 日期累加 `gw.usage_daily`，跳过确定性畸形消息防队头阻塞，并独立维护按分区连续完成前缀提交。
+实现见 [日汇总消费与查询](../internal/rollup/rollup.go)与 [SQL 定义](../internal/rollup/queries.go)，管理查询接口见 [只读管理接口](../internal/admin/admin.go)（`GET /admin/usage?consumer_id=&day=`）。独立消费组使用 `capgate.processed_events(consumer_group, event_id)` 去重后按 UTC 日期累加 `capgate.usage_daily`，跳过确定性畸形消息防队头阻塞，并独立维护按分区连续完成前缀提交。
 
 ### 9.6 为什么用 Kafka 与单节点边界
 
@@ -589,7 +589,7 @@ aff:{global}:val     HASH   软前缀缓存亲和目标（field=member → upstr
 
 ### 9.7 Kafka 不可用
 
-网关热路径不直连 Kafka：停机期间请求照常完成并写入 `gw.outbox`，Redis `pending` 随挂起消耗累计，准入按 `balance − pending` 持续防透支；冷加载时同样把“已终态但尚无扣费流水”的应扣额纳入快照。恢复后按 4 项核对归零（可经 `GET /admin/reconcile` 观测与校验）：outbox 积压归零、流水无重复、钱包余额等于充值减扣费、Redis 无残留 `p:<rid>`。权益变更在停 Kafka 期间按从禁用提交起算的 L1/L2 真实剩余 TTL 生效。
+网关热路径不直连 Kafka：停机期间请求照常完成并写入 `capgate.outbox`，Redis `pending` 随挂起消耗累计，准入按 `balance − pending` 持续防透支；冷加载时同样把“已终态但尚无扣费流水”的应扣额纳入快照。恢复后按 4 项核对归零（可经 `GET /admin/reconcile` 观测与校验）：outbox 积压归零、流水无重复、钱包余额等于充值减扣费、Redis 无残留 `p:<rid>`。权益变更在停 Kafka 期间按从禁用提交起算的 L1/L2 真实剩余 TTL 生效。
 
 ## 10. 对外接口
 

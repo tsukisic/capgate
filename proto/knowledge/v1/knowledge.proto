@@ -4,7 +4,7 @@ package knowledge.v1;
 
 import "google/protobuf/timestamp.proto";
 
-option go_package = "github.com/tsukisic/gateway/internal/gen/knowledge/v1;knowledgev1";
+option go_package = "github.com/tsukisic/capgate/internal/gen/knowledge/v1;knowledgev1";
 
 // Send authorization: Bearer <service token> in gRPC metadata.
 service Knowledge {

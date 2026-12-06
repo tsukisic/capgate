@@ -12,9 +12,9 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"github.com/tsukisic/gateway/internal/call"
-	"github.com/tsukisic/gateway/internal/healthprobe"
-	"github.com/tsukisic/gateway/internal/server"
+	"github.com/tsukisic/capgate/internal/call"
+	"github.com/tsukisic/capgate/internal/healthprobe"
+	"github.com/tsukisic/capgate/internal/server"
 )
 
 func TestShutdownWaitsForFinalization(t *testing.T) {

@@ -9,13 +9,13 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tsukisic/gateway/internal/config"
-	"github.com/tsukisic/gateway/internal/ledger"
-	"github.com/tsukisic/gateway/internal/pg/pgtest"
-	"github.com/tsukisic/gateway/internal/protocol"
-	"github.com/tsukisic/gateway/internal/proxy"
-	"github.com/tsukisic/gateway/internal/route"
-	"github.com/tsukisic/gateway/internal/upstreamslots"
+	"github.com/tsukisic/capgate/internal/config"
+	"github.com/tsukisic/capgate/internal/ledger"
+	"github.com/tsukisic/capgate/internal/pg/pgtest"
+	"github.com/tsukisic/capgate/internal/protocol"
+	"github.com/tsukisic/capgate/internal/proxy"
+	"github.com/tsukisic/capgate/internal/route"
+	"github.com/tsukisic/capgate/internal/upstreamslots"
 )
 
 func TestStreamFailurePersists(t *testing.T) {
@@ -51,7 +51,7 @@ func TestStreamFailurePersists(t *testing.T) {
 					w := httptest.NewRecorder()
 					router.ServeHTTP(w, httptest.NewRequest("POST", path, strings.NewReader(body)))
 					var row struct{ Status, Outcome, UsageStatus string }
-					if err := db.Raw("SELECT r.status,a.outcome,r.usage_status FROM gw.requests r JOIN gw.attempts a ON a.request_id=r.id WHERE r.id=?", w.Header().Get("X-Request-Id")).Scan(&row).Error; err != nil {
+					if err := db.Raw("SELECT r.status,a.outcome,r.usage_status FROM capgate.requests r JOIN capgate.attempts a ON a.request_id=r.id WHERE r.id=?", w.Header().Get("X-Request-Id")).Scan(&row).Error; err != nil {
 						t.Fatal(err)
 					}
 					want := "unknown"

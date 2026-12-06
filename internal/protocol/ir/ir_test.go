@@ -5,9 +5,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tsukisic/gateway/internal/protocol/chat"
-	"github.com/tsukisic/gateway/internal/protocol/ir"
-	"github.com/tsukisic/gateway/internal/protocol/responses"
+	"github.com/tsukisic/capgate/internal/protocol/chat"
+	"github.com/tsukisic/capgate/internal/protocol/ir"
+	"github.com/tsukisic/capgate/internal/protocol/responses"
 )
 
 func TestInterleavedToolArguments(t *testing.T) {

@@ -4,7 +4,7 @@ package upstreamslots
 import (
 	"sync"
 
-	"github.com/tsukisic/gateway/internal/config"
+	"github.com/tsukisic/capgate/internal/config"
 )
 
 type Pool map[string]chan struct{}

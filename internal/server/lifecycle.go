@@ -10,7 +10,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"github.com/tsukisic/gateway/internal/call"
+	"github.com/tsukisic/capgate/internal/call"
 )
 
 // Lifecycle owns HTTP execution contexts and tracks handlers through ledger finalization.

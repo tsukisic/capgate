@@ -83,12 +83,12 @@ export async function get<T>(path: string, signal: AbortSignal): Promise<T> {
 }
 
 async function authorizedFetch(path: string, options: RequestInit) {
-  const token = localStorage.getItem("gateway-token");
+  const token = localStorage.getItem("capgate-token");
   const headers = new Headers(options.headers);
   if (token) headers.set("Authorization", "Bearer " + token);
   const response = await fetch(path, { ...options, headers });
   if (response.status === 401) {
-    localStorage.removeItem("gateway-token");
+    localStorage.removeItem("capgate-token");
     throw new Unauthorized();
   }
   return response;

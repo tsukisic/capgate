@@ -3,7 +3,7 @@ package pg_test
 import (
 	"testing"
 
-	"github.com/tsukisic/gateway/internal/pg"
+	"github.com/tsukisic/capgate/internal/pg"
 )
 
 func TestArrayEncoding(t *testing.T) {

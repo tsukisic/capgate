@@ -17,7 +17,7 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
-	"github.com/tsukisic/gateway/internal/route"
+	"github.com/tsukisic/capgate/internal/route"
 )
 
 const (

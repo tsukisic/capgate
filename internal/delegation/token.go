@@ -13,12 +13,12 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/tsukisic/gateway/internal/entitlement"
-	"github.com/tsukisic/gateway/internal/identity"
+	"github.com/tsukisic/capgate/internal/entitlement"
+	"github.com/tsukisic/capgate/internal/identity"
 )
 
 const (
-	Issuer           = "gw"
+	Issuer           = "capgate"
 	AudienceKB       = identity.KBCallerID
 	MetadataKey      = "x-delegation"
 	HeaderOnBehalfOf = "X-On-Behalf-Of"
@@ -111,7 +111,7 @@ func (a ACL) Validate() error {
 	return nil
 }
 
-// ACLFromGrants maps gw.kb_grants rows into a three-state ACL. Missing grants
+// ACLFromGrants maps capgate.kb_grants rows into a three-state ACL. Missing grants
 // for either mode always map to deny_all, never unrestricted.
 func ACLFromGrants(grants []entitlement.Grant) ACL {
 	acl := ACL{

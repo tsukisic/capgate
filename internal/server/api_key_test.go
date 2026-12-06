@@ -17,15 +17,15 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/tsukisic/gateway/internal/call"
-	"github.com/tsukisic/gateway/internal/config"
-	"github.com/tsukisic/gateway/internal/delegation"
-	"github.com/tsukisic/gateway/internal/entitlement"
-	pb "github.com/tsukisic/gateway/internal/gen/knowledge/v1"
-	"github.com/tsukisic/gateway/internal/identity"
-	"github.com/tsukisic/gateway/internal/ledger"
-	"github.com/tsukisic/gateway/internal/pg/pgtest"
-	"github.com/tsukisic/gateway/internal/tools/kb"
+	"github.com/tsukisic/capgate/internal/call"
+	"github.com/tsukisic/capgate/internal/config"
+	"github.com/tsukisic/capgate/internal/delegation"
+	"github.com/tsukisic/capgate/internal/entitlement"
+	pb "github.com/tsukisic/capgate/internal/gen/knowledge/v1"
+	"github.com/tsukisic/capgate/internal/identity"
+	"github.com/tsukisic/capgate/internal/ledger"
+	"github.com/tsukisic/capgate/internal/pg/pgtest"
+	"github.com/tsukisic/capgate/internal/tools/kb"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -251,7 +251,7 @@ func TestAPIKeyRoutes(t *testing.T) {
 		}
 		var hash []byte
 		var prefix string
-		err := db.Raw(`SELECT key_hash, key_prefix FROM gw.api_keys WHERE id = ?`, key.ID).Row().Scan(&hash, &prefix)
+		err := db.Raw(`SELECT key_hash, key_prefix FROM capgate.api_keys WHERE id = ?`, key.ID).Row().Scan(&hash, &prefix)
 		digest := sha256.Sum256([]byte(key.Key))
 		if err != nil || !slices.Equal(hash, digest[:]) || prefix != key.Prefix {
 			t.Fatalf("stored key digest or prefix differs: %v", err)
@@ -456,7 +456,7 @@ func TestAPIKeyRoutes(t *testing.T) {
 	manage("POST", "/consumers/alice/keys", "", 404)
 	checkModels(bob.Key, "allowed-chat")
 	var version int64
-	err = db.Raw(`SELECT version FROM gw.consumers WHERE id = 'alice'`).Row().Scan(&version)
+	err = db.Raw(`SELECT version FROM capgate.consumers WHERE id = 'alice'`).Row().Scan(&version)
 	if err != nil || version != 5 {
 		t.Fatalf("disable version = %d, %v", version, err)
 	}

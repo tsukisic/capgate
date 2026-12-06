@@ -13,21 +13,21 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gateway/internal/admission"
-	"github.com/tsukisic/gateway/internal/admission/redistest"
-	"github.com/tsukisic/gateway/internal/call"
-	"github.com/tsukisic/gateway/internal/config"
-	"github.com/tsukisic/gateway/internal/identity"
-	"github.com/tsukisic/gateway/internal/ledger"
-	"github.com/tsukisic/gateway/internal/metrics"
-	"github.com/tsukisic/gateway/internal/outbox"
-	"github.com/tsukisic/gateway/internal/outbox/kafkatest"
-	"github.com/tsukisic/gateway/internal/pg/pgtest"
-	"github.com/tsukisic/gateway/internal/protocol"
-	"github.com/tsukisic/gateway/internal/reconcile"
-	"github.com/tsukisic/gateway/internal/rollup"
-	"github.com/tsukisic/gateway/internal/settle"
-	"github.com/tsukisic/gateway/internal/wallet"
+	"github.com/tsukisic/capgate/internal/admission"
+	"github.com/tsukisic/capgate/internal/admission/redistest"
+	"github.com/tsukisic/capgate/internal/call"
+	"github.com/tsukisic/capgate/internal/config"
+	"github.com/tsukisic/capgate/internal/identity"
+	"github.com/tsukisic/capgate/internal/ledger"
+	"github.com/tsukisic/capgate/internal/metrics"
+	"github.com/tsukisic/capgate/internal/outbox"
+	"github.com/tsukisic/capgate/internal/outbox/kafkatest"
+	"github.com/tsukisic/capgate/internal/pg/pgtest"
+	"github.com/tsukisic/capgate/internal/protocol"
+	"github.com/tsukisic/capgate/internal/reconcile"
+	"github.com/tsukisic/capgate/internal/rollup"
+	"github.com/tsukisic/capgate/internal/settle"
+	"github.com/tsukisic/capgate/internal/wallet"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
@@ -219,7 +219,7 @@ func TestThreeBreakpointDeterministicChaos(t *testing.T) {
 		Status string
 		Cost   *int64
 	}
-	if err := db.Raw(`SELECT status, cost FROM gw.requests WHERE id = ?`, bp1RID).Scan(&bp1Row).Error; err != nil {
+	if err := db.Raw(`SELECT status, cost FROM capgate.requests WHERE id = ?`, bp1RID).Scan(&bp1Row).Error; err != nil {
 		t.Fatal(err)
 	}
 	if bp1Row.Status != string(call.RequestAbandoned) || bp1Row.Cost == nil || *bp1Row.Cost != 0 {
@@ -255,7 +255,7 @@ func TestThreeBreakpointDeterministicChaos(t *testing.T) {
 	bp2Crash := errors.New("simulated crash after PG commit before Redis repair")
 	var failBP2 atomic.Bool
 	failBP2.Store(true)
-	const bp2Group = "gw-settler-bp2"
+	const bp2Group = "capgate-settler-bp2"
 	settlerBP2, err := settle.New(db, adm, settle.Config{
 		Kafka:        cfg.Kafka,
 		Group:        bp2Group,
@@ -320,7 +320,7 @@ func TestThreeBreakpointDeterministicChaos(t *testing.T) {
 		t.Fatalf("BP2 recovery PollOnce failed: %v", retryErr)
 	}
 	var bp2Entries int64
-	if err := db.Raw(`SELECT count(*) FROM gw.wallet_entries WHERE request_id = ?`, bp2RID).Scan(&bp2Entries).Error; err != nil || bp2Entries != 1 {
+	if err := db.Raw(`SELECT count(*) FROM capgate.wallet_entries WHERE request_id = ?`, bp2RID).Scan(&bp2Entries).Error; err != nil || bp2Entries != 1 {
 		t.Fatalf("BP2 wallet_entries count=%d (want 1), err=%v", bp2Entries, err)
 	}
 	if bal, sum, ok, err := wallet.VerifyInvariant(ctx, db, "alice"); err != nil || !ok || bal != 4750 || sum != 4750 {
@@ -368,8 +368,8 @@ func TestThreeBreakpointDeterministicChaos(t *testing.T) {
 	_, _ = settlerBP2.PollOnce(retryCtx2)
 	retryCancel2()
 
-	// === Breakpoint #3: Crash after DLQ persisted (acks=all + gw.dlq_messages), before source offset commit ===
-	const bp3Group = "gw-settler-bp3-chaos"
+	// === Breakpoint #3: Crash after DLQ persisted (acks=all + capgate.dlq_messages), before source offset commit ===
+	const bp3Group = "capgate-settler-bp3-chaos"
 	badRec := &kgo.Record{Topic: "usage.bp3.v1", Key: []byte("bad"), Value: []byte("{corrupt-json")}
 	goodPayload, _ := json.Marshal(outbox.UsageEvent{
 		EventID:    "evt-bp3-good",
@@ -428,7 +428,7 @@ func TestThreeBreakpointDeterministicChaos(t *testing.T) {
 
 	// At BP3: DLQ row exists (count=1), source offset NOT committed (prefix stopped at offset 0).
 	var dlqCount int64
-	if err := db.Raw(`SELECT count(*) FROM gw.dlq_messages WHERE dlq_topic = 'usage.bp3.v1.dlq'`).Scan(&dlqCount).Error; err != nil || dlqCount != 1 {
+	if err := db.Raw(`SELECT count(*) FROM capgate.dlq_messages WHERE dlq_topic = 'usage.bp3.v1.dlq'`).Scan(&dlqCount).Error; err != nil || dlqCount != 1 {
 		t.Fatalf("BP3 dlq count=%d (want 1), err=%v", dlqCount, err)
 	}
 	offsBP3, err := kadmCl.FetchOffsets(ctx, bp3Group)
@@ -447,7 +447,7 @@ func TestThreeBreakpointDeterministicChaos(t *testing.T) {
 	if retryBP3Err != nil && !errors.Is(retryBP3Err, context.DeadlineExceeded) {
 		t.Fatalf("BP3 retry failed: %v", retryBP3Err)
 	}
-	if err := db.Raw(`SELECT count(*) FROM gw.dlq_messages WHERE dlq_topic = 'usage.bp3.v1.dlq'`).Scan(&dlqCount).Error; err != nil || dlqCount != 1 {
+	if err := db.Raw(`SELECT count(*) FROM capgate.dlq_messages WHERE dlq_topic = 'usage.bp3.v1.dlq'`).Scan(&dlqCount).Error; err != nil || dlqCount != 1 {
 		t.Fatalf("BP3 dlq count after replay=%d (want 1), err=%v", dlqCount, err)
 	}
 	offsBP3, _ = kadmCl.FetchOffsets(ctx, bp3Group)
@@ -545,12 +545,12 @@ func TestKafkaOutageRecoveryAndColdLoadOverdraftProtection(t *testing.T) {
 	}
 	defer prod.Close()
 	relay := outbox.NewRelay(db, prod, outbox.RelayConfig{Interval: 50 * time.Millisecond, BatchSize: 50, ProduceTimeout: 2 * time.Second}, log)
-	settler, err := settle.New(db, admitter, settle.Config{Kafka: cfg.Kafka, Group: "gw-settler-outage", BatchSize: 50, RetryBackoff: 100 * time.Millisecond}, log)
+	settler, err := settle.New(db, admitter, settle.Config{Kafka: cfg.Kafka, Group: "capgate-settler-outage", BatchSize: 50, RetryBackoff: 100 * time.Millisecond}, log)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer settler.Close()
-	aggregator, err := rollup.New(db, rollup.Config{Kafka: cfg.Kafka, Group: "gw-rollup-outage", BatchSize: 50, RetryBackoff: 100 * time.Millisecond}, log)
+	aggregator, err := rollup.New(db, rollup.Config{Kafka: cfg.Kafka, Group: "capgate-rollup-outage", BatchSize: 50, RetryBackoff: 100 * time.Millisecond}, log)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -631,7 +631,7 @@ func TestKafkaOutageRecoveryAndColdLoadOverdraftProtection(t *testing.T) {
 		t.Fatalf("final reconcile report not clean: %+v", finalRep)
 	}
 	var chargeCount int64
-	if err := db.Raw(`SELECT count(*) FROM gw.wallet_entries WHERE consumer_id = 'alice' AND kind = 'charge'`).Scan(&chargeCount).Error; err != nil || chargeCount != 4 {
+	if err := db.Raw(`SELECT count(*) FROM capgate.wallet_entries WHERE consumer_id = 'alice' AND kind = 'charge'`).Scan(&chargeCount).Error; err != nil || chargeCount != 4 {
 		t.Fatalf("charge entries=%d (want 4), err=%v", chargeCount, err)
 	}
 	if bal, sum, ok, err := wallet.VerifyInvariant(ctx, db, "alice"); err != nil || !ok || bal != 0 || sum != 0 {

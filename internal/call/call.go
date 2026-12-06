@@ -5,7 +5,7 @@ import (
 	"errors"
 	"time"
 
-	"github.com/tsukisic/gateway/internal/protocol"
+	"github.com/tsukisic/capgate/internal/protocol"
 )
 
 var (
