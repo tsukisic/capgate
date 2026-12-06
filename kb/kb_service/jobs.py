@@ -57,20 +57,23 @@ class Jobs:
             if job is None:
                 return None
             if job.tries >= MAX_ATTEMPTS:
-                await mark_failed(db, job, "worker lease expired on final attempt")
+                await transition_states(
+                    db,
+                    job,
+                    job_state="failed",
+                    version_status="failed",
+                    error="worker lease expired on final attempt",
+                    set_scanned_page_count=True,
+                )
                 return None
 
-            await db.execute(
-                """
-                UPDATE kb.ingest_jobs SET state = 'running', tries = tries + 1,
-                    lease_until = clock_timestamp() + make_interval(secs => %s), last_error = NULL
-                WHERE id = %s
-                """,
-                (LEASE_SECONDS, job.id),
-            )
-            await db.execute(
-                "UPDATE kb.document_versions SET status = 'indexing', error = NULL WHERE id = %s",
-                (job.version_id,),
+            await transition_states(
+                db,
+                job,
+                job_state="running",
+                version_status="indexing",
+                increment_tries=True,
+                lease_seconds=LEASE_SECONDS,
             )
             return replace(job, tries=job.tries + 1)
 
@@ -151,30 +154,9 @@ class Jobs:
                 """,
                 (model, scanned_page_count, job.version_id),
             )
-            if job.seq > published_seq:
-                await db.execute(
-                    """
-                    UPDATE kb.documents
-                    SET active_version_id = %s,
-                        published_seq = %s,
-                        tags = COALESCE(%s::text[], tags),
-                        deleted_at = CASE
-                            WHEN deleted_at IS NOT NULL
-                                 AND (%s::timestamptz IS NULL OR deleted_at <= %s::timestamptz)
-                            THEN NULL
-                            ELSE deleted_at
-                        END
-                    WHERE id = %s
-                    """,
-                    (
-                        job.version_id,
-                        job.seq,
-                        job.pending_tags,
-                        job.version_created_at,
-                        job.version_created_at,
-                        job.document_id,
-                    ),
-                )
+            await advance_document_fence(
+                db, job, published_seq, active_version_id=job.version_id
+            )
             await mark_done(db, job)
 
     async def fail(
@@ -192,21 +174,25 @@ class Jobs:
             if not await lock_attempt(db, job):
                 return
             if not retryable or job.tries >= MAX_ATTEMPTS:
-                await mark_failed(db, job, error, scanned_page_count=scanned_page_count)
+                await transition_states(
+                    db,
+                    job,
+                    job_state="failed",
+                    version_status="failed",
+                    error=error,
+                    scanned_page_count=scanned_page_count,
+                    set_scanned_page_count=True,
+                )
                 return
 
             delay = max(2 ** (job.tries - 1), retry_after)
-            await db.execute(
-                """
-                UPDATE kb.ingest_jobs SET state = 'pending', lease_until = NULL, last_error = %s,
-                    next_run_at = clock_timestamp() + make_interval(secs => %s)
-                WHERE id = %s
-                """,
-                (error, delay, job.id),
-            )
-            await db.execute(
-                "UPDATE kb.document_versions SET status = 'pending', error = %s WHERE id = %s",
-                (error, job.version_id),
+            await transition_states(
+                db,
+                job,
+                job_state="pending",
+                version_status="pending",
+                error=error,
+                retry_delay_seconds=delay,
             )
 
 
@@ -248,6 +234,81 @@ async def lock_document(db, document_id: str):
     return published_seq, (bytes(digest), source_type)
 
 
+async def transition_states(
+    db,
+    job: Job,
+    *,
+    job_state: str,
+    version_status: str,
+    error: str | None = None,
+    increment_tries: bool = False,
+    lease_seconds: int | None = None,
+    retry_delay_seconds: float | None = None,
+    scanned_page_count: int | None = None,
+    set_scanned_page_count: bool = False,
+) -> None:
+    """Atomically synchronize kb.ingest_jobs.state and kb.document_versions.status."""
+    job_sets = ["state = %s", "last_error = %s"]
+    job_params: list = [job_state, error]
+    if increment_tries:
+        job_sets.append("tries = tries + 1")
+    if lease_seconds is not None:
+        job_sets.append("lease_until = clock_timestamp() + make_interval(secs => %s)")
+        job_params.append(lease_seconds)
+    else:
+        job_sets.append("lease_until = NULL")
+    if retry_delay_seconds is not None:
+        job_sets.append("next_run_at = clock_timestamp() + make_interval(secs => %s)")
+        job_params.append(retry_delay_seconds)
+    job_params.append(job.id)
+    await db.execute(
+        f"UPDATE kb.ingest_jobs SET {', '.join(job_sets)} WHERE id = %s",
+        tuple(job_params),
+    )
+
+    if set_scanned_page_count:
+        await db.execute(
+            "UPDATE kb.document_versions SET status = %s, error = %s, scanned_page_count = %s WHERE id = %s",
+            (version_status, error, scanned_page_count, job.version_id),
+        )
+    else:
+        await db.execute(
+            "UPDATE kb.document_versions SET status = %s, error = %s WHERE id = %s",
+            (version_status, error, job.version_id),
+        )
+
+
+async def advance_document_fence(
+    db, job: Job, published_seq: int, *, active_version_id: str | None = None
+) -> None:
+    """Advance kb.documents publication fence (and optional active_version_id) only when job.seq > published_seq."""
+    if job.seq <= published_seq:
+        return
+    await db.execute(
+        """
+        UPDATE kb.documents
+        SET active_version_id = COALESCE(%s::text, active_version_id),
+            published_seq = %s,
+            tags = COALESCE(%s::text[], tags),
+            deleted_at = CASE
+                WHEN deleted_at IS NOT NULL
+                     AND (%s::timestamptz IS NULL OR deleted_at <= %s::timestamptz)
+                THEN NULL
+                ELSE deleted_at
+            END
+        WHERE id = %s
+        """,
+        (
+            active_version_id,
+            job.seq,
+            job.pending_tags,
+            job.version_created_at,
+            job.version_created_at,
+            job.document_id,
+        ),
+    )
+
+
 async def mark_done(db, job: Job) -> None:
     await db.execute(
         "UPDATE kb.ingest_jobs SET state = 'done', lease_until = NULL, last_error = NULL WHERE id = %s",
@@ -263,42 +324,5 @@ async def mark_skipped(db, job: Job, published_seq: int) -> None:
         "UPDATE kb.document_versions SET status = 'skipped' WHERE id = %s",
         (job.version_id,),
     )
-    if job.seq > published_seq:
-        await db.execute(
-            """
-            UPDATE kb.documents
-            SET published_seq = %s,
-                tags = COALESCE(%s::text[], tags),
-                deleted_at = CASE
-                    WHEN deleted_at IS NOT NULL
-                         AND (%s::timestamptz IS NULL OR deleted_at <= %s::timestamptz)
-                    THEN NULL
-                    ELSE deleted_at
-                END
-            WHERE id = %s
-            """,
-            (
-                job.seq,
-                job.pending_tags,
-                job.version_created_at,
-                job.version_created_at,
-                job.document_id,
-            ),
-        )
+    await advance_document_fence(db, job, published_seq)
     await mark_done(db, job)
-
-
-async def mark_failed(
-    db, job: Job, error: str, *, scanned_page_count: int | None = None
-) -> None:
-    await db.execute(
-        """
-        UPDATE kb.document_versions
-        SET status = 'failed', error = %s, scanned_page_count = %s WHERE id = %s
-        """,
-        (error, scanned_page_count, job.version_id),
-    )
-    await db.execute(
-        "UPDATE kb.ingest_jobs SET state = 'failed', lease_until = NULL, last_error = %s WHERE id = %s",
-        (error, job.id),
-    )

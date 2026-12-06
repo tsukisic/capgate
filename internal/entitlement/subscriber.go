@@ -85,65 +85,94 @@ func AdvanceWatermark(ctx context.Context, rdb *redis.Client, ev Event, wmTTL ti
 	}, nil
 }
 
-func validateEntitlementEvent(ev Event) error {
+type eventRule struct {
+	scopeKind     string
+	evictEntCache bool
+	includeKey    bool
+}
+
+var eventRules = map[string]eventRule{
+	ActionPlanUpdated:      {scopeKind: identity.WatermarkScopePlan},
+	ActionConsumerDisabled: {scopeKind: identity.WatermarkScopeConsumer, evictEntCache: true},
+	ActionKeyRevoked:       {scopeKind: identity.WatermarkScopeConsumer, evictEntCache: true, includeKey: true},
+	ActionGrantAdded:       {scopeKind: identity.WatermarkScopeConsumer, evictEntCache: true},
+	ActionGrantDeleted:     {scopeKind: identity.WatermarkScopeConsumer, evictEntCache: true},
+}
+
+type eventTarget struct {
+	scopeKind string
+	scopeID   string
+	wmKey     string
+	applyEnt  bool
+	applyKey  bool
+}
+
+func resolveEventTargets(ev Event) (targets []eventTarget, cacheKeys []string, err error) {
 	if ev.Epoch <= 0 {
-		return errors.New("epoch must be positive")
+		return nil, nil, errors.New("epoch must be positive")
 	}
 	if ev.ScopeID == "" {
-		return errors.New("scope_id is required")
+		return nil, nil, errors.New("scope_id is required")
 	}
-	switch ev.ScopeKind {
-	case ScopeConsumer, ScopePlan:
-	default:
-		return fmt.Errorf("unknown scope_kind %q", ev.ScopeKind)
+	if ev.ScopeKind != ScopeConsumer && ev.ScopeKind != ScopePlan {
+		return nil, nil, fmt.Errorf("unknown scope_kind %q", ev.ScopeKind)
 	}
-	switch ev.Action {
-	case ActionPlanUpdated,
-		ActionConsumerDisabled,
-		ActionKeyRevoked,
-		ActionGrantAdded,
-		ActionGrantDeleted:
-		return nil
-	default:
-		return fmt.Errorf("unknown action %q", ev.Action)
+	rule, ok := eventRules[ev.Action]
+	if !ok {
+		return nil, nil, fmt.Errorf("unknown action %q", ev.Action)
 	}
+
+	var id, wmKey string
+	if rule.scopeKind == identity.WatermarkScopePlan {
+		id = ev.PlanID
+		if id == "" {
+			id = ev.ScopeID
+		}
+		wmKey = identity.PlanWatermarkKey(id)
+	} else {
+		id = ev.ConsumerID
+		if id == "" {
+			id = ev.ScopeID
+		}
+		wmKey = identity.ConsumerWatermarkKey(id)
+	}
+	targets = append(targets, eventTarget{
+		scopeKind: rule.scopeKind,
+		scopeID:   id,
+		wmKey:     wmKey,
+		applyEnt:  true,
+		applyKey:  true,
+	})
+	if rule.evictEntCache {
+		cacheKeys = append(cacheKeys, CacheKey(id))
+	}
+	if rule.includeKey && ev.KeyHash != "" {
+		targets = append(targets, eventTarget{
+			scopeKind: identity.WatermarkScopeKey,
+			scopeID:   ev.KeyHash,
+			wmKey:     identity.KeyWatermarkKey(ev.KeyHash),
+			applyKey:  true,
+		})
+		cacheKeys = append(cacheKeys, identity.KeyCacheKey(ev.KeyHash))
+	}
+	return targets, cacheKeys, nil
+}
+
+func validateEntitlementEvent(ev Event) error {
+	_, _, err := resolveEventTargets(ev)
+	return err
 }
 
 func eventRedisKeys(ev Event) (wmKeys []string, cacheKeys []string, err error) {
-	if err := validateEntitlementEvent(ev); err != nil {
+	targets, cacheKeys, err := resolveEventTargets(ev)
+	if err != nil {
 		return nil, nil, err
 	}
-	switch ev.Action {
-	case ActionPlanUpdated:
-		planID := ev.PlanID
-		if planID == "" {
-			planID = ev.ScopeID
-		}
-		return []string{identity.PlanWatermarkKey(planID)}, nil, nil
-
-	case ActionKeyRevoked:
-		cid := ev.ConsumerID
-		if cid == "" {
-			cid = ev.ScopeID
-		}
-		wmKeys = append(wmKeys, identity.ConsumerWatermarkKey(cid))
-		cacheKeys = append(cacheKeys, CacheKey(cid))
-		if ev.KeyHash != "" {
-			wmKeys = append(wmKeys, identity.KeyWatermarkKey(ev.KeyHash))
-			cacheKeys = append(cacheKeys, identity.KeyCacheKey(ev.KeyHash))
-		}
-		return wmKeys, cacheKeys, nil
-
-	case ActionConsumerDisabled,
-		ActionGrantAdded,
-		ActionGrantDeleted:
-		cid := ev.ConsumerID
-		if cid == "" {
-			cid = ev.ScopeID
-		}
-		return []string{identity.ConsumerWatermarkKey(cid)}, []string{CacheKey(cid)}, nil
+	wmKeys = make([]string, len(targets))
+	for i, t := range targets {
+		wmKeys[i] = t.wmKey
 	}
-	return nil, nil, fmt.Errorf("unsupported action %q", ev.Action)
+	return wmKeys, cacheKeys, nil
 }
 
 // SubscriberConfig configures a gateway instance's independent entitlement.v1 consumer.
@@ -327,46 +356,16 @@ func (s *Subscriber) ApplyEvent(ctx context.Context, ev Event) error {
 }
 
 func (s *Subscriber) applyLocal(ev Event) bool {
+	targets, _, err := resolveEventTargets(ev)
+	if err != nil {
+		return false
+	}
 	var advanced bool
-	switch ev.Action {
-	case ActionPlanUpdated:
-		planID := ev.PlanID
-		if planID == "" {
-			planID = ev.ScopeID
-		}
-		if s.entCache != nil && s.entCache.AdvanceLocalWatermark(identity.WatermarkScopePlan, planID, ev.Epoch) {
+	for _, t := range targets {
+		if t.applyEnt && s.entCache != nil && s.entCache.AdvanceLocalWatermark(t.scopeKind, t.scopeID, ev.Epoch) {
 			advanced = true
 		}
-		if s.keyCache != nil && s.keyCache.AdvanceLocalWatermark(identity.WatermarkScopePlan, planID, ev.Epoch) {
-			advanced = true
-		}
-	case ActionKeyRevoked:
-		cid := ev.ConsumerID
-		if cid == "" {
-			cid = ev.ScopeID
-		}
-		if s.entCache != nil && s.entCache.AdvanceLocalWatermark(identity.WatermarkScopeConsumer, cid, ev.Epoch) {
-			advanced = true
-		}
-		if s.keyCache != nil {
-			if s.keyCache.AdvanceLocalWatermark(identity.WatermarkScopeConsumer, cid, ev.Epoch) {
-				advanced = true
-			}
-			if ev.KeyHash != "" && s.keyCache.AdvanceLocalWatermark(identity.WatermarkScopeKey, ev.KeyHash, ev.Epoch) {
-				advanced = true
-			}
-		}
-	case ActionConsumerDisabled,
-		ActionGrantAdded,
-		ActionGrantDeleted:
-		cid := ev.ConsumerID
-		if cid == "" {
-			cid = ev.ScopeID
-		}
-		if s.entCache != nil && s.entCache.AdvanceLocalWatermark(identity.WatermarkScopeConsumer, cid, ev.Epoch) {
-			advanced = true
-		}
-		if s.keyCache != nil && s.keyCache.AdvanceLocalWatermark(identity.WatermarkScopeConsumer, cid, ev.Epoch) {
+		if t.applyKey && s.keyCache != nil && s.keyCache.AdvanceLocalWatermark(t.scopeKind, t.scopeID, ev.Epoch) {
 			advanced = true
 		}
 	}

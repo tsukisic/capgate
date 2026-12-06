@@ -27,6 +27,78 @@ const (
 	responseIncomplete responseStatus = "incomplete"
 )
 
+const (
+	eventResponseCreated         = "response.created"
+	eventResponseInProgress      = "response.in_progress"
+	eventResponseCompleted       = "response.completed"
+	eventResponseIncomplete      = "response.incomplete"
+	eventResponseFailed          = "response.failed"
+	eventOutputItemAdded         = "response.output_item.added"
+	eventOutputItemDone          = "response.output_item.done"
+	eventContentPartAdded        = "response.content_part.added"
+	eventContentPartDone         = "response.content_part.done"
+	eventOutputTextDelta         = "response.output_text.delta"
+	eventOutputTextDone          = "response.output_text.done"
+	eventReasoningPartAdded      = "response.reasoning_summary_part.added"
+	eventReasoningPartDone       = "response.reasoning_summary_part.done"
+	eventReasoningSummaryDelta   = "response.reasoning_summary_text.delta"
+	eventReasoningSummaryDone    = "response.reasoning_summary_text.done"
+	eventReasoningTextDelta      = "response.reasoning_text.delta"
+	eventFunctionArgsDelta       = "response.function_call_arguments.delta"
+	eventFunctionArgsDone        = "response.function_call_arguments.done"
+	eventCustomToolInputDelta    = "response.custom_tool_call_input.delta"
+	eventCustomToolInputDone     = "response.custom_tool_call_input.done"
+)
+
+type itemEvents struct {
+	partAdded string
+	delta     string
+	done      string
+	partDone  string
+}
+
+var itemEventTable = map[itemKind]itemEvents{
+	itemMessage: {
+		partAdded: eventContentPartAdded,
+		delta:     eventOutputTextDelta,
+		done:      eventOutputTextDone,
+		partDone:  eventContentPartDone,
+	},
+	itemReasoning: {
+		partAdded: eventReasoningPartAdded,
+		delta:     eventReasoningSummaryDelta,
+		done:      eventReasoningSummaryDone,
+		partDone:  eventReasoningPartDone,
+	},
+	itemFunction: {
+		delta: eventFunctionArgsDelta,
+		done:  eventFunctionArgsDone,
+	},
+	itemCustom: {
+		delta: eventCustomToolInputDelta,
+		done:  eventCustomToolInputDone,
+	},
+}
+
+type itemState uint8
+
+const (
+	itemOpen itemState = iota
+	itemCompleted
+	itemIncomplete
+)
+
+func (s itemState) wireStatus() responseStatus {
+	switch s {
+	case itemCompleted:
+		return responseCompleted
+	case itemIncomplete:
+		return responseIncomplete
+	default:
+		return responseInProgress
+	}
+}
+
 type incompleteDetails struct {
 	Reason string `json:"reason"`
 }
@@ -169,28 +241,18 @@ type partEvent struct {
 }
 
 type outputItem struct {
-	kind   itemKind
-	id     string
-	index  int
-	callID string
-	name   string
-	text   strings.Builder
-	closed bool
-	// incomplete marks a custom tool call whose arguments did not form a complete {"input": ...} object,
-	// as when the upstream stops at its output-token limit mid-call.
-	incomplete  bool
+	kind        itemKind
+	id          string
+	index       int
+	callID      string
+	name        string
+	text        strings.Builder
+	state       itemState
 	customInput string
 }
 
 func (it *outputItem) wire() outputWire {
-	status := responseInProgress
-	if it.closed {
-		status = responseCompleted
-	}
-	if it.incomplete {
-		status = responseIncomplete
-	}
-	base := itemBase{ID: it.id, Type: it.kind, Status: status}
+	base := itemBase{ID: it.id, Type: it.kind, Status: it.state.wireStatus()}
 	switch it.kind {
 	case itemMessage:
 		return messageItem{itemBase: base, Role: "assistant", Content: []outputText{it.textPart()}}
@@ -211,6 +273,13 @@ func (it *outputItem) summaryPart() summaryText {
 	return summaryText{Type: "summary_text", Text: it.text.String()}
 }
 
+func (it *outputItem) part() partWire {
+	if it.kind == itemReasoning {
+		return it.summaryPart()
+	}
+	return it.textPart()
+}
+
 func (it *outputItem) location() contentLocation {
 	loc := contentLocation{ItemID: it.id, Index: it.index}
 	zero := 0
@@ -227,14 +296,15 @@ func (it *outputItem) location() contentLocation {
 // becomes an incomplete item with empty input, so the response still reaches the client.
 func (it *outputItem) finish() {
 	if it.kind == itemCustom {
-		var args customArguments
-		if err := json.Unmarshal([]byte(it.text.String()), &args); err != nil {
-			it.incomplete = true
+		if input, ok := decodeCustomInput(it.text.String()); ok {
+			it.customInput = input
+			it.state = itemCompleted
 		} else {
-			it.customInput = args.Input
+			it.state = itemIncomplete
 		}
+		return
 	}
-	it.closed = true
+	it.state = itemCompleted
 }
 
 type Encoder struct {
@@ -308,12 +378,9 @@ func (e *Encoder) response(status responseStatus, usage *ir.Usage) responseWire 
 func (e *Encoder) open(kind itemKind, callID, name string) *outputItem {
 	it := &outputItem{kind: kind, index: len(e.items), id: fmt.Sprintf("%s_item_%d", e.id, len(e.items)), callID: callID, name: name}
 	e.items = append(e.items, it)
-	e.send("response.output_item.added", &itemEvent{Index: it.index, Item: it.wire()})
-	switch kind {
-	case itemMessage:
-		e.send("response.content_part.added", &partEvent{contentLocation: it.location(), Part: it.textPart()})
-	case itemReasoning:
-		e.send("response.reasoning_summary_part.added", &partEvent{contentLocation: it.location(), Part: it.summaryPart()})
+	e.send(eventOutputItemAdded, &itemEvent{Index: it.index, Item: it.wire()})
+	if evs := itemEventTable[kind]; evs.partAdded != "" {
+		e.send(evs.partAdded, &partEvent{contentLocation: it.location(), Part: it.part()})
 	}
 	return it
 }
@@ -321,45 +388,36 @@ func (e *Encoder) open(kind itemKind, callID, name string) *outputItem {
 // appendText emits the delta event for the open text, reasoning or function item.
 func (e *Encoder) appendText(it *outputItem, text string) {
 	it.text.WriteString(text)
-	kind := "response.function_call_arguments.delta"
-	switch it.kind {
-	case itemMessage:
-		kind = "response.output_text.delta"
-	case itemReasoning:
-		kind = "response.reasoning_summary_text.delta"
-	}
-	e.send(kind, &deltaEvent{contentLocation: it.location(), Delta: text})
+	e.send(itemEventTable[it.kind].delta, &deltaEvent{contentLocation: it.location(), Delta: text})
 }
 
 // close emits text/arguments.done, part.done when applicable, and output_item.done.
 func (e *Encoder) close(it *outputItem) {
-	if it == nil || it.closed {
+	if it == nil || it.state != itemOpen {
 		return
 	}
 	it.finish()
 	loc := it.location()
+	evs := itemEventTable[it.kind]
 	switch it.kind {
-	case itemMessage:
-		e.send("response.output_text.done", &textDoneEvent{contentLocation: loc, Text: it.text.String()})
-		e.send("response.content_part.done", &partEvent{contentLocation: loc, Part: it.textPart()})
-	case itemReasoning:
-		e.send("response.reasoning_summary_text.done", &textDoneEvent{contentLocation: loc, Text: it.text.String()})
-		e.send("response.reasoning_summary_part.done", &partEvent{contentLocation: loc, Part: it.summaryPart()})
+	case itemMessage, itemReasoning:
+		e.send(evs.done, &textDoneEvent{contentLocation: loc, Text: it.text.String()})
+		e.send(evs.partDone, &partEvent{contentLocation: loc, Part: it.part()})
 	case itemFunction:
-		e.send("response.function_call_arguments.done", &argumentsDoneEvent{contentLocation: loc, Arguments: it.text.String()})
+		e.send(evs.done, &argumentsDoneEvent{contentLocation: loc, Arguments: it.text.String()})
 	case itemCustom:
-		e.send("response.custom_tool_call_input.delta", &deltaEvent{contentLocation: loc, Delta: it.customInput})
-		e.send("response.custom_tool_call_input.done", &customDoneEvent{contentLocation: loc, Input: it.customInput})
+		e.send(evs.delta, &deltaEvent{contentLocation: loc, Delta: it.customInput})
+		e.send(evs.done, &customDoneEvent{contentLocation: loc, Input: it.customInput})
 	}
-	e.send("response.output_item.done", &itemEvent{Index: it.index, Item: it.wire()})
+	e.send(eventOutputItemDone, &itemEvent{Index: it.index, Item: it.wire()})
 }
 
 // Encode emits response creation and content deltas; tools remain open for interleaved arguments.
 func (e *Encoder) Encode(ev ir.Event) error {
 	if !e.started {
 		e.started = true
-		e.send("response.created", &responseEvent{Response: e.response(responseInProgress, nil)})
-		e.send("response.in_progress", &responseEvent{Response: e.response(responseInProgress, nil)})
+		e.send(eventResponseCreated, &responseEvent{Response: e.response(responseInProgress, nil)})
+		e.send(eventResponseInProgress, &responseEvent{Response: e.response(responseInProgress, nil)})
 	}
 	e.collector.Add(ev)
 	switch ev.Kind {
@@ -407,13 +465,6 @@ func (e *Encoder) Close() error {
 	r.Incomplete = details
 	e.send("response."+string(status), &responseEvent{Response: r})
 	return e.err
-}
-
-func toolKind(name string, custom map[string]bool) itemKind {
-	if custom[name] {
-		return itemCustom
-	}
-	return itemFunction
 }
 
 func EncodeResult(result ir.Result, requestID, model string, created int64, custom map[string]bool) ([]byte, error) {

@@ -207,37 +207,7 @@ func addKnowledgeTool[In any](tools knowledgeTools, server *mcp.Server, tool *mc
 
 func (tools knowledgeTools) toolError(ctx context.Context, err error) error {
 	rpc := status.Convert(err)
-	var state call.RequestStatus
-	var message string
-	switch rpc.Code() {
-	case codes.InvalidArgument:
-		state, message = call.RequestRejected, "Check the tool arguments: "+rpc.Message()
-	case codes.Unauthenticated:
-		state, message = call.RequestRejected, "Authentication failed: "+rpc.Message()
-	case codes.PermissionDenied:
-		state, message = call.RequestRejected, "Permission denied: "+rpc.Message()
-	case codes.ResourceExhausted:
-		state, message = call.RequestRejected, rpc.Message()
-	case codes.NotFound:
-		state = call.RequestRejected
-		if toolNameFromContext(ctx) == getJobStatus {
-			message = "Job not found. Check the job_id returned by save_knowledge."
-		} else {
-			message = "Document not found. Use list_knowledge to find an available path."
-		}
-	case codes.FailedPrecondition:
-		state, message = call.RequestRejected, rpc.Message()
-	case codes.Canceled:
-		state, message = call.RequestClientCanceled, "Knowledge tool call canceled. Invoke the tool again if needed."
-	case codes.DeadlineExceeded:
-		state, message = call.RequestUpstreamFailed, "Knowledge service timed out. Retry, or narrow the scope or input."
-	case codes.Unavailable:
-		state, message = call.RequestUpstreamFailed, "Knowledge service is unavailable. Retry shortly or check the gateway's knowledge service configuration."
-	case codes.Unimplemented:
-		state, message = call.RequestUpstreamFailed, "The knowledge service does not implement this tool's RPC. Check the deployed knowledge service version."
-	default:
-		state, message = call.RequestUpstreamFailed, "Knowledge tool failed. Check the gateway logs using X-Request-Id."
-	}
+	state, message := mcpGRPCError(ctx, rpc)
 	ctx.Value(toolFailureKey{}).(*toolFailure).state = state
 	if state == call.RequestUpstreamFailed {
 		tools.log.Warn("knowledge tool failed", "request_id", requestid.FromContext(ctx), "grpc_code", rpc.Code().String())

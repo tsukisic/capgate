@@ -25,83 +25,56 @@ HEALTH_SERVICE_PREFIX = (
 )
 
 
+_RPC_HANDLER_SPECS = {
+    (False, False): ("unary_unary", grpc.unary_unary_rpc_method_handler),
+    (True, False): ("stream_unary", grpc.stream_unary_rpc_method_handler),
+    (False, True): ("unary_stream", grpc.unary_stream_rpc_method_handler),
+    (True, True): ("stream_stream", grpc.stream_stream_rpc_method_handler),
+}
+
+
 def _reject_handler(handler, code: grpc.StatusCode, detail: str):
     async def reject(_request, context):
         await context.abort(code, detail)
 
-    factory = {
-        (False, False): grpc.unary_unary_rpc_method_handler,
-        (True, False): grpc.stream_unary_rpc_method_handler,
-        (False, True): grpc.unary_stream_rpc_method_handler,
-        (True, True): grpc.stream_stream_rpc_method_handler,
-    }[handler.request_streaming, handler.response_streaming]
+    _, factory = _RPC_HANDLER_SPECS[
+        (handler.request_streaming, handler.response_streaming)
+    ]
     return factory(reject)
 
 
 def _bind_auth_handler(handler, auth_ctx: AuthContext):
-    # Bind the ContextVar inside the invoked RPC handler coroutine rather than
-    # intercept_service so grpc.aio unary and client-streaming tasks never lose it.
-    if not handler.request_streaming and not handler.response_streaming:
-        inner = handler.unary_unary
+    # Bind the ContextVar inside the invoked RPC handler coroutine/async generator
+    # rather than intercept_service so grpc.aio tasks never lose or leak it.
+    attr, factory = _RPC_HANDLER_SPECS[
+        (handler.request_streaming, handler.response_streaming)
+    ]
+    inner = getattr(handler, attr)
 
-        async def unary_unary(request, context):
+    if handler.response_streaming:
+
+        async def wrapped_stream(request_or_iter, context):
             token = set_current_auth(auth_ctx)
             try:
-                return await inner(request, context)
-            finally:
-                reset_current_auth(token)
-
-        return grpc.unary_unary_rpc_method_handler(
-            unary_unary,
-            request_deserializer=handler.request_deserializer,
-            response_serializer=handler.response_serializer,
-        )
-
-    if handler.request_streaming and not handler.response_streaming:
-        inner = handler.stream_unary
-
-        async def stream_unary(request_iterator, context):
-            token = set_current_auth(auth_ctx)
-            try:
-                return await inner(request_iterator, context)
-            finally:
-                reset_current_auth(token)
-
-        return grpc.stream_unary_rpc_method_handler(
-            stream_unary,
-            request_deserializer=handler.request_deserializer,
-            response_serializer=handler.response_serializer,
-        )
-
-    if not handler.request_streaming and handler.response_streaming:
-        inner = handler.unary_stream
-
-        async def unary_stream(request, context):
-            token = set_current_auth(auth_ctx)
-            try:
-                async for item in inner(request, context):
+                async for item in inner(request_or_iter, context):
                     yield item
             finally:
                 reset_current_auth(token)
 
-        return grpc.unary_stream_rpc_method_handler(
-            unary_stream,
-            request_deserializer=handler.request_deserializer,
-            response_serializer=handler.response_serializer,
-        )
+        wrapped = wrapped_stream
+    else:
 
-    inner = handler.stream_stream
+        async def wrapped_unary(request_or_iter, context):
+            token = set_current_auth(auth_ctx)
+            try:
+                return await inner(request_or_iter, context)
+            finally:
+                reset_current_auth(token)
 
-    async def stream_stream(request_iterator, context):
-        token = set_current_auth(auth_ctx)
-        try:
-            async for item in inner(request_iterator, context):
-                yield item
-        finally:
-            reset_current_auth(token)
+        wrapped = wrapped_unary
 
-    return grpc.stream_stream_rpc_method_handler(
-        stream_stream,
+    return factory(
+        wrapped,
         request_deserializer=handler.request_deserializer,
         response_serializer=handler.response_serializer,
     )
@@ -144,28 +117,7 @@ class ServiceTokenInterceptor(grpc.aio.ServerInterceptor):
             for key, value in call.invocation_metadata
             if key == DELEGATION_METADATA_KEY
         ]
-        if self.auth_mode == AUTH_MODE_API_KEY:
-            if (
-                self.verifier is None
-                or len(delegations) != 1
-                or not isinstance(delegations[0], str)
-            ):
-                return _reject_handler(
-                    handler,
-                    grpc.StatusCode.UNAUTHENTICATED,
-                    "invalid delegation token",
-                )
-            try:
-                auth_ctx = self.verifier.verify(delegations[0])
-            except InvalidDelegationToken:
-                return _reject_handler(
-                    handler,
-                    grpc.StatusCode.UNAUTHENTICATED,
-                    "invalid delegation token",
-                )
-            return _bind_auth_handler(handler, auth_ctx)
-
-        if not delegations:
+        if self.auth_mode != AUTH_MODE_API_KEY and not delegations:
             return _bind_auth_handler(handler, SINGLE_USER_AUTH)
 
         if (

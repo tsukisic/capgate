@@ -92,24 +92,28 @@ func parseCursor(value string, f *ledger.Filter) bool {
 	f.BeforeID = position.ID
 	return true
 }
+func parseQuery(w http.ResponseWriter, r *http.Request, parsers map[string]func(string) bool) bool {
+	for field, values := range r.URL.Query() {
+		parse, known := parsers[field]
+		if !known || len(values) != 1 || values[0] == "" || !parse(values[0]) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid query parameter", "field": field})
+			return false
+		}
+	}
+	return true
+}
+
 func filter(w http.ResponseWriter, r *http.Request) (ledger.Filter, bool) {
 	f := ledger.Filter{Limit: 50}
-	parsers := map[string]func(string) bool{
+	ok := parseQuery(w, r, map[string]func(string) bool{
 		"consumer_id": func(value string) bool { return parseText(value, &f.ConsumerID) },
 		"trace_id":    func(value string) bool { return parseText(value, &f.TraceID) },
 		"client":      func(value string) bool { return parseText(value, &f.Client) },
 		"limit":       func(value string) bool { return parseLimit(value, &f) },
 		"since":       func(value string) bool { return parseSince(value, &f) },
 		"cursor":      func(value string) bool { return parseCursor(value, &f) },
-	}
-	for field, values := range r.URL.Query() {
-		parse, known := parsers[field]
-		if !known || len(values) != 1 || values[0] == "" || !parse(values[0]) {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid query parameter", "field": field})
-			return f, false
-		}
-	}
-	return f, true
+	})
+	return f, ok
 }
 
 type Handler struct {
@@ -189,11 +193,10 @@ func (h *Handler) GetCapabilities(w http.ResponseWriter, _ *http.Request) {
 // unique across projects.
 func (h *Handler) GetTrace(w http.ResponseWriter, r *http.Request, traceID string) {
 	var projectID string
-	for field, values := range r.URL.Query() {
-		if field != "project_id" || len(values) != 1 || values[0] == "" || !parseText(values[0], &projectID) {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid query parameter", "field": field})
-			return
-		}
+	if !parseQuery(w, r, map[string]func(string) bool{
+		"project_id": func(value string) bool { return parseText(value, &projectID) },
+	}) {
+		return
 	}
 	var validatedTrace string
 	if traceID == "" || !parseText(traceID, &validatedTrace) {
@@ -221,31 +224,20 @@ func (h *Handler) GetTrace(w http.ResponseWriter, r *http.Request, traceID strin
 
 func (h *Handler) GetUsage(w http.ResponseWriter, r *http.Request) {
 	var consumerID, day string
-	for field, values := range r.URL.Query() {
-		if len(values) != 1 || values[0] == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid query parameter", "field": field})
-			return
-		}
-		switch field {
-		case "consumer_id":
-			if !parseText(values[0], &consumerID) {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid query parameter", "field": field})
-				return
+	if !parseQuery(w, r, map[string]func(string) bool{
+		"consumer_id": func(value string) bool { return parseText(value, &consumerID) },
+		"day": func(value string) bool {
+			if len(value) != 10 {
+				return false
 			}
-		case "day":
-			if len(values[0]) != 10 {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid query parameter", "field": field})
-				return
+			if _, err := time.Parse("2006-01-02", value); err != nil {
+				return false
 			}
-			if _, err := time.Parse("2006-01-02", values[0]); err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid query parameter", "field": field})
-				return
-			}
-			day = values[0]
-		default:
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid query parameter", "field": field})
-			return
-		}
+			day = value
+			return true
+		},
+	}) {
+		return
 	}
 	items, err := rollup.QueryDaily(r.Context(), h.ledger.DB(), consumerID, day)
 	if err != nil {
@@ -257,20 +249,16 @@ func (h *Handler) GetUsage(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) GetReconcile(w http.ResponseWriter, r *http.Request) {
 	repair := false
-	for field, values := range r.URL.Query() {
-		if field != "repair" || len(values) != 1 || values[0] == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid query parameter", "field": field})
-			return
-		}
-		switch values[0] {
-		case "true":
-			repair = true
-		case "false":
-			repair = false
-		default:
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid query parameter", "field": field})
-			return
-		}
+	if !parseQuery(w, r, map[string]func(string) bool{
+		"repair": func(value string) bool {
+			if value != "true" && value != "false" {
+				return false
+			}
+			repair = value == "true"
+			return true
+		},
+	}) {
+		return
 	}
 	if h.reconciler == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "reconciler not configured"})

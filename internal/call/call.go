@@ -122,25 +122,35 @@ const (
 	AttemptCanceled          AttemptOutcome = "canceled"
 )
 
+var nonRetryableStatuses = map[Status]bool{
+	StatusSucceeded:        true,
+	StatusRejected:         true,
+	StatusClientCanceled:   true,
+	StatusClientWriteError: true,
+	StatusRequestTimeout:   true,
+}
+
+func (a Attempt) isHTTP2xxOrUnset() bool {
+	return a.HTTPStatus == 0 || (a.HTTPStatus >= 200 && a.HTTPStatus < 300)
+}
+
 // Terminal is the single translation boundary from transport detail to ledger vocabulary.
 // FirstOutputAt is the output boundary used for partial-response failures.
 func (a Attempt) Terminal() (status RequestStatus, outcome AttemptOutcome, detail string) {
-	switch a.Status {
-	case StatusSucceeded:
+	switch {
+	case a.Status == StatusSucceeded:
 		return RequestOK, AttemptOK, ""
-	case StatusClientCanceled:
+	case a.Status == StatusClientCanceled:
 		return RequestClientCanceled, AttemptCanceled, string(a.Status)
-	}
-	if a.FirstOutputAt != nil && (a.HTTPStatus == 0 || a.HTTPStatus >= 200 && a.HTTPStatus < 300) {
+	case a.FirstOutputAt != nil && a.isHTTP2xxOrUnset():
 		return RequestBrokenAfterOutput, AttemptBrokenAfterOutput, string(a.Status)
-	}
-	if a.Retryable() {
+	case a.Retryable():
 		return RequestUpstreamFailed, AttemptRetryableError, string(a.Status)
-	}
-	if a.Status == StatusRequestTimeout {
+	case a.Status == StatusRequestTimeout:
 		return RequestUpstreamFailed, AttemptTimeout, string(a.Status)
+	default:
+		return RequestUpstreamFailed, AttemptFatalError, string(a.Status)
 	}
-	return RequestUpstreamFailed, AttemptFatalError, string(a.Status)
 }
 
 // RequestStatus maps the last transport attempt or the result before dispatch.
@@ -160,14 +170,10 @@ func (o Outcome) RequestStatus() RequestStatus {
 
 // Retryable is the shared classification for candidate switching and persistence.
 func (a Attempt) Retryable() bool {
-	if a.FirstOutputAt != nil {
+	if a.FirstOutputAt != nil || nonRetryableStatuses[a.Status] {
 		return false
 	}
-	switch a.Status {
-	case StatusSucceeded, StatusRejected, StatusClientCanceled, StatusClientWriteError, StatusRequestTimeout:
-		return false
-	}
-	if a.HTTPStatus != 0 && (a.HTTPStatus < 200 || a.HTTPStatus >= 300) {
+	if !a.isHTTP2xxOrUnset() {
 		return a.HTTPStatus == 429 || a.HTTPStatus >= 500
 	}
 	return true

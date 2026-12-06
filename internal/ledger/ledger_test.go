@@ -3,6 +3,7 @@ package ledger
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -21,6 +22,7 @@ import (
 	"github.com/tsukisic/gateway/internal/proxy"
 	"github.com/tsukisic/gateway/internal/route"
 	"github.com/tsukisic/gateway/internal/upstreamslots"
+	"gorm.io/gorm"
 )
 
 func TestPersistenceAndSweep(t *testing.T) {
@@ -289,8 +291,13 @@ func TestSweepWithAdvisoryLockSkipsConcurrentWorker(t *testing.T) {
 	}
 	defer func() { _ = holder.Close() }()
 
+	const (
+		tryLockSQL = `SELECT pg_try_advisory_lock($1)`
+		unlockSQL  = `SELECT pg_advisory_unlock($1)`
+	)
+
 	var locked bool
-	if err := holder.QueryRowContext(ctx, tryAdvisoryLockSQL, sweepAdvisoryLockKey).Scan(&locked); err != nil || !locked {
+	if err := holder.QueryRowContext(ctx, tryLockSQL, sweepAdvisoryLockKey).Scan(&locked); err != nil || !locked {
 		t.Fatalf("holder failed to acquire sweep advisory lock: locked=%t err=%v", locked, err)
 	}
 
@@ -301,7 +308,7 @@ func TestSweepWithAdvisoryLockSkipsConcurrentWorker(t *testing.T) {
 	}
 
 	// Release lock on the same dedicated connection.
-	if _, err := holder.ExecContext(ctx, advisoryUnlockSQL, sweepAdvisoryLockKey); err != nil {
+	if _, err := holder.ExecContext(ctx, unlockSQL, sweepAdvisoryLockKey); err != nil {
 		t.Fatal(err)
 	}
 
@@ -312,8 +319,37 @@ func TestSweepWithAdvisoryLockSkipsConcurrentWorker(t *testing.T) {
 	}
 
 	// Verify lock was released by acquiring it again on holder.
-	if err := holder.QueryRowContext(ctx, tryAdvisoryLockSQL, sweepAdvisoryLockKey).Scan(&locked); err != nil || !locked {
+	if err := holder.QueryRowContext(ctx, tryLockSQL, sweepAdvisoryLockKey).Scan(&locked); err != nil || !locked {
 		t.Fatalf("sweep advisory lock was not released: locked=%t err=%v", locked, err)
 	}
-	_, _ = holder.ExecContext(ctx, advisoryUnlockSQL, sweepAdvisoryLockKey)
+	_, _ = holder.ExecContext(ctx, unlockSQL, sweepAdvisoryLockKey)
+}
+
+func TestSweepWithAdvisoryLockPreservesPartialResultOnError(t *testing.T) {
+	db := pgtest.Open(t)
+	ctx := t.Context()
+	boom := errors.New("settlement hook failed")
+	l := New(db).WithSettlementHook(func(_ *gorm.DB, _ SettlementEvent) (SettlementResult, error) {
+		return SettlementResult{}, boom
+	})
+
+	old := time.Now().Add(-time.Hour)
+	p := identity.Principal{ProjectID: "default", ConsumerID: "me"}
+	if err := l.StartAdmitting(ctx, call.Call{ID: "adv-partial-adm", Protocol: protocol.ProtocolChat, Capability: "chat", StartedAt: old}, p, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.StartAdmitting(ctx, call.Call{ID: "adv-partial-run", Protocol: protocol.ProtocolChat, Capability: "chat", StartedAt: old, ReservedAmount: 100}, p, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if won, err := l.PromoteToRunning(ctx, "adv-partial-run"); err != nil || !won {
+		t.Fatalf("PromoteToRunning: won=%t err=%v", won, err)
+	}
+
+	res, err := l.SweepWithAdvisoryLock(ctx, time.Now().Add(-time.Minute), time.Now().Add(-time.Minute))
+	if !errors.Is(err, boom) {
+		t.Fatalf("expected boom error, got %v", err)
+	}
+	if res.Skipped || res.AdmittingAbandoned != 1 || res.RunningAbandoned != 0 {
+		t.Fatalf("expected partial result with AdmittingAbandoned=1 preserved on error, got %+v", res)
+	}
 }

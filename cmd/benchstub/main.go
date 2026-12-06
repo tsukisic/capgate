@@ -16,6 +16,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/tsukisic/gateway/internal/healthprobe"
 )
 
 type stubConfig struct {
@@ -528,24 +530,6 @@ func envInt(name string, fallback int) int {
 	return fallback
 }
 
-func probeHealth(ctx context.Context, rawURL string) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return err
-	}
-	client := &http.Client{Timeout: 2 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	_, _ = io.Copy(io.Discard, resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("unexpected status %d", resp.StatusCode)
-	}
-	return nil
-}
-
 func main() {
 	listen := flag.String("listen", envString("BENCHSTUB_LISTEN", ":19090"), "listen address")
 	firstByteDelay := flag.Duration("first-byte-delay", envDuration("BENCHSTUB_FIRST_BYTE_DELAY", 0), "delay before first response byte")
@@ -558,7 +542,7 @@ func main() {
 
 	if *healthcheckURL != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		err := probeHealth(ctx, *healthcheckURL)
+		err := healthprobe.Probe(ctx, *healthcheckURL)
 		cancel()
 		if err != nil {
 			os.Exit(1)

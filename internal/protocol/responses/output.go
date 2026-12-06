@@ -18,56 +18,20 @@ type errorDetail struct {
 
 // Output owns Responses client encoding, including non-streaming collection.
 type Output struct {
-	writer    http.ResponseWriter
-	stream    bool
-	requestID string
-	model     string
-	created   int64
-	custom    map[string]bool
-	encoder   *Encoder
-	collector ir.Collector
-	// committed is true once encoding has started; the proxy owns client delivery.
-	committed bool
+	protocol.StreamOutput
+	writer  http.ResponseWriter
+	encoder *Encoder
 }
 
 func NewOutput(w http.ResponseWriter, stream bool, requestID, model string, created int64, custom map[string]bool) *Output {
-	return &Output{writer: w, stream: stream, requestID: requestID, model: model, created: created, custom: custom, encoder: NewEncoder(w, requestID, model, created, custom)}
-}
-
-func (o *Output) Consume(ev ir.Event) error {
-	if !o.stream {
-		o.collector.Add(ev)
-		return nil
+	enc := NewEncoder(w, requestID, model, created, custom)
+	return &Output{
+		StreamOutput: protocol.NewStreamOutput(w, stream, enc, func(result ir.Result) ([]byte, error) {
+			return EncodeResult(result, requestID, model, created, custom)
+		}),
+		writer:  w,
+		encoder: enc,
 	}
-	if !o.committed {
-		o.writer.Header().Set("Content-Type", "text/event-stream")
-		o.committed = true
-	}
-	if err := o.encoder.Encode(ev); err != nil {
-		return err
-	}
-	return http.NewResponseController(o.writer).Flush()
-}
-
-func (o *Output) Close() error {
-	if o.stream {
-		if err := o.encoder.Close(); err != nil {
-			return err
-		}
-		return http.NewResponseController(o.writer).Flush()
-	}
-	result, err := o.collector.Result()
-	if err != nil {
-		return err
-	}
-	data, err := EncodeResult(result, o.requestID, o.model, o.created, o.custom)
-	if err != nil {
-		return err
-	}
-	o.writer.Header().Set("Content-Type", "application/json")
-	o.committed = true
-	_, err = o.writer.Write(data)
-	return err
 }
 
 func (o *Output) WriteFailure(code protocol.StreamErrorCode, message string) error {
@@ -91,7 +55,7 @@ func (o *FailureWriter) WriteFailure(code protocol.StreamErrorCode, message stri
 	}
 	response := o.encoder.response(responseFailed, nil)
 	response.Error = &errorDetail{Code: string(code), Message: message, Type: "gateway_error"}
-	o.encoder.send("response.failed", &responseEvent{Response: response})
+	o.encoder.send(eventResponseFailed, &responseEvent{Response: response})
 	if o.encoder.err != nil {
 		return fmt.Errorf("responses error frame: %w", o.encoder.err)
 	}

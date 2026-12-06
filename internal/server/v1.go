@@ -22,6 +22,7 @@ import (
 	"github.com/tsukisic/gateway/internal/ledger"
 	"github.com/tsukisic/gateway/internal/metrics"
 	"github.com/tsukisic/gateway/internal/observe"
+	"github.com/tsukisic/gateway/internal/pg"
 	"github.com/tsukisic/gateway/internal/pricing"
 	"github.com/tsukisic/gateway/internal/protocol"
 	"github.com/tsukisic/gateway/internal/proxy"
@@ -163,15 +164,10 @@ func (v *V1) handleCall(parse func([]byte) (proxy.Request, string, error)) gin.H
 			protocol.WriteError(c.Writer, http.StatusServiceUnavailable, "ledger_unavailable", "ledger_unavailable")
 			return
 		}
-		candidates, affKey, preferred, hasPreferred := v.resolveAffinity(ctx, principal, request, capability, traceID)
-		outcome := v.forwarder.DispatchCandidates(c.Writer, c.Request, invocation, candidates, request)
-		affinityHit := v.finishAffinity(ctx, principal, invocation, outcome, affKey, preferred, hasPreferred)
-		v.recordCallMetrics(invocation, outcome)
-		if err := v.accounting.Finish(invocation, outcome, price); err != nil {
-			v.log.Error("ledger finish", "request_id", invocation.ID, "error", err)
-		}
-		v.observeTurn(ctx, invocation, outcome, affinityHit, request.IR.InToolLoop())
-		v.log.InfoContext(context.WithoutCancel(ctx), "call", "request_id", invocation.ID, "capability", invocation.Capability, "status", outcome.RequestStatus())
+		aff := v.resolveAffinity(ctx, principal, request, capability, traceID)
+		outcome := v.forwarder.DispatchCandidates(c.Writer, c.Request, invocation, aff.candidates, request)
+		v.completeCall(ctx, principal, invocation, outcome, price, aff, request.IR.InToolLoop())
+		v.logCall(ctx, invocation, outcome)
 	}
 }
 
@@ -263,7 +259,7 @@ func (v *V1) handleAdmittedCall(c *gin.Context, body []byte, request proxy.Reque
 	won, promoteErr := v.accounting.PromoteToRunning(leaseCtx, invocation.ID)
 	if promoteErr != nil || !won {
 		lease.Release()
-		cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(ctx), ledger.WriteTimeout)
+		cleanCtx, cleanCancel := pg.DetachedTimeout(ctx, ledger.WriteTimeout)
 		if cancelErr := v.admission.CancelReservation(cleanCtx, principal.ConsumerID, invocation.ID, reserveAmount, tpm, estTokens); cancelErr != nil {
 			v.log.Warn("cancel redis reservation after promote failure", "request_id", invocation.ID, "error", cancelErr)
 		}
@@ -277,17 +273,10 @@ func (v *V1) handleAdmittedCall(c *gin.Context, body []byte, request proxy.Reque
 		return
 	}
 
-	candidates, affKey, preferred, hasPreferred := v.resolveAffinity(leaseCtx, principal, request, capability, traceID)
-	outcome := v.forwarder.DispatchCandidates(c.Writer, c.Request.WithContext(leaseCtx), invocation, candidates, request)
+	aff := v.resolveAffinity(leaseCtx, principal, request, capability, traceID)
+	outcome := v.forwarder.DispatchCandidates(c.Writer, c.Request.WithContext(leaseCtx), invocation, aff.candidates, request)
 	lease.Release()
-	affinityHit := v.finishAffinity(ctx, principal, invocation, outcome, affKey, preferred, hasPreferred)
-	v.recordCallMetrics(invocation, outcome)
-
-	finishRes, finishErr := v.accounting.FinishWithResult(invocation, outcome, price)
-	if finishErr != nil {
-		v.log.Error("ledger finish", "request_id", invocation.ID, "error", finishErr)
-	}
-	v.observeTurn(ctx, invocation, outcome, affinityHit, request.IR.InToolLoop())
+	finishRes := v.completeCall(ctx, principal, invocation, outcome, price, aff, request.IR.InToolLoop())
 	if finishRes.Won {
 		var actualCost int64
 		if finishRes.Cost != nil && *finishRes.Cost > 0 {
@@ -297,35 +286,46 @@ func (v *V1) handleAdmittedCall(c *gin.Context, body []byte, request proxy.Reque
 		if outcome.Usage != nil {
 			actualTokens = max(outcome.Usage.PromptTokens+outcome.Usage.CompletionTokens, outcome.Usage.TotalTokens, 0)
 		}
-		completeCtx, completeCancel := context.WithTimeout(context.WithoutCancel(ctx), ledger.WriteTimeout)
-		if v.asyncSettlement && actualCost > 0 {
-			hadReserve := reserveAmount > 0
-			if hadReserve || (tpm > 0 && actualTokens >= 0) {
-				if _, finErr := v.admission.Finalize(
-					completeCtx, principal.ConsumerID, invocation.ID,
-					actualCost, tpm, estTokens, actualTokens, hadReserve,
-				); finErr != nil {
-					v.log.Warn("redis post-finish finalize failed", "request_id", invocation.ID, "error", finErr)
-				}
-			}
-		} else {
-			if compErr := v.admission.Complete(completeCtx, admission.CompleteParams{
-				ConsumerID:      principal.ConsumerID,
-				RequestID:       invocation.ID,
-				ReservedAmount:  reserveAmount,
-				ActualCost:      actualCost,
-				TPM:             tpm,
-				EstimatedTokens: estTokens,
-				ActualTokens:    actualTokens,
-				NewBalance:      finishRes.Settlement.Balance,
-				NewVersion:      finishRes.Settlement.Version,
-				BalanceApplied:  finishRes.Settlement.Applied,
-			}); compErr != nil {
-				v.log.Warn("redis post-finish settle failed", "request_id", invocation.ID, "error", compErr)
-			}
+		completeCtx, completeCancel := pg.DetachedTimeout(ctx, ledger.WriteTimeout)
+		if compErr := v.admission.Complete(completeCtx, admission.CompleteParams{
+			ConsumerID:      principal.ConsumerID,
+			RequestID:       invocation.ID,
+			ReservedAmount:  reserveAmount,
+			ActualCost:      actualCost,
+			TPM:             tpm,
+			EstimatedTokens: estTokens,
+			ActualTokens:    actualTokens,
+			NewBalance:      finishRes.Settlement.Balance,
+			NewVersion:      finishRes.Settlement.Version,
+			BalanceApplied:  finishRes.Settlement.Applied,
+			AsyncSettlement: v.asyncSettlement,
+		}); compErr != nil {
+			v.log.Warn("redis post-finish complete failed", "request_id", invocation.ID, "async", v.asyncSettlement, "error", compErr)
 		}
 		completeCancel()
 	}
+	v.logCall(ctx, invocation, outcome)
+}
+
+type affinityLookup struct {
+	candidates   []route.Candidate
+	key          string
+	preferred    affinity.Target
+	hasPreferred bool
+}
+
+func (v *V1) completeCall(ctx context.Context, principal identity.Principal, invocation call.Call, outcome call.Outcome, price pricing.Snapshot, aff affinityLookup, inToolLoop bool) ledger.FinishResult {
+	affinityHit := v.finishAffinity(ctx, principal, invocation, outcome, aff)
+	v.recordCallMetrics(invocation, outcome)
+	finishRes, err := v.accounting.FinishWithResult(invocation, outcome, price)
+	if err != nil {
+		v.log.Error("ledger finish", "request_id", invocation.ID, "error", err)
+	}
+	v.observeTurn(ctx, invocation, outcome, affinityHit, inToolLoop)
+	return finishRes
+}
+
+func (v *V1) logCall(ctx context.Context, invocation call.Call, outcome call.Outcome) {
 	v.log.InfoContext(context.WithoutCancel(ctx), "call", "request_id", invocation.ID, "capability", invocation.Capability, "status", outcome.RequestStatus())
 }
 
@@ -357,38 +357,43 @@ func (v *V1) observeTurn(ctx context.Context, invocation call.Call, outcome call
 	v.observer.Record(ctx, invocation.ID, observe.KindLLMTurn, payload)
 }
 
-func (v *V1) resolveAffinity(ctx context.Context, principal identity.Principal, request proxy.Request, capability route.Capability, traceID string) ([]route.Candidate, string, affinity.Target, bool) {
+func (v *V1) resolveAffinity(ctx context.Context, principal identity.Principal, request proxy.Request, capability route.Capability, traceID string) affinityLookup {
+	res := affinityLookup{candidates: capability.Candidates}
 	if v.affinity == nil || len(capability.Candidates) <= 1 {
-		return capability.Candidates, "", affinity.Target{}, false
+		return res
 	}
 	if request.Protocol != protocol.ProtocolChat && request.Protocol != protocol.ProtocolResponses {
-		return capability.Candidates, "", affinity.Target{}, false
+		return res
 	}
 	key := affinity.KeyFunc(request.IR.PromptCacheKey, traceID, request.IR.AffinityFingerprint)
 	if key == "" {
-		return capability.Candidates, "", affinity.Target{}, false
+		return res
 	}
+	res.key = key
 	target, ok := v.affinity.Lookup(ctx, principal.ConsumerID, request.IR.Model, key)
 	if !ok {
-		return capability.Candidates, key, affinity.Target{}, false
+		return res
 	}
 	reordered, matched := affinity.Reorder(capability.Candidates, target)
 	if !matched {
-		return capability.Candidates, key, affinity.Target{}, false
+		return res
 	}
-	return reordered, key, target, true
+	res.candidates = reordered
+	res.preferred = target
+	res.hasPreferred = true
+	return res
 }
 
-func (v *V1) finishAffinity(ctx context.Context, principal identity.Principal, invocation call.Call, outcome call.Outcome, key string, preferred affinity.Target, hasPreferred bool) bool {
-	if v.affinity == nil || key == "" || len(outcome.Attempts) == 0 {
+func (v *V1) finishAffinity(ctx context.Context, principal identity.Principal, invocation call.Call, outcome call.Outcome, aff affinityLookup) bool {
+	if v.affinity == nil || aff.key == "" || len(outcome.Attempts) == 0 {
 		return false
 	}
 	last := outcome.Attempts[len(outcome.Attempts)-1]
 	status := outcome.RequestStatus()
 	delivered := status == call.RequestOK || status == call.RequestBrokenAfterOutput
-	hit := hasPreferred && delivered && last.Upstream == preferred.Upstream && last.Model == preferred.Model
+	hit := aff.hasPreferred && delivered && last.Upstream == aff.preferred.Upstream && last.Model == aff.preferred.Model
 	if status == call.RequestOK {
-		v.affinity.Remember(ctx, principal.ConsumerID, invocation.Capability, key, affinity.Target{
+		v.affinity.Remember(ctx, principal.ConsumerID, invocation.Capability, aff.key, affinity.Target{
 			Upstream: last.Upstream,
 			Model:    last.Model,
 		})
@@ -410,7 +415,7 @@ func (v *V1) recordCallMetrics(invocation call.Call, outcome call.Outcome) {
 }
 
 func (v *V1) rejectAdmittingBestEffort(ctx context.Context, id, reason string) {
-	rejCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ledger.WriteTimeout)
+	rejCtx, cancel := pg.DetachedTimeout(ctx, ledger.WriteTimeout)
 	defer cancel()
 	if _, err := v.accounting.RejectAdmitting(rejCtx, id, reason); err != nil {
 		v.log.Warn("ledger reject admitting", "request_id", id, "reason", reason, "error", err)

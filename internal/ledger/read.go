@@ -2,11 +2,11 @@ package ledger
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"time"
 
 	"github.com/tsukisic/gateway/internal/call"
+	"github.com/tsukisic/gateway/internal/pg"
 	"github.com/tsukisic/gateway/internal/protocol"
 	"gorm.io/gorm"
 )
@@ -89,7 +89,7 @@ func (l *Ledger) Request(ctx context.Context, id string) (Request, []Attempt, []
 	// A snapshot keeps terminal request metadata and attempts consistent with Finish's transaction.
 	attempts := []Attempt{}
 	children := []Request{}
-	err := l.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := pg.ReadOnlySnapshotTx(ctx, l.db, func(tx *gorm.DB) error {
 		if err := tx.Model(&requestRow{}).Where("id = ?", id).Take(&row).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return ErrNotFound
@@ -100,7 +100,7 @@ func (l *Ledger) Request(ctx context.Context, id string) (Request, []Attempt, []
 			return err
 		}
 		return tx.Model(&requestRow{}).Where("parent_request_id = ?", id).Order("started_at, id").Find(&children).Error
-	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	})
 	row.timestampsUTC()
 	for i := range attempts {
 		attempts[i].StartedAt = attempts[i].StartedAt.UTC()

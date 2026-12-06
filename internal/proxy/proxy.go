@@ -2,7 +2,6 @@
 package proxy
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -227,7 +226,7 @@ func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelFu
 		line := bytes.TrimSuffix(bytes.TrimSuffix(rawLine, []byte("\n")), []byte("\r"))
 		frame, complete, err := framer.AddLine(rawLine)
 		if err != nil {
-			return call.StatusSSEFrameTooLarge, message
+			return classifyStreamReadFailure(err, idle), message
 		}
 		if complete {
 			// Observation never interrupts forwarding: a frame the observer cannot decode is still sent to the client.
@@ -267,13 +266,7 @@ func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelFu
 	if pending, ok := framer.Pending(); ok && observeFrame != nil {
 		observeFrame(pending)
 	}
-	if errors.Is(readErr, bufio.ErrTooLong) {
-		return call.StatusSSELineTooLarge, message
-	}
-	if idle.expired() {
-		return call.StatusUpstreamIdleTimeout, message
-	}
-	return call.StatusBrokenStream, message
+	return classifyStreamReadFailure(readErr, idle), message
 }
 
 // idleTimer serializes expiry and reset so a late reset cannot revive a timed-out stream.

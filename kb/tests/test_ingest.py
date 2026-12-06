@@ -633,3 +633,55 @@ async def test_corrupt_pdf_update_preserves_active_version(
     assert doc.latest_job_state == FAILED
     assert await client("Read", request) == old_content
     assert len(gateway.requests) == 1
+
+
+async def test_expired_worker_and_older_job_finishing_late_preserve_fence(
+    client, database_url
+):
+    jobs = Jobs(database_url)
+    path = "notes/fence.md"
+    first_id = await upload(client, path, "version one content")
+    second_id = await upload(client, path, "version two content")
+
+    first = await jobs.claim()
+    second = await jobs.claim()
+    assert first is not None and second is not None
+    assert first.id == first_id and second.id == second_id
+    assert second.seq > first.seq
+
+    vec = "[" + ",".join(["1"] + ["0"] * 1023) + "]"
+    # Publish the newer job (seq=2) first.
+    await jobs.publish(
+        second, [Chunk(0, "", "version two content", None, None)], [vec], "test"
+    )
+    # Now the older job (seq=1) finishes late: its version becomes ready/done,
+    # but it MUST NOT roll back active_version_id or published_seq.
+    await jobs.publish(
+        first, [Chunk(0, "", "version one content", None, None)], [vec], "test"
+    )
+    assert (await job_status(client, first_id)).state == DONE
+    assert (await version(database_url, first_id))[:2] == ("ready", 1)
+    (doc,) = (await list_path(client)).documents
+    assert doc.active_version_seq == 2
+
+    # Upload a third version, claim it, expire its lease, and verify an expired
+    # worker cannot publish, skip_duplicate, or fail the job.
+    third_id = await upload(client, path, "version three content")
+    third = await jobs.claim()
+    assert third is not None and third.id == third_id
+    await query(
+        database_url,
+        "UPDATE kb.ingest_jobs SET lease_until = now() - interval '5 seconds' WHERE id = %s",
+        (third_id,),
+    )
+    assert not await jobs.renew(third)
+    await jobs.publish(
+        third, [Chunk(0, "", "stale write", None, None)], [vec], "stale"
+    )
+    await jobs.fail(third, "stale error", retryable=False)
+    assert await jobs.skip_duplicate(third) is True
+    # The job and version stay in running/indexing awaiting reclaim, not mutated by expired worker.
+    assert (await job_status(client, third_id)).state == pb.JOB_STATE_RUNNING
+    assert (await version(database_url, third_id))[:2] == ("indexing", 1)
+    (doc,) = (await list_path(client)).documents
+    assert doc.active_version_seq == 2

@@ -97,34 +97,33 @@ func (d *Decoder) DecodeChunk(data []byte, emit func(ir.Event)) error {
 		return fmt.Errorf("responses event: %w", err)
 	}
 	switch e.Type {
-	case "response.created":
+	case eventResponseCreated:
 		emit(ir.Event{Kind: ir.EventStart})
-	case "response.output_item.added":
-		if e.Item.Type == "function_call" || e.Item.Type == "custom_tool_call" {
+	case eventOutputItemAdded:
+		if e.Item.Type == string(itemFunction) || e.Item.Type == string(itemCustom) {
 			index, err := d.startTool(e.Index)
 			if err != nil {
 				return err
 			}
 			emit(ir.Event{Kind: ir.EventToolCallStart, Index: index, CallID: e.Item.CallID, Name: e.Item.Name})
 		}
-	case "response.output_text.delta":
+	case eventOutputTextDelta:
 		if e.Delta != "" {
 			emit(ir.Event{Kind: ir.EventTextDelta, Text: e.Delta})
 		}
-	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
+	case eventReasoningSummaryDelta, eventReasoningTextDelta:
 		if e.Delta != "" {
 			emit(ir.Event{Kind: ir.EventReasoningDelta, Text: e.Delta})
 		}
-	case "response.custom_tool_call_input.done":
-		args, _ := json.Marshal(customArguments{Input: e.Input})
-		return d.emitArguments(e.Index, string(args), emit)
-	case "response.function_call_arguments.delta":
+	case eventCustomToolInputDone:
+		return d.emitArguments(e.Index, string(encodeCustomInput(e.Input)), emit)
+	case eventFunctionArgsDelta:
 		if e.Delta != "" {
 			return d.emitArguments(e.Index, e.Delta, emit)
 		}
-	case "response.completed", "response.incomplete":
+	case eventResponseCompleted, eventResponseIncomplete:
 		d.finish(e.Response, emit)
-	case "response.failed", "error":
+	case eventResponseFailed, "error":
 		message := e.Message
 		if e.Response.Error != nil {
 			message = e.Response.Error.Message
@@ -157,10 +156,9 @@ func (d *Decoder) DecodeResponse(data []byte, emit func(ir.Event)) error {
 					emit(ir.Event{Kind: ir.EventReasoningDelta, Text: p.Text})
 				}
 			}
-		case "function_call", "custom_tool_call":
-			if item.Type == "custom_tool_call" {
-				args, _ := json.Marshal(customArguments{Input: item.Input})
-				item.Arguments = string(args)
+		case string(itemFunction), string(itemCustom):
+			if item.Type == string(itemCustom) {
+				item.Arguments = string(encodeCustomInput(item.Input))
 			}
 			index, err := d.startTool(i)
 			if err != nil {
