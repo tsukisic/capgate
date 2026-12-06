@@ -12,15 +12,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gateway/internal/call"
-	"github.com/tsukisic/gateway/internal/config"
-	"github.com/tsukisic/gateway/internal/delegation"
-	"github.com/tsukisic/gateway/internal/identity"
-	"github.com/tsukisic/gateway/internal/ledger"
-	"github.com/tsukisic/gateway/internal/pg/pgtest"
-	"github.com/tsukisic/gateway/internal/pricing"
-	"github.com/tsukisic/gateway/internal/protocol"
-	"github.com/tsukisic/gateway/internal/wallet"
+	"github.com/tsukisic/capgate/internal/call"
+	"github.com/tsukisic/capgate/internal/config"
+	"github.com/tsukisic/capgate/internal/delegation"
+	"github.com/tsukisic/capgate/internal/identity"
+	"github.com/tsukisic/capgate/internal/ledger"
+	"github.com/tsukisic/capgate/internal/pg/pgtest"
+	"github.com/tsukisic/capgate/internal/pricing"
+	"github.com/tsukisic/capgate/internal/protocol"
+	"github.com/tsukisic/capgate/internal/wallet"
 )
 
 func TestAdminTopUpAndMultiTenantSyncCharging(t *testing.T) {
@@ -236,7 +236,7 @@ func TestAdminTopUpAndMultiTenantSyncCharging(t *testing.T) {
 		t.Fatal(err)
 	}
 	var cv, pv int64
-	if err := db.Raw(`SELECT c.version, p.version FROM gw.consumers c JOIN gw.plans p ON p.id = c.plan_id WHERE c.id = 'alice'`).Row().Scan(&cv, &pv); err != nil {
+	if err := db.Raw(`SELECT c.version, p.version FROM capgate.consumers c JOIN capgate.plans p ON p.id = c.plan_id WHERE c.id = 'alice'`).Row().Scan(&cv, &pv); err != nil {
 		t.Fatal(err)
 	}
 	delToken, err := signer.Sign(delegation.IssueParams{
@@ -263,11 +263,11 @@ func TestAdminTopUpAndMultiTenantSyncCharging(t *testing.T) {
 	failResp := doReq("POST", "/v1/chat/completions", aliceKey, nil, `{"model":"failing-chat","messages":[{"role":"user","content":"hi"}]}`, 500)
 	for _, unbilledID := range []string{freeResp.Header().Get("X-Request-Id"), failResp.Header().Get("X-Request-Id")} {
 		var cost sql.NullInt64
-		if err := db.Raw(`SELECT cost FROM gw.requests WHERE id = ?`, unbilledID).Row().Scan(&cost); err != nil || cost.Valid {
+		if err := db.Raw(`SELECT cost FROM capgate.requests WHERE id = ?`, unbilledID).Row().Scan(&cost); err != nil || cost.Valid {
 			t.Fatalf("unbilled request %s: cost=%+v err=%v", unbilledID, cost, err)
 		}
 		var entries int64
-		if err := db.Raw(`SELECT count(*) FROM gw.wallet_entries WHERE request_id = ?`, unbilledID).Scan(&entries).Error; err != nil || entries != 0 {
+		if err := db.Raw(`SELECT count(*) FROM capgate.wallet_entries WHERE request_id = ?`, unbilledID).Scan(&entries).Error; err != nil || entries != 0 {
 			t.Fatalf("unbilled request %s wrote %d wallet entries", unbilledID, entries)
 		}
 	}
@@ -280,7 +280,7 @@ func TestAdminTopUpAndMultiTenantSyncCharging(t *testing.T) {
 	} {
 		var consumerID, kind string
 		var amount int64
-		if err := db.Raw(`SELECT consumer_id, kind, amount FROM gw.wallet_entries WHERE request_id = ?`, id).
+		if err := db.Raw(`SELECT consumer_id, kind, amount FROM capgate.wallet_entries WHERE request_id = ?`, id).
 			Row().Scan(&consumerID, &kind, &amount); err != nil {
 			t.Fatalf("wallet entry for %s: %v", id, err)
 		}

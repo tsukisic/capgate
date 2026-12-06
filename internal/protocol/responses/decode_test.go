@@ -4,7 +4,7 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/tsukisic/gateway/internal/protocol/ir"
+	"github.com/tsukisic/capgate/internal/protocol/ir"
 )
 
 func TestCustomWholeAndStream(t *testing.T) {

@@ -4,9 +4,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gateway/internal/outbox"
-	"github.com/tsukisic/gateway/internal/pg/pgtest"
-	"github.com/tsukisic/gateway/internal/rollup"
+	"github.com/tsukisic/capgate/internal/outbox"
+	"github.com/tsukisic/capgate/internal/pg/pgtest"
+	"github.com/tsukisic/capgate/internal/rollup"
 )
 
 func TestRollupApplyBatchDeduplicationAndQuery(t *testing.T) {
@@ -23,13 +23,13 @@ func TestRollupApplyBatchDeduplicationAndQuery(t *testing.T) {
 		{EventID: "ev-3", RequestID: "req-3", ConsumerID: "alice", Capability: "embed-default", InputTokens: 20, OutputTokens: 0, Cost: 10, FinishedAt: day2},
 	}
 
-	applied, err := rollup.ApplyBatch(ctx, db, "gw-rollup", batch)
+	applied, err := rollup.ApplyBatch(ctx, db, "capgate-rollup", batch)
 	if err != nil || applied != 3 {
 		t.Fatalf("first ApplyBatch: applied=%d (want 3) err=%v", applied, err)
 	}
 
-	// Replaying the same batch must deduplicate via gw.processed_events and apply 0 new rows.
-	applied2, err := rollup.ApplyBatch(ctx, db, "gw-rollup", batch)
+	// Replaying the same batch must deduplicate via capgate.processed_events and apply 0 new rows.
+	applied2, err := rollup.ApplyBatch(ctx, db, "capgate-rollup", batch)
 	if err != nil || applied2 != 0 {
 		t.Fatalf("duplicate ApplyBatch: applied=%d (want 0) err=%v", applied2, err)
 	}

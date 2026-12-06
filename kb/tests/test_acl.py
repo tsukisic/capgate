@@ -44,7 +44,7 @@ def mint_token(
     priv: ed25519.Ed25519PrivateKey,
     *,
     kid: str = "k1",
-    iss: str = "gw",
+    iss: str = "capgate",
     aud: object = "svc:kb",
     sub: str = "alice",
     pid: str = "alpha",
@@ -184,7 +184,7 @@ def test_public_key_parsing_and_settings_validation(monkeypatch):
             with pytest.raises((TypeError, ValueError)):
                 parse_public_key_map(bad_map)
 
-    monkeypatch.setenv("KB_DATABASE_URL", "postgresql://gw:gw@127.0.0.1:5432/gw")
+    monkeypatch.setenv("KB_DATABASE_URL", "postgresql://capgate:capgate@127.0.0.1:5432/gw")
     monkeypatch.setenv("KB_SERVICE_TOKEN", "svc-token")
     monkeypatch.setenv("KB_STORAGE_DIR", "/tmp")
     monkeypatch.setenv("KB_GATEWAY_URL", "http://127.0.0.1:8080")
@@ -236,7 +236,7 @@ def test_delegation_verifier_strict_checks_and_rotation():
     tampered_payload = base64.urlsafe_b64encode(
         json.dumps(
             {
-                "iss": "gw",
+                "iss": "capgate",
                 "aud": "svc:kb",
                 "sub": "admin",
                 "pid": "beta",
@@ -265,7 +265,7 @@ def test_delegation_verifier_strict_checks_and_rotation():
     )
     hs256_tok = jwt.encode(
         {
-            "iss": "gw",
+            "iss": "capgate",
             "aud": "svc:kb",
             "sub": "alice",
             "pid": "alpha",

@@ -33,5 +33,5 @@ run = [
 run = "node --test scripts/ci.test.mjs"
 
 [tasks."db:migrate"]
-description = "执行 gw 与 kb SQL 迁移"
+description = "执行 capgate 与 kb SQL 迁移"
 run = "sh deploy/migrate.sh"

@@ -15,11 +15,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tsukisic/gateway/internal/call"
+	"github.com/tsukisic/capgate/internal/call"
 	"gorm.io/gorm"
 )
 
-// Observation kinds stored in gw.request_observations.kind.
+// Observation kinds stored in capgate.request_observations.kind.
 const (
 	KindLLMTurn  = "llm_turn"
 	KindKBSearch = "kb_search"
@@ -90,7 +90,7 @@ func (p *ToolPayload) SetToolCallID(id string) { p.ToolCallID = id }
 // depend on the proxy through this package.
 const writeTimeout = 5 * time.Second
 
-const insertObservationSQL = `INSERT INTO gw.request_observations (request_id, kind, payload)
+const insertObservationSQL = `INSERT INTO capgate.request_observations (request_id, kind, payload)
 VALUES (?, ?, ?::jsonb) ON CONFLICT (request_id) DO NOTHING`
 
 // Recorder writes one observation per request, best effort. A nil Recorder

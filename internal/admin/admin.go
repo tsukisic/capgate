@@ -11,13 +11,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tsukisic/gateway/internal/config"
-	"github.com/tsukisic/gateway/internal/ledger"
-	"github.com/tsukisic/gateway/internal/observe"
-	"github.com/tsukisic/gateway/internal/protocol"
-	"github.com/tsukisic/gateway/internal/reconcile"
-	"github.com/tsukisic/gateway/internal/requestid"
-	"github.com/tsukisic/gateway/internal/rollup"
+	"github.com/tsukisic/capgate/internal/config"
+	"github.com/tsukisic/capgate/internal/ledger"
+	"github.com/tsukisic/capgate/internal/observe"
+	"github.com/tsukisic/capgate/internal/protocol"
+	"github.com/tsukisic/capgate/internal/reconcile"
+	"github.com/tsukisic/capgate/internal/requestid"
+	"github.com/tsukisic/capgate/internal/rollup"
 	"gorm.io/gorm"
 )
 

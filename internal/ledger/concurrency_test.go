@@ -8,12 +8,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gateway/internal/call"
-	"github.com/tsukisic/gateway/internal/identity"
-	"github.com/tsukisic/gateway/internal/pg/pgtest"
-	"github.com/tsukisic/gateway/internal/pricing"
-	"github.com/tsukisic/gateway/internal/protocol"
-	"github.com/tsukisic/gateway/internal/wallet"
+	"github.com/tsukisic/capgate/internal/call"
+	"github.com/tsukisic/capgate/internal/identity"
+	"github.com/tsukisic/capgate/internal/pg/pgtest"
+	"github.com/tsukisic/capgate/internal/pricing"
+	"github.com/tsukisic/capgate/internal/protocol"
+	"github.com/tsukisic/capgate/internal/wallet"
 	"gorm.io/gorm"
 )
 
@@ -114,7 +114,7 @@ func TestFinishVsSweepDeterministic(t *testing.T) {
 
 		var status call.RequestStatus
 		var cost sql.NullInt64
-		if err := db.Raw(`SELECT status, cost FROM gw.requests WHERE id = ?`, reqID).Row().Scan(&status, &cost); err != nil {
+		if err := db.Raw(`SELECT status, cost FROM capgate.requests WHERE id = ?`, reqID).Row().Scan(&status, &cost); err != nil {
 			t.Fatal(err)
 		}
 		if status != call.RequestAbandoned || !cost.Valid || cost.Int64 != 500 {
@@ -122,11 +122,11 @@ func TestFinishVsSweepDeterministic(t *testing.T) {
 		}
 
 		var attempts int64
-		if err := db.Raw(`SELECT count(*) FROM gw.attempts WHERE request_id = ?`, reqID).Scan(&attempts).Error; err != nil || attempts != 0 {
+		if err := db.Raw(`SELECT count(*) FROM capgate.attempts WHERE request_id = ?`, reqID).Scan(&attempts).Error; err != nil || attempts != 0 {
 			t.Fatalf("attempts=%d (want 0), err=%v", attempts, err)
 		}
 		var entries int64
-		if err := db.Raw(`SELECT count(*) FROM gw.wallet_entries WHERE request_id = ?`, reqID).Scan(&entries).Error; err != nil || entries != 1 {
+		if err := db.Raw(`SELECT count(*) FROM capgate.wallet_entries WHERE request_id = ?`, reqID).Scan(&entries).Error; err != nil || entries != 1 {
 			t.Fatalf("wallet_entries=%d (want 1), err=%v", entries, err)
 		}
 
@@ -195,7 +195,7 @@ func TestFinishVsSweepDeterministic(t *testing.T) {
 
 		var status call.RequestStatus
 		var cost sql.NullInt64
-		if err := db.Raw(`SELECT status, cost FROM gw.requests WHERE id = ?`, reqID).Row().Scan(&status, &cost); err != nil {
+		if err := db.Raw(`SELECT status, cost FROM capgate.requests WHERE id = ?`, reqID).Row().Scan(&status, &cost); err != nil {
 			t.Fatal(err)
 		}
 		if status != call.RequestOK || !cost.Valid || cost.Int64 != 300 {
@@ -203,11 +203,11 @@ func TestFinishVsSweepDeterministic(t *testing.T) {
 		}
 
 		var attempts int64
-		if err := db.Raw(`SELECT count(*) FROM gw.attempts WHERE request_id = ?`, reqID).Scan(&attempts).Error; err != nil || attempts != 1 {
+		if err := db.Raw(`SELECT count(*) FROM capgate.attempts WHERE request_id = ?`, reqID).Scan(&attempts).Error; err != nil || attempts != 1 {
 			t.Fatalf("attempts=%d (want 1), err=%v", attempts, err)
 		}
 		var entries int64
-		if err := db.Raw(`SELECT count(*) FROM gw.wallet_entries WHERE request_id = ?`, reqID).Scan(&entries).Error; err != nil || entries != 1 {
+		if err := db.Raw(`SELECT count(*) FROM capgate.wallet_entries WHERE request_id = ?`, reqID).Scan(&entries).Error; err != nil || entries != 1 {
 			t.Fatalf("wallet_entries=%d (want 1), err=%v", entries, err)
 		}
 
@@ -236,7 +236,7 @@ func TestFinishVsSweepDeterministic(t *testing.T) {
 			// Hold a row lock in an external transaction until both racers are queued in PG.
 			barrierTx := db.WithContext(ctx).Begin()
 			var lockedID string
-			if err := barrierTx.Raw(`SELECT id FROM gw.requests WHERE id = ? FOR UPDATE`, reqID).Row().Scan(&lockedID); err != nil {
+			if err := barrierTx.Raw(`SELECT id FROM capgate.requests WHERE id = ? FOR UPDATE`, reqID).Row().Scan(&lockedID); err != nil {
 				barrierTx.Rollback()
 				t.Fatal(err)
 			}
@@ -262,7 +262,7 @@ func TestFinishVsSweepDeterministic(t *testing.T) {
 				sweepRes, sweepErr = l.SweepWithCutoffs(ctx, time.Time{}, time.Now().Add(-time.Minute))
 			})
 
-			waitForRowLockWaiters(t, db, "UPDATE gw.requests", 2)
+			waitForRowLockWaiters(t, db, "UPDATE capgate.requests", 2)
 			if err := barrierTx.Commit().Error; err != nil {
 				t.Fatal(err)
 			}
@@ -280,7 +280,7 @@ func TestFinishVsSweepDeterministic(t *testing.T) {
 			}
 
 			var attempts int64
-			if err := db.Raw(`SELECT count(*) FROM gw.attempts WHERE request_id = ?`, reqID).Scan(&attempts).Error; err != nil {
+			if err := db.Raw(`SELECT count(*) FROM capgate.attempts WHERE request_id = ?`, reqID).Scan(&attempts).Error; err != nil {
 				t.Fatal(err)
 			}
 			if finishRes.Won {
@@ -340,7 +340,7 @@ func TestPromoteToRunningVsSweepDeterministic(t *testing.T) {
 		var status call.RequestStatus
 		var cost sql.NullInt64
 		var reserved int64
-		if err := db.Raw(`SELECT status, cost, reserved_amount FROM gw.requests WHERE id = ?`, reqID).Row().Scan(&status, &cost, &reserved); err != nil {
+		if err := db.Raw(`SELECT status, cost, reserved_amount FROM capgate.requests WHERE id = ?`, reqID).Row().Scan(&status, &cost, &reserved); err != nil {
 			t.Fatal(err)
 		}
 		if status != call.RequestAbandoned || !cost.Valid || cost.Int64 != 0 || reserved != 777 {
@@ -365,7 +365,7 @@ func TestPromoteToRunningVsSweepDeterministic(t *testing.T) {
 
 			barrierTx := db.WithContext(ctx).Begin()
 			var lockedID string
-			if err := barrierTx.Raw(`SELECT id FROM gw.requests WHERE id = ? FOR UPDATE`, reqID).Row().Scan(&lockedID); err != nil {
+			if err := barrierTx.Raw(`SELECT id FROM capgate.requests WHERE id = ? FOR UPDATE`, reqID).Row().Scan(&lockedID); err != nil {
 				barrierTx.Rollback()
 				t.Fatal(err)
 			}
@@ -382,7 +382,7 @@ func TestPromoteToRunningVsSweepDeterministic(t *testing.T) {
 				sweepRes, sweepErr = l.SweepWithCutoffs(ctx, time.Now().Add(-2*time.Minute), time.Time{})
 			})
 
-			waitForRowLockWaiters(t, db, "UPDATE gw.requests", 2)
+			waitForRowLockWaiters(t, db, "UPDATE capgate.requests", 2)
 			if err := barrierTx.Commit().Error; err != nil {
 				t.Fatal(err)
 			}
@@ -401,7 +401,7 @@ func TestPromoteToRunningVsSweepDeterministic(t *testing.T) {
 
 			var status call.RequestStatus
 			var cost sql.NullInt64
-			if err := db.Raw(`SELECT status, cost FROM gw.requests WHERE id = ?`, reqID).Row().Scan(&status, &cost); err != nil {
+			if err := db.Raw(`SELECT status, cost FROM capgate.requests WHERE id = ?`, reqID).Row().Scan(&status, &cost); err != nil {
 				t.Fatal(err)
 			}
 			if promoted {
@@ -461,7 +461,7 @@ func TestRejectAdmittingDuplicateFinishAndHookRollback(t *testing.T) {
 		var status call.RequestStatus
 		var reason sql.NullString
 		var cost sql.NullInt64
-		if err := db.Raw(`SELECT status, reject_reason, cost FROM gw.requests WHERE id = ?`, c.ID).Row().Scan(&status, &reason, &cost); err != nil {
+		if err := db.Raw(`SELECT status, reject_reason, cost FROM capgate.requests WHERE id = ?`, c.ID).Row().Scan(&status, &reason, &cost); err != nil {
 			t.Fatal(err)
 		}
 		if status != call.RequestRejected || !reason.Valid || reason.String != "insufficient_balance" || !cost.Valid || cost.Int64 != 0 {
@@ -498,7 +498,7 @@ func TestRejectAdmittingDuplicateFinishAndHookRollback(t *testing.T) {
 			t.Fatalf("second finish should lose: %+v, %v", second, err)
 		}
 		var attempts int64
-		if err := db.Raw(`SELECT count(*) FROM gw.attempts WHERE request_id = ?`, c.ID).Scan(&attempts).Error; err != nil || attempts != 1 {
+		if err := db.Raw(`SELECT count(*) FROM capgate.attempts WHERE request_id = ?`, c.ID).Scan(&attempts).Error; err != nil || attempts != 1 {
 			t.Fatalf("attempts=%d (want 1), err=%v", attempts, err)
 		}
 		snap, err := wallet.Balance(ctx, db, "me")
@@ -531,11 +531,11 @@ func TestRejectAdmittingDuplicateFinishAndHookRollback(t *testing.T) {
 			t.Fatalf("expected boom rollback: res=%+v err=%v", res, err)
 		}
 		var status call.RequestStatus
-		if err := db.Raw(`SELECT status FROM gw.requests WHERE id = ?`, c.ID).Row().Scan(&status); err != nil || status != call.RequestRunning {
+		if err := db.Raw(`SELECT status FROM capgate.requests WHERE id = ?`, c.ID).Row().Scan(&status); err != nil || status != call.RequestRunning {
 			t.Fatalf("status after rollback = %s, err=%v", status, err)
 		}
 		var attempts int64
-		if err := db.Raw(`SELECT count(*) FROM gw.attempts WHERE request_id = ?`, c.ID).Scan(&attempts).Error; err != nil || attempts != 0 {
+		if err := db.Raw(`SELECT count(*) FROM capgate.attempts WHERE request_id = ?`, c.ID).Scan(&attempts).Error; err != nil || attempts != 0 {
 			t.Fatalf("attempts after rollback = %d, err=%v", attempts, err)
 		}
 	})

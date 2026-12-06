@@ -127,12 +127,12 @@ v1.0 预留的基础接缝：
 | 调用结果 | 代理层返回结构化的 `Outcome`（状态、用量、首包时间） | v1.1 计费、v1.2 结算、v1.3 观测均读 `Outcome`，代理层主循环稳定 |
 | 上游候选与并发槽 | 静态路由返回有序候选；进程内信号量管上游槽 | v1.1 抽象 `ConsumerSlots`；v1.2 整体换为 Redis 共享租约 |
 | 面板与接口 | 面板是 JSON 接口的一个调用方 | v1.1 管理能力与 v1.3 Trace 联合观测均只提供 JSON API，不再扩建前端表单或可视化页 |
-| 表结构演进 | 合并后的迁移文件只追加，CI 检查；基础数据由迁移插入 | 新表、新列一律追加迁移；v1.2 与 v1.3 共享 `public.goose_version_gw`，合入与发版按版本号顺序排列 |
+| 表结构演进 | 合并后的迁移文件只追加，CI 检查；基础数据由迁移插入 | 新表、新列一律追加迁移；v1.2 与 v1.3 共享 `public.goose_version_capgate`，合入与发版按版本号顺序排列 |
 
 v1.1 额外锁定 **3 道正交接缝**，使 **v1.2（Track A 分布式管控与账务）** 与 **v1.3（Track B RAG 核心闭环与联合观测）** 彻底解耦：
 
 1. **接缝 1 · 单跳委托与显式可见文档谓词**：`kb_service` 内部只依赖 `AuthContext` 的显式可见性谓词（区分无限制、显式允许集、拒绝全部，多条 grant 保留 `(prefix, tags)` 配对取并集后再与用户过滤相与），无论运行在单人模式还是多租户模式，检索引擎内部逻辑不变。
-2. **接缝 2 · `/v1/rerank` 出口 + 旁路观测摘要表**：`/v1/rerank` 与 `/v1/embeddings` 同构复用回退、槽位与账本；v1.3 的检索漏斗、缓存命中与引用可追溯摘要在请求结束时最佳努力单次写入独立旁路表 `gw.request_observations(request_id PK)`，不污染高频更新的 `gw.requests` 热表。
+2. **接缝 2 · `/v1/rerank` 出口 + 旁路观测摘要表**：`/v1/rerank` 与 `/v1/embeddings` 同构复用回退、槽位与账本；v1.3 的检索漏斗、缓存命中与引用可追溯摘要在请求结束时最佳努力单次写入独立旁路表 `capgate.request_observations(request_id PK)`，不污染高频更新的 `capgate.requests` 热表。
 3. **接缝 3 · 跨服务 Trace 与逐调用工具关联**：透传 `X-Trace-Id`（缺省兼容解析 W3C `traceparent`），并为每次 MCP `tools/call`（含单 POST 批处理）分配并记录独立 `tool_call_id`，外部 Agent Harness 可在不侵入网关核心的前提下把模型轮次与工具证据焊成因果树。
 
 ## 4. 演进路线
@@ -149,7 +149,7 @@ v1.1 额外锁定 **3 道正交接缝**，使 **v1.2（Track A 分布式管控�
 
 - **目标**：在不破坏 `auth.mode=single_user` 单人自部署兼容的前提下，立住多租户隔离、单跳 EdDSA 委托鉴权、防死锁并发槽、微单位计费与 `/v1/rerank` 出口，并锁定 Track A / Track B 的全部契约接缝。
 - **新增**：
-  - 表与列（`migrations/00004`、`kb/migrations/00005`）：`gw.plans`、`gw.api_keys`、`gw.kb_grants`、`consumers.plan_id` 外键；`gw.requests` 补可空列 `cached_tokens`、`reasoning_tokens`、`tool_call_id`；`kb.document_versions` 补可空列 `pending_tags`。
+  - 表与列（`migrations/00004`、`kb/migrations/00005`）：`capgate.plans`、`capgate.api_keys`、`capgate.kb_grants`、`consumers.plan_id` 外键；`capgate.requests` 补可空列 `cached_tokens`、`reasoning_tokens`、`tool_call_id`；`kb.document_versions` 补可空列 `pending_tags`。
   - 身份与极简 `/admin` JSON API：`APIKeyResolver` 按 `sha256(key)` 查库拒撤销 Key；`/admin/*` 拆出独立 `admin_token_env`（保留 `single_user` 旧配置下面板单 token 兼容）；提供 `projects`、`plans`、`consumers`、`disable`、`keys`、`grants` 的 JSON CRUD API（不建后台前端表单，能力与上游配置继续留在 YAML）。
   - 全入口统一鉴权：`GET /v1/models`、所有 `/v1` 模型执行入口（chat/responses/embeddings/rerank）与 MCP `tools/list` / `tools/call` 共用同一份 `Plan + kb_grants` 判定。
   - 单跳 EdDSA 委托与全 RPC 权检：仅 `Gateway → kb_service → Gateway` 一跳；多租户模式关闭无令牌 `X-Parent-Request-Id` 回退，强制服务凭据 + EdDSA 双验；`kb_service` 对全部业务 RPC（`Search`/`Grep`/`Read`/`List`/`GetJob`/`CreateDocument`/`UpdateTags`/`DeleteDocument`，同步覆盖 `/mcp` 与 `/api/kb/*`）执行显式可见文档谓词与写路径隔离；覆写上传不提前修改旧生效版本的 `tags` 与 `deleted_at`。
@@ -167,14 +167,14 @@ v1.1 额外锁定 **3 道正交接缝**，使 **v1.2（Track A 分布式管控�
 分连续两段 `1.2a → 1.2b` 推进，共用同一套钱包表、双实例 Compose 拓扑与仅标准库的本地可控 SSE 压测桩 `cmd/benchstub`（仅用于剥离外网抖动）。
 
 - **1.2a · Redis 原子准入、两段终态乐观锁与同步扣费基线**：
-  - 迁移（`00005`）：`gw.wallets`、`gw.wallet_entries(request_id UNIQUE)`、`POST /admin/consumers/{id}/topup`（带调用方可重用 `Idempotency-Key`）。
+  - 迁移（`00005`）：`capgate.wallets`、`capgate.wallet_entries(request_id UNIQUE)`、`POST /admin/consumers/{id}/topup`（带调用方可重用 `Idempotency-Key`）。
   - 两段态与终态乐观锁：`requests` 引入 `admitting → running` 边界（拒绝/崩溃由 `admitting` 抢终态收 0，仅 `admitting → running` 赢家可发上游）；`Finish` 与 `Sweep` 事务首句均按预期前态执行 `UPDATE ... RETURNING`，仅赢家写 `attempts`/扣费/出站；清扫阈值留出 `max_timeout + 落账宽限`。
   - Redis + Lua 准入与续租：`{cid}` hash tag 原子 `admit.lua`（`redis.call('TIME')`、微单位安全整数上限校验、消费者并发 + TPM + 余额预留）；委托子调用两步准入（`svc:kb` 槽 + `sub` TPM/余额）；专用 Lua 续租脚本校验 `ZSCORE > redis_now` 才续期，慢速非流式请求同样续租，失租由网关 `cancel()` 取消本地上游调用并进入终态竞争。
   - 务实冷加载与两级缓存：部署禁止钱包键淘汰（`noeviction`），Redis 不可用 fail-closed 返回 503；冷加载按 `consumer_id` 经 `singleflight` 在同一 PG 快照读余额、`running` 预留额及 `1.2b` 已终态未扣款应扣额，原子“仍缺失才安装”（不覆盖现存挂起项）。两级权益缓存 L1（继承 L2 剩余 TTL）→ L2（±10% 抖动）→ PG（设查询超时），配短 TTL 容量有界负缓存与每实例每键 `singleflight`。
   - 双实例运维与同步基线：Compose 增加 `redis`、拆 `gw-a`/`gw-b` + `nginx`；`/readyz` 增加 Redis 探针；暴露 `/metrics`；记录同步扣费下热点钱包与分散钱包的三条时间线基线及可重跑参数。
 - **1.2b · Outbox + Kafka 异步批量结算、单调水位广播与三断点混沌对账**：
-  - 迁移（`00006`）：`gw.outbox`、`gw.usage_daily`、`gw.processed_events`、`gw.dlq_messages` 及权益单调序号 `gw.entitlement_epoch_seq`。
-  - 热路径切换：`Finish` 与 `Sweep` 将同步扣钱包替换为同事务 `INSERT gw.outbox(topic='usage.v1', key=consumer_id)`。
+  - 迁移（`00006`）：`capgate.outbox`、`capgate.usage_daily`、`capgate.processed_events`、`capgate.dlq_messages` 及权益单调序号 `capgate.entitlement_epoch_seq`。
+  - 热路径切换：`Finish` 与 `Sweep` 将同步扣钱包替换为同事务 `INSERT capgate.outbox(topic='usage.v1', key=consumer_id)`。
   - 单向预留状态机：`p:<rid>` 仅单向流转 `reserved → finalized → deleted`，补差 Lua 仅更新仍存在且为 `reserved` 的项（已删 noop），settler 与 reconcile 共用 `settle.lua`（原子删本项 + 单调版本刷余额，重复消费亦按输入批次修复 Redis）。
   - `cmd/worker` + 单节点 KRaft Kafka（`franz-go`）：relay 用 `FOR UPDATE SKIP LOCKED` + 幂等 producer（`acks=all` + ack 超时）；settler 按 `consumer_id` 分区消费，批量 CTE 去重插入流水后按钱包汇总（校验更新钱包数等于涉及不同钱包数、扣款总额等于新流水和，缺钱包回滚），按每分区连续完成前缀提交 offset；确定性坏数据直进 DLQ（确认持久化后再推进源分区 offset），支持按原消息身份精确重放与审计；`rollup` 去重累加日汇总，`reconcile` 用 `pg_try_advisory_lock` 防重扫并暴露 `/admin/reconcile`。
   - 双实例单调水位广播：权限变更同事务写 `entitlement.v1`，各网关实例以独立 consumer group `gw-<instance_id>` 消费并推高保留期 `≥ L2 TTL` 的单调水位（L1/L2 拒写低版本回填），委托回调直查权威态。
@@ -192,7 +192,7 @@ v1.1 额外锁定 **3 道正交接缝**，使 **v1.2（Track A 分布式管控�
     - **三段短事务接入 `/v1/rerank`**：拆分为短事务 1（`REPEATABLE READ, READ ONLY` 完成 ACL 过滤 + BM25(50) + Vector(50) → RRF 融合取 top-30 及正文后释放快照）→ 事务外（带统一总 `deadline` 与 `X-Parent-Request-Id` / `X-On-Behalf-Of` 调用网关 `/v1/rerank`，未配置/超时/4xx/5xx 自动降级回 RRF 并记录 `degrade_reason`）→ 短事务 2（按 `version_id` 复核仍为 `active_version_id` 且满足显式 ACL 后执行既有邻块扩展与预算装载）；
     - **紧凑诊断**：`SearchResponse` 新增 `SearchDiagnostics`（`bm25_hits`、`vec_hits`、`fused_hits`、`reranked`、`degrade_reason`），`search_knowledge` 经 `structuredContent` 透出，保持文本通道紧凑。
   - **PR 2 · `get_job_status` 与纯 API 版 `/v1 × /mcp` 联合观测闭环**：
-    - **迁移（`00007`）**：新增 4 列旁路观测表 `gw.request_observations(request_id PK, kind, payload jsonb, created_at)`（请求结束 best-effort 单次写入，失败只记日志不阻塞主链路），并为默认套餐补齐 `get_job_status` 能力；
+    - **迁移（`00007`）**：新增 4 列旁路观测表 `capgate.request_observations(request_id PK, kind, payload jsonb, created_at)`（请求结束 best-effort 单次写入，失败只记日志不阻塞主链路），并为默认套餐补齐 `get_job_status` 能力；
     - **MCP 工具闭环**：新增 `get_job_status(job_id)`（复用带 ACL 的 `GetJob` RPC，闭环 `save_knowledge`）；
     - **联合观测与引用可追溯**：MCP 工具侧记录交付区间（`uri`、`version_seq`、`chunk_start`、`chunk_end`、`truncated`）与检索漏斗；LLM 侧复用代理层既有 `observeEvent` 仅从最终交付候选的 `ir.EventTextDelta` 提取 `kb://` 引用句柄（兼容含空格路径，排除 reasoning 与工具参数）；新增 `GET /admin/traces/{trace_id}` 按项目隔离聚合调用树（含 embedding/rerank 子调用成本）、`cached_tokens` 命中率、**引用可追溯率**（精确到块 / 仅文档 / 未交付）与重复检索次数。
 - **验收**：

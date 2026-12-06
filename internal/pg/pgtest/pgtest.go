@@ -10,7 +10,7 @@ import (
 
 	"github.com/pressly/goose/v3"
 	"github.com/testcontainers/testcontainers-go/modules/postgres"
-	"github.com/tsukisic/gateway/internal/pg"
+	"github.com/tsukisic/capgate/internal/pg"
 	"gorm.io/gorm"
 )
 
@@ -27,7 +27,7 @@ func Open(t *testing.T) *gorm.DB {
 func Start(t *testing.T) (*gorm.DB, *goose.Provider) {
 	t.Helper()
 	ctx := context.Background()
-	container, err := postgres.Run(ctx, "paradedb/paradedb:v0.26.0-pg17", postgres.WithDatabase("gw"), postgres.WithUsername("gw"), postgres.WithPassword("gw"), postgres.BasicWaitStrategies())
+	container, err := postgres.Run(ctx, "paradedb/paradedb:v0.26.0-pg17", postgres.WithDatabase("capgate"), postgres.WithUsername("capgate"), postgres.WithPassword("capgate"), postgres.BasicWaitStrategies())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +50,7 @@ func Start(t *testing.T) (*gorm.DB, *goose.Provider) {
 	}
 	t.Cleanup(func() { _ = pool.Close() })
 	_, file, _, _ := runtime.Caller(0)
-	provider, err := goose.NewProvider(goose.DialectPostgres, pool, os.DirFS(filepath.Join(filepath.Dir(file), "../../../migrations")), goose.WithTableName("public.goose_version_gw"))
+	provider, err := goose.NewProvider(goose.DialectPostgres, pool, os.DirFS(filepath.Join(filepath.Dir(file), "../../../migrations")), goose.WithTableName("public.goose_version_capgate"))
 	if err != nil {
 		t.Fatal(err)
 	}

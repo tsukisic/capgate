@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gateway/internal/pg/pgtest"
-	"github.com/tsukisic/gateway/internal/protocol/ir"
+	"github.com/tsukisic/capgate/internal/pg/pgtest"
+	"github.com/tsukisic/capgate/internal/protocol/ir"
 	"gorm.io/gorm"
 )
 
@@ -117,7 +117,7 @@ func insertRequest(t *testing.T, db *gorm.DB, f requestFixture) {
 		capability = f.kind
 	}
 	finished := f.started.Add(time.Second)
-	err := db.Exec(`INSERT INTO gw.requests
+	err := db.Exec(`INSERT INTO capgate.requests
 		(id, parent_request_id, trace_id, project_id, consumer_id, caller_id, kind, capability, status,
 		 started_at, finished_at, input_tokens, output_tokens, usage_status, cost, cached_tokens, reasoning_tokens, tool_call_id)
 		VALUES (?, ?, ?, ?, 'me', 'me', ?, ?, ?, ?, ?, ?, 0, 'reported', ?, ?, ?, ?)`,
@@ -284,7 +284,7 @@ func TestRecordIsBestEffort(t *testing.T) {
 	// A second write for the same request keeps the first observation.
 	recorder.Record(t.Context(), "dup", KindLLMTurn, &TurnPayload{Upstream: "other", Model: "m"})
 	var kind, upstream string
-	if err := db.Raw(`SELECT kind, payload->>'upstream' FROM gw.request_observations WHERE request_id = 'dup'`).Row().Scan(&kind, &upstream); err != nil {
+	if err := db.Raw(`SELECT kind, payload->>'upstream' FROM capgate.request_observations WHERE request_id = 'dup'`).Row().Scan(&kind, &upstream); err != nil {
 		t.Fatal(err)
 	}
 	if kind != KindLLMTurn || upstream != "up" {

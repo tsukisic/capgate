@@ -17,7 +17,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/tsukisic/gateway/internal/healthprobe"
+	"github.com/tsukisic/capgate/internal/healthprobe"
 )
 
 type stubConfig struct {

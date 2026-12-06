@@ -1,19 +1,19 @@
-x-gateway-env: &gateway-env
-  GW_DATABASE_URL: postgres://gw:gw@postgres:5432/gw?sslmode=disable
-  GW_REDIS_URL: redis://redis:6379/0
-  GW_KAFKA_BROKERS: ${GW_KAFKA_BROKERS-kafka:9092}
-  GW_SETTLEMENT_MODE: ${GW_SETTLEMENT_MODE:-async}
+x-capgate-env: &capgate-env
+  CAPGATE_DATABASE_URL: postgres://capgate:capgate@postgres:5432/capgate?sslmode=disable
+  CAPGATE_REDIS_URL: redis://redis:6379/0
+  CAPGATE_KAFKA_BROKERS: ${CAPGATE_KAFKA_BROKERS-kafka:9092}
+  CAPGATE_SETTLEMENT_MODE: ${CAPGATE_SETTLEMENT_MODE:-async}
   GIN_MODE: release
-  GW_KB_ADDRESS: ${GW_KB_ADDRESS:-}
-  GW_KB_SERVICE_TOKEN: ${KB_SERVICE_TOKEN:-local-kb-development}
-  GW_AUTH_MODE:
-  GW_ADMIN_TOKEN:
-  GW_DELEGATION_PRIVATE_KEY:
-  GW_DELEGATION_OLD_PUBLIC_KEYS:
-  GW_REDIS_LEASE_TTL:
-  GW_REDIS_RENEW_INTERVAL:
+  CAPGATE_KB_ADDRESS: ${CAPGATE_KB_ADDRESS:-}
+  CAPGATE_KB_SERVICE_TOKEN: ${KB_SERVICE_TOKEN:-local-kb-development}
+  CAPGATE_AUTH_MODE:
+  CAPGATE_ADMIN_TOKEN:
+  CAPGATE_DELEGATION_PRIVATE_KEY:
+  CAPGATE_DELEGATION_OLD_PUBLIC_KEYS:
+  CAPGATE_REDIS_LEASE_TTL:
+  CAPGATE_REDIS_RENEW_INTERVAL:
 
-x-gateway-common: &gateway-common
+x-capgate-common: &capgate-common
   stop_grace_period: 135s
   build:
     context: ..
@@ -22,7 +22,7 @@ x-gateway-common: &gateway-common
     - path: .env
       required: false
   volumes:
-    - ${GW_CONFIG_PATH:-../config.example.yaml}:/app/config.yaml:ro
+    - ${CAPGATE_CONFIG_PATH:-../config.example.yaml}:/app/config.yaml:ro
   extra_hosts:
     - "host.docker.internal:host-gateway"
   depends_on:
@@ -35,7 +35,7 @@ x-gateway-common: &gateway-common
     migrate:
       condition: service_completed_successfully
   healthcheck:
-    test: ["CMD", "/app/gateway", "-healthcheck-url=http://127.0.0.1:8080/readyz"]
+    test: ["CMD", "/app/capgate", "-healthcheck-url=http://127.0.0.1:8080/readyz"]
     interval: 2s
     timeout: 3s
     retries: 30
@@ -44,15 +44,15 @@ services:
   postgres:
     image: paradedb/paradedb:v0.26.0-pg17
     environment:
-      POSTGRES_USER: gw
-      POSTGRES_PASSWORD: gw
-      POSTGRES_DB: gw
+      POSTGRES_USER: capgate
+      POSTGRES_PASSWORD: capgate
+      POSTGRES_DB: capgate
     ports:
-      - "127.0.0.1:${GW_PG_PORT:-5432}:5432"
+      - "127.0.0.1:${CAPGATE_PG_PORT:-5432}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U gw -d gw"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U capgate -d capgate"]
       interval: 2s
       timeout: 3s
       retries: 30
@@ -94,8 +94,8 @@ services:
       context: ..
       dockerfile: deploy/migrate.Dockerfile
     environment:
-      GW_DATABASE_URL: postgres://gw:gw@postgres:5432/gw?sslmode=disable
-      KB_DATABASE_URL: postgres://gw:gw@postgres:5432/gw?sslmode=disable
+      CAPGATE_DATABASE_URL: postgres://capgate:capgate@postgres:5432/capgate?sslmode=disable
+      KB_DATABASE_URL: postgres://capgate:capgate@postgres:5432/capgate?sslmode=disable
     depends_on:
       postgres:
         condition: service_healthy
@@ -109,21 +109,21 @@ services:
       - path: .env
         required: false
     environment:
-      GW_DATABASE_URL: postgres://gw:gw@postgres:5432/gw?sslmode=disable
-      GW_REDIS_URL: redis://redis:6379/0
-      GW_KAFKA_BROKERS: ${GW_KAFKA_BROKERS:-kafka:9092}
-      GW_SETTLEMENT_MODE: ${GW_SETTLEMENT_MODE:-async}
-      GW_KB_ADDRESS: ${GW_KB_ADDRESS:-}
-      GW_KB_SERVICE_TOKEN: ${KB_SERVICE_TOKEN:-local-kb-development}
-      GW_AUTH_MODE:
-      GW_ADMIN_TOKEN:
-      GW_DELEGATION_PRIVATE_KEY:
-      GW_DELEGATION_OLD_PUBLIC_KEYS:
-      GW_WORKER_RELAY_INTERVAL:
-      GW_WORKER_RECONCILE_INTERVAL:
-      GW_WORKER_HEALTH_LISTEN:
+      CAPGATE_DATABASE_URL: postgres://capgate:capgate@postgres:5432/capgate?sslmode=disable
+      CAPGATE_REDIS_URL: redis://redis:6379/0
+      CAPGATE_KAFKA_BROKERS: ${CAPGATE_KAFKA_BROKERS:-kafka:9092}
+      CAPGATE_SETTLEMENT_MODE: ${CAPGATE_SETTLEMENT_MODE:-async}
+      CAPGATE_KB_ADDRESS: ${CAPGATE_KB_ADDRESS:-}
+      CAPGATE_KB_SERVICE_TOKEN: ${KB_SERVICE_TOKEN:-local-kb-development}
+      CAPGATE_AUTH_MODE:
+      CAPGATE_ADMIN_TOKEN:
+      CAPGATE_DELEGATION_PRIVATE_KEY:
+      CAPGATE_DELEGATION_OLD_PUBLIC_KEYS:
+      CAPGATE_WORKER_RELAY_INTERVAL:
+      CAPGATE_WORKER_RECONCILE_INTERVAL:
+      CAPGATE_WORKER_HEALTH_LISTEN:
     volumes:
-      - ${GW_CONFIG_PATH:-../config.example.yaml}:/app/config.yaml:ro
+      - ${CAPGATE_CONFIG_PATH:-../config.example.yaml}:/app/config.yaml:ro
     depends_on:
       postgres:
         condition: service_healthy
@@ -139,28 +139,28 @@ services:
       timeout: 3s
       retries: 30
 
-  gw-a:
-    <<: *gateway-common
+  capgate-a:
+    <<: *capgate-common
     environment:
-      <<: *gateway-env
-      GW_INSTANCE_ID: gw-a
+      <<: *capgate-env
+      CAPGATE_INSTANCE_ID: capgate-a
 
-  gw-b:
-    <<: *gateway-common
+  capgate-b:
+    <<: *capgate-common
     environment:
-      <<: *gateway-env
-      GW_INSTANCE_ID: gw-b
+      <<: *capgate-env
+      CAPGATE_INSTANCE_ID: capgate-b
 
   nginx:
     image: nginx:1.27-alpine
     volumes:
       - ./nginx.conf:/etc/nginx/nginx.conf:ro
     ports:
-      - "127.0.0.1:${GW_DISTRIBUTED_PORT:-8080}:8080"
+      - "127.0.0.1:${CAPGATE_DISTRIBUTED_PORT:-8080}:8080"
     depends_on:
-      gw-a:
+      capgate-a:
         condition: service_healthy
-      gw-b:
+      capgate-b:
         condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/nginx-health"]
@@ -181,7 +181,7 @@ services:
       - BENCHSTUB_PROMPT_TOKENS
       - BENCHSTUB_COMPLETION_TOKENS
     ports:
-      - "127.0.0.1:${GW_BENCHSTUB_PORT:-19090}:19090"
+      - "127.0.0.1:${CAPGATE_BENCHSTUB_PORT:-19090}:19090"
     healthcheck:
       test: ["CMD", "/app/benchstub", "-healthcheck-url=http://127.0.0.1:19090/healthz"]
       interval: 2s

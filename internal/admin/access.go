@@ -16,11 +16,11 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/tsukisic/gateway/internal/entitlement"
-	"github.com/tsukisic/gateway/internal/identity"
-	"github.com/tsukisic/gateway/internal/outbox"
-	"github.com/tsukisic/gateway/internal/requestid"
-	"github.com/tsukisic/gateway/internal/wallet"
+	"github.com/tsukisic/capgate/internal/entitlement"
+	"github.com/tsukisic/capgate/internal/identity"
+	"github.com/tsukisic/capgate/internal/outbox"
+	"github.com/tsukisic/capgate/internal/requestid"
+	"github.com/tsukisic/capgate/internal/wallet"
 	"gorm.io/gorm"
 )
 
@@ -57,7 +57,7 @@ func (h *AccessHandler) WithTopUpHook(fn func(ctx context.Context, res wallet.To
 	return h
 }
 
-// WithEntitlementTopic overrides the Kafka topic name written to gw.outbox for
+// WithEntitlementTopic overrides the Kafka topic name written to capgate.outbox for
 // entitlement.v1 broadcasts (defaults to "entitlement.v1").
 func (h *AccessHandler) WithEntitlementTopic(topic string) *AccessHandler {
 	h.entitlementTopic = topic
@@ -167,7 +167,7 @@ func (h *AccessHandler) CreateProject(w http.ResponseWriter, r *http.Request) {
 		accessError(w, http.StatusBadRequest, "valid id and name are required")
 		return
 	}
-	if h.exec(w, r, `INSERT INTO gw.projects (id, name) VALUES (?, ?)`, input.ID, input.Name) {
+	if h.exec(w, r, `INSERT INTO capgate.projects (id, name) VALUES (?, ?)`, input.ID, input.Name) {
 		writeJSON(w, http.StatusCreated, input)
 	}
 }
@@ -202,7 +202,7 @@ func (h *AccessHandler) CreatePlan(w http.ResponseWriter, r *http.Request) {
 	}
 	args := append([]any{input.ID, input.ProjectID}, input.settings()...)
 	if h.exec(w, r, `
-		INSERT INTO gw.plans (id, project_id, name, capabilities, max_concurrency, tpm, enforce_balance)
+		INSERT INTO capgate.plans (id, project_id, name, capabilities, max_concurrency, tpm, enforce_balance)
 		VALUES (?, ?, ?, ?::jsonb, ?, ?, ?)`, args...) {
 		writeJSON(w, http.StatusCreated, map[string]string{"id": input.ID})
 	}
@@ -238,9 +238,9 @@ func (h *AccessHandler) UpdatePlan(w http.ResponseWriter, r *http.Request, id st
 	if !h.mutateEntitlement(w, r, func(tx *gorm.DB) (string, outbox.EntitlementEvent, error) {
 		var epoch int64
 		err := tx.Raw(`
-			UPDATE gw.plans SET name = ?, capabilities = ?::jsonb, max_concurrency = ?, tpm = ?,
+			UPDATE capgate.plans SET name = ?, capabilities = ?::jsonb, max_concurrency = ?, tpm = ?,
 			                    enforce_balance = ?, version = version + 1,
-			                    entitlement_epoch = nextval('gw.entitlement_epoch_seq')
+			                    entitlement_epoch = nextval('capgate.entitlement_epoch_seq')
 			WHERE id = ? AND (? = '' OR project_id = ?)
 			RETURNING entitlement_epoch`, args...).Row().Scan(&epoch)
 		return id, outbox.EntitlementEvent{
@@ -272,8 +272,8 @@ func (h *AccessHandler) CreateConsumer(w http.ResponseWriter, r *http.Request) {
 	}
 	err := h.db.WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
 		result := tx.Exec(`
-			INSERT INTO gw.consumers (id, project_id, plan_id, kind, name)
-			SELECT ?, project_id, id, ?, ? FROM gw.plans WHERE id = ? AND project_id = ?`,
+			INSERT INTO capgate.consumers (id, project_id, plan_id, kind, name)
+			SELECT ?, project_id, id, ?, ? FROM capgate.plans WHERE id = ? AND project_id = ?`,
 			input.ID, input.Kind, input.Name, input.PlanID, input.ProjectID)
 		if result.Error != nil {
 			return result.Error
@@ -281,7 +281,7 @@ func (h *AccessHandler) CreateConsumer(w http.ResponseWriter, r *http.Request) {
 		if result.RowsAffected == 0 {
 			return sql.ErrNoRows
 		}
-		return tx.Exec(`INSERT INTO gw.wallets (consumer_id, balance) VALUES (?, 0)`, input.ID).Error
+		return tx.Exec(`INSERT INTO capgate.wallets (consumer_id, balance) VALUES (?, 0)`, input.ID).Error
 	})
 	if err != nil {
 		h.databaseError(w, r, err)
@@ -332,8 +332,8 @@ func (h *AccessHandler) DisableConsumer(w http.ResponseWriter, r *http.Request, 
 	if !h.mutateEntitlement(w, r, func(tx *gorm.DB) (string, outbox.EntitlementEvent, error) {
 		var epoch int64
 		err := tx.Raw(`
-			UPDATE gw.consumers SET disabled_at = now(), version = version + 1,
-			                        entitlement_epoch = nextval('gw.entitlement_epoch_seq')
+			UPDATE capgate.consumers SET disabled_at = now(), version = version + 1,
+			                        entitlement_epoch = nextval('capgate.entitlement_epoch_seq')
 			WHERE id = ? AND disabled_at IS NULL AND kind IN ('client', 'end_user')
 			RETURNING entitlement_epoch`, id).Row().Scan(&epoch)
 		return id, outbox.EntitlementEvent{
@@ -354,8 +354,8 @@ func (h *AccessHandler) IssueKey(w http.ResponseWriter, r *http.Request, consume
 	id, prefix := rand.Text(), key[:11]
 	digest := sha256.Sum256([]byte(key))
 	if h.exec(w, r, `
-		INSERT INTO gw.api_keys (id, consumer_id, key_hash, key_prefix)
-		SELECT ?, id, ?, ? FROM gw.consumers
+		INSERT INTO capgate.api_keys (id, consumer_id, key_hash, key_prefix)
+		SELECT ?, id, ?, ? FROM capgate.consumers
 		WHERE id = ? AND disabled_at IS NULL AND kind IN ('client', 'end_user')`, id, digest[:], prefix, consumerID) {
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusCreated, map[string]string{"key": key, "id": id, "prefix": prefix})
@@ -371,13 +371,13 @@ func (h *AccessHandler) RevokeKey(w http.ResponseWriter, r *http.Request, id str
 		)
 		err := tx.Raw(`
 			WITH revoked AS (
-				UPDATE gw.api_keys SET revoked_at = now()
+				UPDATE capgate.api_keys SET revoked_at = now()
 				WHERE id = ? AND revoked_at IS NULL
 				RETURNING consumer_id, encode(key_hash, 'hex') AS key_hash
 			)
-			UPDATE gw.consumers c
+			UPDATE capgate.consumers c
 			SET version = c.version + 1,
-			    entitlement_epoch = nextval('gw.entitlement_epoch_seq')
+			    entitlement_epoch = nextval('capgate.entitlement_epoch_seq')
 			FROM revoked
 			WHERE c.id = revoked.consumer_id
 			RETURNING revoked.consumer_id, revoked.key_hash, c.entitlement_epoch`, id).Row().Scan(&consumerID, &keyHash, &epoch)
@@ -412,14 +412,14 @@ func (h *AccessHandler) AddGrant(w http.ResponseWriter, r *http.Request, consume
 		)
 		err := tx.Raw(`
 			WITH added AS (
-				INSERT INTO gw.kb_grants (project_id, consumer_id, mode, prefix, tag)
-				SELECT project_id, id, ?, ?, ? FROM gw.consumers
+				INSERT INTO capgate.kb_grants (project_id, consumer_id, mode, prefix, tag)
+				SELECT project_id, id, ?, ?, ? FROM capgate.consumers
 				WHERE id = ? AND disabled_at IS NULL AND kind IN ('client', 'end_user')
 				RETURNING id, consumer_id
 			)
-			UPDATE gw.consumers c
+			UPDATE capgate.consumers c
 			SET version = c.version + 1,
-			    entitlement_epoch = nextval('gw.entitlement_epoch_seq')
+			    entitlement_epoch = nextval('capgate.entitlement_epoch_seq')
 			FROM added
 			WHERE c.id = added.consumer_id
 			RETURNING added.id, added.consumer_id, c.entitlement_epoch`,
@@ -463,11 +463,11 @@ func (h *AccessHandler) DeleteGrant(w http.ResponseWriter, r *http.Request, rawI
 		)
 		err := tx.Raw(`
 			WITH removed AS (
-				DELETE FROM gw.kb_grants WHERE id = ? RETURNING consumer_id
+				DELETE FROM capgate.kb_grants WHERE id = ? RETURNING consumer_id
 			)
-			UPDATE gw.consumers c
+			UPDATE capgate.consumers c
 			SET version = c.version + 1,
-			    entitlement_epoch = nextval('gw.entitlement_epoch_seq')
+			    entitlement_epoch = nextval('capgate.entitlement_epoch_seq')
 			FROM removed
 			WHERE c.id = removed.consumer_id
 			RETURNING removed.consumer_id, c.entitlement_epoch`, id).Row().Scan(&cid, &epoch)
@@ -502,7 +502,7 @@ func (h *AccessHandler) ReplayDLQMessage(w http.ResponseWriter, r *http.Request,
 		err := tx.Raw(`
 			SELECT id, dlq_topic, source_topic, source_partition, source_offset,
 			       consumer_group, message_key, payload, reason
-			FROM gw.dlq_messages
+			FROM capgate.dlq_messages
 			WHERE dlq_topic = ? AND id = ?
 			FOR UPDATE`, topic, id).Row().Scan(
 			&res.ID, &res.DLQTopic, &res.SourceTopic, &res.SourcePartition, &res.SourceOffset,
@@ -519,7 +519,7 @@ func (h *AccessHandler) ReplayDLQMessage(w http.ResponseWriter, r *http.Request,
 		}
 		var lastReqID sql.NullString
 		if err := tx.Raw(`
-			UPDATE gw.dlq_messages
+			UPDATE capgate.dlq_messages
 			SET replayed_at = now(),
 			    replay_count = replay_count + 1,
 			    last_replay_request_id = ?

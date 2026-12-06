@@ -5,7 +5,7 @@ import (
 	"errors"
 	"math/bits"
 
-	"github.com/tsukisic/gateway/internal/call"
+	"github.com/tsukisic/capgate/internal/call"
 )
 
 const (

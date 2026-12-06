@@ -2,7 +2,7 @@ package settle
 
 const batchSettleCTESQL = `
 WITH ins AS (
-    INSERT INTO gw.wallet_entries (consumer_id, kind, amount, request_id)
+    INSERT INTO capgate.wallet_entries (consumer_id, kind, amount, request_id)
     SELECT consumer_id, 'charge', -cost, request_id
     FROM unnest(?::text[], ?::bigint[], ?::text[]) AS t(consumer_id, cost, request_id)
     ON CONFLICT (request_id) DO NOTHING
@@ -14,7 +14,7 @@ agg AS (
     GROUP BY consumer_id
 ),
 upd AS (
-    UPDATE gw.wallets w
+    UPDATE capgate.wallets w
     SET balance = w.balance + agg.total,
         version = w.version + 1,
         updated_at = now()
@@ -32,19 +32,19 @@ SELECT
 
 const selectExistingWalletsSQL = `
 SELECT w.consumer_id
-FROM gw.wallets w
-JOIN gw.consumers c ON c.id = w.consumer_id
+FROM capgate.wallets w
+JOIN capgate.consumers c ON c.id = w.consumer_id
 WHERE w.consumer_id = ANY(?::text[])
 `
 
 const selectWalletSnapshotsSQL = `
 SELECT consumer_id, balance, version
-FROM gw.wallets
+FROM capgate.wallets
 WHERE consumer_id = ANY(?::text[])
 `
 
 const insertDLQMessageSQL = `
-INSERT INTO gw.dlq_messages (
+INSERT INTO capgate.dlq_messages (
     dlq_topic, source_topic, source_partition, source_offset,
     consumer_group, message_key, payload, reason
 )

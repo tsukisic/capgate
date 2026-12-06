@@ -3,7 +3,7 @@ package protocol
 import (
 	"net/http"
 
-	"github.com/tsukisic/gateway/internal/protocol/ir"
+	"github.com/tsukisic/capgate/internal/protocol/ir"
 )
 
 // EventEncoder streams IR events to an underlying writer.

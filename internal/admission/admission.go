@@ -11,10 +11,10 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
-	"github.com/tsukisic/gateway/internal/config"
-	"github.com/tsukisic/gateway/internal/metrics"
-	"github.com/tsukisic/gateway/internal/pg"
-	"github.com/tsukisic/gateway/internal/pricing"
+	"github.com/tsukisic/capgate/internal/config"
+	"github.com/tsukisic/capgate/internal/metrics"
+	"github.com/tsukisic/capgate/internal/pg"
+	"github.com/tsukisic/capgate/internal/pricing"
 	"golang.org/x/sync/singleflight"
 	"gorm.io/gorm"
 )
@@ -312,7 +312,7 @@ func (a *Admission) LoadWallet(ctx context.Context, consumerID string) error {
 		var items []pendingItem
 
 		err := pg.ReadOnlySnapshotTx(loadCtx, a.db, func(tx *gorm.DB) error {
-			if err := tx.Raw(`SELECT balance, version FROM gw.wallets WHERE consumer_id = ?`, consumerID).
+			if err := tx.Raw(`SELECT balance, version FROM capgate.wallets WHERE consumer_id = ?`, consumerID).
 				Row().Scan(&balance, &version); err != nil {
 				return err
 			}
@@ -320,7 +320,7 @@ func (a *Admission) LoadWallet(ctx context.Context, consumerID string) error {
 			// Running reservations (explicitly excluding admitting rows).
 			runRows, err := tx.Raw(`
 				SELECT id, reserved_amount
-				FROM gw.requests
+				FROM capgate.requests
 				WHERE consumer_id = ? AND status = 'running' AND reserved_amount > 0`, consumerID).Rows()
 			if err != nil {
 				return err
@@ -341,8 +341,8 @@ func (a *Admission) LoadWallet(ctx context.Context, consumerID string) error {
 			// Terminal charged requests without a wallet_entries row yet (for 1.2b Kafka outage cold loads).
 			finRows, err := tx.Raw(`
 				SELECT r.id, r.cost
-				FROM gw.requests r
-				LEFT JOIN gw.wallet_entries e ON e.request_id = r.id
+				FROM capgate.requests r
+				LEFT JOIN capgate.wallet_entries e ON e.request_id = r.id
 				WHERE r.consumer_id = ?
 				  AND r.status NOT IN ('admitting', 'running')
 				  AND r.cost IS NOT NULL

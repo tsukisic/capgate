@@ -6,12 +6,12 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/tsukisic/gateway/internal/call"
-	"github.com/tsukisic/gateway/internal/delegation"
-	"github.com/tsukisic/gateway/internal/entitlement"
-	"github.com/tsukisic/gateway/internal/identity"
-	"github.com/tsukisic/gateway/internal/requestid"
-	"github.com/tsukisic/gateway/internal/tools/kb"
+	"github.com/tsukisic/capgate/internal/call"
+	"github.com/tsukisic/capgate/internal/delegation"
+	"github.com/tsukisic/capgate/internal/entitlement"
+	"github.com/tsukisic/capgate/internal/identity"
+	"github.com/tsukisic/capgate/internal/requestid"
+	"github.com/tsukisic/capgate/internal/tools/kb"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )

@@ -8,8 +8,8 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/tsukisic/gateway/internal/metrics"
-	"github.com/tsukisic/gateway/internal/requestid"
+	"github.com/tsukisic/capgate/internal/metrics"
+	"github.com/tsukisic/capgate/internal/requestid"
 )
 
 // CompositePing combines multiple readiness checks into a single probe.

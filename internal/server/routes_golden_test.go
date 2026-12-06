@@ -8,9 +8,9 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
-	"github.com/tsukisic/gateway/internal/config"
-	"github.com/tsukisic/gateway/internal/ledger"
-	"github.com/tsukisic/gateway/internal/metrics"
+	"github.com/tsukisic/capgate/internal/config"
+	"github.com/tsukisic/capgate/internal/ledger"
+	"github.com/tsukisic/capgate/internal/metrics"
 )
 
 func routeSnapshot(r *gin.Engine) []string {

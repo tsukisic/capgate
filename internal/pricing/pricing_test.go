@@ -5,7 +5,7 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/tsukisic/gateway/internal/call"
+	"github.com/tsukisic/capgate/internal/call"
 )
 
 func TestCost(t *testing.T) {

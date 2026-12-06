@@ -8,8 +8,8 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/tsukisic/gateway/internal/call"
-	"github.com/tsukisic/gateway/internal/route"
+	"github.com/tsukisic/capgate/internal/call"
+	"github.com/tsukisic/capgate/internal/route"
 )
 
 // RerankLimits are the response bounds derived from the client request.

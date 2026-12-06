@@ -5,9 +5,9 @@ import (
 	"errors"
 	"time"
 
-	"github.com/tsukisic/gateway/internal/call"
-	"github.com/tsukisic/gateway/internal/pg"
-	"github.com/tsukisic/gateway/internal/protocol"
+	"github.com/tsukisic/capgate/internal/call"
+	"github.com/tsukisic/capgate/internal/pg"
+	"github.com/tsukisic/capgate/internal/protocol"
 	"gorm.io/gorm"
 )
 

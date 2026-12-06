@@ -10,12 +10,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gateway/internal/config"
-	"github.com/tsukisic/gateway/internal/ledger"
-	"github.com/tsukisic/gateway/internal/pg/pgtest"
-	"github.com/tsukisic/gateway/internal/proxy"
-	"github.com/tsukisic/gateway/internal/route"
-	"github.com/tsukisic/gateway/internal/upstreamslots"
+	"github.com/tsukisic/capgate/internal/config"
+	"github.com/tsukisic/capgate/internal/ledger"
+	"github.com/tsukisic/capgate/internal/pg/pgtest"
+	"github.com/tsukisic/capgate/internal/proxy"
+	"github.com/tsukisic/capgate/internal/route"
+	"github.com/tsukisic/capgate/internal/upstreamslots"
 )
 
 func TestClientCancellationPersists(t *testing.T) {
@@ -48,7 +48,7 @@ func TestClientCancellationPersists(t *testing.T) {
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		var row struct{ Status, Client string }
-		db.Raw("SELECT status,client FROM gw.requests WHERE id=?", id).Scan(&row)
+		db.Raw("SELECT status,client FROM capgate.requests WHERE id=?", id).Scan(&row)
 		if row.Status == "client_canceled" {
 			if row.Client != "cancel-test" {
 				t.Fatal(row)

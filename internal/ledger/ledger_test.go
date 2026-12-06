@@ -11,17 +11,17 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gateway/internal/call"
-	"github.com/tsukisic/gateway/internal/config"
-	"github.com/tsukisic/gateway/internal/identity"
-	"github.com/tsukisic/gateway/internal/pg/pgtest"
-	"github.com/tsukisic/gateway/internal/pricing"
-	"github.com/tsukisic/gateway/internal/protocol"
-	"github.com/tsukisic/gateway/internal/protocol/chat"
-	"github.com/tsukisic/gateway/internal/protocol/ir"
-	"github.com/tsukisic/gateway/internal/proxy"
-	"github.com/tsukisic/gateway/internal/route"
-	"github.com/tsukisic/gateway/internal/upstreamslots"
+	"github.com/tsukisic/capgate/internal/call"
+	"github.com/tsukisic/capgate/internal/config"
+	"github.com/tsukisic/capgate/internal/identity"
+	"github.com/tsukisic/capgate/internal/pg/pgtest"
+	"github.com/tsukisic/capgate/internal/pricing"
+	"github.com/tsukisic/capgate/internal/protocol"
+	"github.com/tsukisic/capgate/internal/protocol/chat"
+	"github.com/tsukisic/capgate/internal/protocol/ir"
+	"github.com/tsukisic/capgate/internal/proxy"
+	"github.com/tsukisic/capgate/internal/route"
+	"github.com/tsukisic/capgate/internal/upstreamslots"
 	"gorm.io/gorm"
 )
 
@@ -45,17 +45,17 @@ func TestPersistenceAndSweep(t *testing.T) {
 		InputTokens, OutputTokens   int64
 		FirstOutputMs               *int
 	}
-	db.Raw("SELECT * FROM gw.requests WHERE id='completed'").Scan(&row)
+	db.Raw("SELECT * FROM capgate.requests WHERE id='completed'").Scan(&row)
 	if row.Status != "ok" || row.Client != "pi" || row.UsageStatus != "reported" || row.InputTokens != 3 || row.OutputTokens != 7 || row.FirstOutputMs == nil || *row.FirstOutputMs != 50 {
 		t.Fatalf("%+v", row)
 	}
 	var attempt struct{ FirstByteMs *int }
-	db.Raw("SELECT first_byte_ms FROM gw.attempts WHERE request_id='completed'").Scan(&attempt)
+	db.Raw("SELECT first_byte_ms FROM capgate.attempts WHERE request_id='completed'").Scan(&attempt)
 	if attempt.FirstByteMs == nil || *attempt.FirstByteMs != 10 {
 		t.Fatalf("attempt timing: %+v", attempt)
 	}
 	var n int64
-	db.Table("gw.attempts").Count(&n)
+	db.Table("capgate.attempts").Count(&n)
 	if n != 1 {
 		t.Fatal(n)
 	}
@@ -79,7 +79,7 @@ func TestPersistenceAndSweep(t *testing.T) {
 	}
 	for id, want := range map[string]string{"old": "abandoned", "fresh": "running", "cancel": "client_canceled", "completed": "ok"} {
 		var got string
-		db.Raw("SELECT status FROM gw.requests WHERE id=?", id).Scan(&got)
+		db.Raw("SELECT status FROM capgate.requests WHERE id=?", id).Scan(&got)
 		if got != want {
 			t.Fatalf("%s: %s", id, got)
 		}
@@ -111,7 +111,7 @@ func TestRoleFrameTiming(t *testing.T) {
 		FirstByteMs   *int64
 		FirstOutputMs *int64
 	}
-	ledger.db.Raw("SELECT a.first_byte_ms, r.first_output_ms FROM gw.requests r JOIN gw.attempts a ON a.request_id=r.id WHERE r.id=?", invocation.ID).Scan(&timing)
+	ledger.db.Raw("SELECT a.first_byte_ms, r.first_output_ms FROM capgate.requests r JOIN capgate.attempts a ON a.request_id=r.id WHERE r.id=?", invocation.ID).Scan(&timing)
 	if timing.FirstByteMs == nil || timing.FirstOutputMs != nil {
 		t.Fatalf("stored timings: %+v", timing)
 	}
@@ -140,14 +140,14 @@ func TestBuildRejectionPersistence(t *testing.T) {
 		DurationMs int64
 		FinishedAt *time.Time
 	}
-	if err := db.Raw("select status,duration_ms,finished_at from gw.requests where id=?", invocation.ID).Scan(&row).Error; err != nil {
+	if err := db.Raw("select status,duration_ms,finished_at from capgate.requests where id=?", invocation.ID).Scan(&row).Error; err != nil {
 		t.Fatal(err)
 	}
 	if row.Status != "rejected" || row.DurationMs < 0 || row.FinishedAt == nil {
 		t.Fatalf("%+v", row)
 	}
 	var count int64
-	db.Table("gw.attempts").Where("request_id = ?", invocation.ID).Count(&count)
+	db.Table("capgate.attempts").Where("request_id = ?", invocation.ID).Count(&count)
 	if count != 0 {
 		t.Fatalf("attempts %d", count)
 	}
@@ -198,14 +198,14 @@ func TestCancellationBeforeFirstAttemptPersistence(t *testing.T) {
 				DurationMs *int64
 				FinishedAt *time.Time
 			}
-			if err := db.Raw("SELECT status, duration_ms, finished_at FROM gw.requests WHERE id = ?", invocation.ID).Scan(&row).Error; err != nil {
+			if err := db.Raw("SELECT status, duration_ms, finished_at FROM capgate.requests WHERE id = ?", invocation.ID).Scan(&row).Error; err != nil {
 				t.Fatal(err)
 			}
 			if row.Status != tc.status || row.DurationMs == nil || *row.DurationMs < 0 || row.FinishedAt == nil {
 				t.Fatalf("request row: %+v", row)
 			}
 			var attempts int64
-			if err := db.Table("gw.attempts").Where("request_id = ?", invocation.ID).Count(&attempts).Error; err != nil {
+			if err := db.Table("capgate.attempts").Where("request_id = ?", invocation.ID).Count(&attempts).Error; err != nil {
 				t.Fatal(err)
 			}
 			if attempts != 0 {
@@ -246,14 +246,14 @@ func TestFallbackAttemptsPersistence(t *testing.T) {
 		Seq     int
 		Outcome string
 	}
-	if err := db.Raw("SELECT seq,outcome FROM gw.attempts WHERE request_id=? ORDER BY seq", invocation.ID).Scan(&rows).Error; err != nil {
+	if err := db.Raw("SELECT seq,outcome FROM capgate.attempts WHERE request_id=? ORDER BY seq", invocation.ID).Scan(&rows).Error; err != nil {
 		t.Fatal(err)
 	}
 	if len(rows) != 2 || rows[0].Seq != 1 || rows[0].Outcome != "retryable_error" || rows[1].Seq != 2 || rows[1].Outcome != "ok" {
 		t.Fatalf("%+v", rows)
 	}
 	var status string
-	db.Raw("SELECT status FROM gw.requests WHERE id=?", invocation.ID).Scan(&status)
+	db.Raw("SELECT status FROM capgate.requests WHERE id=?", invocation.ID).Scan(&status)
 	if status != "ok" {
 		t.Fatal(status)
 	}

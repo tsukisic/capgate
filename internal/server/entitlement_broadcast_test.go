@@ -15,16 +15,16 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
-	"github.com/tsukisic/gateway/internal/admission/redistest"
-	"github.com/tsukisic/gateway/internal/config"
-	"github.com/tsukisic/gateway/internal/entitlement"
-	"github.com/tsukisic/gateway/internal/identity"
-	"github.com/tsukisic/gateway/internal/ledger"
-	"github.com/tsukisic/gateway/internal/metrics"
-	"github.com/tsukisic/gateway/internal/outbox"
-	"github.com/tsukisic/gateway/internal/outbox/kafkatest"
-	"github.com/tsukisic/gateway/internal/pg/pgtest"
-	"github.com/tsukisic/gateway/internal/protocol"
+	"github.com/tsukisic/capgate/internal/admission/redistest"
+	"github.com/tsukisic/capgate/internal/config"
+	"github.com/tsukisic/capgate/internal/entitlement"
+	"github.com/tsukisic/capgate/internal/identity"
+	"github.com/tsukisic/capgate/internal/ledger"
+	"github.com/tsukisic/capgate/internal/metrics"
+	"github.com/tsukisic/capgate/internal/outbox"
+	"github.com/tsukisic/capgate/internal/outbox/kafkatest"
+	"github.com/tsukisic/capgate/internal/pg/pgtest"
+	"github.com/tsukisic/capgate/internal/protocol"
 	"gorm.io/gorm"
 )
 
@@ -156,7 +156,7 @@ func TestDualInstanceEntitlementBroadcastUnderOneSecond(t *testing.T) {
 	defer gwA.sub.Close()
 	defer gwB.sub.Close()
 
-	if gwA.sub.Group() != "gw-gw-a" || gwB.sub.Group() != "gw-gw-b" {
+	if gwA.sub.Group() != "capgate-gw-a" || gwB.sub.Group() != "capgate-gw-b" {
 		t.Fatalf("unexpected consumer groups: A=%q B=%q", gwA.sub.Group(), gwB.sub.Group())
 	}
 
@@ -340,7 +340,7 @@ func TestDualInstanceEntitlementBroadcastUnderOneSecond(t *testing.T) {
 	var grantEvents []string
 	if err := db.Raw(`
 		SELECT payload->>'action'
-		FROM gw.outbox
+		FROM capgate.outbox
 		WHERE topic = 'entitlement.v1' AND key = 'bob' AND payload->>'action' IN ('grant_added', 'grant_deleted')
 		ORDER BY id ASC`).Scan(&grantEvents).Error; err != nil {
 		t.Fatal(err)

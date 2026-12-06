@@ -6,9 +6,9 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
-	"github.com/tsukisic/gateway/internal/admission/redistest"
-	"github.com/tsukisic/gateway/internal/config"
-	"github.com/tsukisic/gateway/internal/route"
+	"github.com/tsukisic/capgate/internal/admission/redistest"
+	"github.com/tsukisic/capgate/internal/config"
+	"github.com/tsukisic/capgate/internal/route"
 )
 
 func TestKeyPriority(t *testing.T) {

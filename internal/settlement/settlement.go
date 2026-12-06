@@ -6,12 +6,12 @@ import (
 	"context"
 	"log/slog"
 
-	"github.com/tsukisic/gateway/internal/admission"
-	"github.com/tsukisic/gateway/internal/config"
-	"github.com/tsukisic/gateway/internal/ledger"
-	"github.com/tsukisic/gateway/internal/outbox"
-	"github.com/tsukisic/gateway/internal/pg"
-	"github.com/tsukisic/gateway/internal/wallet"
+	"github.com/tsukisic/capgate/internal/admission"
+	"github.com/tsukisic/capgate/internal/config"
+	"github.com/tsukisic/capgate/internal/ledger"
+	"github.com/tsukisic/capgate/internal/outbox"
+	"github.com/tsukisic/capgate/internal/pg"
+	"github.com/tsukisic/capgate/internal/wallet"
 	"gorm.io/gorm"
 )
 

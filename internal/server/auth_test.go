@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
-	"github.com/tsukisic/gateway/internal/identity"
+	"github.com/tsukisic/capgate/internal/identity"
 )
 
 func TestToken(t *testing.T) {

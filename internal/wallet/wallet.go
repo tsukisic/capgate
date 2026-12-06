@@ -11,8 +11,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/tsukisic/gateway/internal/pg"
-	"github.com/tsukisic/gateway/internal/pricing"
+	"github.com/tsukisic/capgate/internal/pg"
+	"github.com/tsukisic/capgate/internal/pricing"
 	"gorm.io/gorm"
 )
 
@@ -76,8 +76,8 @@ func TopUp(ctx context.Context, db *gorm.DB, consumerID, idempotencyKey string, 
 		// serialize cleanly and see committed idempotency entries.
 		err := tx.Raw(`
 			SELECT w.balance, w.version
-			FROM gw.wallets w
-			JOIN gw.consumers c ON c.id = w.consumer_id
+			FROM capgate.wallets w
+			JOIN capgate.consumers c ON c.id = w.consumer_id
 			WHERE w.consumer_id = ? AND c.kind IN ('client', 'end_user')
 			FOR UPDATE OF w`, consumerID).Row().Scan(&balance, &version)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -90,7 +90,7 @@ func TopUp(ctx context.Context, db *gorm.DB, consumerID, idempotencyKey string, 
 		var entryID int64
 		var createdAt time.Time
 		err = tx.Raw(`
-			INSERT INTO gw.wallet_entries (consumer_id, kind, amount, idempotency_key)
+			INSERT INTO capgate.wallet_entries (consumer_id, kind, amount, idempotency_key)
 			VALUES (?, 'topup', ?, ?)
 			ON CONFLICT (consumer_id, idempotency_key) DO NOTHING
 			RETURNING id, created_at`, consumerID, amount, idempotencyKey).Row().Scan(&entryID, &createdAt)
@@ -98,7 +98,7 @@ func TopUp(ctx context.Context, db *gorm.DB, consumerID, idempotencyKey string, 
 			var existingAmount int64
 			err = tx.Raw(`
 				SELECT id, amount, created_at
-				FROM gw.wallet_entries
+				FROM capgate.wallet_entries
 				WHERE consumer_id = ? AND idempotency_key = ?`, consumerID, idempotencyKey).
 				Row().Scan(&entryID, &existingAmount, &createdAt)
 			if err != nil {
@@ -129,7 +129,7 @@ func TopUp(ctx context.Context, db *gorm.DB, consumerID, idempotencyKey string, 
 
 		var newBalance, newVersion int64
 		if err := tx.Raw(`
-			UPDATE gw.wallets
+			UPDATE capgate.wallets
 			SET balance = balance + ?, version = version + 1, updated_at = now()
 			WHERE consumer_id = ?
 			RETURNING balance, version`, amount, consumerID).Row().Scan(&newBalance, &newVersion); err != nil {
@@ -164,7 +164,7 @@ func ChargeTx(tx *gorm.DB, consumerID, requestID string, cost int64) (ChargeResu
 
 	var entryID int64
 	err := tx.Raw(`
-		INSERT INTO gw.wallet_entries (consumer_id, kind, amount, request_id)
+		INSERT INTO capgate.wallet_entries (consumer_id, kind, amount, request_id)
 		VALUES (?, 'charge', ?, ?)
 		ON CONFLICT (request_id) DO NOTHING
 		RETURNING id`, consumerID, -cost, requestID).Row().Scan(&entryID)
@@ -177,7 +177,7 @@ func ChargeTx(tx *gorm.DB, consumerID, requestID string, cost int64) (ChargeResu
 
 	var balance, version int64
 	err = tx.Raw(`
-		UPDATE gw.wallets
+		UPDATE capgate.wallets
 		SET balance = balance - ?, version = version + 1, updated_at = now()
 		WHERE consumer_id = ?
 		RETURNING balance, version`, cost, consumerID).Row().Scan(&balance, &version)
@@ -201,7 +201,7 @@ func Balance(ctx context.Context, db *gorm.DB, consumerID string) (BalanceSnapsh
 	var snap BalanceSnapshot
 	err := db.WithContext(ctx).Raw(`
 		SELECT consumer_id, balance, version, updated_at
-		FROM gw.wallets
+		FROM capgate.wallets
 		WHERE consumer_id = ?`, consumerID).Row().Scan(&snap.ConsumerID, &snap.Balance, &snap.Version, &snap.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return BalanceSnapshot{}, ErrNotFound
@@ -217,13 +217,13 @@ func Balance(ctx context.Context, db *gorm.DB, consumerID string) (BalanceSnapsh
 // repeatable-read snapshot for consumerID.
 func VerifyInvariant(ctx context.Context, db *gorm.DB, consumerID string) (balance, entriesSum int64, ok bool, err error) {
 	err = pg.ReadOnlySnapshotTx(ctx, db, func(tx *gorm.DB) error {
-		if err := tx.Raw(`SELECT balance FROM gw.wallets WHERE consumer_id = ?`, consumerID).Row().Scan(&balance); err != nil {
+		if err := tx.Raw(`SELECT balance FROM capgate.wallets WHERE consumer_id = ?`, consumerID).Row().Scan(&balance); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return ErrNotFound
 			}
 			return err
 		}
-		if err := tx.Raw(`SELECT COALESCE(SUM(amount), 0) FROM gw.wallet_entries WHERE consumer_id = ?`, consumerID).Row().Scan(&entriesSum); err != nil {
+		if err := tx.Raw(`SELECT COALESCE(SUM(amount), 0) FROM capgate.wallet_entries WHERE consumer_id = ?`, consumerID).Row().Scan(&entriesSum); err != nil {
 			return err
 		}
 		ok = balance == entriesSum

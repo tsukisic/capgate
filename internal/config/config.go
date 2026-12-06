@@ -14,8 +14,8 @@ import (
 	"github.com/go-viper/mapstructure/v2"
 	"github.com/spf13/viper"
 
-	"github.com/tsukisic/gateway/internal/delegation"
-	"github.com/tsukisic/gateway/internal/protocol"
+	"github.com/tsukisic/capgate/internal/delegation"
+	"github.com/tsukisic/capgate/internal/protocol"
 )
 
 // DevelopmentKBServiceToken is the internal service token deploy/docker-compose.yml
@@ -66,7 +66,7 @@ func (k KafkaConfig) WithDefaults() KafkaConfig {
 		k.ProduceTimeout = 5 * time.Second
 	}
 	if k.ClientID == "" {
-		k.ClientID = "gateway"
+		k.ClientID = "capgate"
 	}
 	return k
 }
@@ -95,10 +95,10 @@ func (w WorkerConfig) WithDefaults() WorkerConfig {
 		w.OutboxRetention = 168 * time.Hour
 	}
 	if w.SettleGroup == "" {
-		w.SettleGroup = "gw-settler"
+		w.SettleGroup = "capgate-settler"
 	}
 	if w.RollupGroup == "" {
-		w.RollupGroup = "gw-rollup"
+		w.RollupGroup = "capgate-rollup"
 	}
 	if w.SettleBatchSize == 0 {
 		w.SettleBatchSize = 200
@@ -250,7 +250,7 @@ func Load(path string) (Config, error) {
 	} {
 		v.SetDefault(key, val)
 	}
-	v.SetEnvPrefix("GW")
+	v.SetEnvPrefix("CAPGATE")
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
 	v.AllowEmptyEnv(true)
 	for _, key := range []string{
@@ -465,7 +465,7 @@ func (c Config) EffectiveInstanceID() string {
 	}
 	host, err := os.Hostname()
 	if err != nil || strings.TrimSpace(host) == "" {
-		host = "gw"
+		host = "capgate"
 	}
 	host = strings.Map(func(r rune) rune {
 		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {

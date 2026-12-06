@@ -5,7 +5,7 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/tsukisic/gateway/internal/pg"
+	"github.com/tsukisic/capgate/internal/pg"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"gorm.io/gorm"
 )
@@ -45,7 +45,7 @@ func (c RelayConfig) withDefaults() RelayConfig {
 	return c
 }
 
-// Relay polls unpublished gw.outbox rows with FOR UPDATE SKIP LOCKED, produces
+// Relay polls unpublished capgate.outbox rows with FOR UPDATE SKIP LOCKED, produces
 // them synchronously to Kafka, and marks published_at before committing PG.
 type Relay struct {
 	db       *gorm.DB

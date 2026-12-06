@@ -9,15 +9,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gateway/internal/admission"
-	"github.com/tsukisic/gateway/internal/admission/redistest"
-	"github.com/tsukisic/gateway/internal/config"
-	"github.com/tsukisic/gateway/internal/metrics"
-	"github.com/tsukisic/gateway/internal/outbox"
-	"github.com/tsukisic/gateway/internal/outbox/kafkatest"
-	"github.com/tsukisic/gateway/internal/pg/pgtest"
-	"github.com/tsukisic/gateway/internal/settle"
-	"github.com/tsukisic/gateway/internal/wallet"
+	"github.com/tsukisic/capgate/internal/admission"
+	"github.com/tsukisic/capgate/internal/admission/redistest"
+	"github.com/tsukisic/capgate/internal/config"
+	"github.com/tsukisic/capgate/internal/metrics"
+	"github.com/tsukisic/capgate/internal/outbox"
+	"github.com/tsukisic/capgate/internal/outbox/kafkatest"
+	"github.com/tsukisic/capgate/internal/pg/pgtest"
+	"github.com/tsukisic/capgate/internal/settle"
+	"github.com/tsukisic/capgate/internal/wallet"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"gorm.io/gorm"
@@ -25,16 +25,16 @@ import (
 
 func seedConsumerWithWallet(t *testing.T, db *gorm.DB, projectID, planID, consumerID string, balance int64) {
 	t.Helper()
-	if err := db.Exec(`INSERT INTO gw.projects (id, name) VALUES (?, ?) ON CONFLICT DO NOTHING`, projectID, projectID).Error; err != nil {
+	if err := db.Exec(`INSERT INTO capgate.projects (id, name) VALUES (?, ?) ON CONFLICT DO NOTHING`, projectID, projectID).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Exec(`INSERT INTO gw.plans (id, project_id, name, capabilities, max_concurrency, enforce_balance) VALUES (?, ?, ?, '{}'::jsonb, 4, true) ON CONFLICT DO NOTHING`, planID, projectID, planID).Error; err != nil {
+	if err := db.Exec(`INSERT INTO capgate.plans (id, project_id, name, capabilities, max_concurrency, enforce_balance) VALUES (?, ?, ?, '{}'::jsonb, 4, true) ON CONFLICT DO NOTHING`, planID, projectID, planID).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Exec(`INSERT INTO gw.consumers (id, project_id, plan_id, kind, name) VALUES (?, ?, ?, 'end_user', ?) ON CONFLICT DO NOTHING`, consumerID, projectID, planID, consumerID).Error; err != nil {
+	if err := db.Exec(`INSERT INTO capgate.consumers (id, project_id, plan_id, kind, name) VALUES (?, ?, ?, 'end_user', ?) ON CONFLICT DO NOTHING`, consumerID, projectID, planID, consumerID).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Exec(`INSERT INTO gw.wallets (consumer_id, balance) VALUES (?, 0) ON CONFLICT DO NOTHING`, consumerID).Error; err != nil {
+	if err := db.Exec(`INSERT INTO capgate.wallets (consumer_id, balance) VALUES (?, 0) ON CONFLICT DO NOTHING`, consumerID).Error; err != nil {
 		t.Fatal(err)
 	}
 	if balance > 0 {
@@ -66,7 +66,7 @@ func TestBatchCTEHotWalletAndMissingWalletRollback(t *testing.T) {
 	}
 
 	var entryCount int64
-	if err := db.Raw(`SELECT count(*) FROM gw.wallet_entries WHERE consumer_id = 'alice' AND kind = 'charge'`).Scan(&entryCount).Error; err != nil || entryCount != 2 {
+	if err := db.Raw(`SELECT count(*) FROM capgate.wallet_entries WHERE consumer_id = 'alice' AND kind = 'charge'`).Scan(&entryCount).Error; err != nil || entryCount != 2 {
 		t.Fatalf("charge entries=%d (want 2), err=%v", entryCount, err)
 	}
 	snap, err := wallet.Balance(ctx, db, "alice")
@@ -77,9 +77,9 @@ func TestBatchCTEHotWalletAndMissingWalletRollback(t *testing.T) {
 		t.Fatalf("invariant broken: bal=%d sum=%d ok=%t err=%v", bal, sum, ok, err)
 	}
 
-	// 2. Missing wallet (consumer exists in gw.consumers, wallet row deleted) rolls back entire batch.
+	// 2. Missing wallet (consumer exists in capgate.consumers, wallet row deleted) rolls back entire batch.
 	seedConsumerWithWallet(t, db, "p1", "plan1", "orphan", 0)
-	if err := db.Exec(`DELETE FROM gw.wallets WHERE consumer_id = 'orphan'`).Error; err != nil {
+	if err := db.Exec(`DELETE FROM capgate.wallets WHERE consumer_id = 'orphan'`).Error; err != nil {
 		t.Fatal(err)
 	}
 
@@ -92,7 +92,7 @@ func TestBatchCTEHotWalletAndMissingWalletRollback(t *testing.T) {
 	}
 	// Verify complete rollback: r3 must not have been inserted and alice balance unchanged.
 	var r3Count int64
-	if err := db.Raw(`SELECT count(*) FROM gw.wallet_entries WHERE request_id = 'r3'`).Scan(&r3Count).Error; err != nil || r3Count != 0 {
+	if err := db.Raw(`SELECT count(*) FROM capgate.wallet_entries WHERE request_id = 'r3'`).Scan(&r3Count).Error; err != nil || r3Count != 0 {
 		t.Fatalf("rollback failed: r3 entries=%d, err=%v", r3Count, err)
 	}
 	snap, err = wallet.Balance(ctx, db, "alice")
@@ -112,7 +112,7 @@ func TestBatchCTEHotWalletAndMissingWalletRollback(t *testing.T) {
 	})
 	proc := settle.NewProcessor(db, nil, fakeDLQ, settle.Config{
 		Kafka: config.KafkaConfig{UsageTopic: "usage.v1", UsageDLQTopic: "usage.v1.dlq"},
-		Group: "gw-settler-unit",
+		Group: "capgate-settler-unit",
 	}, slog.New(slog.DiscardHandler))
 
 	recValid := makeUsageRecord("usage.v1", 0, 10, outbox.UsageEvent{EventID: "e3", RequestID: "r3", ConsumerID: "alice", Capability: "chat", Cost: 100, FinishedAt: now})
@@ -270,7 +270,7 @@ func TestPartitionContiguousPrefixAndDLQ(t *testing.T) {
 	failC2.Store(true)
 	transientErr := errors.New("transient redis timeout on c2")
 
-	const group = "gw-settler-prefix-test"
+	const group = "capgate-settler-prefix-test"
 	settler, err := settle.New(db, adm, settle.Config{
 		Kafka:        config.KafkaConfig{Brokers: brokers, UsageTopic: "usage.v1", UsageDLQTopic: "usage.v1.dlq", ProduceTimeout: 5 * time.Second},
 		Group:        group,
@@ -344,7 +344,7 @@ func TestPartitionContiguousPrefixAndDLQ(t *testing.T) {
 	failBP3.Store(true)
 	bp3Err := errors.New("crash after DLQ ack before source offset commit")
 
-	const dlqGroup = "gw-settler-dlq-bp3-test"
+	const dlqGroup = "capgate-settler-dlq-bp3-test"
 	kafkatest.EnsureTopics(t, brokers, map[string]int32{"usage.bp3.v1": 1, "usage.bp3.v1.dlq": 1})
 	badRec := &kgo.Record{Topic: "usage.bp3.v1", Key: []byte("bad-key"), Value: []byte("{malformed json")}
 	if err := prod.ProduceSync(ctx, badRec).FirstErr(); err != nil {
@@ -383,7 +383,7 @@ func TestPartitionContiguousPrefixAndDLQ(t *testing.T) {
 	}
 	bp3Cancel()
 
-	// Source offset must NOT have committed yet, while gw.dlq_messages already has 1 row.
+	// Source offset must NOT have committed yet, while capgate.dlq_messages already has 1 row.
 	bp3Offsets, err := kadmCl.FetchOffsets(ctx, dlqGroup)
 	if err != nil {
 		t.Fatal(err)
@@ -392,7 +392,7 @@ func TestPartitionContiguousPrefixAndDLQ(t *testing.T) {
 		t.Fatalf("source offset must not commit before BP3 recovery: %+v", off)
 	}
 	var dlqRows int64
-	if err := db.Raw(`SELECT count(*) FROM gw.dlq_messages WHERE dlq_topic = 'usage.bp3.v1.dlq'`).Scan(&dlqRows).Error; err != nil || dlqRows != 1 {
+	if err := db.Raw(`SELECT count(*) FROM capgate.dlq_messages WHERE dlq_topic = 'usage.bp3.v1.dlq'`).Scan(&dlqRows).Error; err != nil || dlqRows != 1 {
 		t.Fatalf("dlq_messages count at BP3=%d (want 1), err=%v", dlqRows, err)
 	}
 
@@ -401,7 +401,7 @@ func TestPartitionContiguousPrefixAndDLQ(t *testing.T) {
 	_, _ = bp3Settler.PollOnce(bp3RetryCtx)
 	bp3RetryCancel()
 
-	if err := db.Raw(`SELECT count(*) FROM gw.dlq_messages WHERE dlq_topic = 'usage.bp3.v1.dlq'`).Scan(&dlqRows).Error; err != nil || dlqRows != 1 {
+	if err := db.Raw(`SELECT count(*) FROM capgate.dlq_messages WHERE dlq_topic = 'usage.bp3.v1.dlq'`).Scan(&dlqRows).Error; err != nil || dlqRows != 1 {
 		t.Fatalf("dlq_messages count after BP3 replay=%d (want 1), err=%v", dlqRows, err)
 	}
 	bp3Offsets, err = kadmCl.FetchOffsets(ctx, dlqGroup)

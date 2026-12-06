@@ -10,17 +10,17 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
-	"github.com/tsukisic/gateway/internal/admission"
-	"github.com/tsukisic/gateway/internal/admission/redistest"
-	"github.com/tsukisic/gateway/internal/call"
-	"github.com/tsukisic/gateway/internal/config"
-	"github.com/tsukisic/gateway/internal/identity"
-	"github.com/tsukisic/gateway/internal/ledger"
-	"github.com/tsukisic/gateway/internal/metrics"
-	"github.com/tsukisic/gateway/internal/pg/pgtest"
-	"github.com/tsukisic/gateway/internal/pricing"
-	"github.com/tsukisic/gateway/internal/protocol"
-	"github.com/tsukisic/gateway/internal/wallet"
+	"github.com/tsukisic/capgate/internal/admission"
+	"github.com/tsukisic/capgate/internal/admission/redistest"
+	"github.com/tsukisic/capgate/internal/call"
+	"github.com/tsukisic/capgate/internal/config"
+	"github.com/tsukisic/capgate/internal/identity"
+	"github.com/tsukisic/capgate/internal/ledger"
+	"github.com/tsukisic/capgate/internal/metrics"
+	"github.com/tsukisic/capgate/internal/pg/pgtest"
+	"github.com/tsukisic/capgate/internal/pricing"
+	"github.com/tsukisic/capgate/internal/protocol"
+	"github.com/tsukisic/capgate/internal/wallet"
 	"gorm.io/gorm"
 )
 
@@ -29,11 +29,11 @@ func TestLuaAdmitAtomicityIdempotencyAndLimits(t *testing.T) {
 	db := pgtest.Open(t)
 	ctx := t.Context()
 
-	db.Exec(`INSERT INTO gw.projects (id, name) VALUES ('p1', 'P1')`)
-	db.Exec(`INSERT INTO gw.plans (id, project_id, name, capabilities, max_concurrency, tpm, enforce_balance)
+	db.Exec(`INSERT INTO capgate.projects (id, name) VALUES ('p1', 'P1')`)
+	db.Exec(`INSERT INTO capgate.plans (id, project_id, name, capabilities, max_concurrency, tpm, enforce_balance)
 		VALUES ('plan1', 'p1', 'Plan', '{"chat":{}}'::jsonb, 2, 100, true)`)
-	db.Exec(`INSERT INTO gw.consumers (id, project_id, plan_id, kind, name) VALUES ('c1', 'p1', 'plan1', 'end_user', 'C1')`)
-	db.Exec(`INSERT INTO gw.wallets (consumer_id, balance, version) VALUES ('c1', 500, 1)`)
+	db.Exec(`INSERT INTO capgate.consumers (id, project_id, plan_id, kind, name) VALUES ('c1', 'p1', 'plan1', 'end_user', 'C1')`)
+	db.Exec(`INSERT INTO capgate.wallets (consumer_id, balance, version) VALUES ('c1', 500, 1)`)
 
 	cfg := config.RedisConfig{
 		LeaseTTL:          2 * time.Second,
@@ -360,11 +360,11 @@ func TestConcurrentColdLoadSnapshotAndNonOverwrite(t *testing.T) {
 	db := pgtest.Open(t)
 	ctx := t.Context()
 
-	db.Exec(`INSERT INTO gw.projects (id, name) VALUES ('p1', 'P1')`)
-	db.Exec(`INSERT INTO gw.plans (id, project_id, name, capabilities, max_concurrency, enforce_balance)
+	db.Exec(`INSERT INTO capgate.projects (id, name) VALUES ('p1', 'P1')`)
+	db.Exec(`INSERT INTO capgate.plans (id, project_id, name, capabilities, max_concurrency, enforce_balance)
 		VALUES ('plan1', 'p1', 'Plan', '{"chat":{}}'::jsonb, 4, true)`)
-	db.Exec(`INSERT INTO gw.consumers (id, project_id, plan_id, kind, name) VALUES ('alice', 'p1', 'plan1', 'end_user', 'Alice')`)
-	db.Exec(`INSERT INTO gw.wallets (consumer_id, balance, version) VALUES ('alice', 0, 0)`)
+	db.Exec(`INSERT INTO capgate.consumers (id, project_id, plan_id, kind, name) VALUES ('alice', 'p1', 'plan1', 'end_user', 'Alice')`)
+	db.Exec(`INSERT INTO capgate.wallets (consumer_id, balance, version) VALUES ('alice', 0, 0)`)
 
 	// Top up to 10000 (version=1), then record one settled charge of 800 (balance=9200, version=2).
 	if _, err := wallet.TopUp(ctx, db, "alice", "seed-topup", 10000); err != nil {

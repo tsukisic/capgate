@@ -3,7 +3,7 @@ package pg_test
 import (
 	"testing"
 
-	"github.com/tsukisic/gateway/internal/pg/pgtest"
+	"github.com/tsukisic/capgate/internal/pg/pgtest"
 )
 
 func TestUpgradeAuthPlansGrants(t *testing.T) {
@@ -160,15 +160,15 @@ func TestUpgradeOutboxRollup(t *testing.T) {
 	// Verify usage_daily, processed_events, and dlq_messages constraints.
 	exec(`INSERT INTO gw.usage_daily (consumer_id, day, capability, calls, input_tokens, output_tokens, cost)
 	      VALUES ('bob', '2026-11-25', 'chat-default', 1, 10, 5, 100)`)
-	exec(`INSERT INTO gw.processed_events (consumer_group, event_id) VALUES ('gw-rollup', 'e1')`)
+	exec(`INSERT INTO gw.processed_events (consumer_group, event_id) VALUES ('capgate-rollup', 'e1')`)
 	exec(`INSERT INTO gw.dlq_messages (dlq_topic, source_topic, source_partition, source_offset, consumer_group, message_key, payload, reason)
-	      VALUES ('usage.v1.dlq', 'usage.v1', 0, 42, 'gw-settler', 'bob', '{"bad":true}', 'missing_wallet')`)
+	      VALUES ('usage.v1.dlq', 'usage.v1', 0, 42, 'capgate-settler', 'bob', '{"bad":true}', 'missing_wallet')`)
 
 	for _, statement := range []string{
 		`INSERT INTO gw.usage_daily (consumer_id, day, capability) VALUES ('bob', '2026-11-25', 'chat-default')`,
-		`INSERT INTO gw.processed_events (consumer_group, event_id) VALUES ('gw-rollup', 'e1')`,
+		`INSERT INTO gw.processed_events (consumer_group, event_id) VALUES ('capgate-rollup', 'e1')`,
 		`INSERT INTO gw.dlq_messages (dlq_topic, source_topic, source_partition, source_offset, consumer_group, message_key, payload, reason)
-		 VALUES ('usage.v1.dlq', 'usage.v1', 0, 42, 'gw-settler', 'bob', '{"bad":true}', 'duplicate')`,
+		 VALUES ('usage.v1.dlq', 'usage.v1', 0, 42, 'capgate-settler', 'bob', '{"bad":true}', 'duplicate')`,
 	} {
 		if db.Exec(statement).Error == nil {
 			t.Errorf("expected unique constraint error for %s", statement)
@@ -240,5 +240,33 @@ func TestUpgradeRequestObservations(t *testing.T) {
 		if db.Exec(statement).Error == nil {
 			t.Errorf("expected constraint error for %s", statement)
 		}
+	}
+}
+
+func TestUpgradeRenameSchemaCapgate(t *testing.T) {
+	db, migration := pgtest.Start(t)
+	ctx := t.Context()
+	if _, err := migration.UpTo(ctx, 7); err != nil {
+		t.Fatalf("migrate to v7: %v", err)
+	}
+	if err := db.Exec(`INSERT INTO gw.requests (id, project_id, consumer_id, caller_id, kind, capability, status, started_at)
+	      VALUES ('pre-rename', 'default', 'me', 'me', 'chat', 'chat-default', 'ok', now())`).Error; err != nil {
+		t.Fatal(err)
+	}
+	applied, err := migration.UpTo(ctx, 8)
+	if err != nil || len(applied) != 1 {
+		t.Fatalf("migrate rename schema: %v, %v", applied, err)
+	}
+	var count int
+	if err := db.Raw(`SELECT count(*) FROM capgate.requests WHERE id = 'pre-rename'`).Row().Scan(&count); err != nil || count != 1 {
+		t.Fatalf("renamed schema row count=%d, err=%v", count, err)
+	}
+	var idxCount int
+	if err := db.Raw(`SELECT count(*) FROM pg_indexes WHERE schemaname = 'capgate' AND tablename = 'outbox' AND indexname = 'gw_outbox_unpublished_idx'`).Row().Scan(&idxCount); err != nil || idxCount != 1 {
+		t.Fatalf("renamed schema outbox index count=%d, err=%v", idxCount, err)
+	}
+	var seqVal int64
+	if err := db.Raw(`SELECT nextval('capgate.entitlement_epoch_seq')`).Row().Scan(&seqVal); err != nil || seqVal != 1 {
+		t.Fatalf("renamed schema sequence val=%d, err=%v", seqVal, err)
 	}
 }

@@ -7,11 +7,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gateway/internal/admission/redistest"
-	"github.com/tsukisic/gateway/internal/entitlement"
-	"github.com/tsukisic/gateway/internal/identity"
-	"github.com/tsukisic/gateway/internal/metrics"
-	"github.com/tsukisic/gateway/internal/pg/pgtest"
+	"github.com/tsukisic/capgate/internal/admission/redistest"
+	"github.com/tsukisic/capgate/internal/entitlement"
+	"github.com/tsukisic/capgate/internal/identity"
+	"github.com/tsukisic/capgate/internal/metrics"
+	"github.com/tsukisic/capgate/internal/pg/pgtest"
 )
 
 type staticWatermarkGuard struct {
@@ -29,12 +29,12 @@ func TestTwoLevelEntitlementCacheAndL1InheritsL2TTL(t *testing.T) {
 	db := pgtest.Open(t)
 	ctx := t.Context()
 
-	db.Exec(`INSERT INTO gw.projects (id, name) VALUES ('alpha', 'Alpha')`)
-	db.Exec(`INSERT INTO gw.plans (id, project_id, name, capabilities, max_concurrency, enforce_balance)
+	db.Exec(`INSERT INTO capgate.projects (id, name) VALUES ('alpha', 'Alpha')`)
+	db.Exec(`INSERT INTO capgate.plans (id, project_id, name, capabilities, max_concurrency, enforce_balance)
 		VALUES ('plan-a', 'alpha', 'A', '{"chat-default":{},"search_knowledge":{}}'::jsonb, 3, true)`)
-	db.Exec(`INSERT INTO gw.consumers (id, project_id, plan_id, kind, name, version)
+	db.Exec(`INSERT INTO capgate.consumers (id, project_id, plan_id, kind, name, version)
 		VALUES ('alice', 'alpha', 'plan-a', 'end_user', 'Alice', 2)`)
-	db.Exec(`INSERT INTO gw.kb_grants (project_id, consumer_id, mode, prefix, tag)
+	db.Exec(`INSERT INTO capgate.kb_grants (project_id, consumer_id, mode, prefix, tag)
 		VALUES ('alpha', 'alice', 'read', 'docs/', NULL)`)
 
 	principal := identity.Principal{

@@ -9,12 +9,12 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tsukisic/gateway/internal/config"
-	"github.com/tsukisic/gateway/internal/ledger"
-	"github.com/tsukisic/gateway/internal/pg/pgtest"
-	"github.com/tsukisic/gateway/internal/proxy"
-	"github.com/tsukisic/gateway/internal/route"
-	"github.com/tsukisic/gateway/internal/upstreamslots"
+	"github.com/tsukisic/capgate/internal/config"
+	"github.com/tsukisic/capgate/internal/ledger"
+	"github.com/tsukisic/capgate/internal/pg/pgtest"
+	"github.com/tsukisic/capgate/internal/proxy"
+	"github.com/tsukisic/capgate/internal/route"
+	"github.com/tsukisic/capgate/internal/upstreamslots"
 )
 
 func TestCapacityRejectionPersists(t *testing.T) {
@@ -42,7 +42,7 @@ func TestCapacityRejectionPersists(t *testing.T) {
 			Status   string
 			Attempts int
 		}
-		err := db.Raw("SELECT r.status,(SELECT count(*) FROM gw.attempts a WHERE a.request_id=r.id) AS attempts FROM gw.requests r WHERE r.id=?", w.Header().Get("X-Request-Id")).Scan(&row).Error
+		err := db.Raw("SELECT r.status,(SELECT count(*) FROM capgate.attempts a WHERE a.request_id=r.id) AS attempts FROM capgate.requests r WHERE r.id=?", w.Header().Get("X-Request-Id")).Scan(&row).Error
 		if err != nil {
 			t.Fatal(err)
 		}

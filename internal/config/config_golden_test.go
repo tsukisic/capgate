@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gateway/internal/protocol"
+	"github.com/tsukisic/capgate/internal/protocol"
 )
 
 func unsetGWEnv(t *testing.T) {
@@ -16,7 +16,7 @@ func unsetGWEnv(t *testing.T) {
 	saved := map[string]string{}
 	for _, kv := range os.Environ() {
 		k, v, ok := strings.Cut(kv, "=")
-		if ok && strings.HasPrefix(k, "GW_") {
+		if ok && strings.HasPrefix(k, "CAPGATE_") {
 			saved[k] = v
 			if err := os.Unsetenv(k); err != nil {
 				t.Fatal(err)
@@ -155,12 +155,12 @@ worker:
 `
 		file := writeYAML(t, yaml)
 		t.Setenv("GOLDEN_KB_TOKEN", "kb-secret-token")
-		t.Setenv("GW_INSTANCE_ID", "")
-		t.Setenv("GW_AUTH_STATIC_TOKEN", "")
-		t.Setenv("GW_KB_ADDRESS", "")
-		t.Setenv("GW_REDIS_URL", "")
-		t.Setenv("GW_KAFKA_BROKERS", "")
-		t.Setenv("GW_WORKER_HEALTH_LISTEN", "")
+		t.Setenv("CAPGATE_INSTANCE_ID", "")
+		t.Setenv("CAPGATE_AUTH_STATIC_TOKEN", "")
+		t.Setenv("CAPGATE_KB_ADDRESS", "")
+		t.Setenv("CAPGATE_REDIS_URL", "")
+		t.Setenv("CAPGATE_KAFKA_BROKERS", "")
+		t.Setenv("CAPGATE_WORKER_HEALTH_LISTEN", "")
 
 		got, err := Load(file)
 		if err != nil {
@@ -193,45 +193,45 @@ lifecycle:
 `
 		file := writeYAML(t, yaml)
 		t.Setenv("GOLDEN_KB_TOKEN", "kb-secret-token")
-		t.Setenv("GW_LISTEN", "127.0.0.1:18080")
-		t.Setenv("GW_INSTANCE_ID", "gw-node-1")
-		t.Setenv("GW_DATABASE_URL", "postgresql://env-db:5433/capgate")
-		t.Setenv("GW_AUTH_STATIC_TOKEN", "env-door-token")
-		t.Setenv("GW_KB_ADDRESS", "kb.svc:50051")
+		t.Setenv("CAPGATE_LISTEN", "127.0.0.1:18080")
+		t.Setenv("CAPGATE_INSTANCE_ID", "gw-node-1")
+		t.Setenv("CAPGATE_DATABASE_URL", "postgresql://env-db:5433/capgate")
+		t.Setenv("CAPGATE_AUTH_STATIC_TOKEN", "env-door-token")
+		t.Setenv("CAPGATE_KB_ADDRESS", "kb.svc:50051")
 		// Unbound lifecycle env vars must NOT override YAML values.
-		t.Setenv("GW_LIFECYCLE_MAX_REQUEST_DURATION", "1s")
-		t.Setenv("GW_LIFECYCLE_SWEEP_INTERVAL", "1s")
-		t.Setenv("GW_LIFECYCLE_DRAIN_TIMEOUT", "1s")
+		t.Setenv("CAPGATE_LIFECYCLE_MAX_REQUEST_DURATION", "1s")
+		t.Setenv("CAPGATE_LIFECYCLE_SWEEP_INTERVAL", "1s")
+		t.Setenv("CAPGATE_LIFECYCLE_DRAIN_TIMEOUT", "1s")
 		// Redis overrides
-		t.Setenv("GW_REDIS_URL", "rediss://redis.prod:6380/2")
-		t.Setenv("GW_REDIS_DIAL_TIMEOUT", "3s")
-		t.Setenv("GW_REDIS_READ_TIMEOUT", "4s")
-		t.Setenv("GW_REDIS_WRITE_TIMEOUT", "5s")
-		t.Setenv("GW_REDIS_LEASE_TTL", "45s")
-		t.Setenv("GW_REDIS_RENEW_INTERVAL", "15s")
-		t.Setenv("GW_REDIS_ENTITLEMENT_L1_TTL", "20s")
-		t.Setenv("GW_REDIS_ENTITLEMENT_L1_SIZE", "2048")
-		t.Setenv("GW_REDIS_ENTITLEMENT_L2_TTL", "5m")
-		t.Setenv("GW_REDIS_NEGATIVE_KEY_TTL", "30s")
-		t.Setenv("GW_REDIS_NEGATIVE_KEY_MAX_ENTRIES", "500")
-		t.Setenv("GW_REDIS_PG_FALLBACK_TIMEOUT", "3s")
+		t.Setenv("CAPGATE_REDIS_URL", "rediss://redis.prod:6380/2")
+		t.Setenv("CAPGATE_REDIS_DIAL_TIMEOUT", "3s")
+		t.Setenv("CAPGATE_REDIS_READ_TIMEOUT", "4s")
+		t.Setenv("CAPGATE_REDIS_WRITE_TIMEOUT", "5s")
+		t.Setenv("CAPGATE_REDIS_LEASE_TTL", "45s")
+		t.Setenv("CAPGATE_REDIS_RENEW_INTERVAL", "15s")
+		t.Setenv("CAPGATE_REDIS_ENTITLEMENT_L1_TTL", "20s")
+		t.Setenv("CAPGATE_REDIS_ENTITLEMENT_L1_SIZE", "2048")
+		t.Setenv("CAPGATE_REDIS_ENTITLEMENT_L2_TTL", "5m")
+		t.Setenv("CAPGATE_REDIS_NEGATIVE_KEY_TTL", "30s")
+		t.Setenv("CAPGATE_REDIS_NEGATIVE_KEY_MAX_ENTRIES", "500")
+		t.Setenv("CAPGATE_REDIS_PG_FALLBACK_TIMEOUT", "3s")
 		// Settlement + Kafka + Worker overrides
-		t.Setenv("GW_SETTLEMENT_MODE", "async")
-		t.Setenv("GW_KAFKA_BROKERS", "k1:9092, k2:9092")
-		t.Setenv("GW_KAFKA_USAGE_TOPIC", "u.v2")
-		t.Setenv("GW_KAFKA_USAGE_DLQ_TOPIC", "u.v2.dlq")
-		t.Setenv("GW_KAFKA_ENTITLEMENT_TOPIC", "e.v2")
-		t.Setenv("GW_KAFKA_PRODUCE_TIMEOUT", "7s")
-		t.Setenv("GW_KAFKA_CLIENT_ID", "gw-custom")
-		t.Setenv("GW_WORKER_RELAY_INTERVAL", "200ms")
-		t.Setenv("GW_WORKER_RELAY_BATCH_SIZE", "150")
-		t.Setenv("GW_WORKER_OUTBOX_RETENTION", "48h")
-		t.Setenv("GW_WORKER_SETTLE_GROUP", "settler-v2")
-		t.Setenv("GW_WORKER_ROLLUP_GROUP", "rollup-v2")
-		t.Setenv("GW_WORKER_SETTLE_BATCH_SIZE", "120")
-		t.Setenv("GW_WORKER_RECONCILE_INTERVAL", "2m")
-		t.Setenv("GW_WORKER_HEALTH_LISTEN", "127.0.0.1:18081")
-		t.Setenv("GW_WORKER_TOPIC_PARTITIONS", "6")
+		t.Setenv("CAPGATE_SETTLEMENT_MODE", "async")
+		t.Setenv("CAPGATE_KAFKA_BROKERS", "k1:9092, k2:9092")
+		t.Setenv("CAPGATE_KAFKA_USAGE_TOPIC", "u.v2")
+		t.Setenv("CAPGATE_KAFKA_USAGE_DLQ_TOPIC", "u.v2.dlq")
+		t.Setenv("CAPGATE_KAFKA_ENTITLEMENT_TOPIC", "e.v2")
+		t.Setenv("CAPGATE_KAFKA_PRODUCE_TIMEOUT", "7s")
+		t.Setenv("CAPGATE_KAFKA_CLIENT_ID", "gw-custom")
+		t.Setenv("CAPGATE_WORKER_RELAY_INTERVAL", "200ms")
+		t.Setenv("CAPGATE_WORKER_RELAY_BATCH_SIZE", "150")
+		t.Setenv("CAPGATE_WORKER_OUTBOX_RETENTION", "48h")
+		t.Setenv("CAPGATE_WORKER_SETTLE_GROUP", "settler-v2")
+		t.Setenv("CAPGATE_WORKER_ROLLUP_GROUP", "rollup-v2")
+		t.Setenv("CAPGATE_WORKER_SETTLE_BATCH_SIZE", "120")
+		t.Setenv("CAPGATE_WORKER_RECONCILE_INTERVAL", "2m")
+		t.Setenv("CAPGATE_WORKER_HEALTH_LISTEN", "127.0.0.1:18081")
+		t.Setenv("CAPGATE_WORKER_TOPIC_PARTITIONS", "6")
 
 		got, err := Load(file)
 		if err != nil {

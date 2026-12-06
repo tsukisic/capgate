@@ -2,7 +2,7 @@ package server
 
 import (
 	"github.com/gin-gonic/gin"
-	"github.com/tsukisic/gateway/internal/admin"
+	"github.com/tsukisic/capgate/internal/admin"
 	"net/http"
 )
 

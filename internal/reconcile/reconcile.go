@@ -13,9 +13,9 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
-	"github.com/tsukisic/gateway/internal/admission"
-	"github.com/tsukisic/gateway/internal/call"
-	"github.com/tsukisic/gateway/internal/pg"
+	"github.com/tsukisic/capgate/internal/admission"
+	"github.com/tsukisic/capgate/internal/call"
+	"github.com/tsukisic/capgate/internal/pg"
 	"gorm.io/gorm"
 )
 
@@ -29,8 +29,8 @@ const (
 	unlockTimeout      = 5 * time.Second
 )
 
-// BalanceDiscrepancy reports a consumer whose gw.wallets.balance differs from
-// COALESCE(SUM(gw.wallet_entries.amount), 0).
+// BalanceDiscrepancy reports a consumer whose capgate.wallets.balance differs from
+// COALESCE(SUM(capgate.wallet_entries.amount), 0).
 type BalanceDiscrepancy struct {
 	ConsumerID    string `json:"consumer_id"`
 	WalletBalance int64  `json:"wallet_balance"`
@@ -57,7 +57,7 @@ type Report struct {
 // Config configures reconciliation behavior.
 type Config struct {
 	// OrphanGrace is the minimum age a Redis p:<rid> entry with no matching row in
-	// gw.requests or gw.wallet_entries must be observed before repair deletes it.
+	// capgate.requests or capgate.wallet_entries must be observed before repair deletes it.
 	// Negative values disable the grace period (immediate cleanup when no active lease exists).
 	// Zero defaults to 30s.
 	OrphanGrace time.Duration
@@ -353,7 +353,7 @@ func (r *Reconciler) reconcileConsumerWallet(
 				}
 				continue
 			}
-			// rid is absent from both gw.wallet_entries and gw.requests.
+			// rid is absent from both capgate.wallet_entries and capgate.requests.
 			// Never touch an entry that still holds an active lease in Redis.
 			hasLease, leaseErr := r.hasActiveLease(ctx, consumerID, rid)
 			if leaseErr != nil {
@@ -433,8 +433,8 @@ func (r *Reconciler) lookupPendingStates(ctx context.Context, rids []string) (ma
 		return nil, nil, err
 	}
 
-	// Also check gw.wallet_entries directly for request_ids that were settled
-	// without a matching row in gw.requests (e.g. direct/synthetic settlement events).
+	// Also check capgate.wallet_entries directly for request_ids that were settled
+	// without a matching row in capgate.requests (e.g. direct/synthetic settlement events).
 	var entryRIDs []string
 	if err := r.db.WithContext(ctx).Raw(selectEntryRequestIDsSQL, arr).Scan(&entryRIDs).Error; err != nil {
 		return nil, nil, err

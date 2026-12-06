@@ -14,8 +14,8 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
-	"github.com/tsukisic/gateway/internal/identity"
-	"github.com/tsukisic/gateway/internal/metrics"
+	"github.com/tsukisic/capgate/internal/identity"
+	"github.com/tsukisic/capgate/internal/metrics"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
@@ -190,7 +190,7 @@ type SubscriberConfig struct {
 func defaultInstanceID() string {
 	host, err := os.Hostname()
 	if err != nil || strings.TrimSpace(host) == "" {
-		host = "gw"
+		host = "capgate"
 	}
 	host = strings.Map(func(r rune) rune {
 		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
@@ -210,7 +210,7 @@ func (c SubscriberConfig) withDefaults() SubscriberConfig {
 		c.Topic = "entitlement.v1"
 	}
 	if c.ClientID == "" {
-		c.ClientID = "gateway"
+		c.ClientID = "capgate"
 	}
 	if c.InstanceID == "" {
 		c.InstanceID = defaultInstanceID()
@@ -231,7 +231,7 @@ func (c SubscriberConfig) withDefaults() SubscriberConfig {
 }
 
 // Subscriber consumes entitlement.v1 in an instance-unique Kafka consumer group
-// ("gw-" + InstanceID) and applies monotonic version watermarks to Redis and
+// ("capgate-" + InstanceID) and applies monotonic version watermarks to Redis and
 // in-process L1 caches.
 type Subscriber struct {
 	client   *kgo.Client
@@ -248,7 +248,7 @@ type Subscriber struct {
 }
 
 // NewSubscriber builds an entitlement.v1 subscriber with an instance-unique
-// consumer group ("gw-" + cfg.InstanceID) starting at the latest offset.
+// consumer group ("capgate-" + cfg.InstanceID) starting at the latest offset.
 func NewSubscriber(
 	rdb *redis.Client,
 	entCache *Cache,
@@ -265,7 +265,7 @@ func NewSubscriber(
 		return nil, errors.New("kafka.brokers: at least one broker is required")
 	}
 
-	group := "gw-" + cfg.InstanceID
+	group := "capgate-" + cfg.InstanceID
 	s := &Subscriber{
 		redis:    rdb,
 		entCache: entCache,
@@ -306,7 +306,7 @@ func NewSubscriber(
 	return s, nil
 }
 
-// Group returns the Kafka consumer group ID ("gw-" + instanceID).
+// Group returns the Kafka consumer group ID ("capgate-" + instanceID).
 func (s *Subscriber) Group() string { return s.group }
 
 // Ready returns a channel that closes once the subscriber has been assigned at

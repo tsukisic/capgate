@@ -12,14 +12,14 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tsukisic/gateway/internal/call"
-	"github.com/tsukisic/gateway/internal/config"
-	"github.com/tsukisic/gateway/internal/ledger"
-	"github.com/tsukisic/gateway/internal/pg/pgtest"
-	"github.com/tsukisic/gateway/internal/protocol"
-	"github.com/tsukisic/gateway/internal/proxy"
-	"github.com/tsukisic/gateway/internal/route"
-	"github.com/tsukisic/gateway/internal/upstreamslots"
+	"github.com/tsukisic/capgate/internal/call"
+	"github.com/tsukisic/capgate/internal/config"
+	"github.com/tsukisic/capgate/internal/ledger"
+	"github.com/tsukisic/capgate/internal/pg/pgtest"
+	"github.com/tsukisic/capgate/internal/protocol"
+	"github.com/tsukisic/capgate/internal/proxy"
+	"github.com/tsukisic/capgate/internal/route"
+	"github.com/tsukisic/capgate/internal/upstreamslots"
 )
 
 func TestParseRerank(t *testing.T) {
@@ -154,7 +154,7 @@ func TestRerank(t *testing.T) {
 			}
 		}
 		var cost sql.NullInt64
-		if err := pool.QueryRowContext(t.Context(), "SELECT cost FROM gw.requests WHERE id = $1", id).Scan(&cost); err != nil || cost != wantCost {
+		if err := pool.QueryRowContext(t.Context(), "SELECT cost FROM capgate.requests WHERE id = $1", id).Scan(&cost); err != nil || cost != wantCost {
 			t.Fatalf("ledger cost=%+v expected=%+v err=%v", cost, wantCost, err)
 		}
 	}

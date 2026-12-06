@@ -15,17 +15,17 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
-	"github.com/tsukisic/gateway/internal/admission"
-	"github.com/tsukisic/gateway/internal/config"
-	"github.com/tsukisic/gateway/internal/healthprobe"
-	"github.com/tsukisic/gateway/internal/ledger"
-	"github.com/tsukisic/gateway/internal/metrics"
-	"github.com/tsukisic/gateway/internal/outbox"
-	"github.com/tsukisic/gateway/internal/pg"
-	"github.com/tsukisic/gateway/internal/reconcile"
-	"github.com/tsukisic/gateway/internal/rollup"
-	"github.com/tsukisic/gateway/internal/settle"
-	"github.com/tsukisic/gateway/internal/settlement"
+	"github.com/tsukisic/capgate/internal/admission"
+	"github.com/tsukisic/capgate/internal/config"
+	"github.com/tsukisic/capgate/internal/healthprobe"
+	"github.com/tsukisic/capgate/internal/ledger"
+	"github.com/tsukisic/capgate/internal/metrics"
+	"github.com/tsukisic/capgate/internal/outbox"
+	"github.com/tsukisic/capgate/internal/pg"
+	"github.com/tsukisic/capgate/internal/reconcile"
+	"github.com/tsukisic/capgate/internal/rollup"
+	"github.com/tsukisic/capgate/internal/settle"
+	"github.com/tsukisic/capgate/internal/settlement"
 )
 
 const (

@@ -13,12 +13,12 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/tsukisic/gateway/internal/admission"
-	"github.com/tsukisic/gateway/internal/config"
-	"github.com/tsukisic/gateway/internal/kafkaconsumer"
-	"github.com/tsukisic/gateway/internal/outbox"
-	"github.com/tsukisic/gateway/internal/pg"
-	"github.com/tsukisic/gateway/internal/pricing"
+	"github.com/tsukisic/capgate/internal/admission"
+	"github.com/tsukisic/capgate/internal/config"
+	"github.com/tsukisic/capgate/internal/kafkaconsumer"
+	"github.com/tsukisic/capgate/internal/outbox"
+	"github.com/tsukisic/capgate/internal/pg"
+	"github.com/tsukisic/capgate/internal/pricing"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"gorm.io/gorm"
 )
@@ -58,7 +58,7 @@ type Hooks struct {
 	AfterPGCommitBeforeRedis func(ctx context.Context, events []outbox.UsageEvent) error
 
 	// AfterDLQPersistedBeforeCommit runs after DLQ produce (acks=all) and
-	// gw.dlq_messages insert succeed, before the source partition offset commits
+	// capgate.dlq_messages insert succeed, before the source partition offset commits
 	// (Breakpoint #3).
 	AfterDLQPersistedBeforeCommit func(ctx context.Context, env DLQEnvelope) error
 
@@ -81,7 +81,7 @@ type Config struct {
 func (c Config) withDefaults() Config {
 	c.Kafka = c.Kafka.WithDefaults()
 	if c.Group == "" {
-		c.Group = "gw-settler"
+		c.Group = "capgate-settler"
 	}
 	if c.BatchSize <= 0 {
 		c.BatchSize = 200
@@ -183,7 +183,7 @@ func (s *Settler) Close() {
 }
 
 // ApplyBatchCTE inserts charge wallet_entries deduplicated by request_id, aggregates
-// new debits per consumer, updates gw.wallets once per consumer, and verifies
+// new debits per consumer, updates capgate.wallets once per consumer, and verifies
 // updated_wallets == expected_wallets and applied_total == expected_total.
 // Any mismatch or error rolls back the entire transaction.
 func ApplyBatchCTE(ctx context.Context, db *gorm.DB, events []outbox.UsageEvent) (BatchResult, error) {

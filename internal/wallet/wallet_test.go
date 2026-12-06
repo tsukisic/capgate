@@ -6,8 +6,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/tsukisic/gateway/internal/pg/pgtest"
-	"github.com/tsukisic/gateway/internal/pricing"
+	"github.com/tsukisic/capgate/internal/pg/pgtest"
+	"github.com/tsukisic/capgate/internal/pricing"
 	"gorm.io/gorm"
 )
 
@@ -30,10 +30,10 @@ func TestTopUpIdempotencyConcurrencyAndBounds(t *testing.T) {
 
 	// Seed a tenant consumer and wallet.
 	for _, stmt := range []string{
-		`INSERT INTO gw.projects (id, name) VALUES ('p1', 'P1')`,
-		`INSERT INTO gw.plans (id, project_id, name, capabilities, max_concurrency) VALUES ('plan1', 'p1', 'Plan', '{}'::jsonb, 2)`,
-		`INSERT INTO gw.consumers (id, project_id, kind, name, plan_id) VALUES ('alice', 'p1', 'end_user', 'Alice', 'plan1')`,
-		`INSERT INTO gw.wallets (consumer_id, balance) VALUES ('alice', 0)`,
+		`INSERT INTO capgate.projects (id, name) VALUES ('p1', 'P1')`,
+		`INSERT INTO capgate.plans (id, project_id, name, capabilities, max_concurrency) VALUES ('plan1', 'p1', 'Plan', '{}'::jsonb, 2)`,
+		`INSERT INTO capgate.consumers (id, project_id, kind, name, plan_id) VALUES ('alice', 'p1', 'end_user', 'Alice', 'plan1')`,
+		`INSERT INTO capgate.wallets (consumer_id, balance) VALUES ('alice', 0)`,
 	} {
 		if err := db.Exec(stmt).Error; err != nil {
 			t.Fatal(err)
@@ -155,7 +155,7 @@ func TestChargeTxIdempotencyAndRollback(t *testing.T) {
 	}
 
 	// Missing wallet triggers error and rolls back any entry written in the transaction.
-	if err := db.Exec(`INSERT INTO gw.consumers (id, project_id, kind, name, plan_id) VALUES ('no-wallet', 'default', 'client', 'NoWallet', 'default')`).Error; err != nil {
+	if err := db.Exec(`INSERT INTO capgate.consumers (id, project_id, kind, name, plan_id) VALUES ('no-wallet', 'default', 'client', 'NoWallet', 'default')`).Error; err != nil {
 		t.Fatal(err)
 	}
 	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -166,7 +166,7 @@ func TestChargeTxIdempotencyAndRollback(t *testing.T) {
 		t.Fatalf("missing wallet charge: got %v, want ErrNotFound", err)
 	}
 	var entryCount int64
-	if err := db.Raw(`SELECT count(*) FROM gw.wallet_entries WHERE request_id = 'req-missing-wallet'`).Scan(&entryCount).Error; err != nil || entryCount != 0 {
+	if err := db.Raw(`SELECT count(*) FROM capgate.wallet_entries WHERE request_id = 'req-missing-wallet'`).Scan(&entryCount).Error; err != nil || entryCount != 0 {
 		t.Fatalf("expected rolled-back entry count=0, got %d, err=%v", entryCount, err)
 	}
 

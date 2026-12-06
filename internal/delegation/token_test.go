@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/tsukisic/gateway/internal/entitlement"
+	"github.com/tsukisic/capgate/internal/entitlement"
 )
 
 func mustKeyPair(t *testing.T) (ed25519.PublicKey, ed25519.PrivateKey) {
@@ -199,7 +199,7 @@ func TestVerifyRejectionsAndRotation(t *testing.T) {
 	}
 	parts := strings.Split(goodToken, ".")
 	// Tamper payload.
-	tamperedPayload := base64.RawURLEncoding.EncodeToString([]byte(`{"iss":"gw","aud":"svc:kb","sub":"mallory","pid":"alpha","rid":"req-1","tid":"","acl":{"read":{"mode":"unrestricted"},"write":{"mode":"unrestricted"}},"caps":["embed-default"],"perm_ver":{"consumer":1,"plan":1},"exp":1900000000}`))
+	tamperedPayload := base64.RawURLEncoding.EncodeToString([]byte(`{"iss":"capgate","aud":"svc:kb","sub":"mallory","pid":"alpha","rid":"req-1","tid":"","acl":{"read":{"mode":"unrestricted"},"write":{"mode":"unrestricted"}},"caps":["embed-default"],"perm_ver":{"consumer":1,"plan":1},"exp":1900000000}`))
 	tampered := parts[0] + "." + tamperedPayload + "." + parts[2]
 
 	// Expired token.

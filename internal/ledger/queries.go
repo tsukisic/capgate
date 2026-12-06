@@ -1,7 +1,7 @@
 package ledger
 
 const rejectAdmittingSQL = `
-UPDATE gw.requests
+UPDATE capgate.requests
 SET status = ?,
     reject_reason = ?,
     cost = 0,
@@ -12,14 +12,14 @@ RETURNING id
 `
 
 const promoteToRunningSQL = `
-UPDATE gw.requests
+UPDATE capgate.requests
 SET status = ?
 WHERE id = ? AND status = ?
 RETURNING id
 `
 
 const finishRunningSQL = `
-UPDATE gw.requests
+UPDATE capgate.requests
 SET status = ?,
     input_tokens = ?,
     output_tokens = ?,
@@ -36,14 +36,14 @@ RETURNING consumer_id, reserved_amount, capability, kind
 
 const sweepCandidatesSQL = `
 SELECT id
-FROM gw.requests
+FROM capgate.requests
 WHERE status = ? AND started_at < ?
 ORDER BY started_at, id
 LIMIT ?
 `
 
 const sweepAdmittingOneSQL = `
-UPDATE gw.requests
+UPDATE capgate.requests
 SET status = ?,
     cost = 0,
     finished_at = now(),
@@ -53,7 +53,7 @@ RETURNING consumer_id, reserved_amount
 `
 
 const sweepRunningOneSQL = `
-UPDATE gw.requests
+UPDATE capgate.requests
 SET status = ?,
     cost = CASE WHEN reserved_amount > 0 THEN reserved_amount ELSE NULL END,
     finished_at = now(),

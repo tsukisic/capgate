@@ -11,14 +11,14 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/tsukisic/gateway/internal/admission/redistest"
-	"github.com/tsukisic/gateway/internal/config"
-	"github.com/tsukisic/gateway/internal/ledger"
-	"github.com/tsukisic/gateway/internal/metrics"
-	"github.com/tsukisic/gateway/internal/observe"
-	"github.com/tsukisic/gateway/internal/pg/pgtest"
-	"github.com/tsukisic/gateway/internal/protocol"
-	"github.com/tsukisic/gateway/internal/protocol/ir"
+	"github.com/tsukisic/capgate/internal/admission/redistest"
+	"github.com/tsukisic/capgate/internal/config"
+	"github.com/tsukisic/capgate/internal/ledger"
+	"github.com/tsukisic/capgate/internal/metrics"
+	"github.com/tsukisic/capgate/internal/observe"
+	"github.com/tsukisic/capgate/internal/pg/pgtest"
+	"github.com/tsukisic/capgate/internal/protocol"
+	"github.com/tsukisic/capgate/internal/protocol/ir"
 )
 
 func TestSoftAffinityReordersCandidatesAndObservesMetrics(t *testing.T) {
@@ -210,13 +210,13 @@ func TestSoftAffinitySharedAcrossInstancesViaRedisAndImageTokenEstimate(t *testi
 	// Seed a multi-tenant consumer with TPM=10000 and enforce_balance=false so a
 	// 120KiB base64 image request tests IR semantic input token estimation.
 	if err := db.Exec(`
-		INSERT INTO gw.plans (id, project_id, name, capabilities, max_concurrency, tpm, enforce_balance)
+		INSERT INTO capgate.plans (id, project_id, name, capabilities, max_concurrency, tpm, enforce_balance)
 		VALUES ('p-aff', 'default', 'aff-plan', '{"chat-default":{}}'::jsonb, 4, 10000, false)
 	`).Error; err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Exec(`
-		INSERT INTO gw.consumers (id, project_id, name, kind, plan_id)
+		INSERT INTO capgate.consumers (id, project_id, name, kind, plan_id)
 		VALUES ('c-aff', 'default', 'aff-user', 'end_user', 'p-aff')
 	`).Error; err != nil {
 		t.Fatal(err)
@@ -224,7 +224,7 @@ func TestSoftAffinitySharedAcrossInstancesViaRedisAndImageTokenEstimate(t *testi
 	const rawKey = "gw_aff_test_secret_key"
 	keyHash := sha256.Sum256([]byte(rawKey))
 	if err := db.Exec(`
-		INSERT INTO gw.api_keys (id, consumer_id, key_hash, key_prefix)
+		INSERT INTO capgate.api_keys (id, consumer_id, key_hash, key_prefix)
 		VALUES ('k-aff', 'c-aff', ?, 'gw_aff_')
 	`, keyHash[:]).Error; err != nil {
 		t.Fatal(err)

@@ -1,22 +1,22 @@
 listen: ":8080"
-# 可选实例标识（可通过 GW_INSTANCE_ID 覆盖）；留空时运行时自动生成 <hostname>-<rand>，
-# 用于为每个持有 L1 缓存的网关实例分配独立 entitlement.v1 消费组 gw-<instance_id>。
+# 可选实例标识（可通过 CAPGATE_INSTANCE_ID 覆盖）；留空时运行时自动生成 <hostname>-<rand>，
+# 用于为每个持有 L1 缓存的网关实例分配独立 entitlement.v1 消费组 capgate-<instance_id>。
 # instance_id: ""
 database:
-  url: postgres://gw:gw@127.0.0.1:5432/gw?sslmode=disable
+  url: postgres://capgate:capgate@127.0.0.1:5432/capgate?sslmode=disable
 auth:
   mode: single_user
   # api_key 模式下，填写保存管理员凭证的环境变量名。
-  # admin_token_env: GW_ADMIN_TOKEN
+  # admin_token_env: CAPGATE_ADMIN_TOKEN
   # api_key 模式下，配置单跳 EdDSA 委托密钥（私钥 env、当前 kid 与可选轮换期旧公钥 JSON 映射 env）。
   # delegation:
-  #   private_key_env: GW_DELEGATION_PRIVATE_KEY
+  #   private_key_env: CAPGATE_DELEGATION_PRIVATE_KEY
   #   key_id: k1
-  #   old_public_keys_env: GW_DELEGATION_OLD_PUBLIC_KEYS
+  #   old_public_keys_env: CAPGATE_DELEGATION_OLD_PUBLIC_KEYS
   static_token: ""
-  kb_service_token_env: GW_KB_SERVICE_TOKEN
+  kb_service_token_env: CAPGATE_KB_SERVICE_TOKEN
 kb:
-  # Compose 通过 GW_KB_ADDRESS 覆盖地址。
+  # Compose 通过 CAPGATE_KB_ADDRESS 覆盖地址。
   address: "127.0.0.1:50051"
 upstreams:
   - id: commandcode
@@ -88,7 +88,7 @@ lifecycle:
 # 可选 Redis 分布式准入、租约续期与两级权益缓存配置（默认留空，不配置时沿用单机进程内模式）。
 # 生产多实例部署须在 Redis 侧关闭淘汰策略（--maxmemory-policy noeviction）。
 # redis:
-#   url: redis://127.0.0.1:6379/0 # 可通过 GW_REDIS_URL 覆盖，支持 redis:// 与 rediss://
+#   url: redis://127.0.0.1:6379/0 # 可通过 CAPGATE_REDIS_URL 覆盖，支持 redis:// 与 rediss://
 #   dial_timeout: 2s
 #   read_timeout: 2s
 #   write_timeout: 2s
@@ -103,21 +103,21 @@ lifecycle:
 
 # 可选异步结算模式与 Kafka / Worker 配置（默认 sync，保持单机与 1.2a 同步扣费行为）。
 # settlement:
-#   mode: sync # sync | async（可通过 GW_SETTLEMENT_MODE 覆盖）
+#   mode: sync # sync | async（可通过 CAPGATE_SETTLEMENT_MODE 覆盖）
 # kafka:
 #   brokers:
-#     - 127.0.0.1:9092 # 可通过 GW_KAFKA_BROKERS 逗号分隔覆盖
+#     - 127.0.0.1:9092 # 可通过 CAPGATE_KAFKA_BROKERS 逗号分隔覆盖
 #   usage_topic: usage.v1
 #   usage_dlq_topic: usage.v1.dlq
 #   entitlement_topic: entitlement.v1
 #   produce_timeout: 5s
-#   client_id: gateway
+#   client_id: capgate
 # worker:
 #   relay_interval: 100ms
 #   relay_batch_size: 200
 #   outbox_retention: 168h
-#   settle_group: gw-settler
-#   rollup_group: gw-rollup
+#   settle_group: capgate-settler
+#   rollup_group: capgate-rollup
 #   settle_batch_size: 200
 #   reconcile_interval: 1m
 #   health_listen: ":8081" # 设为空字符串时禁用 worker 健康检查 HTTP 监听

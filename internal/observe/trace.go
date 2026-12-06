@@ -29,7 +29,7 @@ const (
 	StatusUndelivered  = "undelivered"
 )
 
-// Request kinds read from gw.requests.
+// Request kinds read from capgate.requests.
 const (
 	kindChat      = "chat"
 	kindEmbedding = "embedding"
@@ -150,14 +150,14 @@ type traceRequestRow struct {
 	ProjectID string
 }
 
-func (traceRequestRow) TableName() string { return "gw.requests" }
+func (traceRequestRow) TableName() string { return "capgate.requests" }
 
 type traceAttemptRow struct {
 	AttemptSummary
 	RequestID string
 }
 
-func (traceAttemptRow) TableName() string { return "gw.attempts" }
+func (traceAttemptRow) TableName() string { return "capgate.attempts" }
 
 type traceObservationRow struct {
 	RequestID string
@@ -165,7 +165,7 @@ type traceObservationRow struct {
 	Payload   []byte
 }
 
-func (traceObservationRow) TableName() string { return "gw.request_observations" }
+func (traceObservationRow) TableName() string { return "capgate.request_observations" }
 
 // BuildTrace aggregates one trace in delivery order. projectID is optional only
 // while the trace stays inside one project; a trace spanning several projects

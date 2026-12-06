@@ -8,17 +8,17 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
-	"github.com/tsukisic/gateway/internal/pg/pgtest"
-	"github.com/tsukisic/gateway/internal/requestid"
+	"github.com/tsukisic/capgate/internal/pg/pgtest"
+	"github.com/tsukisic/capgate/internal/requestid"
 )
 
 func TestMigrationDefaults(t *testing.T) {
 	db := pgtest.Open(t)
 	var count int64
-	if err := db.Table("gw.projects").Where("id = ?", "default").Count(&count).Error; err != nil || count != 1 {
+	if err := db.Table("capgate.projects").Where("id = ?", "default").Count(&count).Error; err != nil || count != 1 {
 		t.Fatalf("default project: count=%d err=%v", count, err)
 	}
-	if err := db.Table("gw.consumers").Where("project_id = ?", "default").Count(&count).Error; err != nil || count != 2 {
+	if err := db.Table("capgate.consumers").Where("project_id = ?", "default").Count(&count).Error; err != nil || count != 2 {
 		t.Fatalf("consumers: count=%d err=%v", count, err)
 	}
 }

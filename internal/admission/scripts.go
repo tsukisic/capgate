@@ -7,7 +7,7 @@ import (
 	"fmt"
 
 	"github.com/redis/go-redis/v9"
-	"github.com/tsukisic/gateway/internal/config"
+	"github.com/tsukisic/capgate/internal/config"
 )
 
 var (

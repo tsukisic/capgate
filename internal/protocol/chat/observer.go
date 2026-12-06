@@ -3,8 +3,8 @@ package chat
 import (
 	"bytes"
 
-	"github.com/tsukisic/gateway/internal/protocol/ir"
-	"github.com/tsukisic/gateway/internal/protocol/sse"
+	"github.com/tsukisic/capgate/internal/protocol/ir"
+	"github.com/tsukisic/capgate/internal/protocol/sse"
 )
 
 type Observer struct {

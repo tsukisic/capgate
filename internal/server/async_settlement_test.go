@@ -12,21 +12,21 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gateway/internal/admin"
-	"github.com/tsukisic/gateway/internal/admission"
-	"github.com/tsukisic/gateway/internal/admission/redistest"
-	"github.com/tsukisic/gateway/internal/call"
-	"github.com/tsukisic/gateway/internal/config"
-	"github.com/tsukisic/gateway/internal/identity"
-	"github.com/tsukisic/gateway/internal/ledger"
-	"github.com/tsukisic/gateway/internal/metrics"
-	"github.com/tsukisic/gateway/internal/outbox"
-	"github.com/tsukisic/gateway/internal/outbox/kafkatest"
-	"github.com/tsukisic/gateway/internal/pg/pgtest"
-	"github.com/tsukisic/gateway/internal/protocol"
-	"github.com/tsukisic/gateway/internal/rollup"
-	"github.com/tsukisic/gateway/internal/settle"
-	"github.com/tsukisic/gateway/internal/wallet"
+	"github.com/tsukisic/capgate/internal/admin"
+	"github.com/tsukisic/capgate/internal/admission"
+	"github.com/tsukisic/capgate/internal/admission/redistest"
+	"github.com/tsukisic/capgate/internal/call"
+	"github.com/tsukisic/capgate/internal/config"
+	"github.com/tsukisic/capgate/internal/identity"
+	"github.com/tsukisic/capgate/internal/ledger"
+	"github.com/tsukisic/capgate/internal/metrics"
+	"github.com/tsukisic/capgate/internal/outbox"
+	"github.com/tsukisic/capgate/internal/outbox/kafkatest"
+	"github.com/tsukisic/capgate/internal/pg/pgtest"
+	"github.com/tsukisic/capgate/internal/protocol"
+	"github.com/tsukisic/capgate/internal/rollup"
+	"github.com/tsukisic/capgate/internal/settle"
+	"github.com/tsukisic/capgate/internal/wallet"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
@@ -76,8 +76,8 @@ func TestAsyncSettlementEndToEndWithRelaySettlerRollupAndDLQReplay(t *testing.T)
 		Worker: config.WorkerConfig{
 			RelayInterval:   25 * time.Millisecond,
 			RelayBatchSize:  50,
-			SettleGroup:     "gw-settler-e2e",
-			RollupGroup:     "gw-rollup-e2e",
+			SettleGroup:     "capgate-settler-e2e",
+			RollupGroup:     "capgate-rollup-e2e",
 			SettleBatchSize: 50,
 		}.WithDefaults(),
 		Upstreams: []config.Upstream{
@@ -148,14 +148,14 @@ func TestAsyncSettlementEndToEndWithRelaySettlerRollupAndDLQReplay(t *testing.T)
 
 	// Before worker runs:
 	// - PG wallet must NOT be debited yet (still 20000, version 1).
-	// - gw.outbox has 2 unpublished rows (priced-chat + free-chat; failing-chat emitted none).
+	// - capgate.outbox has 2 unpublished rows (priced-chat + free-chat; failing-chat emitted none).
 	// - Redis wal:{alice} holds p:<pricedRID>="finalized:15", pending="15", and p:<failRID> is already cleared!
 	snap, err := wallet.Balance(ctx, db, "alice")
 	if err != nil || snap.Balance != 20000 || snap.Version != 1 {
 		t.Fatalf("wallet before async worker: %+v, err=%v", snap, err)
 	}
 	var outboxCount int64
-	if err := db.Raw(`SELECT count(*) FROM gw.outbox WHERE published_at IS NULL`).Scan(&outboxCount).Error; err != nil || outboxCount != 2 {
+	if err := db.Raw(`SELECT count(*) FROM capgate.outbox WHERE published_at IS NULL`).Scan(&outboxCount).Error; err != nil || outboxCount != 2 {
 		t.Fatalf("unpublished outbox before worker=%d (want 2), err=%v", outboxCount, err)
 	}
 	walMap, err := rdb.HGetAll(ctx, admission.WalletKey("alice")).Result()
@@ -253,7 +253,7 @@ func TestAsyncSettlementEndToEndWithRelaySettlerRollupAndDLQReplay(t *testing.T)
 			t.Fatal(err)
 		}
 		var unpublished int64
-		_ = db.Raw(`SELECT count(*) FROM gw.outbox WHERE published_at IS NULL`).Scan(&unpublished).Error
+		_ = db.Raw(`SELECT count(*) FROM capgate.outbox WHERE published_at IS NULL`).Scan(&unpublished).Error
 
 		if err == nil && snap.Balance == 19585 && walMap["balance"] == "19585" && walMap["pending"] == "0" &&
 			unpublished == 0 && len(usageList.Items) == 2 {
@@ -294,7 +294,7 @@ func TestAsyncSettlementEndToEndWithRelaySettlerRollupAndDLQReplay(t *testing.T)
 	// 4. End-to-end DLQ + POST /admin/dlq/:topic/messages/:id/replay + idempotent second replay.
 	doReq("POST", "/admin/consumers", adminToken, nil, `{"id":"bob","name":"Bob","project_id":"acme","plan_id":"plan-async","kind":"end_user"}`, 201)
 	// Temporarily delete bob's wallet so a valid usage event deterministically lands in DLQ.
-	if err := db.Exec(`DELETE FROM gw.wallets WHERE consumer_id = 'bob'`).Error; err != nil {
+	if err := db.Exec(`DELETE FROM capgate.wallets WHERE consumer_id = 'bob'`).Error; err != nil {
 		t.Fatal(err)
 	}
 	bobPayload, _ := json.Marshal(outbox.UsageEvent{
@@ -313,7 +313,7 @@ func TestAsyncSettlementEndToEndWithRelaySettlerRollupAndDLQReplay(t *testing.T)
 	var dlqID int64
 	dlqDeadline := time.Now().Add(15 * time.Second)
 	for {
-		err := db.Raw(`SELECT id FROM gw.dlq_messages WHERE dlq_topic = 'usage.v1.dlq' AND message_key = 'bob'`).Row().Scan(&dlqID)
+		err := db.Raw(`SELECT id FROM capgate.dlq_messages WHERE dlq_topic = 'usage.v1.dlq' AND message_key = 'bob'`).Row().Scan(&dlqID)
 		if err == nil && dlqID > 0 {
 			break
 		}
@@ -324,7 +324,7 @@ func TestAsyncSettlementEndToEndWithRelaySettlerRollupAndDLQReplay(t *testing.T)
 	}
 
 	// Restore bob's wallet and top up 1000 micro-units, then replay the single DLQ message via Admin API.
-	if err := db.Exec(`INSERT INTO gw.wallets (consumer_id, balance) VALUES ('bob', 0)`).Error; err != nil {
+	if err := db.Exec(`INSERT INTO capgate.wallets (consumer_id, balance) VALUES ('bob', 0)`).Error; err != nil {
 		t.Fatal(err)
 	}
 	doReq("POST", "/admin/consumers/bob/topup", adminToken, map[string]string{"Idempotency-Key": "init-bob"}, `{"amount":1000}`, 201)
@@ -359,7 +359,7 @@ func TestAsyncSettlementEndToEndWithRelaySettlerRollupAndDLQReplay(t *testing.T)
 	outboxDeadline := time.Now().Add(10 * time.Second)
 	for {
 		var unpub int64
-		_ = db.Raw(`SELECT count(*) FROM gw.outbox WHERE published_at IS NULL`).Scan(&unpub).Error
+		_ = db.Raw(`SELECT count(*) FROM capgate.outbox WHERE published_at IS NULL`).Scan(&unpub).Error
 		if unpub == 0 {
 			break
 		}

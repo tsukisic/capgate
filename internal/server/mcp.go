@@ -11,16 +11,16 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/tsukisic/gateway/internal/call"
-	"github.com/tsukisic/gateway/internal/consumerslots"
-	"github.com/tsukisic/gateway/internal/delegation"
-	"github.com/tsukisic/gateway/internal/entitlement"
-	"github.com/tsukisic/gateway/internal/identity"
-	"github.com/tsukisic/gateway/internal/ledger"
-	"github.com/tsukisic/gateway/internal/metrics"
-	"github.com/tsukisic/gateway/internal/observe"
-	"github.com/tsukisic/gateway/internal/requestid"
-	"github.com/tsukisic/gateway/internal/tools/kb"
+	"github.com/tsukisic/capgate/internal/call"
+	"github.com/tsukisic/capgate/internal/consumerslots"
+	"github.com/tsukisic/capgate/internal/delegation"
+	"github.com/tsukisic/capgate/internal/entitlement"
+	"github.com/tsukisic/capgate/internal/identity"
+	"github.com/tsukisic/capgate/internal/ledger"
+	"github.com/tsukisic/capgate/internal/metrics"
+	"github.com/tsukisic/capgate/internal/observe"
+	"github.com/tsukisic/capgate/internal/requestid"
+	"github.com/tsukisic/capgate/internal/tools/kb"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -61,7 +61,7 @@ func registerMCP(r *gin.RouterGroup, client *kb.Client, accounting *ledger.Ledge
 			observer: observer,
 			metrics:  m,
 		}
-		server := mcp.NewServer(&mcp.Implementation{Name: "gateway"}, options)
+		server := mcp.NewServer(&mcp.Implementation{Name: "capgate"}, options)
 		tools.register(server)
 		server.AddReceivingMiddleware(tools.record(r))
 		return server

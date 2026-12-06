@@ -7,10 +7,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gateway/internal/admission/redistest"
-	"github.com/tsukisic/gateway/internal/identity"
-	"github.com/tsukisic/gateway/internal/metrics"
-	"github.com/tsukisic/gateway/internal/pg/pgtest"
+	"github.com/tsukisic/capgate/internal/admission/redistest"
+	"github.com/tsukisic/capgate/internal/identity"
+	"github.com/tsukisic/capgate/internal/metrics"
+	"github.com/tsukisic/capgate/internal/pg/pgtest"
 )
 
 func TestAPIKeyCachePositiveNegativeAndBoundedEviction(t *testing.T) {
@@ -18,15 +18,15 @@ func TestAPIKeyCachePositiveNegativeAndBoundedEviction(t *testing.T) {
 	db := pgtest.Open(t)
 	ctx := t.Context()
 
-	db.Exec(`INSERT INTO gw.projects (id, name) VALUES ('alpha', 'Alpha')`)
-	db.Exec(`INSERT INTO gw.plans (id, project_id, name, capabilities, max_concurrency, enforce_balance)
+	db.Exec(`INSERT INTO capgate.projects (id, name) VALUES ('alpha', 'Alpha')`)
+	db.Exec(`INSERT INTO capgate.plans (id, project_id, name, capabilities, max_concurrency, enforce_balance)
 		VALUES ('plan-a', 'alpha', 'A', '{"chat-default":{}}'::jsonb, 2, false)`)
-	db.Exec(`INSERT INTO gw.consumers (id, project_id, plan_id, kind, name)
+	db.Exec(`INSERT INTO capgate.consumers (id, project_id, plan_id, kind, name)
 		VALUES ('alice', 'alpha', 'plan-a', 'end_user', 'Alice')`)
 
 	const validKey = "gw_valid_key_for_cache_test"
 	digest := sha256.Sum256([]byte(validKey))
-	db.Exec(`INSERT INTO gw.api_keys (id, consumer_id, key_hash, key_prefix) VALUES ('k1', 'alice', ?, 'gw_valid_ke')`, digest[:])
+	db.Exec(`INSERT INTO capgate.api_keys (id, consumer_id, key_hash, key_prefix) VALUES ('k1', 'alice', ?, 'gw_valid_ke')`, digest[:])
 
 	cfg := identity.KeyCacheConfig{
 		L1TTL:                 30 * time.Second,

@@ -13,15 +13,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gateway/internal/admin"
-	"github.com/tsukisic/gateway/internal/admission/redistest"
-	"github.com/tsukisic/gateway/internal/config"
-	"github.com/tsukisic/gateway/internal/entitlement"
-	"github.com/tsukisic/gateway/internal/identity"
-	"github.com/tsukisic/gateway/internal/metrics"
-	"github.com/tsukisic/gateway/internal/outbox"
-	"github.com/tsukisic/gateway/internal/outbox/kafkatest"
-	"github.com/tsukisic/gateway/internal/pg/pgtest"
+	"github.com/tsukisic/capgate/internal/admin"
+	"github.com/tsukisic/capgate/internal/admission/redistest"
+	"github.com/tsukisic/capgate/internal/config"
+	"github.com/tsukisic/capgate/internal/entitlement"
+	"github.com/tsukisic/capgate/internal/identity"
+	"github.com/tsukisic/capgate/internal/metrics"
+	"github.com/tsukisic/capgate/internal/outbox"
+	"github.com/tsukisic/capgate/internal/outbox/kafkatest"
+	"github.com/tsukisic/capgate/internal/pg/pgtest"
 )
 
 func TestDeterministicAntiResurrectionSuspendedV7VsBroadcastV8(t *testing.T) {
@@ -33,23 +33,23 @@ func TestDeterministicAntiResurrectionSuspendedV7VsBroadcastV8(t *testing.T) {
 
 	// Seed project, plan, consumers at entitlement_epoch = 7, and advance sequence to 7
 	// so the next admin mutation deterministically receives epoch 8.
-	db.Exec(`INSERT INTO gw.projects (id, name) VALUES ('alpha', 'Alpha')`)
-	db.Exec(`INSERT INTO gw.plans (id, project_id, name, capabilities, max_concurrency, enforce_balance, entitlement_epoch)
+	db.Exec(`INSERT INTO capgate.projects (id, name) VALUES ('alpha', 'Alpha')`)
+	db.Exec(`INSERT INTO capgate.plans (id, project_id, name, capabilities, max_concurrency, enforce_balance, entitlement_epoch)
 		VALUES ('plan-a', 'alpha', 'Plan A', '{"chat-default":{}}'::jsonb, 4, false, 7)`)
-	db.Exec(`INSERT INTO gw.consumers (id, project_id, plan_id, kind, name, version, entitlement_epoch)
+	db.Exec(`INSERT INTO capgate.consumers (id, project_id, plan_id, kind, name, version, entitlement_epoch)
 		VALUES ('alice', 'alpha', 'plan-a', 'end_user', 'Alice', 1, 7),
 		       ('bob', 'alpha', 'plan-a', 'end_user', 'Bob', 1, 7)`)
-	db.Exec(`SELECT setval('gw.entitlement_epoch_seq', 7, true)`)
+	db.Exec(`SELECT setval('capgate.entitlement_epoch_seq', 7, true)`)
 
 	aliceKey := "test-alice-v7"
 	aliceDigest := sha256.Sum256([]byte(aliceKey))
 	aliceHex := hex.EncodeToString(aliceDigest[:])
-	db.Exec(`INSERT INTO gw.api_keys (id, consumer_id, key_hash, key_prefix) VALUES ('key-alice-1', 'alice', ?, 'test-alice-')`, aliceDigest[:])
+	db.Exec(`INSERT INTO capgate.api_keys (id, consumer_id, key_hash, key_prefix) VALUES ('key-alice-1', 'alice', ?, 'test-alice-')`, aliceDigest[:])
 
 	bobKey := "test-bob-v7"
 	bobDigest := sha256.Sum256([]byte(bobKey))
 	bobHex := hex.EncodeToString(bobDigest[:])
-	db.Exec(`INSERT INTO gw.api_keys (id, consumer_id, key_hash, key_prefix) VALUES ('key-bob-1', 'bob', ?, 'test-bob-v7')`, bobDigest[:])
+	db.Exec(`INSERT INTO capgate.api_keys (id, consumer_id, key_hash, key_prefix) VALUES ('key-bob-1', 'bob', ?, 'test-bob-v7')`, bobDigest[:])
 
 	m := metrics.New()
 	wmTTL := entitlement.WatermarkTTL(10*time.Minute, 60*time.Second, 2*time.Second)
@@ -406,17 +406,17 @@ func TestAdvanceWatermarkMonotonicityAndDelegatedAuthoritativeBypass(t *testing.
 	}
 
 	// Verify LoadDelegated always queries PG authoritatively (never reads cache even if ent:alice exists).
-	db.Exec(`INSERT INTO gw.projects (id, name) VALUES ('alpha', 'Alpha')`)
-	db.Exec(`INSERT INTO gw.plans (id, project_id, name, capabilities, max_concurrency, enforce_balance)
+	db.Exec(`INSERT INTO capgate.projects (id, name) VALUES ('alpha', 'Alpha')`)
+	db.Exec(`INSERT INTO capgate.plans (id, project_id, name, capabilities, max_concurrency, enforce_balance)
 		VALUES ('plan-a', 'alpha', 'A', '{"embed-default":{}}'::jsonb, 2, false)`)
-	db.Exec(`INSERT INTO gw.consumers (id, project_id, plan_id, kind, name, version)
+	db.Exec(`INSERT INTO capgate.consumers (id, project_id, plan_id, kind, name, version)
 		VALUES ('alice', 'alpha', 'plan-a', 'end_user', 'Alice', 1)`)
 
 	if _, snap, err := entitlement.LoadDelegated(ctx, db, "alpha", "alice", 1, 1, identity.KBCallerID, []string{"embed-default"}); err != nil || snap == nil {
 		t.Fatalf("LoadDelegated for active consumer failed: snap=%+v err=%v", snap, err)
 	}
 	// Disable consumer directly in PG without publishing any broadcast -> LoadDelegated MUST fail immediately.
-	db.Exec(`UPDATE gw.consumers SET disabled_at = now() WHERE id = 'alice'`)
+	db.Exec(`UPDATE capgate.consumers SET disabled_at = now() WHERE id = 'alice'`)
 	if _, _, err := entitlement.LoadDelegated(ctx, db, "alpha", "alice", 1, 1, identity.KBCallerID, []string{"embed-default"}); err != sql.ErrNoRows {
 		t.Fatalf("LoadDelegated should immediately reject disabled consumer via PG, got err=%v", err)
 	}

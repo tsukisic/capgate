@@ -10,8 +10,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/tsukisic/gateway/internal/config"
-	"github.com/tsukisic/gateway/internal/entitlement"
+	"github.com/tsukisic/capgate/internal/config"
+	"github.com/tsukisic/capgate/internal/entitlement"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -53,7 +53,7 @@ func NewEventID() string {
 	return "evt_" + rand.Text()
 }
 
-// InsertTx appends a JSON event to gw.outbox inside an existing PostgreSQL transaction.
+// InsertTx appends a JSON event to capgate.outbox inside an existing PostgreSQL transaction.
 func InsertTx(tx *gorm.DB, topic, key string, payload any) error {
 	if topic == "" {
 		return errors.New("outbox: topic is required")
@@ -80,7 +80,7 @@ func InsertTx(tx *gorm.DB, topic, key string, payload any) error {
 	return tx.Exec(insertOutboxSQL, topic, key, string(raw)).Error
 }
 
-// InsertRawTx appends a pre-serialized JSON payload to gw.outbox inside tx (used for DLQ replay).
+// InsertRawTx appends a pre-serialized JSON payload to capgate.outbox inside tx (used for DLQ replay).
 func InsertRawTx(tx *gorm.DB, topic, key string, raw []byte) error {
 	if topic == "" {
 		return errors.New("outbox: topic is required")

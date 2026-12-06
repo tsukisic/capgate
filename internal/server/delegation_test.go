@@ -20,19 +20,19 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/tsukisic/gateway/internal/call"
-	"github.com/tsukisic/gateway/internal/config"
-	"github.com/tsukisic/gateway/internal/consumerslots"
-	"github.com/tsukisic/gateway/internal/delegation"
-	pb "github.com/tsukisic/gateway/internal/gen/knowledge/v1"
-	"github.com/tsukisic/gateway/internal/identity"
-	"github.com/tsukisic/gateway/internal/ledger"
-	"github.com/tsukisic/gateway/internal/pg/pgtest"
-	"github.com/tsukisic/gateway/internal/protocol"
-	"github.com/tsukisic/gateway/internal/proxy"
-	"github.com/tsukisic/gateway/internal/route"
-	"github.com/tsukisic/gateway/internal/tools/kb"
-	"github.com/tsukisic/gateway/internal/upstreamslots"
+	"github.com/tsukisic/capgate/internal/call"
+	"github.com/tsukisic/capgate/internal/config"
+	"github.com/tsukisic/capgate/internal/consumerslots"
+	"github.com/tsukisic/capgate/internal/delegation"
+	pb "github.com/tsukisic/capgate/internal/gen/knowledge/v1"
+	"github.com/tsukisic/capgate/internal/identity"
+	"github.com/tsukisic/capgate/internal/ledger"
+	"github.com/tsukisic/capgate/internal/pg/pgtest"
+	"github.com/tsukisic/capgate/internal/protocol"
+	"github.com/tsukisic/capgate/internal/proxy"
+	"github.com/tsukisic/capgate/internal/route"
+	"github.com/tsukisic/capgate/internal/tools/kb"
+	"github.com/tsukisic/capgate/internal/upstreamslots"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
 )
@@ -144,7 +144,7 @@ func TestDelegationCallbacksAndRevocation(t *testing.T) {
 	currentVersions := func() delegation.PermVersion {
 		t.Helper()
 		var cv, pv int64
-		if err := db.Raw(`SELECT c.version, p.version FROM gw.consumers c JOIN gw.plans p ON p.id = c.plan_id WHERE c.id = 'alice'`).Row().Scan(&cv, &pv); err != nil {
+		if err := db.Raw(`SELECT c.version, p.version FROM capgate.consumers c JOIN capgate.plans p ON p.id = c.plan_id WHERE c.id = 'alice'`).Row().Scan(&cv, &pv); err != nil {
 			t.Fatal(err)
 		}
 		return delegation.PermVersion{Consumer: cv, Plan: pv}
@@ -208,7 +208,7 @@ func TestDelegationCallbacksAndRevocation(t *testing.T) {
 
 	// 3. Invalid delegation cases all return 401 invalid_delegation.
 	parts := strings.Split(searchTok, ".")
-	tampered := parts[0] + "." + base64.RawURLEncoding.EncodeToString([]byte(`{"iss":"gw","aud":"svc:kb","sub":"alice","pid":"alpha","rid":"parent-req-1","tid":"x","acl":{"read":{"mode":"deny_all"},"write":{"mode":"deny_all"}},"caps":["chat-default"],"perm_ver":{"consumer":1,"plan":1},"exp":4000000000}`)) + "." + parts[2]
+	tampered := parts[0] + "." + base64.RawURLEncoding.EncodeToString([]byte(`{"iss":"capgate","aud":"svc:kb","sub":"alice","pid":"alpha","rid":"parent-req-1","tid":"x","acl":{"read":{"mode":"deny_all"},"write":{"mode":"deny_all"}},"caps":["chat-default"],"perm_ver":{"consumer":1,"plan":1},"exp":4000000000}`)) + "." + parts[2]
 	noneAlg := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none","typ":"JWT","kid":"k1"}`)) + "." + parts[1] + "."
 	hs := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
 		"iss": delegation.Issuer, "aud": delegation.AudienceKB, "sub": "alice", "pid": "alpha", "rid": parentID,
@@ -637,12 +637,12 @@ func TestKBAndMCPDelegationInjectionAndSlots(t *testing.T) {
 	slots := consumerslots.New()
 
 	// Seed a tenant with paired read grants and one write grant.
-	db.Exec(`INSERT INTO gw.projects (id, name) VALUES ('alpha', 'Alpha')`)
-	db.Exec(`INSERT INTO gw.plans (id, project_id, name, capabilities, max_concurrency, enforce_balance)
+	db.Exec(`INSERT INTO capgate.projects (id, name) VALUES ('alpha', 'Alpha')`)
+	db.Exec(`INSERT INTO capgate.plans (id, project_id, name, capabilities, max_concurrency, enforce_balance)
 		VALUES ('plan-kb', 'alpha', 'KB', '{"search_knowledge":{},"grep_knowledge":{},"read_document":{},"list_knowledge":{},"save_knowledge":{}}'::jsonb, 1, false)`)
-	db.Exec(`INSERT INTO gw.consumers (id, project_id, plan_id, kind, name, version)
+	db.Exec(`INSERT INTO capgate.consumers (id, project_id, plan_id, kind, name, version)
 		VALUES ('alice', 'alpha', 'plan-kb', 'end_user', 'Alice', 3)`)
-	db.Exec(`INSERT INTO gw.kb_grants (project_id, consumer_id, mode, prefix, tag) VALUES
+	db.Exec(`INSERT INTO capgate.kb_grants (project_id, consumer_id, mode, prefix, tag) VALUES
 		('alpha', 'alice', 'read', 'docs/', 'ops'),
 		('alpha', 'alice', 'read', 'runbooks/', 'sre'),
 		('alpha', 'alice', 'write', 'notes/', NULL)`)
@@ -802,12 +802,12 @@ func TestMCPSearchDelegationRoundTripNoDeadlock(t *testing.T) {
 	log := slog.New(slog.DiscardHandler)
 	slots := consumerslots.New()
 
-	db.Exec(`INSERT INTO gw.projects (id, name) VALUES ('alpha', 'Alpha')`)
-	db.Exec(`INSERT INTO gw.plans (id, project_id, name, capabilities, max_concurrency, enforce_balance)
+	db.Exec(`INSERT INTO capgate.projects (id, name) VALUES ('alpha', 'Alpha')`)
+	db.Exec(`INSERT INTO capgate.plans (id, project_id, name, capabilities, max_concurrency, enforce_balance)
 		VALUES ('plan-rt', 'alpha', 'RT', '{"embed-default":{},"rerank-default":{},"search_knowledge":{}}'::jsonb, 1, false)`)
-	db.Exec(`INSERT INTO gw.consumers (id, project_id, plan_id, kind, name, version)
+	db.Exec(`INSERT INTO capgate.consumers (id, project_id, plan_id, kind, name, version)
 		VALUES ('alice', 'alpha', 'plan-rt', 'end_user', 'Alice', 1)`)
-	db.Exec(`INSERT INTO gw.kb_grants (project_id, consumer_id, mode, prefix, tag)
+	db.Exec(`INSERT INTO capgate.kb_grants (project_id, consumer_id, mode, prefix, tag)
 		VALUES ('alpha', 'alice', 'read', 'docs/', NULL)`)
 
 	principal := identity.Principal{

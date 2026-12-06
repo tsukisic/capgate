@@ -11,14 +11,14 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tsukisic/gateway/internal/call"
-	"github.com/tsukisic/gateway/internal/config"
-	"github.com/tsukisic/gateway/internal/ledger"
-	"github.com/tsukisic/gateway/internal/pg/pgtest"
-	"github.com/tsukisic/gateway/internal/protocol"
-	"github.com/tsukisic/gateway/internal/proxy"
-	"github.com/tsukisic/gateway/internal/route"
-	"github.com/tsukisic/gateway/internal/upstreamslots"
+	"github.com/tsukisic/capgate/internal/call"
+	"github.com/tsukisic/capgate/internal/config"
+	"github.com/tsukisic/capgate/internal/ledger"
+	"github.com/tsukisic/capgate/internal/pg/pgtest"
+	"github.com/tsukisic/capgate/internal/protocol"
+	"github.com/tsukisic/capgate/internal/proxy"
+	"github.com/tsukisic/capgate/internal/route"
+	"github.com/tsukisic/capgate/internal/upstreamslots"
 )
 
 func TestModelPricingPersistence(t *testing.T) {
@@ -84,7 +84,7 @@ func TestModelPricingPersistence(t *testing.T) {
 			var usageStatus string
 			err := pool.QueryRowContext(t.Context(), `
 				SELECT status, cost, input_tokens, output_tokens, cached_tokens, reasoning_tokens, usage_status
-				FROM gw.requests WHERE id = $1
+				FROM capgate.requests WHERE id = $1
 			`, w.Header().Get("X-Request-Id")).Scan(&status, &cost, &input, &output, &cached, &reasoning, &usageStatus)
 			if err != nil {
 				t.Fatal(err)

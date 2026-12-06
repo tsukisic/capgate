@@ -13,14 +13,14 @@ import (
 	"sync"
 	"time"
 
-	"github.com/tsukisic/gateway/internal/call"
-	"github.com/tsukisic/gateway/internal/observe"
-	"github.com/tsukisic/gateway/internal/protocol"
-	"github.com/tsukisic/gateway/internal/protocol/chat"
-	"github.com/tsukisic/gateway/internal/protocol/ir"
-	"github.com/tsukisic/gateway/internal/protocol/responses"
-	"github.com/tsukisic/gateway/internal/protocol/sse"
-	"github.com/tsukisic/gateway/internal/route"
+	"github.com/tsukisic/capgate/internal/call"
+	"github.com/tsukisic/capgate/internal/observe"
+	"github.com/tsukisic/capgate/internal/protocol"
+	"github.com/tsukisic/capgate/internal/protocol/chat"
+	"github.com/tsukisic/capgate/internal/protocol/ir"
+	"github.com/tsukisic/capgate/internal/protocol/responses"
+	"github.com/tsukisic/capgate/internal/protocol/sse"
+	"github.com/tsukisic/capgate/internal/route"
 )
 
 const (

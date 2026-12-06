@@ -16,18 +16,18 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/tsukisic/gateway/internal/admission"
-	"github.com/tsukisic/gateway/internal/admission/redistest"
-	"github.com/tsukisic/gateway/internal/call"
-	"github.com/tsukisic/gateway/internal/config"
-	"github.com/tsukisic/gateway/internal/delegation"
-	"github.com/tsukisic/gateway/internal/identity"
-	"github.com/tsukisic/gateway/internal/ledger"
-	"github.com/tsukisic/gateway/internal/metrics"
-	"github.com/tsukisic/gateway/internal/pg/pgtest"
-	"github.com/tsukisic/gateway/internal/protocol"
-	"github.com/tsukisic/gateway/internal/tools/kb"
-	"github.com/tsukisic/gateway/internal/wallet"
+	"github.com/tsukisic/capgate/internal/admission"
+	"github.com/tsukisic/capgate/internal/admission/redistest"
+	"github.com/tsukisic/capgate/internal/call"
+	"github.com/tsukisic/capgate/internal/config"
+	"github.com/tsukisic/capgate/internal/delegation"
+	"github.com/tsukisic/capgate/internal/identity"
+	"github.com/tsukisic/capgate/internal/ledger"
+	"github.com/tsukisic/capgate/internal/metrics"
+	"github.com/tsukisic/capgate/internal/pg/pgtest"
+	"github.com/tsukisic/capgate/internal/protocol"
+	"github.com/tsukisic/capgate/internal/tools/kb"
+	"github.com/tsukisic/capgate/internal/wallet"
 )
 
 func TestDualInstanceRedisAdmissionTPMReserveTopUpAndSweep(t *testing.T) {
@@ -191,7 +191,7 @@ func TestDualInstanceRedisAdmissionTPMReserveTopUpAndSweep(t *testing.T) {
 	rejID := w402.Header().Get("X-Request-Id")
 	var rejStatus string
 	var rejCost int64
-	if err := db.Raw(`SELECT status, cost FROM gw.requests WHERE id = ?`, rejID).Row().Scan(&rejStatus, &rejCost); err != nil || rejStatus != "rejected" || rejCost != 0 {
+	if err := db.Raw(`SELECT status, cost FROM capgate.requests WHERE id = ?`, rejID).Row().Scan(&rejStatus, &rejCost); err != nil || rejStatus != "rejected" || rejCost != 0 {
 		t.Fatalf("rejected row: status=%q cost=%d err=%v", rejStatus, rejCost, err)
 	}
 
@@ -759,7 +759,7 @@ func TestDelegatedTwoStepAdmissionNoDeadlockStep2ReleaseAndRedisFailClosed(t *te
 	}
 	// Verify fail-closed request did not leave an active admitting row in PG.
 	var status string
-	if err := db.Raw(`SELECT status FROM gw.requests WHERE id = ?`, w503.Header().Get("X-Request-Id")).Row().Scan(&status); err != nil || status != "rejected" {
+	if err := db.Raw(`SELECT status FROM capgate.requests WHERE id = ?`, w503.Header().Get("X-Request-Id")).Row().Scan(&status); err != nil || status != "rejected" {
 		t.Fatalf("redis-down request ledger status = %q (want rejected), err=%v", status, err)
 	}
 
