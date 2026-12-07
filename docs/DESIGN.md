@@ -19,14 +19,9 @@
 
 新增一种模型能力只需在配置里声明它的协议、候选和价格，再写进某个套餐，管线保持不变。这是检验抽象的标准。
 
-### 1.2 两种部署形态
+### 1.2 部署与身份形态
 
-| 形态 | 版本 | 身份来源 | 典型用户 |
-| --- | --- | --- | --- |
-| 自部署（`single_user`） | v1.0 | 默认项目的默认用户；可选的共享访问令牌只做门锁；`X-Client` 请求头只用于在记录里区分客户端 | 一个人的 pi、Codex、脚本共用一个网关和一个知识库 |
-| 多租户（`api_key`） | v1.1 | 项目内的用户各有 API Key（第二阶段可扩展 JWT）；管理员经独立 admin token 通过 JSON API 配置套餐、消费者与文档授权 | 团队或应用方统一接入模型、计费、观测与知识库 |
-
-两种形态共用一个 `IdentityResolver` 接口，输出同一个 `Principal`，管线后面的部分只认 `Principal`。
+网关统一运行在多租户（`api_key`）架构下：项目内的消费者各自持有 API Key（第二阶段可扩展 JWT），管理员经独立 `admin_token_env` 通过 `/admin` JSON API 配置项目、套餐、消费者、钱包充值与文档授权；内部知识库回调使用服务凭据配合网关签发的单跳 EdDSA 委托令牌。全部认证实现统一走 `IdentityResolver` 接口并输出 `Principal`，下游管线只认 `Principal`。本地开发可通过 [scripts/dev-env.sh](../scripts/dev-env.sh) 生成管理员令牌、内部服务令牌与 Ed25519 委托密钥对。
 
 ### 1.3 关键技术点
 
@@ -43,15 +38,15 @@
 
 ### 1.4 不做
 
-Agent 循环编排与容器沙箱、Graph RAG、自动参数搜索（RSI）、项目之上的组织层级与细粒度 RBAC、真实支付（充值由带幂等键的管理接口完成）、后台管理 CRUD 前端表单、把 YAML 能力配置迁入 PostgreSQL、第三方 HTTP 工具、多跳递归委托、JWT 撤销黑名单、一次性 `jti`、全 Redis 在线 `epoch` 关闸无损重建、Anthropic Messages 与 Gemini 协议、Responses 服务端会话状态、熔断器。知识库是独立的 Python 服务，实现完整的 RAG 链路（第 6.3–6.6 节），以 MCP 工具的形式挂在网关后面。
+Agent 循环编排与容器沙箱、Graph RAG、自动参数搜索（RSI）、项目之上的组织层级与细粒度 RBAC、真实支付（充值由带幂等键的管理接口完成）、Web 控制面板与后台管理前端、把 YAML 能力配置迁入 PostgreSQL、第三方 HTTP 工具、多跳递归委托、JWT 撤销黑名单、一次性 `jti`、全 Redis 在线 `epoch` 关闸无损重建、Anthropic Messages 与 Gemini 协议、Responses 服务端会话状态。知识库是独立的 Python 服务，实现完整的 RAG 链路（第 6.3–6.6 节），以 MCP 工具与 `/api/kb/*` 文档管理接口的形式挂在网关后面。
 
 ## 2. 核心抽象
 
 ### 2.1 对象
 
-- **Project**：租户。一家公司或一个应用对应一个项目；项目里有用户、文档和授权。自部署形态只有一个默认项目 `default`。
-- **Principal**：一次请求的调用方，字段 `project_id`、`consumer_id`、`caller_id`、`kind`（`client | end_user | service`）、`plan_id`。
-- **Consumer**：项目里的用户，是账本、钱包、配额和文档权限的归属单位。自部署形态下是默认用户 `me`，多租户形态下是具体消费者。
+- **Project**：租户。一家公司或一个应用对应一个项目；项目里有用户、文档和授权。
+- **Principal**：一次请求的调用方，字段 `project_id`、`consumer_id`、`caller_id`、`kind`（`end_user | service`）、`plan_id`。
+- **Consumer**：项目里的用户，是账本、钱包、配额和文档权限的归属单位。
 - **Plan**：一组允许调用的能力及消费者整体并发上限、TPM 与是否强制余额（`enforce_balance`）。文档权限按消费者单独授权（`kb_grants`），不放在套餐里。
 - **Capability**：YAML 配置里声明的一种可调用能力，带 `kind`（`chat | embedding | rerank | tool`）、有序候选与可选微单位价格。
 
@@ -94,25 +89,25 @@ gw 实例                                 Redis                    PostgreSQL   
 ## 3. 架构
 
 ```text
-客户端（Codex / pi / Agent Harness）、控制面板（浏览器）
-   │ /v1  /mcp  /ui  /api/kb  /admin                  ┌──▶ 模型供应商（Chat / Responses 协议）
+客户端（Codex / pi / Agent Harness / 管理脚本）
+   │ /v1  /mcp  /api/kb  /admin                       ┌──▶ 模型供应商（Chat / Responses 协议）
    ▼                                                  │
 ┌────────────┐   ┌────────────┐                       ├──▶ 自建 BGE 服务（embedding / rerank）
-│   gw-a     │   │   gw-b     │ ──────────────────────┤
-└─────┬──────┘   └─────┬──────┘                       └──▶ kb 服务（Python，gRPC）── /v1 回调 ──▶ gw
+│ capgate-a  │   │ capgate-b  │ ──────────────────────┤
+└─────┬──────┘   └─────┬──────┘                       └──▶ kb 服务（Python，gRPC）── /v1 回调 ──▶ capgate
       │                │
-      ├──── Redis ─────┤   租约、TPM、余额预留、两级权益水位缓存 [v1.2]
+      ├──── Redis ─────┤   租约、TPM、余额预留、两级权益水位缓存、冷却与软亲和 [v1.2]
       │                │
       └── PostgreSQL ──┘   requests、attempts、request_observations、plans/keys/grants、
               │            wallets、wallet_entries、outbox、usage_daily、processed_events、dlq_messages
               ▼  outbox relay [v1.2]
             Kafka  ── usage.v1 ──────▶ settler（分区批量扣余额）、rollup（日汇总）
-                   ── entitlement.v1 ▶ 每个 gw 实例（独立 group，推高版本水位）
+                   ── entitlement.v1 ▶ 每个 capgate 实例（独立 group，推高版本水位）
 ```
 
 进程：
 
-- `cmd/capgate`：对外入口，v1.2 起部署两个实例 `gw-a` 和 `gw-b`。控制面板静态资源打包在这个二进制里。
+- `cmd/capgate`：纯后端对外入口，v1.2 起部署两个实例 `capgate-a` 和 `capgate-b`。
 - `cmd/worker`（v1.2）：outbox relay、settler、rollup、请求清扫与每分钟对账，支持多实例（清扫与对账由 `pg_try_advisory_lock` 防重扫）。v1.2 之前清扫在网关进程内定时执行。
 - [`cmd/benchstub`](../cmd/benchstub/main.go)（v1.2）：仅标准库的本地可控 SSE 压测桩，支持 Chat/Responses、embedding、rerank、延迟覆盖与 `/stats` 峰值并发计数，用于压测中剥离外网抖动与上游限流，测量网关附加延迟与同步/异步结算对照；日常功能验收与 Agentic RAG 评测使用真实上游。
 - `kb/`（Python）：知识库服务，包含 gRPC 服务端和入库 worker，经网关 `/v1` 调用 embedding 与 rerank。
@@ -123,7 +118,7 @@ gw 实例                                 Redis                    PostgreSQL   
 
 - `/healthz`：进程存活即返回 200，供容器重启策略使用。
 - `/readyz`：0.1.0 检查 PG，探测超时为 2s；PG 可达返回 200，否则返回 503。0.1.0 排空时返回 503；v1.2 起在配置 `redis.url` 后同时探测 Redis，任一不可达返回 503（实现见 [基础设施路由](../internal/server/server.go) 与 [网关入口](../cmd/capgate/main.go)）。
-- `/metrics`：v1.2 起暴露有限基数 Prometheus 指标（请求计数/耗时、准入结果、权益与 API Key 缓存、租约续期与失租、钱包冷加载，以及上游尝试结果、首包耗时与知识库重排降级计数，见 [指标包](../internal/metrics/metrics.go)）。
+- `/metrics`：v1.2 起暴露有限基数 `capgate_*` Prometheus 指标（请求计数/耗时、准入结果、权益与 API Key 缓存、租约续期与失租、钱包冷加载、上游尝试与冷却计数、首包耗时与知识库重排降级计数，见 [指标包](../internal/metrics/metrics.go)）。
 
 HTTP 生命周期由 [server.Lifecycle](../internal/server/lifecycle.go) 持有排空状态、请求时限、根 context 和在途 handler 计数；[shutdown](../cmd/capgate/main.go) 按以下顺序协调停机。关闭连接后继续等待 handler 的独立限时记账完成，随后关闭连接池。
 
@@ -225,8 +220,8 @@ Command Code 的 deepseek/deepseek-v4-flash 接受任意名称 custom 工具：e
 
 ### 4.3 回退规则 [0.3.0；分布式租约 v1.2]
 
-- 能力声明有序候选，每个候选引用一个上游并指定模型；被引用的上游声明协议（`chat | responses`）。[候选调度](../internal/proxy/dispatch.go) 按顺序为每次尝试构造正文和选择协议路径，最多发起三次尝试，共用请求的整体时限。
-- **软前缀缓存亲和（Soft Prompt-Cache Affinity）**：多候选 Chat/Responses 能力在调度前由 [亲和存储](../internal/affinity/affinity.go) 惰性按 `prompt_cache_key > trace_id > ir.Request.AffinityFingerprint()` 解析亲和键（仅在显式键均为空时计算前缀指纹；单机使用有界内存 LRU，配置 Redis 时以共享 `{global}` hash tag 的 `aff:{global}:lru` + `aff:{global}:val` 经 Lua 脚本执行全局硬容量 4096 条 LRU 淘汰与 5 分钟 TTL，独立 500ms 短 socket 超时且严格 fail-open，杜绝在 `noeviction` 下耗尽准入 Redis 内存）。命中时仅将上次成功交付的 `(upstream, model)` 置顶为第一候选，其余候选保持原序作为兜底；满载或失败仍按既定回退规则切换，旁路 `TurnPayload` 记录 `affinity_hit` 与 `in_tool_loop`。
+- 能力声明候选列表与可选路由策略（[路由包](../internal/route/route.go)与[冷却跟踪](../internal/route/cooldown.go)）：支持 `ordered`（默认有序主备）与 `weighted`（Nginx 平滑加权轮询 SWRR，亲和命中时回补权重防流量倾斜），并按 429(`Retry-After`) 立即冷却与连续 5xx 指数退避将故障候选降权排到队尾（配置 Redis 时通过 `cool:{upstream}` 跨实例共享，独立 500ms 短超时、strict fail-open）。[候选调度](../internal/proxy/dispatch.go)按规划顺序最多发起三次尝试，共用请求的整体时限。
+- **软前缀缓存亲和（Soft Prompt-Cache Affinity）**：多候选 Chat/Responses 能力在调度前由 [亲和存储](../internal/affinity/affinity.go) 惰性按 `prompt_cache_key > trace_id > ir.Request.AffinityFingerprint()` 解析亲和键（仅在显式键均为空时计算前缀指纹；单机使用有界内存 LRU，配置 Redis 时以共享 `{global}` hash tag 的 `aff:{global}:lru` + `aff:{global}:val` 经 Lua 脚本执行全局硬容量 4096 条 LRU 淘汰与 5 分钟 TTL，独立 500ms 短 socket 超时且严格 fail-open，杜绝在 `noeviction` 下耗尽准入 Redis 内存）。支持 `auto`（默认跨轮软亲和）、`within_turn`（仅在 Agent 工具回环 `IR.InToolLoop()` 内锁上游，新用户轮次按策略重新分流）、`session` 与 `off` 模式；命中且未冷却时将上次成功交付的 `(upstream, model)` 置顶为第一候选，其余候选作为兜底，旁路 `TurnPayload` 记录 `affinity_hit` 与 `in_tool_loop`。
 - [暂存与提交](../internal/proxy/buffer.go) 在候选之间隔离响应头和正文。流式在首个有效内容处提交；非流式在整包就绪后交付。同协议的角色帧、空内容和纯 usage 帧可在首个有效内容前暂存；成功结束时，即使只有元数据也交付响应。
 - [尝试分类](../internal/call/call.go) 统一驱动回退和记账。首个有效内容前的连接失败、响应头超时、429、5xx、提前 EOF、空闲超时、行或帧超限、缺失上游密钥记为 `retryable_error`，候选循环继续。400/401/403/404 等不可重试的上游 HTTP 错误记为 `fatal_error`，直接交付该错误。整体 deadline、客户端取消和停机结束候选遍历。
 - 流式有效内容已提交或非流式整包已就绪后停止回退。中断记为 `broken_after_output`，已提交的流按 §4.1 写客户端协议的错误帧。已报告的 usage 保留，缺失时记 `unknown`。客户端断开会取消上游请求，账本记录 `client_canceled` 与 `canceled`。
@@ -237,25 +232,24 @@ Command Code 的 deepseek/deepseek-v4-flash 接受任意名称 custom 工具：e
 
 ### 5.1 IdentityResolver
 
-[身份解析器](../internal/identity/identity.go)将通过认证的 Principal 写入请求上下文。Principal 记录项目、计费消费者、调用方与身份类型。多租户 API Key 另携带套餐 ID、消费者权限版本和套餐版本。默认 `auth.mode=single_user`，旧配置的门锁令牌继续覆盖面板请求、模型、MCP 与知识库管理。健康检查与 `/ui` 公开。
+[身份解析器](../internal/identity/identity.go)将通过认证的 Principal 写入请求上下文。Principal 记录项目、计费消费者、调用方、身份类型、套餐 ID、消费者权限版本和套餐版本。健康检查与 `/metrics` 公开，`/admin/*` 使用独立管理员凭证，其余业务入口统一校验消费者 API Key 或双凭据委托。
 
 | 实现 | 读取 | 找不到或失效时 |
 | --- | --- | --- |
-| `single_user`（v1.0） | 配置了 `auth.static_token` 时校验 `Authorization: Bearer <token>`；否则放行 | 令牌不符返回 401；通过后返回默认项目 `default` 的默认用户 `me`，`X-Client` 只写进请求记录 |
-| `api_key`（v1.1） | `Authorization: Bearer <key>`，sha256 后查 `capgate.api_keys` | 401；已撤销的 Key 或被禁用的消费者同样拒绝 |
+| `api_key` | `Authorization: Bearer <key>`，sha256 后查 `capgate.api_keys` | 401；已撤销的 Key 或被禁用的消费者同样拒绝 |
 | `jwt`（第二阶段） | 校验产品方 JWKS，`sub` 映射 consumer，套餐取 claim | 401 |
 
-v1.1 起：
-- `/admin/*` 在多租户模式下拆出独立的 `admin_token_env` 管理员凭证，与消费者身份分离；
+关键约束：
+- `/admin/*` 使用独立的 `admin_token_env` 管理员凭证，与消费者身份分离；
 - 发现与执行统一鉴权：`GET /v1/models`、所有 `/v1` 模型执行入口（chat、responses、embeddings、rerank）共用套餐能力判定，MCP `tools/list` / `tools/call` 进一步要求匹配的授权模式，禁止绕过模型列表按已知模型名直接调用；
 - [权益加载](../internal/entitlement/entitlement.go)按身份中的项目、消费者与两个版本，从 PostgreSQL 同一次读取取得套餐和文档授权。认证到权益加载之间若发生权限变更，本次请求返回 401，客户端可重试。
-- `svc:kb` 凭证仅在 `/v1` 识别为服务身份；多租户模式下强制服务凭据与 `X-On-Behalf-Of` 双凭据委托校验，验签或父账本校验失败返回 401 `invalid_delegation`（第 5.3 节）。
+- `svc:kb` 凭证仅在 `/v1` 识别为服务身份，且强制校验 `Authorization` 服务凭据与 `X-On-Behalf-Of` 单跳委托令牌，验签或父账本校验失败返回 401 `invalid_delegation`（第 5.3 节）。
 
 ### 5.2 权益缓存与版本水位 [v1.2]
 
-权益 = 套餐能力与配额 + consumer 状态（是否禁用）+ Key 状态 + 文档授权。配置 `redis.url` 且处于 `api_key` 模式时启用两级缓存（未配置时直查 PG）：读取顺序为进程内 L1 LRU（继承 L2 剩余 TTL，上限 30s ±10%）→ L2 Redis `ent:{consumer_id}`（TTL 10min ±10%）→ PG（设明确查询超时 `redis.pg_fallback_timeout` 以确保水位保留期覆盖在途回填），每实例每键经 `singleflight` 合并回源。实现见 [两级权益缓存](../internal/entitlement/cache.go)、[API Key 缓存与有界负缓存](../internal/identity/cache.go)、[负缓存淘汰脚本](../internal/identity/lua/neg_key_set.lua)（通过 `key:neg:lru` 在 `noeviction` 下维持严格容量上限）、[本地水位与回写守卫](../internal/identity/watermark.go)及 [L2 守卫脚本](../internal/identity/lua/cache_set_if_fresh.lua)。
+权益 = 套餐能力与配额 + consumer 状态（是否禁用）+ Key 状态 + 文档授权。配置 `redis.url` 时启用两级缓存（未配置时直查 PG）：读取顺序为进程内 L1 LRU（继承 L2 剩余 TTL，上限 30s ±10%）→ L2 Redis `ent:{consumer_id}`（TTL 10min ±10%）→ PG（设明确查询超时 `redis.pg_fallback_timeout` 以确保水位保留期覆盖在途回填），每实例每键经 `singleflight` 合并回源。实现见 [两级权益缓存](../internal/entitlement/cache.go)、[API Key 缓存与有界负缓存](../internal/identity/cache.go)、[负缓存淘汰脚本](../internal/identity/lua/neg_key_set.lua)（通过 `key:neg:lru` 在 `noeviction` 下维持严格容量上限）、[本地水位与回写守卫](../internal/identity/watermark.go)及 [L2 守卫脚本](../internal/identity/lua/cache_set_if_fresh.lua)。
 
-管理员在 [管理写入接口](../internal/admin/access.go) 修改套餐、禁用消费者、撤销 Key 或变更 `kb_grants` 时，在同一 PG 事务里从独立序列 `capgate.entitlement_epoch_seq` 递增单调 `entitlement_epoch`（与钱包 `capgate.wallets.version` 严格分离）并写入 `entitlement.v1` outbox 事件。每个持有 L1 缓存的网关实例由 [cmd/capgate](../cmd/capgate/main.go) 启动 [权益广播订阅器](../internal/entitlement/subscriber.go)，以独立 consumer group（`gw-<instance_id>`，可通过 `instance_id` / `CAPGATE_INSTANCE_ID` 指定或自动生成唯一标识）消费该 topic。收到事件后，**不裸 `DEL` 删空缓存，而是经 [水位推进脚本](../internal/entitlement/lua/advance_watermark.lua) 原子推高保留期 `≥ L2 TTL`（且覆盖 `+10%` 抖动与在途 PG 回源超时）的 `ent:wm:{scope}` 水位、淘汰低于水位的 L2/L1 旧缓存并推进进程内本地水位**；L1 与 L2 的回写逻辑（`cache_set_if_fresh.lua` + 锁内本地水位校验）仅在全部关联水位 `<= incoming_epoch` 时才允许写入，防止“删缓存后在途旧读携带旧版本回填复活已撤销 Key”。
+管理员在 [管理写入接口](../internal/admin/access.go) 修改套餐、禁用消费者、撤销 Key 或变更 `kb_grants` 时，在同一 PG 事务里从独立序列 `capgate.entitlement_epoch_seq` 递增单调 `entitlement_epoch`（与钱包 `capgate.wallets.version` 严格分离）并写入 `entitlement.v1` outbox 事件。每个持有 L1 缓存的网关实例由 [cmd/capgate](../cmd/capgate/main.go) 启动 [权益广播订阅器](../internal/entitlement/subscriber.go)，以独立 consumer group（`capgate-<instance_id>`，可通过 `instance_id` / `CAPGATE_INSTANCE_ID` 指定或自动生成唯一标识）消费该 topic。收到事件后，**不裸 `DEL` 删空缓存，而是经 [水位推进脚本](../internal/entitlement/lua/advance_watermark.lua) 原子推高保留期 `≥ L2 TTL`（且覆盖 `+10%` 抖动与在途 PG 回源超时）的 `ent:wm:{scope}` 水位、淘汰低于水位的 L2/L1 旧缓存并推进进程内本地水位**；L1 与 L2 的回写逻辑（`cache_set_if_fresh.lua` + 锁内本地水位校验）仅在全部关联水位 `<= incoming_epoch` 时才允许写入，防止“删缓存后在途旧读携带旧版本回填复活已撤销 Key”。
 
 - 正常撤权生效延迟 = outbox relay 延迟 + Kafka 消费延迟，跨双实例均在 1 秒内生效。
 - Kafka 不可用时，撤权上界按从禁用提交起算的 L1/L2 真实剩余 TTL 如实界定（L1 继承 L2 剩余 TTL，不额外延长有效期）；强安全边界的委托回调（[LoadDelegated](../internal/entitlement/entitlement.go)）直查 PG 权威状态，不依赖异步广播。
@@ -268,15 +262,13 @@ v1.1 起：
 | 击穿 | 热点套餐或消费者缓存失效时大量并发同时回源 | 进程内 `singleflight` 按键合并并发回源（承诺范围为每实例、每键） |
 | 雪崩 | 同一批缓存同时到期 | TTL 加 ±10% 随机抖动 |
 
-### 5.3 代理调用 [内部服务令牌 0.4.0，单跳委托令牌 v1.1]
+### 5.3 代理调用与单跳委托令牌
 
-`single_user` 模式下，知识库通过 `Authorization: Bearer <内部服务令牌>` 和 `X-Parent-Request-Id` 回调网关的 `/v1`。网关用 [配置](../config.example.yaml) 指定的环境变量读取令牌，识别调用方 `svc:kb`。归属校验见 [服务身份中间件](../internal/server/attribution.go)。门锁启用时，网关启动校验要求内部服务令牌与门锁及开发默认值 [DevelopmentKBServiceToken](../internal/config/config.go) 均不同。
-
-v1.1 在多租户模式下关闭“仅服务凭据 + `X-Parent-Request-Id`”的无令牌回退，强制实行**单跳委托（仅 `Gateway → kb_service → Gateway` 一跳，不支持多跳递归）**：网关在每次向知识库发起 RPC（含 `/mcp` 与 `/api/kb/*` 的 unary 调用和流式上传）时，签发 EdDSA JWT 委托令牌放入 gRPC metadata `x-delegation`：
+系统不提供无委托令牌的服务回调回退，强制实行**单跳委托（仅 `CapGate → kb_service → CapGate` 一跳，不支持多跳递归）**：网关在每次向知识库发起 RPC（含 `/mcp` 与 `/api/kb/*` 的 unary 调用和流式上传）时，签发 EdDSA JWT 委托令牌放入 gRPC metadata `x-delegation`：
 
 | claim | 含义 |
 | --- | --- |
-| `iss` | `gw` |
+| `iss` | `capgate` |
 | `aud` | `svc:kb`，仅该服务身份可使用 |
 | `sub` | 承担费用的 `consumer_id` |
 | `pid` | 归属的 `project_id` |
@@ -287,7 +279,7 @@ v1.1 在多租户模式下关闭“仅服务凭据 + `X-Parent-Request-Id`”的
 | `perm_ver` | 签发时的权限版本（同时记录 `consumer` 与 `plan` 两个版本） |
 | `exp` | 检索与普通 KB RPC 为有效 gRPC deadline + 5s（无 deadline 时默认 `kb.DefaultTimeout + 5s`）；入库任务为 24h（持久化在 `kb.ingest_jobs.delegation`） |
 
-网关持有私钥、知识库只持有公钥（网关配置形状见 [配置示例](../config.example.yaml) 的 `auth.delegation`，知识库通过 `KB_AUTH_MODE` 与 `KB_DELEGATION_PUBLIC_KEYS` 环境变量注入 `kid -> PKIX PEM/base64` 公钥映射，轮换期间保留旧公钥至已发令牌自然到期）；知识库能验签但无法伪造令牌。签发与网关侧验签见 [委托令牌](../internal/delegation/token.go)，知识库侧验签与三态 ACL 见 [知识库认证](../kb/kb_service/auth.py)，gRPC metadata `x-delegation` 注入见 [gRPC 客户端](../internal/tools/kb/client.go)。Python gRPC 健康检查沿用服务凭据。
+网关持有私钥、知识库只持有公钥（网关配置形状见 [配置示例](../config.example.yaml) 的 `auth.delegation`，知识库通过 `KB_DELEGATION_PUBLIC_KEYS` 环境变量注入 `kid -> PKIX PEM/base64` 公钥映射，轮换期间保留旧公钥至已发令牌自然到期）；知识库能验签但无法伪造令牌。签发与网关侧验签见 [委托令牌](../internal/delegation/token.go)，知识库侧验签与三态 ACL 见 [知识库认证](../kb/kb_service/auth.py)，gRPC metadata `x-delegation` 注入见 [gRPC 客户端](../internal/tools/kb/client.go)。Python gRPC 健康检查沿用服务凭据。
 
 知识库回调网关 `/v1/embeddings` 或 `/v1/rerank` 时携带双凭据：`Authorization: Bearer <svc:kb 凭证>` 与 `X-On-Behalf-Of: <委托令牌>`。回调校验见 [委托鉴权中间件](../internal/server/auth.go)，按以下顺序处理：
 
@@ -300,7 +292,7 @@ v1.1 在多租户模式下关闭“仅服务凭据 + `X-Parent-Request-Id`”的
 明确设计边界：
 - **不做 JWT 黑名单**：回调准入实时复查 `sub` 状态与权限版本，禁用消费者或权限变更后立即阻断所有后续收费回调（未完成入库任务随之终止并记录可重提错误）；
 - **不做一次性 `jti`**：大文件入库需分批复用同一 24h 令牌，由 `sub` 的 TPM/余额与 `svc:kb` 并发槽兜底；
-- **入库撤权与重嵌边界**：尊重 `kb` 与 `gw` schema 隔离，撤权即时阻断所有后续网关收费回调；已通过最后一次 embedding 或 `skip_duplicate` 快路径进入发布收尾的文档不跨 schema 直查 `gw.*`，界定为已放行收尾。worker 失去租约重试可能重嵌已完成批次，系统精确承诺**文档发布幂等与网关请求级扣费幂等**。令牌不写入日志。
+- **入库撤权与重嵌边界**：尊重 `kb` 与 `capgate` schema 隔离，撤权即时阻断所有后续网关收费回调；已通过最后一次 embedding 或 `skip_duplicate` 快路径进入发布收尾的文档不跨 schema 直查 `capgate.*`，界定为已放行收尾。worker 失去租约重试可能重嵌已完成批次，系统精确承诺**文档发布幂等与网关请求级扣费幂等**。令牌不写入日志。
 
 ## 6. 能力层
 
@@ -337,12 +329,12 @@ pi 1.5.2 和 Codex CLI 0.171.0 使用独立配置及 Bearer 认证连接 go-sdk 
 
 ### 6.3 知识库服务：边界与通信 [入库 0.4.0，检索 v1.0，多租户委托 v1.1，三段重排与诊断 v1.3]
 
-知识库是独立的 Python 服务，使用 `grpc.aio` 接收网关调用，使用 `psycopg` 访问自己的 `kb` schema（不跨 schema 访问 `gw.*`）。两个服务使用独立的连接串，Compose 中连接同一个 ParadeDB 实例。
+知识库是独立的 Python 服务，使用 `grpc.aio` 接收网关调用，使用 `psycopg` 访问自己的 `kb` schema（不跨 schema 访问 `capgate.*`）。两个服务使用独立的连接串，Compose 中连接同一个 ParadeDB 实例。
 
-| 方向 | 0.4.0 / v1.0 | v1.1 起 |
-| --- | --- | --- |
-| 网关 → 知识库 | 内网 gRPC（unary 与流式上传），服务端拦截器校验 Bearer 内部服务令牌 | 额外通过 gRPC metadata `x-delegation` 传入单跳 EdDSA 委托令牌（同时覆盖 unary 与流式上传独立 context）；全部业务 RPC 按显式 ACL 执行项目与读写隔离；健康检查沿用服务凭据 |
-| 知识库 → 网关 | 经 `/v1/embeddings` 回调，携带服务令牌与 `X-Parent-Request-Id` | 新增 `/v1/rerank`；多租户模式关闭无令牌回退，强制双凭据（服务凭证 + `X-On-Behalf-Of` 委托令牌） |
+| 方向 | 通信与鉴权 |
+| --- | --- |
+| 网关 → 知识库 | 内网 gRPC（unary 与流式上传），服务端拦截器校验 Bearer 内部服务令牌与 metadata `x-delegation` 单跳 EdDSA 委托令牌（同时覆盖 unary 与流式上传独立 context）；全部业务 RPC 按显式 ACL 执行项目与读写隔离；健康检查仅校验服务凭据 |
+| 知识库 → 网关 | 经 `/v1/embeddings` 与 `/v1/rerank` 回调，强制双凭据（服务凭证 + `X-On-Behalf-Of` 委托令牌） |
 
 网关与知识库共用一份契约生成 Go 和 Python 绑定。上传走客户端流，首帧传元数据，随后传文件字节。知识库将文件与任务持久化后返回 `job_id`，worker 使用该任务的父请求 ID（v1.1 起含持久化 24h 委托令牌）回调网关，回调遇 401/403 立即将任务标为 `failed`（不退避重试）并提示可重提。健康检查使用内部服务令牌，知识库能查询已迁移的文档表时返回 `SERVING`。参见 [gRPC 契约](../proto/knowledge/v1/knowledge.proto)、[服务端拦截器与健康检查](../kb/kb_service/server.py)、[知识库认证与 ACL](../kb/kb_service/auth.py)及 [运行配置](../README.md#运行)。
 
@@ -375,7 +367,7 @@ v1.3 为 `search_knowledge` 引入**紧凑结构化诊断**：
 
 ### 6.5 入库 [0.4.0；MCP 写入 v1.0；写授权 v1.1]
 
-面板与 HTTP 上传共用网关文档接口，MCP `save_knowledge` 共用同一 gRPC `CreateDocument` 上传流。v1.1 起，多租户模式在暂存文件与写库前校验写路径授权，强制使用验签后的 `consumer_id` 作为 `created_by`，并将 24 小时入库委托令牌持久化到 `kb.ingest_jobs.delegation`；**同路径覆写上传（含已软删除文档）默认沿用旧标签，待发布的新标签暂存于 `kb.document_versions.pending_tags`（[迁移 00005](../kb/migrations/00005_version_pending_tags.sql)），不在新版本仍为 `pending`/`indexing` 时提前改写旧生效版本的 `tags` 或清除 `deleted_at`**，仅在新版本发布或重复跳过推进发布序号时原子写入 `tags` 并清除早于该版本的 `deleted_at`。入库流程（上传与版本分配、租约领取与重试、去重、子进程隔离解析、按标题切块、分批 embedding、原子发布、软删除与延后清理）以 [文档 RPC](../kb/kb_service/documents.py)、[任务状态](../kb/kb_service/jobs.py)、[worker](../kb/kb_service/worker.py) 与 [清理任务](../kb/kb_service/cleanup.py) 为准。
+HTTP 文档上传接口（`/api/kb/documents`）与 MCP `save_knowledge` 共用同一 gRPC `CreateDocument` 上传流。系统在暂存文件与写库前校验写路径授权，强制使用验签后的 `consumer_id` 作为 `created_by`，并将 24 小时入库委托令牌持久化到 `kb.ingest_jobs.delegation`；**同路径覆写上传（含已软删除文档）默认沿用旧标签，待发布的新标签暂存于 `kb.document_versions.pending_tags`（[迁移 00005](../kb/migrations/00005_version_pending_tags.sql)），不在新版本仍为 `pending`/`indexing` 时提前改写旧生效版本的 `tags` 或清除 `deleted_at`**，仅在新版本发布或重复跳过推进发布序号时原子写入 `tags` 并清除早于该版本的 `deleted_at`。入库流程（上传与版本分配、租约领取与重试、去重、子进程隔离解析、按标题切块、分批 embedding、原子发布、软删除与延后清理）以 [文档 RPC](../kb/kb_service/documents.py)、[任务状态](../kb/kb_service/jobs.py)、[worker](../kb/kb_service/worker.py) 与 [清理任务](../kb/kb_service/cleanup.py) 为准。
 
 ### 6.6 检索与装载 [v1.0；BM25 修复与三段重排 v1.3]
 
@@ -393,19 +385,13 @@ v1.3 为 `search_knowledge` 引入**紧凑结构化诊断**：
   3. **短事务 2（`REPEATABLE READ, READ ONLY`）**：按候选 `version_id` 复核仍为 `active_version_id` 且仍满足显式 ACL（外部调用期间已切版、软删或权限收窄的候选丢弃），随后执行既有的同标题邻块扩展、去重合并与字符预算装载。
 - **范围克制**：不按目录前缀写死多域静态路由策略，也不向 Agent 暴露底层检索旋钮；后续是否按需补充索引子词列或查询参数，由实际小样本归因驱动。
 
-### 6.7 控制面板 [v1.0]
-
-控制面板是 React + TypeScript 单页应用，源码在 `web/`，构建产物嵌入 `internal/ui/dist` 经 `go:embed` 挂在 `/ui`。设计原则、无框架约定与 `single_user` 认证以 [Vite 配置](../web/vite.config.ts) 与 [前端 API](../web/src/api/index.ts) 为准。
-
-v1.1 起多租户管理与 v1.3 Trace 联合观测均全部通过 `/admin` JSON API 完成，**不再扩展后台 CRUD 表单页或前端 Trace 可视化页**；控制面板保持精简（请求列表与详情、能力只读页、文档管理页）。
-
 ## 7. 数据模型
 
 构造候选上游正文失败时返回 400，请求终态为 `rejected`；账本仍保留先前实际尝试。全部候选因容量满被跳过时返回 429，attempt 列表为空。请求层映射由 [Outcome.RequestStatus](../internal/call/call.go) 负责，Attempt.Terminal 维护传输结果词汇。入口解析或路由失败在创建账本前返回。
 
-requests.protocol_in 记录客户端入口协议，attempts.protocol_out 记录该次尝试的上游协议；同协议路径二者相同，跨协议路径二者不同。字段由 [账本写入](../internal/ledger/ledger.go) 维护，面板通过 [请求详情接口](../internal/admin/admin.go) 读取。
+requests.protocol_in 记录客户端入口协议，attempts.protocol_out 记录该次尝试的上游协议；同协议路径二者相同，跨协议路径二者不同。字段由 [账本写入](../internal/ledger/ledger.go) 维护，通过 [请求详情接口](../internal/admin/admin.go) 读取。
 
-一个 PostgreSQL 实例，`gw` schema 归网关和 worker 写。迁移用纯 SQL，执行方式和改表规则见第 7.2 节。
+一个 PostgreSQL 实例，`capgate` schema 归网关和 worker 写。迁移用纯 SQL，执行方式和改表规则见第 7.2 节。
 
 各表的引入版本：v1.0 有 `projects`、`consumers`（只有默认行和 `svc:kb`）、`requests`、`attempts`，以及全部 `kb` 表；v1.1 加 `plans`、`api_keys`、`kb_grants` 及 `requests` 的 `cached_tokens`/`reasoning_tokens`/`tool_call_id`；v1.2 加 `wallets`、`wallet_entries`、`outbox`、`usage_daily`、`processed_events`、`dlq_messages`；v1.3 加独立旁路表 `request_observations`。归属列（`project_id`、`consumer_id`）从 v1.0 起就在，加身份时不需要改表。
 
@@ -436,7 +422,7 @@ v1.2 完整结算流程的写入时机：
 - Redis 准入成功后条件更新 `admitting → running`，仅赢家允许发上游；若 `Sweep` 已赢则释放预留停止。
 - 请求结束时在事务首句以 `running` 抢终态，仅赢家插入 `attempts` 并插入 `usage.v1` outbox 事件。
 
-清扫任务（`async` 模式下由 [cmd/worker](../cmd/worker/main.go) 运行，经 [SweepWithAdvisoryLock](../internal/ledger/ledger.go) 在独立连接上以 `pg_try_advisory_lock` 防多实例重扫；`sync` 与 `single_user` 保留网关进程内清扫）：
+清扫任务（`async` 模式下由 [cmd/worker](../cmd/worker/main.go) 运行，经 [SweepWithAdvisoryLock](../internal/ledger/ledger.go) 在独立连接上以 `pg_try_advisory_lock` 防多实例重扫；`sync` 模式保留网关进程内清扫）：
 - 超时 `admitting` 行按 `admitting` 抢终态，收费 0 并核销 Redis `p:<rid>`；
 - 开始时间早于“最长请求时长 + 落账宽限”的 `running` 行按 `running` 抢终态标为 `abandoned`，按约定的未知用量政策结算并插入用量事件，随后由结算流程核销 Redis 挂起项。
 
@@ -446,19 +432,15 @@ v1.2 完整结算流程的写入时机：
 
 - `documents` 以项目与路径标识文档。检索只看 `active_version_id` 指向的版本，并排除已软删除的文档。
 - `document_versions` 记录原文件位置、内容摘要、解析类型、向量模型与可选待发布标签 `pending_tags`（覆写上传在 `pending`/`indexing` 期不提前改写 `documents.tags` 或 `deleted_at`）。PDF 版本另记录扫描页数。每个文档按版本序号递增，发布序号保护生效指针。
-- `chunks` 按 `ord` 记录块序号。`heading_path` 保留标题路径，可空的 `page_start`、`page_end` 保留 PDF 页码。[块重叠长度](../kb/migrations/00004_chunk_overlap.sql) 记录每块开头与前一块共享的字符数，用于合并正文与还原原文行。正文使用 jieba 分词的 BM25 索引，向量使用余弦距离的 HNSW 索引。向量列固定为 1024 维，与 BGE-M3 一致。更换为不同维度的模型需要追加迁移。
-- 0.4 旧服务写入的块重叠长度为 NULL。知识库后台维护在服务启动后的首轮及随后每个清理间隔检查生效版本中的旧块。它逐个锁定文档，核对保留原件的 SHA-256，用隔离解析器重新切块，并逐块比对序号、标题路径、正文、页码及已有的重叠长度。全部一致才在同一事务填充该版本的空值。该文档的发布、软删除和清理等修改等待文档锁。并发恢复在拿锁后重读数据，跳过已填充的版本。原件缺失、解析失败或块不一致时，该版本保留原值，记录失败并在下一轮维护重试。回滚期间旧服务新增的块走同一恢复流程。
-- Search 装载到缺少重叠长度的块，或 Grep 读取到含此类块的版本时，返回 `UNAVAILABLE`。查询使用同一个只读快照，维护提交后发起的查询可读取新写入的长度。Read 仍可读取原始块。
-- `ingest_jobs.state` 是任务状态的唯一来源。任务以 `parent_request_id` 关联上传请求，多租户模式同时在 `delegation` 列持久化 24h 入库委托令牌，回调产生的子请求沿用这两项关联。领取次数同时标识当前尝试。
+- `chunks` 按 `ord` 记录块序号。`heading_path` 保留标题路径，可空的 `page_start`、`page_end` 保留 PDF 页码。[块重叠长度](../kb/migrations/00004_chunk_overlap.sql) 记录每块开头与前一块共享的字符数（检索与 Grep 读取时统一 `COALESCE(overlap_chars, 0)`），用于合并正文与还原原文行。正文使用 jieba 分词的 BM25 索引，向量使用余弦距离的 HNSW 索引。向量列固定为 1024 维，与 BGE-M3 一致。更换为不同维度的模型需要追加迁移。
+- `ingest_jobs.state` 是任务状态的唯一来源。任务以 `parent_request_id` 关联上传请求，同时在 `delegation` 列持久化 24h 入库委托令牌，回调产生的子请求沿用这两项关联。领取次数同时标识当前尝试。
 
 ### 7.2 迁移与表结构演进 [v1.0]
 
 [Compose](../deploy/docker-compose.yml) 的一次性迁移容器与本地 `mise run db:migrate` 共用 [迁移脚本](../deploy/migrate.sh)。脚本依次执行网关和知识库的 SQL 迁移，各自使用独立的连接串和版本表。扩展与索引由 [知识库迁移](../kb/migrations/00001_init.sql)定义。
 
-0.3.0 的 pgvector 卷由旧镜像打开并导出。0.4.0 从 ParadeDB 初始化的新卷起步，获得扩展与该镜像对应的排序规则。逻辑恢复保留网关数据与迁移版本表，迁移接着执行剩余网关变更和知识库变更。操作步骤见 [0.3.0 升级指南](../README.md#从-030-升级到-040)。
-
 - **文件**：按递增编号命名，例如 `00001_init.sql`，文件里用 `-- +goose Up` 标出要执行的语句。只写 Up；撤销一次改动也写成一个新的迁移。
-- **执行入口**：`gateway` 与 `kb` 等两套迁移成功后才启动，服务进程启动时只使用已迁移的表。集成测试在临时 ParadeDB 实例上执行对应的迁移。
+- **执行入口**：`capgate` 与 `kb` 两套迁移成功后才启动，服务进程启动时只使用已迁移的表。集成测试在临时 ParadeDB 实例上执行对应的迁移。
 - **事务**：goose 把每个迁移文件放在一个事务里执行，失败时整个文件回滚。需要 `CREATE INDEX CONCURRENTLY` 的迁移单独成一个文件，并在开头标 `-- +goose NO TRANSACTION`。
 - **基础数据**：默认项目 `default`、默认用户 `me` 和服务身份 `svc:kb` 由迁移插入，任何环境里都存在。开发和演示用的数据由单独的种子脚本写入。
 
@@ -494,6 +476,7 @@ ent:wm:{scope}       STRING 单调版本水位（consumer:{cid} / plan:{pid} / k
 key:{sha256}         STRING 鉴权摘要（含 entitlement_epoch）或 none（不存在），TTL 60s（配合 key:neg:lru 容量有界）
 aff:{global}:lru     ZSET   软前缀缓存亲和全局有界 LRU（member=hash(cid,cap,key), score=到期 ms），上限 4096 条
 aff:{global}:val     HASH   软前缀缓存亲和目标（field=member → upstream\0model），与 lru 同 slot 原子淘汰，TTL 5min（fail-open）
+cool:{upstream}      STRING 上游冷却截止时间戳（ms），429/连续 5xx 退避降权跨实例共享（fail-open）
 ```
 
 `{cid}` 是 hash tag：同一消费者的租约、TPM 和钱包落在同一个 slot，准入脚本可以原子操作三者，迁到 Redis Cluster 同样成立。上游租约按另一个 slot 单独获取。钱包 `version` 与权益版本水位独立定义，互不混淆。
@@ -549,7 +532,7 @@ aff:{global}:val     HASH   软前缀缓存亲和目标（field=member → upstr
 | Topic | 分区键 | 生产时机 | 消费者 |
 | --- | --- | --- | --- |
 | `usage.v1` | `consumer_id` | 请求结束事务、清扫事务 | `settler`、`rollup` |
-| `entitlement.v1` | `consumer_id` 或 `plan_id` | 管理接口修改套餐、消费者、Key、授权的事务 | 每个网关实例（独立 consumer group `gw-<instance_id>`） |
+| `entitlement.v1` | `consumer_id` 或 `plan_id` | 管理接口修改套餐、消费者、Key、授权的事务 | 每个网关实例（独立 consumer group `capgate-<instance_id>`） |
 
 `usage.v1` 事件体携带 `event_id`、`request_id`、`consumer_id`、`capability`、`kind`、`input_tokens`、`cached_tokens`、`reasoning_tokens`、`output_tokens`、`usage_status`、`cost`、`finished_at`。`entitlement.v1` 事件体（定义见 [outbox.go](../internal/outbox/outbox.go) 与 [subscriber.go](../internal/entitlement/subscriber.go)）携带 `event_id`、`scope_kind`（`consumer`/`plan`）、`scope_id`、`consumer_id`、`plan_id`、`key_hash`（撤销 Key 时）、`action`（`plan_updated`/`consumer_disabled`/`key_revoked`/`grant_added`/`grant_deleted`）、`epoch` 与 `occurred_at`。
 
@@ -615,11 +598,11 @@ aff:{global}:val     HASH   软前缀缓存亲和目标（field=member → upstr
 
 ### 10.3 知识库管理 [0.4.0；读写授权 v1.1]
 
-文档管理接口（`/api/kb/documents`、`/api/kb/jobs/:id`）见 [HTTP handler](../internal/server/kb.go)、[前端 API 类型](../web/src/api/index.ts) 与 [gRPC 客户端](../internal/tools/kb/client.go)。`single_user` 模式沿用原门锁认证。v1.1 多租户模式经消费者并发槽与单跳委托令牌传递到知识库，对列表、切块预览、上传、标签更新、删除与任务查询全部执行项目与读写授权校验，覆写上传不提前修改旧生效版本的标签与软删状态；知识库返回的 `PermissionDenied` 映射为 HTTP `403`，`Unauthenticated` 映射为 HTTP `401`，上传被拒时账本记为 `rejected`。
+文档管理接口（`/api/kb/documents`、`/api/kb/jobs/:id`）见 [HTTP handler](../internal/server/kb.go) 与 [gRPC 客户端](../internal/tools/kb/client.go)，承载多格式文件（Markdown/纯文本/HTML/PDF）上传与目录维护，与 `/mcp` 面向 Agent 的检索工具接口互补。所有接口经消费者并发槽与单跳委托令牌传递到知识库，对列表、切块预览、上传、标签更新、删除与任务查询全部执行项目与读写授权校验，覆写上传不提前修改旧生效版本的标签与软删状态；知识库返回的 `PermissionDenied` 映射为 HTTP `403`，`Unauthenticated` 映射为 HTTP `401`，上传被拒时账本记为 `rejected`。
 
-### 10.4 `/admin` [只读接口 v1.0，JSON 管理接口 v1.1 起]
+### 10.4 `/admin`
 
-`single_user` 模式下保留旧单 token 认证；v1.1 多租户模式下 `/admin` 全部改用独立的 `admin_token_env` 管理员凭证。
+`/admin` 全部使用独立的 `admin_token_env` 管理员凭证。
 
 | 接口 | 版本 | 行为 |
 | --- | --- | --- |
@@ -637,7 +620,7 @@ aff:{global}:val     HASH   软前缀缓存亲和目标（field=member → upstr
 | `POST /admin/dlq/{topic}/messages/{id}/replay` | v1.2 | 按原消息身份精确重放单条死信并留审计记录 |
 | `GET /admin/traces/{trace_id}` | v1.3 | 按项目隔离聚合一次 Trace 的调用树、检索漏斗、缓存命中与引用可追溯指标 |
 
-管理写接口仅在 `api_key` 模式注册。创建消费者时必须使用同项目的套餐，并在同一事务中初始化 `0` 余额钱包。`POST /admin/consumers/{id}/topup` 要求单个有效 `Idempotency-Key` 头与正整数微单位 `amount`（校验 `0 < amount <= 2^53 - 1` 且充值后余额不溢出），拒绝服务身份与不存在消费者返回 `404`。签发响应包含 `key`、`id` 和 `prefix`，并使用 `Cache-Control: no-store`。接口与字段见 [管理写入](../internal/admin/access.go) 与 [钱包包](../internal/wallet/wallet.go)。[只读接口](../internal/admin/admin.go)沿用原有 JSON 契约和前端 `satisfies` 夹具。
+创建消费者时必须使用同项目的套餐，并在同一事务中初始化 `0` 余额钱包。`POST /admin/consumers/{id}/topup` 要求单个有效 `Idempotency-Key` 头与正整数微单位 `amount`（校验 `0 < amount <= 2^53 - 1` 且充值后余额不溢出），拒绝服务身份与不存在消费者返回 `404`。签发响应包含 `key`、`id` 和 `prefix`，并使用 `Cache-Control: no-store`。接口与字段见 [管理写入](../internal/admin/access.go)、[只读接口](../internal/admin/admin.go) 与 [钱包包](../internal/wallet/wallet.go)。
 
 ## 11. 技术栈
 
@@ -654,9 +637,8 @@ aff:{global}:val     HASH   软前缀缓存亲和目标（field=member → upstr
 | 知识库 | Python + uv、`psycopg`、`httpx` | 运行时与依赖版本见 [Python 依赖](../kb/pyproject.toml) 与 [锁文件](../kb/uv.lock) |
 | 文档解析 | `markdown-it-py`、`markdownify` + `beautifulsoup4`、`pymupdf4llm` + `PyMuPDF` | 锁定版本见 [Python 依赖](../kb/pyproject.toml) |
 | 配置 | `github.com/spf13/viper` | 上游与能力保留在 YAML，不迁入 PG；上游密钥始终仅从环境变量读 |
-| 控制面板 | React + TypeScript + Vite；`go:embed` 打进网关镜像 | 见第 6.7 节 |
 | 工具版本 | mise（`mise.toml`） | 本地与 CI 固定版本一致 |
-| CI | GitHub Actions | 按改动范围跑 Go、前端、Python 知识库、Protobuf 一致性与迁移只追加检查，汇总到 `CI acceptance` |
+| CI | GitHub Actions | 按改动范围跑 Go、Python 知识库、Protobuf 一致性与迁移只追加检查，汇总到 `CI acceptance` |
 | 日志 / 指标 | `log/slog`（JSON）、`prometheus/client_golang` | 结构化日志与 `/metrics` [v1.2] |
 | 测试 | `testcontainers-go`（PG / Redis / Kafka）+ pytest | 自动化 CI 不调收费上游；整体验收与 Agent 评测用真实上游 |
 

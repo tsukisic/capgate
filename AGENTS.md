@@ -37,7 +37,7 @@
 
 ## Git 与 PR
 
-- 提交用 Conventional Commits，描述用中文；scope 用 `gateway`、`web`、`kb`、`deploy`、`ci`、`docs`、`repo`。
+- 提交用 Conventional Commits，描述用中文；scope 用 `gateway`、`kb`、`deploy`、`ci`、`docs`、`repo`。
 - PR 标题即 squash 后的提交标题，同样按 Conventional Commits 写；正文按模板，首行每个完成的 Issue 一行 `Closes #N`，相关但未完成的写 `Refs #N`。一个 PR 默认只关闭一个 Issue。
 - Issue 带一个 `type:*` 与至少一个 `area:*` 标签，并归入 Milestone。
 - 每个 PR 从最新 main 建短分支。迭代期保持 Draft，准备合并时转 ready。
