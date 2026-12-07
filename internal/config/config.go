@@ -26,6 +26,14 @@ const DevelopmentKBServiceToken = "local-kb-development"
 const (
 	SettlementSync  = "sync"
 	SettlementAsync = "async"
+
+	RouteOrdered  = "ordered"
+	RouteWeighted = "weighted"
+
+	AffinityAuto       = "auto"
+	AffinitySession    = "session"
+	AffinityWithinTurn = "within_turn"
+	AffinityOff        = "off"
 )
 
 type SettlementConfig struct {
@@ -571,11 +579,71 @@ type Upstream struct {
 type Candidate struct {
 	Upstream string `mapstructure:"upstream"`
 	Model    string `mapstructure:"model"`
+	Weight   int    `mapstructure:"weight"`
 }
+
+// EffectiveWeight returns the positive scheduling weight of the candidate, defaulting to 1.
+func (c Candidate) EffectiveWeight() int {
+	if c.Weight <= 0 {
+		return 1
+	}
+	return c.Weight
+}
+
+type CooldownConfig struct {
+	Enabled          *bool         `mapstructure:"enabled"`
+	BaseDuration     time.Duration `mapstructure:"base_duration"`
+	MaxDuration      time.Duration `mapstructure:"max_duration"`
+	FailureThreshold int           `mapstructure:"failure_threshold"`
+}
+
+// EffectiveEnabled reports whether upstream cooldown is active (defaults to true).
+func (c CooldownConfig) EffectiveEnabled() bool {
+	if c.Enabled == nil {
+		return true
+	}
+	return *c.Enabled
+}
+
+// WithDefaults fills unset zero-valued CooldownConfig fields with production defaults.
+func (c CooldownConfig) WithDefaults() CooldownConfig {
+	if c.BaseDuration == 0 {
+		c.BaseDuration = 15 * time.Second
+	}
+	if c.MaxDuration == 0 {
+		c.MaxDuration = 5 * time.Minute
+	}
+	if c.FailureThreshold == 0 {
+		c.FailureThreshold = 2
+	}
+	return c
+}
+
+type RoutingConfig struct {
+	Strategy string         `mapstructure:"strategy"`
+	Affinity string         `mapstructure:"affinity"`
+	Cooldown CooldownConfig `mapstructure:"cooldown"`
+}
+
+func (r RoutingConfig) EffectiveStrategy() string {
+	if r.Strategy == "" {
+		return RouteOrdered
+	}
+	return r.Strategy
+}
+
+func (r RoutingConfig) EffectiveAffinity() string {
+	if r.Affinity == "" {
+		return AffinityAuto
+	}
+	return r.Affinity
+}
+
 type Capability struct {
 	Name       string         `mapstructure:"name"`
 	Kind       CapabilityKind `mapstructure:"kind"`
 	Candidates []Candidate    `mapstructure:"candidates"`
+	Routing    RoutingConfig  `mapstructure:"routing"`
 	Price      *PriceConfig   `mapstructure:"price"`
 }
 
@@ -622,6 +690,9 @@ func (c Config) validateRoutes() error {
 				return fmt.Errorf("%s.price: %w", field, err)
 			}
 		}
+		if err := validateCapabilityRouting(field, cap.Routing); err != nil {
+			return err
+		}
 		names[cap.Name] = true
 		for j, candidate := range cap.Candidates {
 			kind, exists := upstreams[candidate.Upstream]
@@ -634,7 +705,38 @@ func (c Config) validateRoutes() error {
 			if candidate.Model == "" {
 				return fmt.Errorf("%s.candidates[%d].model: required", field, j)
 			}
+			if candidate.Weight < 0 || candidate.Weight > 1000 {
+				return fmt.Errorf("%s.candidates[%d].weight: must be 0..1000", field, j)
+			}
 		}
+	}
+	return nil
+}
+
+func validateCapabilityRouting(field string, r RoutingConfig) error {
+	switch r.Strategy {
+	case "", RouteOrdered, RouteWeighted:
+	default:
+		return fmt.Errorf("%s.routing.strategy: must be ordered or weighted", field)
+	}
+	switch r.Affinity {
+	case "", AffinityAuto, AffinitySession, AffinityWithinTurn, AffinityOff:
+	default:
+		return fmt.Errorf("%s.routing.affinity: must be auto, session, within_turn or off", field)
+	}
+	cd := r.Cooldown
+	if cd.BaseDuration < 0 || cd.BaseDuration > time.Hour {
+		return fmt.Errorf("%s.routing.cooldown.base_duration: must be 0..1h", field)
+	}
+	if cd.MaxDuration < 0 || cd.MaxDuration > time.Hour {
+		return fmt.Errorf("%s.routing.cooldown.max_duration: must be 0..1h", field)
+	}
+	eff := cd.WithDefaults()
+	if eff.BaseDuration > eff.MaxDuration {
+		return fmt.Errorf("%s.routing.cooldown.base_duration: must be <= max_duration", field)
+	}
+	if cd.FailureThreshold < 0 || cd.FailureThreshold > 100 {
+		return fmt.Errorf("%s.routing.cooldown.failure_threshold: must be 0..100", field)
 	}
 	return nil
 }

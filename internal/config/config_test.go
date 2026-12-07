@@ -588,3 +588,63 @@ func TestSettlementKafkaWorkerConfigValidationAndEnv(t *testing.T) {
 		})
 	}
 }
+
+func TestCapabilityRoutingConfigValidation(t *testing.T) {
+	seedTestAuthEnv(t)
+	const prefix = `
+listen: ":8080"
+database:
+  url: postgres://localhost/db
+` + testAuthYAML + `upstreams:
+  - {id: u1, base_url: "http://localhost/v1", protocol: chat, max_concurrency: 2}
+  - {id: u2, base_url: "http://localhost/v1", protocol: chat, max_concurrency: 2}
+capabilities:
+  - name: chat-pool
+    kind: chat
+`
+	t.Run("valid weighted routing with within_turn affinity and cooldown", func(t *testing.T) {
+		body := prefix + `    routing:
+      strategy: weighted
+      affinity: within_turn
+      cooldown:
+        base_duration: 10s
+        max_duration: 2m
+        failure_threshold: 3
+    candidates:
+      - {upstream: u1, model: m1, weight: 3}
+      - {upstream: u2, model: m2, weight: 1}
+`
+		file := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(file, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := cfg.Capabilities[0].Routing
+		if r.EffectiveStrategy() != RouteWeighted || r.EffectiveAffinity() != AffinityWithinTurn ||
+			r.Cooldown.BaseDuration != 10*time.Second || r.Cooldown.MaxDuration != 2*time.Minute ||
+			r.Cooldown.FailureThreshold != 3 || cfg.Capabilities[0].Candidates[0].EffectiveWeight() != 3 {
+			t.Fatalf("unexpected routing config: %+v", cfg.Capabilities[0])
+		}
+	})
+
+	for _, tc := range []struct{ name, extra, want string }{
+		{"bad strategy", "    routing:\n      strategy: random\n    candidates: [{upstream: u1, model: m1}]\n", "routing.strategy"},
+		{"bad affinity", "    routing:\n      affinity: forever\n    candidates: [{upstream: u1, model: m1}]\n", "routing.affinity"},
+		{"base > max", "    routing:\n      cooldown:\n        base_duration: 3m\n        max_duration: 1m\n    candidates: [{upstream: u1, model: m1}]\n", "routing.cooldown.base_duration"},
+		{"negative weight", "    candidates: [{upstream: u1, model: m1, weight: -1}]\n", "candidates[0].weight"},
+		{"huge weight", "    candidates: [{upstream: u1, model: m1, weight: 1001}]\n", "candidates[0].weight"},
+	} {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(file, []byte(prefix+tc.extra), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Load(file); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want %q, got %v", tc.want, err)
+			}
+		})
+	}
+}

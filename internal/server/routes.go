@@ -134,7 +134,8 @@ func RegisterRoutesWithOptions(router *gin.Engine, cfg config.Config, db *gorm.D
 		forwarder.WithLeaseSlots(admitter.UpstreamSlots(cfg.Upstreams))
 	}
 	affinityStore := affinity.New(opts.Redis, affinity.Config{}, log)
-	v1 := NewV1(log, route.New(cfg), forwarder, accounting).
+	routerEngine := route.New(cfg).WithCooldown(opts.Redis, opts.Metrics, log)
+	v1 := NewV1(log, routerEngine, forwarder, accounting).
 		WithConsumerSlots(slots).
 		WithObserver(recorder).
 		WithAffinity(affinityStore).

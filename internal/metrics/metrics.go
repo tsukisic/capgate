@@ -24,6 +24,7 @@ type Metrics struct {
 	leaseRenewTotal           *prometheus.CounterVec
 	walletColdLoadTotal       *prometheus.CounterVec
 	upstreamAttemptsTotal     *prometheus.CounterVec
+	upstreamCooldownTotal     *prometheus.CounterVec
 	firstOutputDuration       *prometheus.HistogramVec
 	kbSearchTotal             *prometheus.CounterVec
 }
@@ -69,6 +70,10 @@ func New() *Metrics {
 			Name: "capgate_upstream_attempts_total",
 			Help: "Upstream candidate attempts by upstream ID and terminal outcome.",
 		}, []string{"upstream", "outcome"}),
+		upstreamCooldownTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "capgate_upstream_cooldown_total",
+			Help: "Upstream cooldown activations by upstream ID and bounded reason.",
+		}, []string{"upstream", "reason"}),
 		firstOutputDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "capgate_first_output_seconds",
 			Help:    "Time from request start to first effective output by capability.",
@@ -89,6 +94,7 @@ func New() *Metrics {
 		m.leaseRenewTotal,
 		m.walletColdLoadTotal,
 		m.upstreamAttemptsTotal,
+		m.upstreamCooldownTotal,
 		m.firstOutputDuration,
 		m.kbSearchTotal,
 	)
@@ -158,6 +164,18 @@ func (m *Metrics) IncUpstreamAttempt(upstream, outcome string) {
 		return
 	}
 	m.upstreamAttemptsTotal.WithLabelValues(upstream, outcome).Inc()
+}
+
+func (m *Metrics) IncUpstreamCooldown(upstream, reason string) {
+	if m == nil {
+		return
+	}
+	switch reason {
+	case "rate_limit", "server_error", "timeout", "transport":
+	default:
+		reason = "other"
+	}
+	m.upstreamCooldownTotal.WithLabelValues(upstream, reason).Inc()
 }
 
 func (m *Metrics) ObserveFirstOutput(capability string, d time.Duration) {
