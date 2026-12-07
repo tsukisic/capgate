@@ -37,8 +37,7 @@ func authenticateAdmin(token string) gin.HandlerFunc {
 }
 
 // verifyServiceDelegation enforces dual-credential verification (service bearer
-// + EdDSA X-On-Behalf-Of) in api_key mode and rejects X-On-Behalf-Of from
-// non-service callers. The v1.0 parent-ID fallback stays in single_user mode.
+// + EdDSA X-On-Behalf-Of) and rejects X-On-Behalf-Of from non-service callers.
 func verifyServiceDelegation(verifier *delegation.Verifier, db *gorm.DB, accounting *ledger.Ledger, log *slog.Logger) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		ctx := c.Request.Context()

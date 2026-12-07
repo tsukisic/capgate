@@ -132,7 +132,6 @@ func TestDualInstanceRedisAdmissionTPMReserveTopUpAndSweep(t *testing.T) {
 			PGFallbackTimeout:     2 * time.Second,
 		},
 	}
-	cfg.Auth.Mode = config.AuthAPIKey
 	cfg.Auth.AdminToken = adminToken
 	cfg.Auth.KBServiceToken = serviceToken
 	cfg.Auth.Delegation.KeyID = "k1"
@@ -452,7 +451,6 @@ func TestLeaseRenewalSlowNonStreamingLongStreamAndLeaseLossCancel(t *testing.T) 
 			PGFallbackTimeout: 2 * time.Second,
 		},
 	}
-	cfg.Auth.Mode = config.AuthAPIKey
 	cfg.Auth.AdminToken = adminToken
 	cfg.Auth.KBServiceToken = serviceToken
 	cfg.Auth.Delegation.KeyID = "k1"
@@ -639,7 +637,6 @@ func TestDelegatedTwoStepAdmissionNoDeadlockStep2ReleaseAndRedisFailClosed(t *te
 			PGFallbackTimeout: 2 * time.Second,
 		},
 	}
-	cfg.Auth.Mode = config.AuthAPIKey
 	cfg.Auth.AdminToken = adminToken
 	cfg.Auth.KBServiceToken = serviceToken
 	cfg.Auth.Delegation.KeyID = "k1"

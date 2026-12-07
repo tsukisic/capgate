@@ -18,7 +18,6 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/tsukisic/capgate/internal/call"
 	pb "github.com/tsukisic/capgate/internal/gen/knowledge/v1"
-	"github.com/tsukisic/capgate/internal/identity"
 	"github.com/tsukisic/capgate/internal/ledger"
 	"github.com/tsukisic/capgate/internal/metrics"
 	"github.com/tsukisic/capgate/internal/observe"
@@ -220,7 +219,7 @@ func TestMCPKnowledge(t *testing.T) {
 	m := metrics.New()
 	router := NewWithMetrics(log, nil, m)
 	recorder := observe.NewRecorder(accounting.DB(), log)
-	registerMCP(router.Group("/mcp", Authenticate(identity.DefaultResolver{StaticToken: "door"})), client, accounting, log, nil, nil, recorder, m)
+	registerMCP(router.Group("/mcp", Authenticate(testStaticResolver{StaticToken: "door"})), client, accounting, log, nil, nil, recorder, m)
 	ctx := t.Context()
 	const listBody = `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`
 	post := func(body, auth string, want int) *httptest.ResponseRecorder {

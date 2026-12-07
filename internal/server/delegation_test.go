@@ -100,7 +100,6 @@ func TestDelegationCallbacksAndRevocation(t *testing.T) {
 			{Name: "rerank-default", Kind: config.CapabilityRerank, Candidates: []config.Candidate{{Upstream: "up-rerank", Model: "bge-rerank"}}},
 		},
 	}
-	cfg.Auth.Mode = config.AuthAPIKey
 	cfg.Auth.AdminToken = adminToken
 	cfg.Auth.KBServiceToken = serviceToken
 	cfg.Auth.Delegation.KeyID = "k1"
@@ -384,7 +383,6 @@ func TestConsumerSlotsNoDeadlock(t *testing.T) {
 			{Name: "rerank-default", Kind: config.CapabilityRerank, Candidates: []config.Candidate{{Upstream: "up-rerank", Model: "bge-rerank"}}},
 		},
 	}
-	cfg.Auth.Mode = config.AuthAPIKey
 	cfg.Auth.AdminToken = adminToken
 	cfg.Auth.KBServiceToken = serviceToken
 	cfg.Auth.Delegation.KeyID = "k1"
@@ -977,7 +975,7 @@ func TestTraceparentAndMCPBatchToolCallID(t *testing.T) {
 
 	log := slog.New(slog.DiscardHandler)
 	router := New(log, nil)
-	RegisterMCP(router.Group("/mcp", Authenticate(identity.DefaultResolver{StaticToken: "door"})), client, accounting, log)
+	RegisterMCP(router.Group("/mcp", Authenticate(testStaticResolver{StaticToken: "door"})), client, accounting, log)
 
 	batchBody := `[
 		{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_knowledge","arguments":{"prefix":"empty/"}}},

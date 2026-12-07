@@ -45,7 +45,6 @@ func TestAdminReconcileEndpoint(t *testing.T) {
 		Redis:      config.RedisConfig{URL: redisURL}.WithDefaults(),
 		Settlement: config.SettlementConfig{Mode: config.SettlementAsync},
 	}
-	cfg.Auth.Mode = config.AuthAPIKey
 	cfg.Auth.AdminToken = adminToken
 	cfg.Auth.KBServiceToken = serviceToken
 	cfg.Auth.Delegation.KeyID = "k1"
@@ -156,7 +155,6 @@ func TestThreeBreakpointDeterministicChaos(t *testing.T) {
 			},
 		},
 	}
-	cfg.Auth.Mode = config.AuthAPIKey
 	cfg.Auth.AdminToken = adminToken
 	cfg.Auth.KBServiceToken = serviceToken
 	cfg.Auth.Delegation.KeyID = "k1"
@@ -504,7 +502,6 @@ func TestKafkaOutageRecoveryAndColdLoadOverdraftProtection(t *testing.T) {
 			},
 		},
 	}
-	cfg.Auth.Mode = config.AuthAPIKey
 	cfg.Auth.AdminToken = adminToken
 	cfg.Auth.KBServiceToken = serviceToken
 	cfg.Auth.Delegation.KeyID = "k1"

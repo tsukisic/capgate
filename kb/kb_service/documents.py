@@ -293,14 +293,7 @@ class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
         tags = await validate_tags(metadata.tags, context)
         parent_id = metadata.parent_request_id
         await validate_parent_id(parent_id, context)
-        if auth.is_delegated:
-            consumer_id = auth.consumer_id
-        else:
-            consumer_id = (
-                metadata.consumer_id
-                if metadata.HasField("consumer_id")
-                else auth.consumer_id
-            )
+        consumer_id = auth.consumer_id
         if not consumer_id.strip() or "\0" in consumer_id:
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "invalid consumer ID")
         if not can_write_path(auth.acl.write, metadata.path):

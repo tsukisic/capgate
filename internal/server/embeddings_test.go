@@ -66,8 +66,8 @@ func TestEmbeddings(t *testing.T) {
 	slots := upstreamslots.New(cfg.Upstreams)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	router := New(log, func(context.Context) error { return nil })
-	clientAuth := Authenticate(identity.DefaultResolver{StaticToken: "door"})
-	serviceAuth := Authenticate(identity.DefaultResolver{StaticToken: "door", KBServiceToken: "kb-token"})
+	clientAuth := Authenticate(testStaticResolver{StaticToken: "door"})
+	serviceAuth := Authenticate(testStaticResolver{StaticToken: "door", KBServiceToken: "kb-token"})
 	NewV1(log, route.New(cfg), proxy.New(slots), accounting).Register(router.Group("/v1", serviceAuth))
 	RegisterAdmin(router.Group("/admin", clientAuth), admin.New(accounting, cfg, log))
 
@@ -136,23 +136,10 @@ func TestEmbeddings(t *testing.T) {
 	if err := accounting.Finish(parent, call.Outcome{Status: call.StatusSucceeded, EndedAt: parent.StartedAt.Add(time.Second)}, pricing.Snapshot{}); err != nil {
 		t.Fatal(err)
 	}
-	t.Run("service attribution", func(t *testing.T) {
-		var ids []string
-		for range 2 {
-			w := send("POST", "/v1/embeddings", embeddingBody, "kb-token", parent.ID)
-			if w.Code != 200 {
-				t.Fatalf("%d %s", w.Code, w.Body)
-			}
-			ids = append(ids, w.Header().Get("X-Request-Id"))
-		}
-		children := detail(parent.ID).Children
-		if len(children) != 2 {
-			t.Fatalf("children: %+v", children)
-		}
-		for i, child := range children {
-			if child.ID != ids[i] || child.Kind != "embedding" || child.CallerID != "svc:kb" || child.ProjectID != parentOwner.ProjectID || child.ConsumerID != parentOwner.ConsumerID || child.ParentRequestID == nil || *child.ParentRequestID != parent.ID {
-				t.Fatalf("child %d: %+v", i, child)
-			}
+	t.Run("service without delegation rejected", func(t *testing.T) {
+		w := send("POST", "/v1/embeddings", embeddingBody, "kb-token", parent.ID)
+		if w.Code != http.StatusUnauthorized || !strings.Contains(w.Body.String(), "invalid_delegation") {
+			t.Fatalf("undelgated service callback: %d %s", w.Code, w.Body)
 		}
 		if w := send("GET", "/admin/requests/"+parent.ID, "", "kb-token"); w.Code != 401 {
 			t.Fatalf("service token accessed admin: %d", w.Code)
@@ -164,11 +151,8 @@ func TestEmbeddings(t *testing.T) {
 		parents                 []string
 		code                    string
 	}{
-		{"missing parent", "embeddings", embeddingBody, "kb-token", nil, "invalid_parent_request"},
-		{"unknown parent", "embeddings", embeddingBody, "kb-token", []string{"missing"}, "invalid_parent_request"},
 		{"client sets parent", "embeddings", embeddingBody, "door", []string{parent.ID}, "invalid_parent_request"},
 		{"client sets empty parent", "embeddings", embeddingBody, "door", []string{""}, "invalid_parent_request"},
-		{"duplicate parent", "embeddings", embeddingBody, "kb-token", []string{parent.ID, parent.ID}, "invalid_parent_request"},
 		{"chat on embeddings", "embeddings", `{"model":"chat-default","input":"hello"}`, "door", nil, "capability_kind_mismatch"},
 		{"embedding on chat", "chat/completions", `{"model":"embed-default","messages":[{"role":"user","content":"hello"}]}`, "door", nil, "capability_kind_mismatch"},
 		{"embedding on responses", "responses", `{"model":"embed-default","input":"hello"}`, "door", nil, "capability_kind_mismatch"},

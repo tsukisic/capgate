@@ -69,7 +69,7 @@ func TestClientDelegationMetadataUnaryAndStream(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = client.Close() })
 
-	// Without delegation token (single_user compatibility): no x-delegation header sent.
+	// Without delegation token attached to ctx: no x-delegation header sent.
 	if _, err := client.Search(t.Context(), &pb.SearchRequest{Query: "q"}); err != nil {
 		t.Fatal(err)
 	}

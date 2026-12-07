@@ -14,34 +14,45 @@ import (
 	"github.com/tsukisic/capgate/internal/protocol"
 )
 
+func seedTestAuthEnv(t *testing.T) (ed25519.PrivateKey, string) {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privB64 := base64.StdEncoding.EncodeToString(priv)
+	t.Setenv("TEST_ADMIN_TOKEN", "management-only")
+	t.Setenv("TEST_DELEGATION_PRIV", privB64)
+	return priv, privB64
+}
+
+const testAuthYAML = `auth:
+  admin_token_env: TEST_ADMIN_TOKEN
+  delegation:
+    private_key_env: TEST_DELEGATION_PRIV
+    key_id: k1
+`
+
 func TestLoad(t *testing.T) {
+	priv, _ := seedTestAuthEnv(t)
 	file := filepath.Join(t.TempDir(), "config.yaml")
-	if err := os.WriteFile(file, []byte("listen: ':8080'\ndatabase:\n  url: postgres://file:5432/db\nauth:\n  static_token: file-token\nlifecycle:\n  max_request_duration: 20m\n"), 0600); err != nil {
+	if err := os.WriteFile(file, []byte("listen: ':8080'\ndatabase:\n  url: postgres://file:5432/db\n"+testAuthYAML+"lifecycle:\n  max_request_duration: 20m\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("CAPGATE_LISTEN", ":9090")
 	t.Setenv("CAPGATE_DATABASE_URL", "postgres://env:5432/db")
-	t.Setenv("CAPGATE_AUTH_STATIC_TOKEN", "local-test-token")
 	t.Setenv("CAPGATE_LIFECYCLE_MAX_REQUEST_DURATION", "1s")
 	t.Setenv("CAPGATE_LIFECYCLE_DRAIN_TIMEOUT", "1s")
 	cfg, err := Load(file)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Auth.Mode != AuthSingleUser || cfg.Listen != ":9090" || cfg.Database.URL != "postgres://env:5432/db" || cfg.Auth.StaticToken != "local-test-token" {
-		t.Fatalf("environment override missing")
+	if cfg.Listen != ":9090" || cfg.Database.URL != "postgres://env:5432/db" || cfg.Auth.AdminToken != "management-only" || !cfg.Auth.Delegation.PrivateKey.Equal(priv) {
+		t.Fatalf("environment override or auth loading missing: %+v", cfg.Auth)
 	}
 	if cfg.Lifecycle.MaxRequestDuration != 20*time.Minute || cfg.Lifecycle.DrainTimeout != 120*time.Second ||
 		cfg.Lifecycle.SweepGrace != 2*time.Minute || cfg.Lifecycle.AdmittingTimeout != 2*time.Minute {
 		t.Fatalf("lifecycle values: %+v", cfg.Lifecycle)
-	}
-	t.Setenv("CAPGATE_AUTH_STATIC_TOKEN", "")
-	cfg, err = Load(file)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.Auth.StaticToken != "" {
-		t.Fatal("empty CAPGATE_AUTH_STATIC_TOKEN did not override the file")
 	}
 	for _, tc := range []struct{ key, value, field string }{{"CAPGATE_DATABASE_URL", "", "database.url"}, {"CAPGATE_LISTEN", "bad", "listen"}} {
 		t.Run(tc.field, func(t *testing.T) {
@@ -90,25 +101,24 @@ func TestUpstreamProtocols(t *testing.T) {
 }
 
 func TestKBServiceToken(t *testing.T) {
+	seedTestAuthEnv(t)
 	file := filepath.Join(t.TempDir(), "config.yaml")
-	body := "listen: ':8080'\ndatabase:\n  url: postgres://localhost/db\nauth:\n  kb_service_token_env: TEST_KB_SERVICE_TOKEN\n"
+	body := "listen: ':8080'\ndatabase:\n  url: postgres://localhost/db\n" + testAuthYAML + "  kb_service_token_env: TEST_KB_SERVICE_TOKEN\n"
 	if err := os.WriteFile(file, []byte(body), 0600); err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct{ name, door, token, wantError string }{
-		{"empty", "door", "", "non-empty environment variable"},
-		{"same as door", "door", "door", "must differ"},
-		{"separate", "door", "service-only-token", ""},
-		{"development token with door", "door", "local-kb-development", "set KB_SERVICE_TOKEN"},
-		{"development token without door", "", "local-kb-development", ""},
+	for _, tc := range []struct{ name, token, wantField, wantError string }{
+		{"empty", "", "auth.kb_service_token_env", "non-empty environment variable"},
+		{"same as admin", "management-only", "auth.admin_token_env", "must differ"},
+		{"separate", "service-only-token", "", ""},
+		{"development token rejected", DevelopmentKBServiceToken, "auth.kb_service_token_env", "set KB_SERVICE_TOKEN"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("CAPGATE_AUTH_STATIC_TOKEN", tc.door)
 			t.Setenv("TEST_KB_SERVICE_TOKEN", tc.token)
 			cfg, err := Load(file)
 			if tc.wantError != "" {
-				if err == nil || !strings.Contains(err.Error(), "auth.kb_service_token_env") || !strings.Contains(err.Error(), tc.wantError) {
-					t.Fatalf("expected config error mentioning %q, got %v", tc.wantError, err)
+				if err == nil || !strings.Contains(err.Error(), tc.wantField) || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("expected config error mentioning %q & %q, got %v", tc.wantField, tc.wantError, err)
 				}
 				return
 			}
@@ -120,8 +130,9 @@ func TestKBServiceToken(t *testing.T) {
 }
 
 func TestKBAddress(t *testing.T) {
+	seedTestAuthEnv(t)
 	file := filepath.Join(t.TempDir(), "config.yaml")
-	body := "listen: ':8080'\ndatabase:\n  url: postgres://localhost/db\nkb:\n  address: localhost:50051\nauth:\n  kb_service_token_env: TEST_KB_SERVICE_TOKEN\n"
+	body := "listen: ':8080'\ndatabase:\n  url: postgres://localhost/db\nkb:\n  address: localhost:50051\n" + testAuthYAML + "  kb_service_token_env: TEST_KB_SERVICE_TOKEN\n"
 	if err := os.WriteFile(file, []byte(body), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -149,22 +160,8 @@ func TestKBAddress(t *testing.T) {
 	}
 }
 
-func TestComposeUsesDevelopmentKBServiceToken(t *testing.T) {
-	compose, err := os.ReadFile(filepath.Join("..", "..", "deploy", "docker-compose.yml"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	fallback := "${KB_SERVICE_TOKEN:-" + DevelopmentKBServiceToken + "}"
-	if got := strings.Count(string(compose), fallback); got != 2 {
-		t.Fatalf("deploy/docker-compose.yml should give kb and gateway the fallback %s, found %d", fallback, got)
-	}
-}
-
 func TestLoadAPIKeyAuth(t *testing.T) {
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	priv, privB64 := seedTestAuthEnv(t)
 	oldPub, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -175,28 +172,23 @@ func TestLoadAPIKeyAuth(t *testing.T) {
 	}
 
 	file := filepath.Join(t.TempDir(), "config.yaml")
-	body := "listen: ':8080'\ndatabase:\n  url: postgres://localhost/gw\nauth:\n  static_token: door\n  kb_service_token_env: TEST_SERVICE_TOKEN\n"
+	body := "listen: ':8080'\ndatabase:\n  url: postgres://localhost/gw\nauth:\n  kb_service_token_env: TEST_SERVICE_TOKEN\n"
 	if err := os.WriteFile(file, []byte(body), 0600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("TEST_SERVICE_TOKEN", "internal-only")
-	t.Setenv("TEST_ADMIN_TOKEN", "management-only")
-	t.Setenv("TEST_DELEGATION_PRIV", base64.StdEncoding.EncodeToString(priv))
 	t.Setenv("TEST_DELEGATION_OLD_PUBS", string(oldKeysJSON))
-	for _, tc := range []struct{ mode, env, kid, privEnv, oldEnv, want string }{
-		{"single_user", "UNSET_TEST_ADMIN_TOKEN", "", "", "", ""},
-		{"invalid", "", "", "", "", "auth.mode"},
-		{"api_key", "", "k1", "TEST_DELEGATION_PRIV", "", "auth.admin_token_env"},
-		{"api_key", "UNSET_TEST_ADMIN_TOKEN", "k1", "TEST_DELEGATION_PRIV", "", "auth.admin_token_env"},
-		{"api_key", "TEST_SERVICE_TOKEN", "k1", "TEST_DELEGATION_PRIV", "", "must differ"},
-		{"api_key", "TEST_ADMIN_TOKEN", "", "TEST_DELEGATION_PRIV", "", "auth.delegation.key_id"},
-		{"api_key", "TEST_ADMIN_TOKEN", "k1", "", "", "auth.delegation.private_key_env"},
-		{"api_key", "TEST_ADMIN_TOKEN", "k1", "UNSET_DELEGATION_PRIV", "", "auth.delegation.private_key_env"},
-		{"api_key", "TEST_ADMIN_TOKEN", "k1", "TEST_DELEGATION_PRIV", "", ""},
-		{"api_key", "TEST_ADMIN_TOKEN", "k1", "TEST_DELEGATION_PRIV", "TEST_DELEGATION_OLD_PUBS", ""},
+	for _, tc := range []struct{ env, kid, privEnv, oldEnv, want string }{
+		{"", "k1", "TEST_DELEGATION_PRIV", "", "auth.admin_token_env"},
+		{"UNSET_TEST_ADMIN_TOKEN", "k1", "TEST_DELEGATION_PRIV", "", "auth.admin_token_env"},
+		{"TEST_SERVICE_TOKEN", "k1", "TEST_DELEGATION_PRIV", "", "must differ"},
+		{"TEST_ADMIN_TOKEN", "", "TEST_DELEGATION_PRIV", "", "auth.delegation.key_id"},
+		{"TEST_ADMIN_TOKEN", "k1", "", "", "auth.delegation.private_key_env"},
+		{"TEST_ADMIN_TOKEN", "k1", "UNSET_DELEGATION_PRIV", "", "auth.delegation.private_key_env"},
+		{"TEST_ADMIN_TOKEN", "k1", "TEST_DELEGATION_PRIV", "", ""},
+		{"TEST_ADMIN_TOKEN", "k1", "TEST_DELEGATION_PRIV", "TEST_DELEGATION_OLD_PUBS", ""},
 	} {
-		t.Run(tc.mode+"/"+tc.env+"/"+tc.kid+"/"+tc.privEnv, func(t *testing.T) {
-			t.Setenv("CAPGATE_AUTH_MODE", tc.mode)
+		t.Run(tc.env+"/"+tc.kid+"/"+tc.privEnv, func(t *testing.T) {
 			t.Setenv("CAPGATE_AUTH_ADMIN_TOKEN_ENV", tc.env)
 			t.Setenv("CAPGATE_AUTH_DELEGATION_KEY_ID", tc.kid)
 			t.Setenv("CAPGATE_AUTH_DELEGATION_PRIVATE_KEY_ENV", tc.privEnv)
@@ -208,18 +200,15 @@ func TestLoadAPIKeyAuth(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || cfg.Auth.Mode != tc.mode ||
-				(tc.mode == AuthAPIKey && (cfg.Auth.AdminToken != "management-only" || !cfg.Auth.Delegation.PrivateKey.Equal(priv) || cfg.Auth.Delegation.KeyID != "k1")) ||
-				(tc.mode == AuthSingleUser && (cfg.Auth.AdminToken != "" || cfg.Auth.StaticToken != "door" || cfg.Auth.Delegation.PrivateKey != nil)) {
-				t.Fatalf("could not load %s auth: %v", tc.mode, err)
+			if err != nil || cfg.Auth.AdminToken != "management-only" || !cfg.Auth.Delegation.PrivateKey.Equal(priv) || cfg.Auth.Delegation.KeyID != "k1" {
+				t.Fatalf("could not load multi-tenant auth: %v", err)
 			}
 			if tc.oldEnv != "" && !cfg.Auth.Delegation.OldPublicKeys["k0"].Equal(oldPub) {
 				t.Fatalf("old public keys not loaded: %+v", cfg.Auth.Delegation.OldPublicKeys)
 			}
 		})
 	}
-	t.Run("api_key rejects development KB service token", func(t *testing.T) {
-		t.Setenv("CAPGATE_AUTH_MODE", AuthAPIKey)
+	t.Run("rejects development KB service token", func(t *testing.T) {
 		t.Setenv("CAPGATE_AUTH_ADMIN_TOKEN_ENV", "TEST_ADMIN_TOKEN")
 		t.Setenv("CAPGATE_AUTH_DELEGATION_KEY_ID", "k1")
 		t.Setenv("CAPGATE_AUTH_DELEGATION_PRIVATE_KEY_ENV", "TEST_DELEGATION_PRIV")
@@ -228,9 +217,8 @@ func TestLoadAPIKeyAuth(t *testing.T) {
 			t.Fatalf("expected development KB service token rejection, got %v", err)
 		}
 	})
-	t.Run("api_key rejects invalid delegation key without leaking secret", func(t *testing.T) {
+	t.Run("rejects invalid delegation key without leaking secret", func(t *testing.T) {
 		const fakeSecret = "super-secret-invalid-key-material"
-		t.Setenv("CAPGATE_AUTH_MODE", AuthAPIKey)
 		t.Setenv("CAPGATE_AUTH_ADMIN_TOKEN_ENV", "TEST_ADMIN_TOKEN")
 		t.Setenv("CAPGATE_AUTH_DELEGATION_KEY_ID", "k1")
 		t.Setenv("CAPGATE_AUTH_DELEGATION_PRIVATE_KEY_ENV", "TEST_BAD_DELEGATION_PRIV")
@@ -240,9 +228,8 @@ func TestLoadAPIKeyAuth(t *testing.T) {
 			t.Fatalf("unexpected delegation key error: %v", err)
 		}
 	})
-	t.Run("api_key rejects colliding old kid", func(t *testing.T) {
+	t.Run("rejects colliding old kid", func(t *testing.T) {
 		colliding, _ := json.Marshal(map[string]string{"k1": base64.StdEncoding.EncodeToString(oldPub)})
-		t.Setenv("CAPGATE_AUTH_MODE", AuthAPIKey)
 		t.Setenv("CAPGATE_AUTH_ADMIN_TOKEN_ENV", "TEST_ADMIN_TOKEN")
 		t.Setenv("CAPGATE_AUTH_DELEGATION_KEY_ID", "k1")
 		t.Setenv("CAPGATE_AUTH_DELEGATION_PRIVATE_KEY_ENV", "TEST_DELEGATION_PRIV")
@@ -252,17 +239,20 @@ func TestLoadAPIKeyAuth(t *testing.T) {
 			t.Fatalf("expected duplicate kid rejection, got %v", err)
 		}
 	})
-	t.Run("example config starts in single_user without delegation keys", func(t *testing.T) {
-		t.Setenv("CAPGATE_KB_SERVICE_TOKEN", DevelopmentKBServiceToken)
+	t.Run("example config loads with multi-tenant secrets", func(t *testing.T) {
+		t.Setenv("CAPGATE_ADMIN_TOKEN", "example-admin-secret")
+		t.Setenv("CAPGATE_KB_SERVICE_TOKEN", "example-kb-secret")
+		t.Setenv("CAPGATE_DELEGATION_PRIVATE_KEY", privB64)
 		cfg, err := Load(filepath.Join("..", "..", "config.example.yaml"))
-		if err != nil || cfg.Auth.Mode != AuthSingleUser {
+		if err != nil || cfg.Auth.AdminToken != "example-admin-secret" || cfg.Auth.Delegation.KeyID != "k1" {
 			t.Fatalf("example config failed to load: %+v, %v", cfg.Auth, err)
 		}
 	})
 }
 
 func TestLifecycleSweepGraceAndAdmittingTimeout(t *testing.T) {
-	const base = "listen: ':8080'\ndatabase:\n  url: postgres://localhost/db\nlifecycle:\n"
+	seedTestAuthEnv(t)
+	const base = "listen: ':8080'\ndatabase:\n  url: postgres://localhost/db\n" + testAuthYAML + "lifecycle:\n"
 	for _, tc := range []struct {
 		name, extra, wantErr string
 		wantGrace            time.Duration
@@ -301,11 +291,12 @@ func TestLifecycleSweepGraceAndAdmittingTimeout(t *testing.T) {
 }
 
 func TestLoadCapabilityPrice(t *testing.T) {
+	seedTestAuthEnv(t)
 	const configPrefix = `
 listen: ":8080"
 database:
   url: postgres://localhost/db
-upstreams:
+` + testAuthYAML + `upstreams:
   - {id: up, base_url: "http://localhost/v1", protocol: rerank, max_concurrency: 1}
 capabilities:
   - name: rank
@@ -366,7 +357,8 @@ capabilities:
 }
 
 func TestRedisConfigValidationAndEnv(t *testing.T) {
-	const base = "listen: ':8080'\ndatabase:\n  url: postgres://localhost/db\n"
+	seedTestAuthEnv(t)
+	const base = "listen: ':8080'\ndatabase:\n  url: postgres://localhost/db\n" + testAuthYAML
 
 	t.Run("defaults when omitted", func(t *testing.T) {
 		file := filepath.Join(t.TempDir(), "config.yaml")
@@ -442,7 +434,8 @@ func TestRedisConfigValidationAndEnv(t *testing.T) {
 }
 
 func TestSettlementKafkaWorkerConfigValidationAndEnv(t *testing.T) {
-	const base = "listen: ':8080'\ndatabase:\n  url: postgres://localhost/db\n"
+	seedTestAuthEnv(t)
+	const base = "listen: ':8080'\ndatabase:\n  url: postgres://localhost/db\n" + testAuthYAML
 
 	t.Run("defaults when omitted", func(t *testing.T) {
 		file := filepath.Join(t.TempDir(), "config.yaml")

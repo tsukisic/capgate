@@ -144,7 +144,6 @@ func TestDualInstanceEntitlementBroadcastUnderOneSecond(t *testing.T) {
 			{Name: "free-chat", Kind: config.CapabilityChat, Candidates: []config.Candidate{{Upstream: "up-chat", Model: "m"}}},
 		},
 	}
-	cfg.Auth.Mode = config.AuthAPIKey
 	cfg.Auth.AdminToken = adminToken
 	cfg.Auth.KBServiceToken = serviceToken
 	cfg.Auth.Delegation.KeyID = "k1"

@@ -21,8 +21,6 @@ from kb_service.auth import (
     ACL_DENY_ALL,
     ACL_EXPLICIT,
     ACL_UNRESTRICTED,
-    AUTH_MODE_API_KEY,
-    AUTH_MODE_SINGLE_USER,
     DELEGATION_METADATA_KEY,
     DelegationVerifier,
     InvalidDelegationToken,
@@ -188,13 +186,7 @@ def test_public_key_parsing_and_settings_validation(monkeypatch):
     monkeypatch.setenv("KB_SERVICE_TOKEN", "svc-token")
     monkeypatch.setenv("KB_STORAGE_DIR", "/tmp")
     monkeypatch.setenv("KB_GATEWAY_URL", "http://127.0.0.1:8080")
-    monkeypatch.delenv("KB_AUTH_MODE", raising=False)
     monkeypatch.delenv("KB_DELEGATION_PUBLIC_KEYS", raising=False)
-    default_settings = Settings.from_env()
-    assert default_settings.auth_mode == AUTH_MODE_SINGLE_USER
-    assert default_settings.delegation_public_keys == {}
-
-    monkeypatch.setenv("KB_AUTH_MODE", AUTH_MODE_API_KEY)
     with pytest.raises(SystemExit):
         Settings.from_env()
 
@@ -204,12 +196,7 @@ def test_public_key_parsing_and_settings_validation(monkeypatch):
 
     monkeypatch.setenv("KB_DELEGATION_PUBLIC_KEYS", json.dumps({"k1": pem_text}))
     api_settings = Settings.from_env()
-    assert api_settings.auth_mode == AUTH_MODE_API_KEY
     assert set(api_settings.delegation_public_keys) == {"k1"}
-
-    monkeypatch.setenv("KB_AUTH_MODE", "invalid_mode")
-    with pytest.raises(SystemExit):
-        Settings.from_env()
 
 
 def test_delegation_verifier_strict_checks_and_rotation():
@@ -362,7 +349,6 @@ async def api_key_env(settings, gateway):
     cur_priv, cur_pub = generate_ed25519()
     api_settings = replace(
         settings,
-        auth_mode=AUTH_MODE_API_KEY,
         delegation_public_keys={"k1": cur_pub, "k0": old_pub},
     )
     server = create_server(api_settings)

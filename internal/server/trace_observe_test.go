@@ -449,7 +449,6 @@ func TestMCPJobStatusACL(t *testing.T) {
 	log := slog.New(slog.DiscardHandler)
 	knowledge, _ := mountKnowledgeServer(t, jointKnowledge{})
 	cfg := config.Config{}
-	cfg.Auth.Mode = config.AuthAPIKey
 	cfg.Auth.AdminToken = adminToken
 	cfg.Auth.KBServiceToken = serviceToken
 	cfg.Auth.Delegation.KeyID = "k1"
@@ -568,78 +567,4 @@ func TestMCPJobStatusACL(t *testing.T) {
 		t.Fatalf("beta trace: %s", body)
 	}
 	trace("/admin/traces/shared-trace?project_id=alpha&project_id=beta", http.StatusBadRequest)
-}
-
-func TestSingleUserServiceCallbackInheritsParentTraceID(t *testing.T) {
-	db := pgtest.Open(t)
-	accounting := ledger.New(db)
-	log := slog.New(slog.DiscardHandler)
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/embeddings":
-			_, _ = w.Write([]byte(`{"object":"list","model":"BAAI/bge-m3","data":[{"index":0,"embedding":[1,0]}],"usage":{"prompt_tokens":10,"total_tokens":10}}`))
-		case "/rerank":
-			_, _ = w.Write([]byte(`{"model":"BAAI/bge-reranker-v2-m3","results":[{"index":0,"relevance_score":0.9}]}`))
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	t.Cleanup(upstream.Close)
-
-	cfg := config.Config{
-		Upstreams: []config.Upstream{
-			{ID: "bge", BaseURL: upstream.URL, Protocol: protocol.ProtocolEmbedding, MaxConcurrency: 2},
-			{ID: "bge-rerank", BaseURL: upstream.URL, Protocol: protocol.ProtocolRerank, MaxConcurrency: 2},
-		},
-		Capabilities: []config.Capability{
-			{
-				Name: "embed-default", Kind: config.CapabilityEmbedding,
-				Price:      &config.PriceConfig{Currency: "CNY", InputPerMTok: new(int64(1_000_000))},
-				Candidates: []config.Candidate{{Upstream: "bge", Model: "BAAI/bge-m3"}},
-			},
-			{
-				Name: "rerank-default", Kind: config.CapabilityRerank,
-				Price:      &config.PriceConfig{Currency: "CNY", PerCall: new(int64(250))},
-				Candidates: []config.Candidate{{Upstream: "bge-rerank", Model: "BAAI/bge-reranker-v2-m3"}},
-			},
-		},
-	}
-	cfg.Auth.Mode = config.AuthSingleUser
-	cfg.Auth.KBServiceToken = "kb-svc-secret"
-	router := New(log, nil)
-	RegisterRoutes(router, cfg, db, nil, accounting, log)
-
-	parent := call.Call{ID: "parent-tool-req", Capability: "search_knowledge", StartedAt: time.Now()}
-	if err := accounting.StartTool(t.Context(), parent, identity.Principal{
-		ProjectID: "default", ConsumerID: "me", CallerID: "me", Kind: identity.KindClient,
-	}, "test-client", "trace-single-subcall"); err != nil {
-		t.Fatal(err)
-	}
-	if err := accounting.FinishWithoutAttempts(parent, call.RequestOK, time.Now()); err != nil {
-		t.Fatal(err)
-	}
-
-	callSub := func(path, body string) {
-		t.Helper()
-		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
-		req.Header.Set("Authorization", "Bearer kb-svc-secret")
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Parent-Request-Id", parent.ID)
-		serveKB(t, router, req, http.StatusOK)
-	}
-	callSub("/v1/embeddings", `{"model":"embed-default","input":["hello"]}`)
-	callSub("/v1/rerank", `{"model":"rerank-default","query":"hello","documents":["doc"]}`)
-
-	w := serveKB(t, router, httptest.NewRequest(http.MethodGet, "/admin/traces/trace-single-subcall", nil), http.StatusOK)
-	var detail observe.TraceDetail
-	if err := json.Unmarshal(w.Body.Bytes(), &detail); err != nil {
-		t.Fatal(err)
-	}
-	if len(detail.Requests) != 3 {
-		t.Fatalf("requests = %d, want 3 (parent + embedding + rerank): %s", len(detail.Requests), w.Body)
-	}
-	if detail.Cost.RetrievalSubcallCost != 260 || detail.Cost.TotalCost != 260 {
-		t.Fatalf("cost = %+v, want retrieval_subcall_cost=260", detail.Cost)
-	}
 }

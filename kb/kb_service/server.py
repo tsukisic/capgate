@@ -7,9 +7,7 @@ from grpc_health.v1 import health_pb2, health_pb2_grpc
 from knowledge.v1 import knowledge_pb2, knowledge_pb2_grpc
 
 from .auth import (
-    AUTH_MODE_API_KEY,
     DELEGATION_METADATA_KEY,
-    SINGLE_USER_AUTH,
     AuthContext,
     DelegationVerifier,
     InvalidDelegationToken,
@@ -85,11 +83,9 @@ class ServiceTokenInterceptor(grpc.aio.ServerInterceptor):
         self,
         token: str,
         *,
-        auth_mode: str = "single_user",
-        verifier: DelegationVerifier | None = None,
+        verifier: DelegationVerifier,
     ):
         self.expected = authorization(token).encode("ascii")
-        self.auth_mode = auth_mode
         self.verifier = verifier
 
     async def intercept_service(self, continuation, call):
@@ -117,14 +113,7 @@ class ServiceTokenInterceptor(grpc.aio.ServerInterceptor):
             for key, value in call.invocation_metadata
             if key == DELEGATION_METADATA_KEY
         ]
-        if self.auth_mode != AUTH_MODE_API_KEY and not delegations:
-            return _bind_auth_handler(handler, SINGLE_USER_AUTH)
-
-        if (
-            self.verifier is None
-            or len(delegations) != 1
-            or not isinstance(delegations[0], str)
-        ):
+        if len(delegations) != 1 or not isinstance(delegations[0], str):
             return _reject_handler(
                 handler, grpc.StatusCode.UNAUTHENTICATED, "invalid delegation token"
             )
@@ -162,16 +151,11 @@ class Health(health_pb2_grpc.HealthServicer):
 
 def create_server(settings: Settings) -> grpc.aio.Server:
     settings.validate_auth()
-    verifier = (
-        DelegationVerifier(settings.delegation_public_keys)
-        if settings.delegation_public_keys
-        else None
-    )
+    verifier = DelegationVerifier(settings.delegation_public_keys)
     server = grpc.aio.server(
         interceptors=[
             ServiceTokenInterceptor(
                 settings.service_token,
-                auth_mode=settings.auth_mode,
                 verifier=verifier,
             )
         ]

@@ -22,7 +22,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/tsukisic/capgate/internal/call"
 	pb "github.com/tsukisic/capgate/internal/gen/knowledge/v1"
-	"github.com/tsukisic/capgate/internal/identity"
 	"github.com/tsukisic/capgate/internal/ledger"
 	"github.com/tsukisic/capgate/internal/pg/pgtest"
 	"github.com/tsukisic/capgate/internal/tools/kb"
@@ -277,7 +276,7 @@ func TestKBDisabled(t *testing.T) {
 func kbTestRouter(client *kb.Client, accounting *ledger.Ledger) *gin.Engine {
 	log := slog.New(slog.DiscardHandler)
 	router := New(log, func(context.Context) error { return nil })
-	RegisterKB(router.Group("/api/kb", Authenticate(identity.DefaultResolver{StaticToken: "door"})), client, accounting, log)
+	RegisterKB(router.Group("/api/kb", Authenticate(testStaticResolver{StaticToken: "door"})), client, accounting, log)
 	return router
 }
 

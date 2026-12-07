@@ -71,7 +71,7 @@ func run(log *slog.Logger) error {
 		keyCache *identity.APIKeyCache
 		entCache *entitlement.Cache
 	)
-	if cfg.Auth.Mode == config.AuthAPIKey && rdb != nil {
+	if rdb != nil {
 		redisCfg := cfg.Redis.WithDefaults()
 		wmTTL := entitlement.WatermarkTTL(redisCfg.EntitlementL2TTL, redisCfg.NegativeKeyTTL, redisCfg.PGFallbackTimeout)
 		keyCache = identity.NewAPIKeyCache(db, rdb, identity.KeyCacheConfig{

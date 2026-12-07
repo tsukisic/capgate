@@ -25,21 +25,6 @@ type Principal struct {
 type Resolver interface {
 	Resolve(*http.Request) (Principal, bool)
 }
-type DefaultResolver struct {
-	StaticToken    string
-	KBServiceToken string
-}
-
-func (d DefaultResolver) Resolve(r *http.Request) (Principal, bool) {
-	actual := sha256.Sum256([]byte(r.Header.Get("Authorization")))
-	if d.KBServiceToken != "" && matchesToken(actual, d.KBServiceToken) {
-		return Principal{CallerID: KBCallerID, Kind: KindService}, true
-	}
-	if d.StaticToken != "" && !matchesToken(actual, d.StaticToken) {
-		return Principal{}, false
-	}
-	return Principal{ProjectID: "default", ConsumerID: "me", Kind: KindClient}, true
-}
 
 // MatchesBearer checks an explicitly configured credential. Empty credentials never match.
 func MatchesBearer(r *http.Request, token string) bool {

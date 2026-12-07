@@ -15,9 +15,6 @@ ISSUER = "capgate"
 AUDIENCE_KB = "svc:kb"
 DELEGATION_METADATA_KEY = "x-delegation"
 
-AUTH_MODE_SINGLE_USER = "single_user"
-AUTH_MODE_API_KEY = "api_key"
-
 ACL_UNRESTRICTED = "unrestricted"
 ACL_EXPLICIT = "explicit"
 ACL_DENY_ALL = "deny_all"
@@ -75,30 +72,23 @@ class AuthContext:
         return self.raw_token is not None
 
 
-SINGLE_USER_AUTH = AuthContext(
-    project_id="default",
-    consumer_id="me",
-    acl=ACL(
-        read=ReadACL(mode=ACL_UNRESTRICTED),
-        write=WriteACL(mode=ACL_UNRESTRICTED),
-    ),
-    raw_token=None,
-)
-
-_CURRENT_AUTH: ContextVar[AuthContext] = ContextVar(
-    "kb_current_auth", default=SINGLE_USER_AUTH
+_CURRENT_AUTH: ContextVar[AuthContext | None] = ContextVar(
+    "kb_current_auth", default=None
 )
 
 
 def current_auth() -> AuthContext:
-    return _CURRENT_AUTH.get()
+    auth = _CURRENT_AUTH.get()
+    if auth is None:
+        raise RuntimeError("missing delegated auth context")
+    return auth
 
 
-def set_current_auth(auth: AuthContext) -> Token[AuthContext]:
+def set_current_auth(auth: AuthContext) -> Token[AuthContext | None]:
     return _CURRENT_AUTH.set(auth)
 
 
-def reset_current_auth(token: Token[AuthContext]) -> None:
+def reset_current_auth(token: Token[AuthContext | None]) -> None:
     _CURRENT_AUTH.reset(token)
 
 

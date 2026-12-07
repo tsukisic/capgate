@@ -172,11 +172,6 @@ func mountKnowledgeServer(t *testing.T, srv pb.KnowledgeServer) (*kb.Client, *at
 	return client, &calls
 }
 
-func mountKnowledgeCounter(t *testing.T) (*kb.Client, *atomic.Int32) {
-	t.Helper()
-	return mountKnowledgeServer(t, testKnowledge{})
-}
-
 func decodeTenantResponse[T any](t *testing.T, w *httptest.ResponseRecorder) T {
 	t.Helper()
 	var response T
@@ -217,7 +212,7 @@ func TestAPIKeyRoutes(t *testing.T) {
 			{Name: "other-embed", Kind: "embedding"},
 		},
 	}
-	cfg.Auth.Mode, cfg.Auth.AdminToken, cfg.Auth.KBServiceToken = config.AuthAPIKey, adminToken, serviceToken
+	cfg.Auth.AdminToken, cfg.Auth.KBServiceToken = adminToken, serviceToken
 	cfg.Auth.Delegation.KeyID = "k1"
 	cfg.Auth.Delegation.PrivateKey = priv
 	log := slog.New(slog.DiscardHandler)
@@ -459,33 +454,5 @@ func TestAPIKeyRoutes(t *testing.T) {
 	err = db.Raw(`SELECT version FROM capgate.consumers WHERE id = 'alice'`).Row().Scan(&version)
 	if err != nil || version != 5 {
 		t.Fatalf("disable version = %d, %v", version, err)
-	}
-}
-
-func TestSingleUserRouteRegistration(t *testing.T) {
-	db := pgtest.Open(t)
-	knowledge, knowledgeCalls := mountKnowledgeCounter(t)
-	cfg := config.Config{}
-	cfg.Auth.StaticToken = "door"
-	cfg.Auth.KBServiceToken = "internal-only"
-	log := slog.New(slog.DiscardHandler)
-	router := New(log, nil)
-	RegisterRoutes(router, cfg, db, knowledge, ledger.New(db), log)
-
-	for _, path := range []string{"/admin/requests", "/api/kb/documents?prefix=empty/", "/v1/models"} {
-		req := httptest.NewRequest("GET", path, nil)
-		serveKB(t, router, req, 401)
-		req.Header.Set("Authorization", "Bearer door")
-		serveKB(t, router, req, 200)
-	}
-	req := mcpPost(t.Context(), "/mcp", "2025-11-25", `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
-	w := serveKB(t, router, req, 200)
-	list := decodeTenantResponse[struct{ Result mcp.ListToolsResult }](t, w)
-	// single_user mode lists every built-in tool, including the v1.3 job lookup.
-	if n := len(list.Result.Tools); n != 6 {
-		t.Fatalf("single_user MCP tool count = %d, want 6", n)
-	}
-	if n := knowledgeCalls.Load(); n != 1 {
-		t.Fatalf("single_user KB calls = %d, want 1", n)
 	}
 }

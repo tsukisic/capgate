@@ -51,7 +51,7 @@ func TestReadAPI(t *testing.T) {
 	var logs bytes.Buffer
 	log := slog.New(slog.NewJSONHandler(&logs, nil))
 	r := New(log, func(context.Context) error { return nil })
-	RegisterAdmin(r.Group("/admin", Authenticate(identity.DefaultResolver{StaticToken: "door"})), admin.New(l, cfg, log))
+	RegisterAdmin(r.Group("/admin", Authenticate(testStaticResolver{StaticToken: "door"})), admin.New(l, cfg, log))
 	get := func(path, token string, want int) []byte {
 		t.Helper()
 		req := httptest.NewRequest("GET", "/admin/"+path, nil)

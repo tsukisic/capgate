@@ -30,13 +30,11 @@ services:
       dockerfile: deploy/kb.Dockerfile
     environment:
       KB_DATABASE_URL: postgres://capgate:capgate@postgres:5432/capgate?sslmode=disable
-      # 开发默认值与 internal/config 的 DevelopmentKBServiceToken 一致；设置门锁时必须改用自己的令牌。
-      KB_SERVICE_TOKEN: ${KB_SERVICE_TOKEN:-local-kb-development}
+      KB_SERVICE_TOKEN: ${KB_SERVICE_TOKEN:?set KB_SERVICE_TOKEN (run scripts/dev-env.sh)}
       KB_STORAGE_DIR: /data
       KB_GATEWAY_URL: http://capgate:8080
       KB_LISTEN: 0.0.0.0:50051
-      KB_AUTH_MODE: ${KB_AUTH_MODE:-single_user}
-      KB_DELEGATION_PUBLIC_KEYS: ${KB_DELEGATION_PUBLIC_KEYS:-}
+      KB_DELEGATION_PUBLIC_KEYS: ${KB_DELEGATION_PUBLIC_KEYS:?set KB_DELEGATION_PUBLIC_KEYS (run scripts/dev-env.sh)}
     volumes:
       - kbdata:/data
     depends_on:
@@ -61,7 +59,10 @@ services:
       CAPGATE_DATABASE_URL: postgres://capgate:capgate@postgres:5432/capgate?sslmode=disable
       GIN_MODE: release
       CAPGATE_KB_ADDRESS: ${CAPGATE_KB_ADDRESS-kb:50051}
-      CAPGATE_KB_SERVICE_TOKEN: ${KB_SERVICE_TOKEN:-local-kb-development}
+      CAPGATE_KB_SERVICE_TOKEN: ${KB_SERVICE_TOKEN:?set KB_SERVICE_TOKEN}
+      CAPGATE_ADMIN_TOKEN: ${CAPGATE_ADMIN_TOKEN:?set CAPGATE_ADMIN_TOKEN}
+      CAPGATE_DELEGATION_PRIVATE_KEY: ${CAPGATE_DELEGATION_PRIVATE_KEY:?set CAPGATE_DELEGATION_PRIVATE_KEY}
+      CAPGATE_DELEGATION_OLD_PUBLIC_KEYS: ${CAPGATE_DELEGATION_OLD_PUBLIC_KEYS:-}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:

@@ -5,7 +5,7 @@ from pathlib import Path
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-from .auth import AUTH_MODE_API_KEY, AUTH_MODE_SINGLE_USER, parse_public_key_map
+from .auth import parse_public_key_map
 
 DEFAULT_CLEANUP_RETENTION_SECONDS = 7 * 24 * 60 * 60
 DEFAULT_CLEANUP_INTERVAL_SECONDS = 60 * 60
@@ -74,13 +74,6 @@ def boolean_env(name: str, default: bool) -> bool:
     raise SystemExit(f"{name} must be true or false")
 
 
-def parse_auth_mode(raw: str) -> str:
-    mode = raw.strip() or AUTH_MODE_SINGLE_USER
-    if mode not in (AUTH_MODE_SINGLE_USER, AUTH_MODE_API_KEY):
-        raise ValueError("KB_AUTH_MODE must be single_user or api_key")
-    return mode
-
-
 @dataclass(frozen=True)
 class Settings:
     database_url: str
@@ -91,7 +84,6 @@ class Settings:
     cleanup_retention_seconds: int = DEFAULT_CLEANUP_RETENTION_SECONDS
     cleanup_interval_seconds: int = DEFAULT_CLEANUP_INTERVAL_SECONDS
     search_max_chars: int = DEFAULT_SEARCH_MAX_CHARS
-    auth_mode: str = AUTH_MODE_SINGLE_USER
     delegation_public_keys: dict[str, Ed25519PublicKey] = field(default_factory=dict)
     # Reranking is best effort; a missing gateway capability only degrades the
     # order of the fused candidates and never fails the search.
@@ -99,11 +91,9 @@ class Settings:
     rerank_enabled: bool = True
 
     def validate_auth(self) -> None:
-        if self.auth_mode not in (AUTH_MODE_SINGLE_USER, AUTH_MODE_API_KEY):
-            raise ValueError("KB_AUTH_MODE must be single_user or api_key")
-        if self.auth_mode == AUTH_MODE_API_KEY and not self.delegation_public_keys:
+        if not self.delegation_public_keys:
             raise ValueError(
-                "KB_DELEGATION_PUBLIC_KEYS must contain at least one Ed25519 public key in api_key mode"
+                "KB_DELEGATION_PUBLIC_KEYS must contain at least one Ed25519 public key"
             )
         for kid, key in self.delegation_public_keys.items():
             if not isinstance(kid, str) or not kid or kid.strip() != kid:
@@ -116,7 +106,6 @@ class Settings:
     @classmethod
     def from_env(cls) -> "Settings":
         try:
-            auth_mode = parse_auth_mode(os.getenv("KB_AUTH_MODE", ""))
             raw_keys = os.getenv("KB_DELEGATION_PUBLIC_KEYS", "")
             public_keys = parse_public_key_map(raw_keys) if raw_keys.strip() else {}
             settings = cls(
@@ -134,7 +123,6 @@ class Settings:
                 search_max_chars=positive_integer(
                     "KB_SEARCH_MAX_CHARS", DEFAULT_SEARCH_MAX_CHARS, 200_000
                 ),
-                auth_mode=auth_mode,
                 delegation_public_keys=public_keys,
                 rerank_model=os.getenv("KB_RERANK_MODEL", "").strip()
                 or DEFAULT_RERANK_MODEL,
