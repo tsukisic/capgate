@@ -105,7 +105,8 @@ VALID_CANDIDATES = """
 
 LOAD_CHUNKS = """
     SELECT c.id, v.id AS version_id, v.seq AS version_seq, d.path, c.ord,
-           c.heading_path, c.text, c.page_start, c.page_end, c.overlap_chars
+           c.heading_path, c.text, c.page_start, c.page_end,
+           COALESCE(c.overlap_chars, 0) AS overlap_chars
     FROM kb.chunks AS hit
     JOIN kb.chunks AS c ON c.version_id = hit.version_id
          AND c.ord BETWEEN hit.ord - 1 AND hit.ord + 1
@@ -143,10 +144,6 @@ GREP_MATCHES = f"""
 """
 
 
-class OverlapUnavailable(Exception):
-    pass
-
-
 @dataclass(frozen=True)
 class Chunk:
     id: int
@@ -158,7 +155,7 @@ class Chunk:
     text: str
     page_start: int | None
     page_end: int | None
-    overlap_chars: int | None
+    overlap_chars: int
 
     @property
     def key(self) -> tuple[str, int]:
@@ -279,8 +276,6 @@ async def load(db, scope, read_acl, recall, order, scores, top_k, budget, deadli
     cursor = db.cursor(row_factory=class_row(Chunk))
     await cursor.execute(LOAD_CHUNKS, (hit_ids,))
     chunks = {chunk.key: chunk async for chunk in cursor}
-    if any(chunk.overlap_chars is None for chunk in chunks.values()):
-        raise OverlapUnavailable
     candidate_ids = {candidate.id for candidate in recall.candidates}
     hits = {chunk.id: chunk for chunk in chunks.values() if chunk.id in candidate_ids}
     ordered_hits = [hits[chunk_id] for chunk_id in hit_ids if chunk_id in hits]
@@ -410,18 +405,16 @@ async def grep(db, scope, read_acl, pattern, literal, deadline):
     # literal can straddle a boundary even though neither chunk contains it.
     grep_sources_sql = sql.SQL(
         """
-        SELECT v.path, v.seq, source.text, source.ordinals, source.widths, source.legacy
+        SELECT v.path, v.seq, source.text, source.ordinals, source.widths
         FROM ({visible}) AS v
         CROSS JOIN LATERAL (
-            SELECT string_agg(substring(c.text FROM c.overlap_chars + 1), '' ORDER BY c.ord) AS text,
+            SELECT string_agg(substring(c.text FROM COALESCE(c.overlap_chars, 0) + 1), '' ORDER BY c.ord) AS text,
                    array_agg(c.ord ORDER BY c.ord) AS ordinals,
-                   array_agg(length(c.text) - c.overlap_chars ORDER BY c.ord) AS widths,
-                   bool_or(c.overlap_chars IS NULL) AS legacy
+                   array_agg(length(c.text) - COALESCE(c.overlap_chars, 0) ORDER BY c.ord) AS widths
             FROM kb.chunks AS c
             WHERE c.version_id = v.id
         ) AS source
-        WHERE source.legacy
-           OR (source.text IS NOT NULL AND (NOT %(literal)s OR source.text ~* %(pattern)s))
+        WHERE source.text IS NOT NULL AND (NOT %(literal)s OR source.text ~* %(pattern)s)
         ORDER BY v.path
         """
     ).format(visible=visible_sql)
@@ -439,9 +432,7 @@ async def grep(db, scope, read_acl, pattern, literal, deadline):
             row = await sources.fetchone()
             if row is None:
                 break
-            path, seq, text, ordinals, widths, legacy = row
-            if legacy:
-                raise OverlapUnavailable
+            path, seq, text, ordinals, widths = row
 
             await set_statement_timeout(db, deadline)
             matches = await db.execute(

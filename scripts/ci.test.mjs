@@ -8,10 +8,10 @@ import { scope, accepts, checkMigrations } from './ci.mjs';
 
 test('文档跳过 Go；相关作业失败、取消、意外跳过均拒绝', () => {
   const docs = scope(['README.md', 'docs/DESIGN.md']);
-  assert.deepEqual(docs, { go: false, web: false, kb: false, proto: false, migrations: false, secrets: true });
-  assert.equal(accepts(docs, { scope: 'success', go: 'skipped', web: 'skipped', kb: 'skipped', proto: 'skipped', migrations: 'skipped', secrets: 'success' }), true);
+  assert.deepEqual(docs, { go: false, kb: false, proto: false, migrations: false, secrets: true });
+  assert.equal(accepts(docs, { scope: 'success', go: 'skipped', kb: 'skipped', proto: 'skipped', migrations: 'skipped', secrets: 'success' }), true);
   const required = scope(['internal/server/server.go', 'migrations/00002_next.sql']);
-  const success = { scope: 'success', go: 'success', web: 'skipped', kb: 'skipped', proto: 'skipped', migrations: 'success', secrets: 'success' };
+  const success = { scope: 'success', go: 'success', kb: 'skipped', proto: 'skipped', migrations: 'success', secrets: 'success' };
   assert.equal(accepts(required, success), true);
   for (const job of Object.keys(success).filter(job => success[job] === 'success')) {
     for (const result of ['failure', 'cancelled', 'skipped', undefined]) {
@@ -63,20 +63,6 @@ for (const dir of ['migrations', 'kb/migrations']) {
   });
 }
 
-test('前端路径与汇总判定', () => {
-  const required = scope(['web/src/main.tsx']);
-  assert.deepEqual(required, { go: false, web: true, kb: false, proto: false, migrations: false, secrets: true });
-  const results = { scope: 'success', go: 'skipped', web: 'success', kb: 'skipped', proto: 'skipped', migrations: 'skipped', secrets: 'success' };
-  assert.equal(accepts(required, results), true);
-  for (const web of ['skipped', 'failure', 'cancelled', undefined]) {
-    assert.equal(accepts(required, { ...results, web }), false);
-  }
-  assert.equal(scope(['internal/server/server.go']).web, false);
-  for (const path of ['scripts/ci.mjs', '.github/workflows/ci.yml', 'mise.toml']) {
-    assert.equal(scope([path]).web, true);
-  }
-});
-
 test('知识库与契约按路径触发，汇总要求相关作业成功', () => {
   for (const [path, expected] of [
     ['kb/kb_service/server.py', { kb: true, proto: false, migrations: false, go: false }],
@@ -87,7 +73,7 @@ test('知识库与契约按路径触发，汇总要求相关作业成功', () =>
     ['kb/uv.lock', { kb: true, proto: true, migrations: false, go: false }],
     ['deploy/docker-compose.yml', { kb: true, proto: false, migrations: false, go: true }],
   ]) {
-    assert.deepEqual(scope([path]), { ...expected, web: false, secrets: true }, path);
+    assert.deepEqual(scope([path]), { ...expected, secrets: true }, path);
   }
   for (const path of ['scripts/ci.mjs', '.github/workflows/ci.yml', 'mise.toml']) {
     assert.equal(scope([path]).kb, true);
@@ -95,7 +81,7 @@ test('知识库与契约按路径触发，汇总要求相关作业成功', () =>
   }
   const required = scope(['proto/knowledge/v1/knowledge.proto']);
   const results = {
-    scope: 'success', go: 'skipped', web: 'skipped', kb: 'success',
+    scope: 'success', go: 'skipped', kb: 'success',
     proto: 'success', migrations: 'skipped', secrets: 'success',
   };
   assert.equal(accepts(required, results), true);

@@ -5,6 +5,3 @@ reference
 **/.env.*
 config.yaml
 bin
-
-**/node_modules
-internal/ui/dist

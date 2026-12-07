@@ -26,7 +26,6 @@ from .embeddings import EmbeddingError, Embeddings, QueryTooLarge
 from .parsers import ParseError, source_type
 from .rerank import DEGRADE_DISABLED, DEGRADE_UNCONFIGURED, Rerank, RerankError
 from .retrieval import (
-    OverlapUnavailable,
     grep,
     load,
     recall,
@@ -98,10 +97,6 @@ async def retrieval_deadline(context):
     except (TimeoutError, psycopg.errors.QueryCanceled):
         await context.abort(
             grpc.StatusCode.DEADLINE_EXCEEDED, "knowledge retrieval deadline exceeded"
-        )
-    except OverlapUnavailable:
-        await context.abort(
-            grpc.StatusCode.UNAVAILABLE, "knowledge chunk offsets need recovery"
         )
     except psycopg.errors.InvalidRegularExpression:
         await context.abort(

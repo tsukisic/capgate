@@ -23,7 +23,6 @@ import (
 	"github.com/tsukisic/capgate/internal/pg"
 	"github.com/tsukisic/capgate/internal/server"
 	"github.com/tsukisic/capgate/internal/tools/kb"
-	"github.com/tsukisic/capgate/internal/ui"
 )
 
 func run(log *slog.Logger) error {
@@ -60,7 +59,6 @@ func run(log *slog.Logger) error {
 	router := server.NewWithMetrics(log, lifecycle.Readiness(server.CompositePing(readinessChecks...)), m)
 	router.Use(lifecycle.Middleware())
 	accounting := ledger.New(db)
-	ui.Mount(router)
 	var knowledge *kb.Client
 	if cfg.KB.Address != "" {
 		knowledge, err = kb.New(cfg.KB.Address, cfg.Auth.KBServiceToken, kb.DefaultTimeout)

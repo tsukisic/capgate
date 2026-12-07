@@ -165,9 +165,9 @@ func TestSoftAffinityReordersCandidatesAndObservesMetrics(t *testing.T) {
 	router.ServeHTTP(metricsRec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	metricsBody := metricsRec.Body.String()
 	for _, want := range []string{
-		`gateway_upstream_attempts_total{outcome="ok",upstream="u2"}`,
-		`gateway_upstream_attempts_total{outcome="retryable_error",upstream="u1"}`,
-		`gateway_first_output_seconds_count{capability="chat-default"}`,
+		`capgate_upstream_attempts_total{outcome="ok",upstream="u2"}`,
+		`capgate_upstream_attempts_total{outcome="retryable_error",upstream="u1"}`,
+		`capgate_first_output_seconds_count{capability="chat-default"}`,
 	} {
 		if !strings.Contains(metricsBody, want) {
 			t.Fatalf("missing metric %q in:\n%s", want, metricsBody)

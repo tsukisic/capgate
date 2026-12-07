@@ -261,10 +261,10 @@ func TestDeterministicAntiResurrectionSuspendedV7VsBroadcastV8(t *testing.T) {
 	metricsRec := httptest.NewRecorder()
 	m.Handler().ServeHTTP(metricsRec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	metricsBody := metricsRec.Body.String()
-	if !strings.Contains(metricsBody, `gateway_entitlement_watermark_total{result="rejected_stale"} 2`) {
+	if !strings.Contains(metricsBody, `capgate_entitlement_watermark_total{result="rejected_stale"} 2`) {
 		t.Fatalf("expected rejected_stale=2 in /metrics, got:\n%s", metricsBody)
 	}
-	if !strings.Contains(metricsBody, `gateway_entitlement_watermark_total{result="advanced"}`) {
+	if !strings.Contains(metricsBody, `capgate_entitlement_watermark_total{result="advanced"}`) {
 		t.Fatalf("expected advanced counter in /metrics, got:\n%s", metricsBody)
 	}
 

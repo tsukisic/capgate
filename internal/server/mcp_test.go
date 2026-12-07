@@ -394,9 +394,9 @@ func TestMCPKnowledge(t *testing.T) {
 	metricsRec := httptest.NewRecorder()
 	router.ServeHTTP(metricsRec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	metricsBody := metricsRec.Body.String()
-	if !strings.Contains(metricsBody, `gateway_kb_search_total{degrade_reason="unconfigured",reranked="false"} 1`) ||
-		!strings.Contains(metricsBody, `gateway_kb_search_total{degrade_reason="none",reranked="true"} 1`) {
-		t.Fatalf("missing expected gateway_kb_search_total metrics:\n%s", metricsBody)
+	if !strings.Contains(metricsBody, `capgate_kb_search_total{degrade_reason="unconfigured",reranked="false"} 1`) ||
+		!strings.Contains(metricsBody, `capgate_kb_search_total{degrade_reason="none",reranked="true"} 1`) {
+		t.Fatalf("missing expected capgate_kb_search_total metrics:\n%s", metricsBody)
 	}
 	assertCall("search_knowledge", `{"query":"slow"}`, call.RequestUpstreamFailed, "timed out")
 	assertCall("get_job_status", `{"job_id":"failed-job"}`, call.RequestOK, "is failed. Error: parse failed")

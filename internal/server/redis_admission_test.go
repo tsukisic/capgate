@@ -340,12 +340,12 @@ func TestDualInstanceRedisAdmissionTPMReserveTopUpAndSweep(t *testing.T) {
 	wMetrics := serveKB(t, gwA, httptest.NewRequest("GET", "/metrics", nil), http.StatusOK)
 	metricsBody := wMetrics.Body.String()
 	for _, wantMetric := range []string{
-		"gateway_requests_total",
-		"gateway_request_duration_seconds",
-		"gateway_admission_total",
-		"gateway_entitlement_cache_total",
-		"gateway_apikey_cache_total",
-		"gateway_wallet_cold_load_total",
+		"capgate_requests_total",
+		"capgate_request_duration_seconds",
+		"capgate_admission_total",
+		"capgate_entitlement_cache_total",
+		"capgate_apikey_cache_total",
+		"capgate_wallet_cold_load_total",
 	} {
 		if !strings.Contains(metricsBody, wantMetric) {
 			t.Fatalf("/metrics missing %s\n%s", wantMetric, metricsBody)
@@ -580,10 +580,10 @@ func TestLeaseRenewalSlowNonStreamingLongStreamAndLeaseLossCancel(t *testing.T) 
 	wMetrics := serveKB(t, router, httptest.NewRequest("GET", "/metrics", nil), http.StatusOK)
 	mb := wMetrics.Body.String()
 	for _, want := range []string{
-		`gateway_lease_renew_total{result="ok",scope="consumer"}`,
-		`gateway_lease_renew_total{result="ok",scope="upstream"}`,
-		`gateway_lease_renew_total{result="lost",scope="consumer"}`,
-		`gateway_lease_renew_total{result="lost",scope="upstream"}`,
+		`capgate_lease_renew_total{result="ok",scope="consumer"}`,
+		`capgate_lease_renew_total{result="ok",scope="upstream"}`,
+		`capgate_lease_renew_total{result="lost",scope="consumer"}`,
+		`capgate_lease_renew_total{result="lost",scope="upstream"}`,
 	} {
 		if !strings.Contains(mb, want) {
 			t.Fatalf("/metrics missing %s\n%s", want, mb)
