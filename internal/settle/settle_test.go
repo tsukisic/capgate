@@ -231,7 +231,8 @@ func TestUnidirectionalStateMachineReleaseAndDuplicateRepair(t *testing.T) {
 	seedConsumerWithWallet(t, db, "p1", "plan1", "alice", 5000)
 	adm := admission.New(rdb, db, config.RedisConfig{LeaseTTL: 10 * time.Second, RenewInterval: 2 * time.Second}, metrics.New(), slog.New(slog.DiscardHandler))
 
-	// Case 1: Settler deletes p:<rid> BEFORE late finalize.lua arrives -> finalize returns noop and never resurrects p:<rid>.
+	// Case 1: Settler deletes p:<rid> BEFORE late finalize.lua arrives -> first late finalize
+	// adjusts TPM once (tpm_adjusted) without resurrecting p:<rid>, and duplicate late finalize returns noop.
 	res, lease, err := adm.Admit(ctx, admission.Request{
 		RequestID: "req-race", ConsumerID: "alice", SlotKey: "alice", SlotLimit: 4,
 		TPM: 1000, EstTokens: 100, ReserveAmount: 500, EnforceBalance: true,
@@ -251,8 +252,12 @@ func TestUnidirectionalStateMachineReleaseAndDuplicateRepair(t *testing.T) {
 	}
 
 	status, err := adm.Finalize(ctx, "alice", "req-race", 320, 1000, 100, 80, true)
+	if err != nil || status != "tpm_adjusted" {
+		t.Fatalf("first late finalize: status=%q (want tpm_adjusted) err=%v", status, err)
+	}
+	status, err = adm.Finalize(ctx, "alice", "req-race", 320, 1000, 100, 80, true)
 	if err != nil || status != "noop" {
-		t.Fatalf("late finalize: status=%q (want noop) err=%v", status, err)
+		t.Fatalf("second late finalize: status=%q (want noop) err=%v", status, err)
 	}
 	walMap, err := rdb.HGetAll(ctx, admission.WalletKey("alice")).Result()
 	if err != nil {

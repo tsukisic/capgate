@@ -115,6 +115,7 @@ func TestDualInstanceEntitlementBroadcastUnderOneSecond(t *testing.T) {
 	brokers := kafkatest.Start(t)
 	kafkatest.EnsureTopics(t, brokers, map[string]int32{
 		"entitlement.v1": 2,
+		"usage.v1":       1,
 	})
 	ctx := t.Context()
 

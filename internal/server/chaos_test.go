@@ -186,6 +186,10 @@ func TestDeterministicChaosBreakpoints(t *testing.T) {
 	doReq("POST", "/admin/consumers", adminToken, nil, `{"id":"alice","name":"Alice","project_id":"acme","plan_id":"plan-chaos","kind":"end_user"}`, 201)
 	aliceKey := decodeTenantResponse[struct{ Key string }](t, doReq("POST", "/admin/consumers/alice/keys", adminToken, nil, "", 201)).Key
 	doReq("POST", "/admin/consumers/alice/topup", adminToken, map[string]string{"Idempotency-Key": "init-alice"}, `{"amount":5000}`, 201)
+	// Mark fixture top-up's wallet_sync outbox row published so BP1/BP2 assert deterministic offsets starting at 0.
+	if err := db.Exec(`UPDATE capgate.outbox SET published_at = now() WHERE published_at IS NULL`).Error; err != nil {
+		t.Fatal(err)
+	}
 
 	adm := admission.New(rdb, db, cfg.Redis, metrics.New(), log)
 	pAlice := identity.Principal{ProjectID: "acme", ConsumerID: "alice", CallerID: "alice"}
