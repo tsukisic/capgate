@@ -24,6 +24,7 @@ const (
 	KindLLMTurn  = "llm_turn"
 	KindKBSearch = "kb_search"
 	KindKBTool   = "kb_tool"
+	KindMCPTool  = "mcp_tool"
 )
 
 // DeliveredRange is one chunk range a tool call handed to the model, keyed by
@@ -64,6 +65,15 @@ type ToolPayload struct {
 	Delivered  []DeliveredRange `json:"delivered"`
 }
 
+// MCPToolPayload is the stored metadata-only summary of one remote MCP tool call.
+type MCPToolPayload struct {
+	ToolCallID string `json:"tool_call_id,omitempty"`
+	Upstream   string `json:"upstream"`
+	Tool       string `json:"tool"`
+	Status     string `json:"status"`
+	DurationMs int64  `json:"duration_ms"`
+}
+
 // TurnPayload is the stored payload of one delivered model turn.
 type TurnPayload struct {
 	Upstream    string     `json:"upstream"`
@@ -84,6 +94,9 @@ func (p *SearchPayload) SetToolCallID(id string) { p.ToolCallID = id }
 
 // SetToolCallID implements ToolCallIdentified.
 func (p *ToolPayload) SetToolCallID(id string) { p.ToolCallID = id }
+
+// SetToolCallID implements ToolCallIdentified.
+func (p *MCPToolPayload) SetToolCallID(id string) { p.ToolCallID = id }
 
 // writeTimeout bounds one observation write. It matches ledger.WriteTimeout
 // without importing the ledger package, which would make the ledger test binary

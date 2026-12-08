@@ -678,3 +678,92 @@ capabilities:
 		})
 	}
 }
+
+func TestMCPConfigValidation(t *testing.T) {
+	seedTestAuthEnv(t)
+	const base = `listen: ":8080"
+database:
+  url: postgres://localhost/db
+` + testAuthYAML
+
+	t.Run("defaults_and_explicit_zero_threshold", func(t *testing.T) {
+		yaml := base + `mcp:
+  on_demand_threshold: 0
+mcp_upstreams:
+  - id: tools_a-1
+    url: "https://mcp.example.com/v1?mode=stateless"
+    api_key_env: REMOTE_MCP_KEY
+    price:
+      currency: CNY
+      per_call: 2500
+`
+		file := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(file, []byte(yaml), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.MCP.OnDemandThreshold == nil || cfg.MCP.EffectiveOnDemandThreshold() != 0 {
+			t.Fatalf("expected explicit 0 threshold, got %+v", cfg.MCP)
+		}
+		if (MCPConfig{}).EffectiveOnDemandThreshold() != DefaultMCPOnDemandThreshold {
+			t.Fatalf("nil threshold default = %d, want %d", (MCPConfig{}).EffectiveOnDemandThreshold(), DefaultMCPOnDemandThreshold)
+		}
+		if len(cfg.MCPUpstreams) != 1 {
+			t.Fatalf("mcp_upstreams len = %d", len(cfg.MCPUpstreams))
+		}
+		u := cfg.MCPUpstreams[0]
+		if u.Timeout != DefaultMCPTimeout || u.MaxResponseBytes != DefaultMCPMaxResponseBytes || u.CatalogTTL != DefaultMCPCatalogTTL {
+			t.Fatalf("unexpected defaults: %+v", u)
+		}
+		if u.Price == nil || u.Price.PerCall == nil || *u.Price.PerCall != 2500 {
+			t.Fatalf("unexpected price: %+v", u.Price)
+		}
+		goDefaults := (MCPUpstream{ID: "x", URL: "https://x.test/mcp"}).WithDefaults()
+		if goDefaults.Timeout != DefaultMCPTimeout || goDefaults.MaxResponseBytes != DefaultMCPMaxResponseBytes || goDefaults.CatalogTTL != DefaultMCPCatalogTTL {
+			t.Fatalf("WithDefaults mismatch: %+v", goDefaults)
+		}
+	})
+
+	cases := []struct {
+		name string
+		yaml string
+		want string
+	}{
+		{"negative threshold", "mcp:\n  on_demand_threshold: -1\n", "mcp.on_demand_threshold"},
+		{"threshold too large", "mcp:\n  on_demand_threshold: 10001\n", "mcp.on_demand_threshold"},
+		{"missing id", "mcp_upstreams:\n  - url: https://mcp.example/v1\n", "mcp_upstreams[0].id: required"},
+		{"uppercase id", "mcp_upstreams:\n  - id: BadID\n    url: https://mcp.example/v1\n", "mcp_upstreams[0].id"},
+		{"double underscore id", "mcp_upstreams:\n  - id: bad__id\n    url: https://mcp.example/v1\n", "mcp_upstreams[0].id"},
+		{"trailing underscore id", "mcp_upstreams:\n  - id: team_\n    url: https://mcp.example/v1\n", "mcp_upstreams[0].id"},
+		{"duplicate id", "mcp_upstreams:\n  - id: dup\n    url: https://a.example/mcp\n  - id: dup\n    url: https://b.example/mcp\n", "mcp_upstreams[1].id: duplicate"},
+		{"non http url", "mcp_upstreams:\n  - id: s1\n    url: ftp://mcp.example/v1\n", "mcp_upstreams[0].url"},
+		{"url with userinfo", "mcp_upstreams:\n  - id: s1\n    url: https://user:pass@mcp.example/v1\n", "mcp_upstreams[0].url"},
+		{"url with fragment", "mcp_upstreams:\n  - id: s1\n    url: https://mcp.example/v1#frag\n", "mcp_upstreams[0].url"},
+		{"api_key_env whitespace", "mcp_upstreams:\n  - id: s1\n    url: https://mcp.example/v1\n    api_key_env: \"BAD KEY\"\n", "mcp_upstreams[0].api_key_env"},
+		{"timeout negative", "mcp_upstreams:\n  - id: s1\n    url: https://mcp.example/v1\n    timeout: -1s\n", "mcp_upstreams[0].timeout"},
+		{"timeout too large", "mcp_upstreams:\n  - id: s1\n    url: https://mcp.example/v1\n    timeout: 6m\n", "mcp_upstreams[0].timeout"},
+		{"max_response_bytes negative", "mcp_upstreams:\n  - id: s1\n    url: https://mcp.example/v1\n    max_response_bytes: -1\n", "mcp_upstreams[0].max_response_bytes"},
+		{"max_response_bytes too large", "mcp_upstreams:\n  - id: s1\n    url: https://mcp.example/v1\n    max_response_bytes: 33554433\n", "mcp_upstreams[0].max_response_bytes"},
+		{"catalog_ttl too large", "mcp_upstreams:\n  - id: s1\n    url: https://mcp.example/v1\n    catalog_ttl: 25h\n", "mcp_upstreams[0].catalog_ttl"},
+		{"token price rejected", "mcp_upstreams:\n  - id: s1\n    url: https://mcp.example/v1\n    price:\n      currency: CNY\n      input_per_mtok: 100\n", "only support per_call pricing"},
+		{"mixed per_call and token price rejected", "mcp_upstreams:\n  - id: s1\n    url: https://mcp.example/v1\n    price:\n      currency: CNY\n      per_call: 100\n      output_per_mtok: 100\n", "per_call"},
+		{"zero per_call rejected", "mcp_upstreams:\n  - id: s1\n    url: https://mcp.example/v1\n    price:\n      currency: CNY\n      per_call: 0\n", "per_call"},
+		{"float per_call rejected by decodePriceInput", "mcp_upstreams:\n  - id: s1\n    url: https://mcp.example/v1\n    price:\n      currency: CNY\n      per_call: 12.5\n", "per_call: expected an int64 integer"},
+		{"unknown field rejected by UnmarshalExact", "mcp_upstreams:\n  - id: s1\n    url: https://mcp.example/v1\n    bogus: 1\n", "bogus"},
+	}
+
+	for _, tc := range cases {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(file, []byte(base+tc.yaml), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Load(file); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want error containing %q, got %v", tc.want, err)
+			}
+		})
+	}
+}

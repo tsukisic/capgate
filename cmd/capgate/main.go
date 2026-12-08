@@ -19,6 +19,7 @@ import (
 	"github.com/tsukisic/capgate/internal/healthprobe"
 	"github.com/tsukisic/capgate/internal/identity"
 	"github.com/tsukisic/capgate/internal/ledger"
+	"github.com/tsukisic/capgate/internal/mcproxy"
 	"github.com/tsukisic/capgate/internal/metrics"
 	"github.com/tsukisic/capgate/internal/pg"
 	"github.com/tsukisic/capgate/internal/server"
@@ -127,11 +128,18 @@ func run(configPath string, log *slog.Logger) error {
 		"topic", kafkaCfg.EntitlementTopic,
 	)
 
+	var mcpManager *mcproxy.Manager
+	if len(cfg.MCPUpstreams) > 0 {
+		mcpManager = mcproxy.New(cfg.MCPUpstreams, log)
+		defer mcpManager.Close()
+	}
+
 	server.RegisterRoutesWithOptions(router, cfg, db, knowledge, accounting, log, server.Options{
 		Redis:            rdb,
 		Metrics:          m,
 		APIKeyCache:      keyCache,
 		EntitlementCache: entCache,
+		MCPManager:       mcpManager,
 	})
 
 	srv := &http.Server{

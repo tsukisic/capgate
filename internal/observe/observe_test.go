@@ -178,6 +178,12 @@ func TestBuildTraceAggregation(t *testing.T) {
 	insertRequest(t, db, requestFixture{id: "e3", parent: new("save1"), project: project, trace: traceID, kind: "embedding", capability: "embed-default", status: "ok", started: base.Add(6800 * time.Millisecond), cost: 40})
 	// A direct /v1/embeddings call without a parent stays in TotalCost without inflating retrieval or ingest subcall costs.
 	insertRequest(t, db, requestFixture{id: "e4", project: project, trace: traceID, kind: "embedding", capability: "embed-default", status: "ok", started: base.Add(6900 * time.Millisecond), cost: 25})
+	// A paid remote MCP tool call records mcp_tool observation and accumulates into tool_cost.
+	remoteCallID := "tc-remote"
+	insertRequest(t, db, requestFixture{id: "m1", project: project, trace: traceID, kind: "tool", capability: "ext__lookup", status: "ok", started: base.Add(6950 * time.Millisecond), cost: 75, toolCall: &remoteCallID})
+	recorder.Record(t.Context(), "m1", KindMCPTool, &MCPToolPayload{
+		ToolCallID: remoteCallID, Upstream: "ext", Tool: "lookup", Status: "ok", DurationMs: 42,
+	})
 	// A same-named trace in another project must never leak into this aggregate.
 	insertRequest(t, db, requestFixture{id: "b1", project: "beta", trace: traceID, kind: "chat", status: "ok", started: base.Add(7 * time.Second), cost: 999})
 
@@ -192,7 +198,7 @@ func TestBuildTraceAggregation(t *testing.T) {
 	for _, request := range detail.Requests {
 		ids = append(ids, request.ID)
 	}
-	want := []string{"s1", "s2", "g1", "t1", "t2", "e1", "e2", "save1", "e3", "e4"}
+	want := []string{"s1", "s2", "g1", "t1", "t2", "e1", "e2", "save1", "e3", "e4", "m1"}
 	if len(ids) != len(want) {
 		t.Fatalf("requests = %v, want %v", ids, want)
 	}
@@ -202,7 +208,7 @@ func TestBuildTraceAggregation(t *testing.T) {
 		}
 	}
 
-	if detail.Cost != (TraceCost{TotalCost: 445, LLMCost: 300, RetrievalSubcallCost: 80, IngestSubcallCost: 40}) {
+	if detail.Cost != (TraceCost{TotalCost: 520, LLMCost: 300, RetrievalSubcallCost: 80, IngestSubcallCost: 40, ToolCost: 75}) {
 		t.Fatalf("cost = %+v", detail.Cost)
 	}
 	if detail.Retrieval.SearchCalls != 2 || detail.Retrieval.DuplicateSearches != 1 ||
@@ -254,6 +260,13 @@ func TestBuildTraceAggregation(t *testing.T) {
 	}
 	if detail.Requests[5].Observation != nil {
 		t.Fatalf("retrieval subcall has no observation: %+v", detail.Requests[5].Observation)
+	}
+	remoteObs := detail.Requests[10].Observation
+	if remoteObs == nil || remoteObs.Kind != KindMCPTool || remoteObs.MCPTool == nil ||
+		remoteObs.MCPTool.Upstream != "ext" || remoteObs.MCPTool.Tool != "lookup" ||
+		remoteObs.MCPTool.Status != "ok" || remoteObs.MCPTool.DurationMs != 42 ||
+		remoteObs.MCPTool.ToolCallID != "tc-remote" {
+		t.Fatalf("remote mcp_tool observation = %+v", remoteObs)
 	}
 
 	// Without project_id a trace that spans two projects must be rejected, and a
@@ -307,4 +320,20 @@ func TestRecordIsBestEffort(t *testing.T) {
 	var nilRecorder *Recorder
 	nilRecorder.Record(t.Context(), "dup", KindLLMTurn, &TurnPayload{})
 	NewRecorder(nil, nil).Record(t.Context(), "dup", KindLLMTurn, &TurnPayload{})
+}
+
+func TestDecodeMCPToolObservation(t *testing.T) {
+	payload := &MCPToolPayload{Upstream: "alpha", Tool: "lookup", Status: "ok", DurationMs: 17}
+	payload.SetToolCallID("tc-1")
+	decoded, err := decodeObservation(traceObservationRow{
+		RequestID: "r1",
+		Kind:      KindMCPTool,
+		Payload:   []byte(`{"tool_call_id":"tc-1","upstream":"alpha","tool":"lookup","status":"ok","duration_ms":17}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decoded.Kind != KindMCPTool || decoded.MCPTool == nil || *decoded.MCPTool != *payload {
+		t.Fatalf("decoded = %+v, want %+v", decoded, payload)
+	}
 }

@@ -66,7 +66,11 @@ RETURNING consumer_id, reserved_amount, capability, kind, finished_at
 const sweepRunningOneSQL = `
 UPDATE capgate.requests
 SET status = ?,
-    cost = CASE WHEN reserved_amount > 0 THEN reserved_amount ELSE NULL END,
+    cost = CASE
+        WHEN kind = 'tool' THEN (CASE WHEN reserved_amount > 0 THEN 0 ELSE NULL END)
+        WHEN reserved_amount > 0 THEN reserved_amount
+        ELSE NULL
+    END,
     finished_at = now(),
     duration_ms = GREATEST(0, ROUND(EXTRACT(EPOCH FROM (now() - started_at)) * 1000))::int
 WHERE id = ? AND status = ?

@@ -9,7 +9,7 @@
 一个用 Go 写的能力网关。Agent 循环、状态机与沙箱留在客户端或外部 Agent Harness 里，循环要调用的、有成本的能力挂在网关后面：
 
 - **模型**：OpenAI Chat Completions 和 Responses 两种协议入口，流式按 token 计量；默认连接同一第三方平台 Command Code 的 Chat 与 Responses 两个上游条目，同时通过 `/v1/embeddings` 与 `/v1/rerank` 接入向量与重排模型，其他供应商通过配置加入。
-- **工具**：经 MCP 暴露知识库检索、精确匹配、分块读取、目录浏览、笔记入库与任务查询等工具。
+- **工具**：经 MCP 暴露知识库检索、精确匹配、分块读取、目录浏览、笔记入库、任务查询，以及聚合的无状态远程 Streamable HTTP MCP 上游工具（支持按需懒加载与按次计费）。
 
 每次调用走同一条管线：
 
@@ -33,12 +33,13 @@
 | 协议 IR | Chat Completions ↔ IR ↔ Responses [v1.0] | 两种协议互转，首个有效内容判断、回退、计量与错误帧只针对 IR 写一次 |
 | 单跳委托令牌 | 网关 → 知识库 → 网关（EdDSA）[v1.1] | 知识库代用户调用 embedding 和 rerank，费用记到 `sub` 名下、并发走服务槽防嵌套死锁，知识库无法冒用他人身份 |
 | Agentic RAG × 联合观测 | 知识库三段式重排管线 + MCP 工具 + 旁路观测表 [v1.0 / v1.3] | 修复 BM25 召回并经短事务安全接入 `/v1/rerank`；打通 `/v1 × /mcp` 调用树、检索漏斗、缓存命中与引用可追溯闭环 |
+| 无状态远程 MCP 聚合 | `internal/mcproxy` + 按需懒加载 + `per_call` 计费 [v1.4] | 统一多租户精确权限、按次预留结算、凭证/重定向/体积防护与 `find_tools`/`call_tool` 上下文折叠 |
 
 准入与结算在传统预扣异步落库模式上推进三步：消息通过 Transactional Outbox 与账本同事务落盘（含零费用终态与准入中断的 `release` 释放意图）再由 relay 投递 Kafka；预留按估算冻结、结束后按单向状态机补差并由 settler 经 `settle.lua` 原子核销；并发槽按带 TTL 的租约管理并由存活方校验未过期后续期，失租即取消本地上游调用。
 
 ### 1.4 不做
 
-Agent 循环编排与容器沙箱、Graph RAG、自动参数搜索（RSI）、项目之上的组织层级与细粒度 RBAC、真实支付（充值由带幂等键的管理接口完成）、Web 控制面板与后台管理前端、把 YAML 能力配置迁入 PostgreSQL、第三方 HTTP 工具、多跳递归委托、JWT 撤销黑名单、一次性 `jti`、全 Redis 在线 `epoch` 关闸无损重建、Anthropic Messages 与 Gemini 协议、Responses 服务端会话状态。知识库是独立的 Python 服务，实现完整的 RAG 链路（第 6.3–6.6 节），以 MCP 工具与 `/api/kb/*` 文档管理接口的形式挂在网关后面。
+Agent 循环编排与容器沙箱、Graph RAG、自动参数搜索（RSI）、项目之上的组织层级与细粒度 RBAC、真实支付（充值由带幂等键的管理接口完成）、Web 控制面板与后台管理前端、把 YAML 能力配置迁入 PostgreSQL、非 MCP 通用第三方 HTTP 工具与有状态/stdio/OAuth MCP 代理、多跳递归委托、JWT 撤销黑名单、一次性 `jti`、全 Redis 在线 `epoch` 关闸无损重建、Anthropic Messages 与 Gemini 协议、Responses 服务端会话状态。知识库是独立的 Python 服务，实现完整的 RAG 链路（第 6.3–6.6 节），以 MCP 工具与 `/api/kb/*` 文档管理接口的形式挂在网关后面。
 
 ## 2. 核心抽象
 
@@ -93,7 +94,7 @@ gw 实例                                 Redis                    PostgreSQL   
    │ /v1  /mcp  /api/kb  /admin                       ┌──▶ 模型供应商（Chat / Responses 协议）
    ▼                                                  │
 ┌────────────┐   ┌────────────┐                       ├──▶ 自建 BGE 服务（embedding / rerank）
-│ capgate-a  │   │ capgate-b  │ ──────────────────────┤
+│ capgate-a  │   │ capgate-b  │ ──────────────────────┼──▶ 远程无状态 MCP 上游（Streamable HTTP）[v1.4]
 └─────┬──────┘   └─────┬──────┘                       └──▶ kb 服务（Python，gRPC）── /v1 回调 ──▶ capgate
       │                │
       ├──── Redis ─────┤   租约、TPM、余额预留、两级权益水位缓存、冷却与软亲和 [v1.2]
@@ -118,7 +119,7 @@ gw 实例                                 Redis                    PostgreSQL   
 
 - `/healthz`：进程存活即返回 200，供容器重启策略使用。
 - `/readyz`：检查 PG 与 Redis，探测超时为 2s，任一不可达或处于排空期返回 503（实现见 [基础设施路由](../internal/server/server.go) 与 [网关入口](../cmd/capgate/main.go)）。
-- `/metrics`：暴露有限基数 `capgate_*` Prometheus 指标（请求计数/耗时、准入结果、权益与 API Key 缓存、租约续期与失租、钱包冷加载、上游尝试与冷却计数、首包耗时、知识库重排降级计数及 `capgate_settle_poison_messages_total{reason}`，见 [指标包](../internal/metrics/metrics.go)）。
+- `/metrics`：暴露有限基数 `capgate_*` Prometheus 指标（请求计数/耗时、准入结果、权益与 API Key 缓存、租约续期与失租、钱包冷加载、上游尝试与冷却计数、首包耗时、知识库重排降级计数、授权远程 MCP 工具调用计数与耗时 `capgate_mcp_tool_calls_total{upstream,status}` / `capgate_mcp_tool_duration_seconds{upstream}` 及 `capgate_settle_poison_messages_total{reason}`，见 [指标包](../internal/metrics/metrics.go)）。
 
 HTTP 生命周期由 [server.Lifecycle](../internal/server/lifecycle.go) 持有排空状态、请求时限、根 context 和在途 handler 计数；[shutdown](../cmd/capgate/main.go) 按以下顺序协调停机。关闭连接后继续等待 handler 的独立限时记账完成，随后关闭连接池。
 
@@ -312,14 +313,24 @@ v1.1 引入微单位计费（`int64`，1 主单位 = `1,000,000` 微单位，避
 - **终态费用**。零次尝试记 `cost = 0`。发生回退时，以最终成功的尝试计费。尝试失败或断流、缺少计算所需的用量、能力未配置费率时，`cost` 留空。已报告的用量可随终态记录。v1.2 通过预留额接入未知费用的结算。
 - **金额边界**。乘积与总和使用 128 位整数，最终费用须在 Redis Lua 的安全整数范围 `0..2^53 - 1` 内。超限时保留请求和尝试终态，`cost` 留空并记录计算错误。
 
-### 6.2 MCP [v1.0；按套餐过滤 v1.1；诊断与任务查询 v1.3]
+### 6.2 MCP [v1.0；按套餐过滤 v1.1；诊断与任务查询 v1.3；远程聚合与按需懒加载 v1.4]
 
-[网关入口](../internal/server/mcp.go) 用官方 SDK 提供无状态 Streamable HTTP。每个 POST 创建临时会话，工具响应使用 `application/json`。v1.0 附带五个知识库工具，见 §6.4；v1.1 起按 `Plan + kb_grants` 过滤 `tools/list` 并在 `tools/call` 再次验权；v1.3 补充 `get_job_status` 并在 `search_knowledge` 透出紧凑检索诊断；随后补齐 HTTP 多格式上传服务端指引、异常态单行检索漏斗提示与按权限动态注册的轻量通用 Prompt `kb_usage_guide`。
+[网关入口](../internal/server/mcp.go) 用官方 SDK 提供无状态 Streamable HTTP。每个 POST 创建临时会话，工具响应使用 `application/json`。v1.0 附带五个知识库工具，见 §6.4；v1.1 起按 `Plan + kb_grants` 过滤 `tools/list` 并在 `tools/call` 再次验权；v1.3 补充 `get_job_status` 并在 `search_knowledge` 透出紧凑检索诊断；v1.4 补齐 HTTP 多格式上传服务端指引、异常态单行检索漏斗提示与轻量通用 Prompt `kb_usage_guide`，并接入无状态远程 Streamable HTTP MCP 聚合、按需懒加载与按次计费闭环。
 
 - POST 需要 `Content-Type: application/json`，`Accept` 同时包含 `application/json` 与 `text/event-stream`。缺少前者返回 415，`Accept` 不完整返回 400。GET、DELETE 返回 405。SDK 保持默认的 DNS rebinding 防护，本机可通过 `127.0.0.1` 或 `localhost` 连接。
-- 接收中间件只为 `tools/call` 申请消费者并发槽并建账；在支持 JSON-RPC 批处理的协议版本（`2025-03-26`；`2025-06-18` 及之后版本按规范由 SDK 传输层返回 HTTP 400）下，单次 HTTP POST 批处理多个 `tools/call` 时，每次调用分配独立请求 ID 与 `tool_call_id` 关联（不共用同一 HTTP 头导致错绑）。SDK 协议错误和工具结果的 `isError` 均参与终态判定。参数与文档版本错误记为 `rejected`，服务故障或 RPC 超时记为 `upstream_failed`，客户端取消传播至工具时记为 `client_canceled`。`tools/list`、`prompts/list` 与 `prompts/get`（含 `2025-03-26` 批处理内调用）均不创建账本记录、不占用消费者并发槽。
+- **无状态远程 MCP 聚合（`internal/mcproxy` + `mcp_upstreams`）**：
+  - 顶层 `mcp_upstreams` 配置 `id`（仅 `[a-z0-9_-]`、不含 `__` 且不以 `_` 结尾，确保 `<upstream_id>__<remote_tool>` 切分无歧义）、`url`（`http://` / `https://`，配置最终端点，禁止 userinfo 与 fragment）、可选 `api_key_env`、`timeout`（默认 `30s`，上限 `5m`）、`max_response_bytes`（默认 `2 MiB`，上限 `32 MiB`）、`catalog_ttl`（默认 `5m`，上限 `24h`）与可选 `price`（仅允许 `per_call`）。
+  - 仅支持无状态远程 Streamable HTTP：自定义 `RoundTripper` 仅向该上游发送配置的 `api_key_env` 凭证与当前请求的 `X-Trace-Id`，拒绝全部 HTTP 重定向（既防止跨源凭证外泄也防止同源 `307`/`308` 静默重放 `tools/call`），握手或调用任一步骤遇 `Mcp-Session-Id` 有状态响应或 `NeedsInput()` 反向交互立即拒绝；响应体在交付 SDK 前按 `Content-Length` 与 `max_response_bytes + 1` 完成有界整包缓冲并显式报错（同时覆盖分块 JSON 与 SSE 尾部超限，避免截断伪装为 EOF）。
+  - 每个上游复用 `http.Client` 与可重建的 `mcp.ClientSession`（`DisableStandaloneSSE: true`、`MaxRetries: -1`、禁用 `MultiRoundTrip` 自动重试），初始化与目录刷新带独立超时；单次请求超时/取消不破坏共享会话，仅会话级故障异步摘除并在下一次调用前重建，**绝不自动重放已发出的 `tools/call`**。`ListTools` 按调用方套餐已授权上游过滤后通过短生命周期发现会话全分页拉取（设页数/工具数/字节上限，绕开 SDK 跨刷新 `toolsCache` 保留）配合 `singleflight` + `catalog_ttl` 快照缓存与失败短退避，单上游故障局部降级不影响内置 KB 工具与其他健康上游；工具按 `<upstream_id>__<remote_tool>` 命名空间化并保持字典序稳定。
+- **多租户精确鉴权与按需懒加载（`mcp.on_demand_threshold`）**：
+  - 内置 KB 工具始终在 `tools/list` 直出；远程工具 `<upstream_id>__<remote_tool>` 按 `plan.capabilities` 精确匹配放行（无需 KB grant），鉴权先于上游存在性检查以防跨租户探测。
+  - 暴露模式受请求头 `X-MCP-Exposure`（`deferred` | `full`，大小写不敏感；非法非空值返回 HTTP `400`）与 `mcp.on_demand_threshold`（默认 `10`，`0` 关闭自动折叠）控制：当已授权远程工具数 `>= 1` 且请求携带 `deferred`（或未设头且授权数 `> threshold`）时，`tools/list` 以 `find_tools` + `call_tool` 替代 N 个远程工具的完整 schema，并在 `initialize` / `server/discover` 的 `Instructions` 中提示使用 `find_tools` / `call_tool`；携带 `full` 时强制全量直出；按需模式下仍兼容直接调用 `<upstream_id>__<remote_tool>`。
+  - `find_tools {query?, upstream?}` 零账本行、零消费者并发槽，仅在当前消费者已授权远程工具子集内按名称/描述打分检索（返回前 5 个完整 `inputSchema` + 最多 15 个名称与首句摘要；空 `query` 列出全部已授权远程工具），其工具描述内嵌长度有界（≤ 1200 字符）的当前消费者已授权上游摘要，绝不泄露其他租户的上游或工具名。
+  - `call_tool {name, arguments?}` 接受 JSON 对象、空/`null` 或字符串化 JSON 对象参数，拒绝内置 KB 工具与元数据工具，经与直调完全一致的精确鉴权、并发准入、`per_call` 计费、单次调用与 Trace/指标管线执行，并将账本 `capability`、`attempts`、`observe` 与 Prometheus 指标归因到真实 `<upstream_id>__<remote_tool>`（Prometheus 指标维度收敛为已配置 `upstream` 与固定 `status` 枚举，细粒度工具名留存于 Trace 与账本）。
+- **付费远程工具账本与结算**：接入 Redis 时走 `StartAdmitting(ProtocolMCP, kind="tool", reserved_amount=per_call)` → `admission.Admit`（仅占一次消费者并发槽，余额不足返回 `insufficient_balance`）→ `PromoteToRunning` → 单次远程 `CallTool` → 仅实际派发至上游时写入 1 条真实 MCP `attempt`；仅确认成功（`!IsError && !NeedsInput()`）且 PG 终态 + Outbox 事务提交成功（并赢得终态所有权）后才向客户端返回成功结果（仅终态赢家执行 `admission.Complete`）；落账失败或输掉终态竞争时返回明确未确认错误（不重放上游）；失败、`IsError`、超时、客户端断连取消或超龄 `running` `Sweep` 一律走零费用释放并清理 Redis `p:<rid>`。
+- 接收中间件只为实际工具执行申请消费者并发槽并建账；在支持 JSON-RPC 批处理的协议版本（`2025-03-26`；`2025-06-18` 及之后版本按规范由 SDK 传输层返回 HTTP 400）下，单次 HTTP POST 批处理多个 `tools/call` 时，每次调用分配独立请求 ID 与 `tool_call_id` 关联（不共用同一 HTTP 头导致错绑）。SDK 协议错误和工具结果的 `isError` 均参与终态判定。参数与文档版本错误记为 `rejected`，服务故障或 RPC 超时记为 `upstream_failed`，客户端取消传播至工具时记为 `client_canceled`。`tools/list`、`prompts/list`、`prompts/get` 与 `find_tools` 均不创建账本记录、不占用消费者并发槽。
 - `kb_usage_guide` 在单请求会话构造与接收中间件 `prompts/get` 复用同一授权谓词（要求具备 KB `read` 授权且套餐包含至少一个授权 KB 读工具：`search_knowledge`、`grep_knowledge`、`read_document`、`list_knowledge`），未授权时不在 `prompts/list` 暴露且直接按名调用 `prompts/get` 返回 JSON-RPC `-32602` 错误，且返回的指引仅列出该消费者实际已授权的工具，避免跨租户泄漏与越权绕过。
-- `PropagateRequestCancellation` 自 MCP 协议 `2026-07-28` 起传播 HTTP 断连。旧版本的取消通知和在途调用各处于独立的临时会话，知识库调用依靠 15 秒 gRPC deadline 结束。
+- `PropagateRequestCancellation` 自 MCP 协议 `2026-07-28` 起由 SDK 传播 HTTP 断连；远程 MCP `tools/call` 执行额外显式桥接原始 HTTP 请求的取消与截止时间（并在结算判定前同步复核原始 HTTP 上下文），确保 `2025-03-26` / `2025-06-18` / `2025-11-25` 等旧协议版本在客户端断连时即时取消在途上游调用并按零费用释放；目录发现的共享刷新使用网关 `baseCtx` 与上游独立超时，单客户端断连仅结束本次等待而不中断供其他调用方复用的 `singleflight` 刷新；知识库工具旧协议调用依靠 15 秒 gRPC deadline 结束。
 
 pi 1.5.2 和 Codex CLI 0.171.0 使用独立配置及 Bearer 认证连接 go-sdk v1.8.0。两端的 `initialize`、`tools/list`、`tools/call` 均返回 200，`notifications/initialized` 返回 202。pi 探测 GET 时收到 405，随后继续使用 POST。
 
@@ -415,8 +426,8 @@ API Key 明文仅在签发时返回，数据库保存 SHA-256 摘要和供识别
 账本只记元数据、token 数、金额与结构化引用句柄，不存提示词、回答正文与工具完整参数。
 
 **`/v1 × /mcp` 联合观测闭环 [v1.3]**：
-- **工具交付记录**：每次 MCP 工具调用（含单 POST 批处理）写入 `(project, request_id, tool_call_id, path, version, delivered_range, truncated)` 及 `SearchDiagnostics` 漏斗摘要，以网关已发出层为诚实口径（不依赖外部客户端额外上报）。
-- **引用可追溯提取**：复用 Chat/Responses 解码出的可见文本事件（流式与非流式共用同一提取器，每个 candidate 独立收集，仅发布最终交付候选，排除 reasoning、工具参数与失败回退候选），兼容含空格合法路径，优先与本次 Trace 此前已交付的规范 `kb://` 句柄匹配，细分状态为 `精确到块 / 仅文档 / 未交付`。纯代码聚合计算**引用可追溯率 / 未交付引用率**、重复检索次数与按父请求拆分的端到端成本（`llm_cost`、检索工具父请求下的 `retrieval_subcall_cost` 与入库/保存父请求下的 `ingest_subcall_cost`，无父请求的独立 `/v1/embeddings` 与 `/v1/rerank` 仅计入 `total_cost`），不将句柄比对夸大为事实幻觉判定。
+- **工具交付与远程调用记录**：每次 KB 工具调用（含单 POST 批处理）写入 `(project, request_id, tool_call_id, path, version, delivered_range, truncated)` 及 `SearchDiagnostics` 漏斗摘要；每次授权远程 MCP 工具调用写入 `kind="mcp_tool"` 元数据摘要（`tool_call_id`、`upstream`、`tool`、`status`、`duration_ms`，不含参数与返回体），均以网关已发出层为诚实口径（不依赖外部客户端额外上报）。
+- **引用可追溯提取**：复用 Chat/Responses 解码出的可见文本事件（流式与非流式共用同一提取器，每个 candidate 独立收集，仅发布最终交付候选，排除 reasoning、工具参数与失败回退候选），兼容含空格合法路径，优先与本次 Trace 此前已交付的规范 `kb://` 句柄匹配，细分状态为 `精确到块 / 仅文档 / 未交付`。纯代码聚合计算**引用可追溯率 / 未交付引用率**、重复检索次数与按角色拆分的端到端成本（`llm_cost`、`tool_cost`、检索工具父请求下的 `retrieval_subcall_cost` 与入库/保存父请求下的 `ingest_subcall_cost`，无父请求的独立 `/v1/embeddings` 与 `/v1/rerank` 仅计入 `total_cost`），不将句柄比对夸大为事实幻觉判定。
 - **缓存命中观测**：按实际交付的 `candidate/model` 统计供应商报告的 `cached_tokens` 命中率与字段缺失率（不做输入桶构成估算）。
 
 完整异步结算流程的写入时机：
@@ -427,7 +438,7 @@ API Key 明文仅在签发时返回，数据库保存 SHA-256 摘要和供识别
 
 清扫任务（由 [cmd/worker](../cmd/worker/main.go) 独占运行，经 [SweepWithAdvisoryLock](../internal/ledger/ledger.go) 在独立连接上以 `pg_try_advisory_lock` 防多实例重扫）：
 - 超时 `admitting` 行按 `admitting` 抢终态，收费 0，当 `reserved_amount > 0` 时同事务写 `event_type="release"` 释放意图（并最佳努力立即核销 Redis `p:<rid>`）；
-- 开始时间早于“最长请求时长 + 落账宽限”的 `running` 行按 `running` 抢终态标为 `abandoned`，按预留额写入用量事件，随后由结算流程核销 Redis 挂起项。
+- 开始时间早于“最长请求时长 + 落账宽限”的 `running` 行按 `running` 抢终态标为 `abandoned`：模型/向量/重排请求按预留额写入用量事件并核销 Redis 挂起项；`kind='tool'` 远程工具请求统一按零费用释放（`cost = 0`，写入 `event_type="release"` 释放意图并清理 Redis `p:<rid>`），不扣减钱包。
 
 ### 7.1 `kb` schema [0.4.0]
 
@@ -604,7 +615,7 @@ cool:{upstream}      STRING 上游冷却截止时间戳（ms），429/流内限�
 
 ### 10.2 `/mcp`
 
-`POST /mcp` 接收 MCP Streamable HTTP 的 JSON-RPC 请求。v1.1 起与 `/v1` 共用多租户 `IdentityResolver` 并按 `Plan + kb_grants` 过滤工具发现与执行，授权工具需要套餐包含该工具名，并至少有一条相应模式的文档授权（读工具要求读授权，保存要求写授权）。放行的工具调用占用消费者并发槽、签发单跳 EdDSA 委托令牌（`x-delegation`）并由知识库执行显式 ACL 校验；`PermissionDenied` 与 `Unauthenticated` 映射为工具错误并将账本记为 `rejected`。单 POST 批处理中每个 `tools/call` 分配独立请求 ID 与 `tool_call_id` 并写入账本，同时按 `X-Trace-Id` / W3C `traceparent` 透传 `trace_id`。传输、客户端兼容性和工具契约见 §6.2、§6.4。
+`POST /mcp` 接收 MCP Streamable HTTP 的 JSON-RPC 请求。v1.1 起与 `/v1` 共用多租户 `IdentityResolver`，内置 KB 工具按 `Plan + kb_grants` 过滤发现与执行（读工具要求读授权，保存要求写授权），签发单跳 EdDSA 委托令牌（`x-delegation`）并由知识库执行显式 ACL 校验；v1.4 起聚合 `mcp_upstreams` 无状态远程工具（按 `Plan.Capabilities` 精确匹配 `<upstream_id>__<tool>` 放行，无需 KB grant），支持 `X-MCP-Exposure: deferred|full` 与 `mcp.on_demand_threshold` 按需折叠为 `find_tools` / `call_tool` 以及 `per_call` 预留结算。单 POST 批处理中每个工具执行分配独立请求 ID 与 `tool_call_id` 并写入账本，同时按 `X-Trace-Id` / W3C `traceparent` 透传 `trace_id`。传输、客户端兼容性和工具契约见 §6.2、§6.4。
 
 ### 10.3 知识库管理 [0.4.0；读写授权 v1.1]
 
@@ -627,7 +638,7 @@ cool:{upstream}      STRING 上游冷却截止时间戳（ms），429/流内限�
 | `POST /admin/consumers/{id}/topup` | v1.2 | 带调用方可重用 `Idempotency-Key` 充值流水并更新钱包（首次 `201 Created`，同键同额重放 `200 OK`，同键异额 `409 Conflict`）；同事务写入 `usage.v1` `wallet_sync` 持久刷新意图，接入 Redis 后同时触发热路径即时刷新 |
 | `GET /admin/usage?consumer_id=&day=` | v1.2 | 读取 `usage_daily`（含 `cached_tokens`、`reasoning_tokens`、`rerouted_calls`、`first_output_ms_sum`、`first_output_samples`） |
 | `GET /admin/reconcile` | v1.2 | 单次 `REPEATABLE READ READ ONLY` 快照只读核对 3 项 PG 账务不变量：`wallet_mismatches`（钱包余额与流水和不一致）、`unsettled_terminal_requests`（已终态正费用请求缺少匹配消费者、请求 ID 与 `amount = -cost` 的扣费流水）与 `outbox_backlog`（未发布 outbox 行数），返回 `ReconcileReport{..., Clean}`（实现见 [只读核账](../internal/admin/reconcile.go)） |
-| `GET /admin/traces/{trace_id}` | v1.3 | 按项目隔离聚合一次 Trace 的调用树、检索漏斗、缓存命中与引用可追溯指标 |
+| `GET /admin/traces/{trace_id}` | v1.3 / v1.4 | 按项目隔离聚合一次 Trace 的调用树、检索漏斗、远程 MCP 工具观测（`mcp_tool` 与 `tool_cost`）、缓存命中与引用可追溯指标 |
 
 创建消费者时必须使用同项目的套餐，并在同一事务中初始化 `0` 余额钱包。`POST /admin/consumers/{id}/topup` 要求单个有效 `Idempotency-Key` 头与正整数微单位 `amount`（校验 `0 < amount <= 2^53 - 1` 且充值后余额不溢出），拒绝服务身份与不存在消费者返回 `404`。签发响应包含 `key`、`id` 和 `prefix`，并使用 `Cache-Control: no-store`。接口与字段见 [管理写入](../internal/admin/access.go)、[只读接口](../internal/admin/admin.go) 与 [钱包包](../internal/wallet/wallet.go)。
 

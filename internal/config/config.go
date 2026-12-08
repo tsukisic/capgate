@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -31,7 +32,55 @@ const (
 	AffinitySession    = "session"
 	AffinityWithinTurn = "within_turn"
 	AffinityOff        = "off"
+
+	DefaultMCPTimeout           = 30 * time.Second
+	MaxMCPTimeout               = 5 * time.Minute
+	DefaultMCPMaxResponseBytes  = 2 * 1024 * 1024
+	MaxMCPMaxResponseBytes      = 32 * 1024 * 1024
+	DefaultMCPCatalogTTL        = 5 * time.Minute
+	MaxMCPCatalogTTL            = 24 * time.Hour
+	DefaultMCPOnDemandThreshold = 10
+	MaxMCPOnDemandThreshold     = 10000
 )
+
+var mcpUpstreamIDPattern = regexp.MustCompile(`^[a-z0-9_-]+$`)
+
+type MCPConfig struct {
+	OnDemandThreshold *int `mapstructure:"on_demand_threshold"`
+}
+
+// EffectiveOnDemandThreshold returns the remote tool count above which tools/list
+// switches to on-demand deferred exposure (defaults to 10; 0 disables auto-deferral).
+func (m MCPConfig) EffectiveOnDemandThreshold() int {
+	if m.OnDemandThreshold == nil {
+		return DefaultMCPOnDemandThreshold
+	}
+	return *m.OnDemandThreshold
+}
+
+type MCPUpstream struct {
+	ID               string        `mapstructure:"id"`
+	URL              string        `mapstructure:"url"`
+	APIKeyEnv        string        `mapstructure:"api_key_env"`
+	Timeout          time.Duration `mapstructure:"timeout"`
+	MaxResponseBytes int64         `mapstructure:"max_response_bytes"`
+	CatalogTTL       time.Duration `mapstructure:"catalog_ttl"`
+	Price            *PriceConfig  `mapstructure:"price"`
+}
+
+// WithDefaults fills unset zero-valued MCPUpstream fields with production defaults.
+func (u MCPUpstream) WithDefaults() MCPUpstream {
+	if u.Timeout == 0 {
+		u.Timeout = DefaultMCPTimeout
+	}
+	if u.MaxResponseBytes == 0 {
+		u.MaxResponseBytes = DefaultMCPMaxResponseBytes
+	}
+	if u.CatalogTTL == 0 {
+		u.CatalogTTL = DefaultMCPCatalogTTL
+	}
+	return u
+}
 
 type KafkaConfig struct {
 	Brokers          []string      `mapstructure:"brokers"`
@@ -169,14 +218,16 @@ type Config struct {
 		ReadinessWait      time.Duration `mapstructure:"readiness_wait"`
 		DrainTimeout       time.Duration `mapstructure:"drain_timeout"`
 	} `mapstructure:"lifecycle"`
-	Proxy        ProxyConfig  `mapstructure:"proxy"`
-	Redis        RedisConfig  `mapstructure:"redis"`
-	Kafka        KafkaConfig  `mapstructure:"kafka"`
-	Worker       WorkerConfig `mapstructure:"worker"`
-	Upstreams    []Upstream   `mapstructure:"upstreams"`
-	Capabilities []Capability `mapstructure:"capabilities"`
-	Listen       string       `mapstructure:"listen"`
-	InstanceID   string       `mapstructure:"instance_id"`
+	Proxy        ProxyConfig   `mapstructure:"proxy"`
+	Redis        RedisConfig   `mapstructure:"redis"`
+	Kafka        KafkaConfig   `mapstructure:"kafka"`
+	Worker       WorkerConfig  `mapstructure:"worker"`
+	Upstreams    []Upstream    `mapstructure:"upstreams"`
+	Capabilities []Capability  `mapstructure:"capabilities"`
+	MCPUpstreams []MCPUpstream `mapstructure:"mcp_upstreams"`
+	MCP          MCPConfig     `mapstructure:"mcp"`
+	Listen       string        `mapstructure:"listen"`
+	InstanceID   string        `mapstructure:"instance_id"`
 	Database     struct {
 		URL string `mapstructure:"url"`
 	} `mapstructure:"database"`
@@ -248,6 +299,7 @@ func Load(path string) (Config, error) {
 		"listen", "instance_id", "database.url", "auth.admin_token_env",
 		"auth.delegation.private_key_env", "auth.delegation.key_id", "auth.delegation.old_public_keys_env",
 		"kb.address",
+		"mcp.on_demand_threshold",
 		"proxy.first_output_timeout",
 		"redis.url", "redis.dial_timeout", "redis.read_timeout", "redis.write_timeout",
 		"redis.lease_ttl", "redis.renew_interval",
@@ -274,6 +326,9 @@ func Load(path string) (Config, error) {
 	cfg.Kafka.Brokers = normalizeBrokers(cfg.Kafka.Brokers)
 	if err := cfg.validate(); err != nil {
 		return cfg, err
+	}
+	for i := range cfg.MCPUpstreams {
+		cfg.MCPUpstreams[i] = cfg.MCPUpstreams[i].WithDefaults()
 	}
 	if env := cfg.Auth.KBServiceTokenEnv; env != "" {
 		cfg.Auth.KBServiceToken = os.Getenv(env)
@@ -429,9 +484,57 @@ func (c Config) validate() error {
 	if c.Proxy.FirstOutputTimeout < time.Second || c.Proxy.FirstOutputTimeout > 10*time.Minute {
 		return fmt.Errorf("proxy.first_output_timeout: must be 1s..10m")
 	}
-	for _, fn := range []func() error{c.validateRedis, c.validateKafka, c.validateWorker} {
+	for _, fn := range []func() error{c.validateRedis, c.validateKafka, c.validateWorker, c.validateMCP} {
 		if err := fn(); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+func (c Config) validateMCP() error {
+	if c.MCP.OnDemandThreshold != nil {
+		if *c.MCP.OnDemandThreshold < 0 || *c.MCP.OnDemandThreshold > MaxMCPOnDemandThreshold {
+			return fmt.Errorf("mcp.on_demand_threshold: must be 0..%d", MaxMCPOnDemandThreshold)
+		}
+	}
+	seen := make(map[string]struct{}, len(c.MCPUpstreams))
+	for i, u := range c.MCPUpstreams {
+		field := fmt.Sprintf("mcp_upstreams[%d]", i)
+		if u.ID == "" {
+			return fmt.Errorf("%s.id: required", field)
+		}
+		if !mcpUpstreamIDPattern.MatchString(u.ID) || strings.Contains(u.ID, "__") || strings.HasSuffix(u.ID, "_") {
+			return fmt.Errorf("%s.id: must match ^[a-z0-9_-]+$, must not contain \"__\", and must not end with \"_\"", field)
+		}
+		if _, dup := seen[u.ID]; dup {
+			return fmt.Errorf("%s.id: duplicate %q", field, u.ID)
+		}
+		seen[u.ID] = struct{}{}
+
+		parsed, err := url.Parse(u.URL)
+		if err != nil || parsed.Hostname() == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.User != nil || parsed.Fragment != "" {
+			return fmt.Errorf("%s.url: expected HTTP(S) URL with hostname and without userinfo or fragment", field)
+		}
+		if u.APIKeyEnv != "" && strings.ContainsAny(u.APIKeyEnv, " \t\r\n") {
+			return fmt.Errorf("%s.api_key_env: must not contain whitespace", field)
+		}
+		if err := checkDurations(
+			durationRule{field + ".timeout", u.Timeout, MaxMCPTimeout, true, "5m"},
+			durationRule{field + ".catalog_ttl", u.CatalogTTL, MaxMCPCatalogTTL, true, "24h"},
+		); err != nil {
+			return err
+		}
+		if u.MaxResponseBytes < 0 || u.MaxResponseBytes > MaxMCPMaxResponseBytes {
+			return fmt.Errorf("%s.max_response_bytes: must be 0..%d", field, MaxMCPMaxResponseBytes)
+		}
+		if u.Price != nil {
+			if err := u.Price.validate(); err != nil {
+				return fmt.Errorf("%s.price: %w", field, err)
+			}
+			if u.Price.PerCall == nil || u.Price.InputPerMTok != nil || u.Price.CachedInputPerMTok != nil || u.Price.OutputPerMTok != nil {
+				return fmt.Errorf("%s.price: remote MCP upstreams only support per_call pricing", field)
+			}
 		}
 	}
 	return nil

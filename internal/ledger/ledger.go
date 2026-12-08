@@ -579,10 +579,10 @@ func (l *Ledger) sweepRunning(ctx context.Context, cutoff time.Time) (int, error
 
 func (l *Ledger) sweepRunningOne(ctx context.Context, id string, hook SettlementHook, postSweep PostSweepHook) (bool, error) {
 	won := false
+	var reservedAmount int64
 	var ev SettlementEvent
 	err := l.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var consumerID, capability, kind string
-		var reservedAmount int64
 		var finishedAt time.Time
 		err := tx.Raw(sweepRunningOneSQL, call.RequestAbandoned, id, call.RequestRunning).
 			Row().Scan(&consumerID, &reservedAmount, &capability, &kind, &finishedAt)
@@ -595,6 +595,12 @@ func (l *Ledger) sweepRunningOne(ctx context.Context, id string, hook Settlement
 		if l.onSweepRunningLocked != nil {
 			l.onSweepRunningLocked(id)
 		}
+		cost := reservedAmount
+		releaseOnly := false
+		if kind == "tool" {
+			cost = 0
+			releaseOnly = true
+		}
 		ev = SettlementEvent{
 			RequestID:   id,
 			ConsumerID:  consumerID,
@@ -602,8 +608,9 @@ func (l *Ledger) sweepRunningOne(ctx context.Context, id string, hook Settlement
 			Kind:        kind,
 			Status:      call.RequestAbandoned,
 			UsageStatus: "unknown",
-			Cost:        reservedAmount,
+			Cost:        cost,
 			FinishedAt:  finishedAt.UTC(),
+			ReleaseOnly: releaseOnly,
 		}
 		if reservedAmount > 0 && hook != nil {
 			if err := hook(tx, ev); err != nil {
@@ -616,7 +623,7 @@ func (l *Ledger) sweepRunningOne(ctx context.Context, id string, hook Settlement
 	if err != nil {
 		return false, err
 	}
-	if won && postSweep != nil && ev.Cost > 0 {
+	if won && postSweep != nil && (ev.Cost > 0 || (ev.ReleaseOnly && reservedAmount > 0)) {
 		postSweep(ctx, ev)
 	}
 	return won, nil

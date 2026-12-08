@@ -1,6 +1,6 @@
 # CapGate
 
-用 Go 写的多租户分布式 AI 能力网关。Agent 循环留在客户端，循环要调用的、有成本的能力挂在网关后面：模型经 OpenAI Chat Completions 与 Responses 两种协议入口调用，可同协议透传或经统一 IR 跨协议转换；向量与重排模型经 `/v1/embeddings` 与 `/v1/rerank` 接入；知识库能力经 `/mcp`（MCP Streamable HTTP）与 `/api/kb/*`（文档管理接口）暴露。
+用 Go 写的多租户分布式 AI 能力网关。Agent 循环留在客户端，循环要调用的、有成本的能力挂在网关后面：模型经 OpenAI Chat Completions 与 Responses 两种协议入口调用，可同协议透传或经统一 IR 跨协议转换；向量与重排模型经 `/v1/embeddings` 与 `/v1/rerank` 接入；知识库工具与无状态远程 Streamable HTTP MCP 上游工具统一经 `/mcp`（支持按需懒加载与按次计费）暴露，知识库文档管理经 `/api/kb/*` 暴露。
 
 系统统一运行在多租户与异步结算架构下：外部请求经 API Key 鉴权与套餐能力校验，管理面通过独立 `admin_token_env` 访问 `/admin/*` JSON API；网关与 Python 知识库之间采用单跳 EdDSA 委托令牌与全 RPC 显式文档 ACL 隔离。生产入口统一启用 Redis 原子准入与两级水位缓存、Outbox + Kafka 异步批量结算、只读 SQL 核账（`GET /admin/reconcile`）与统一的基础/双实例 Compose 拓扑。
 
@@ -53,7 +53,7 @@ mise exec -- go run ./cmd/worker &
 mise exec -- go run ./cmd/capgate
 ```
 
-`CAPGATE_LISTEN`、`CAPGATE_INSTANCE_ID`（留空时运行时自动生成唯一实例 ID 用于 `entitlement.v1` 独立消费组 `capgate-<instance_id>`）、`CAPGATE_DATABASE_URL`、`CAPGATE_REDIS_URL`（以及 `CAPGATE_REDIS_*` 租约与缓存调优项）、`CAPGATE_KAFKA_BROKERS`（以及 `CAPGATE_KAFKA_*` / `CAPGATE_WORKER_*` 异步结算与 worker 调优项）、`CAPGATE_AUTH_ADMIN_TOKEN_ENV`、`CAPGATE_AUTH_DELEGATION_PRIVATE_KEY_ENV`、`CAPGATE_AUTH_DELEGATION_KEY_ID`、`CAPGATE_AUTH_DELEGATION_OLD_PUBLIC_KEYS_ENV`、`CAPGATE_KB_ADDRESS` 覆盖 YAML 对应字段，空环境变量也参与覆盖。`cmd/capgate` 启动缺少 `redis.url` 或 `kafka.brokers` 时立即 fail-fast 退出，请求清扫由 `cmd/worker` 独占运行。
+`CAPGATE_LISTEN`、`CAPGATE_INSTANCE_ID`（留空时运行时自动生成唯一实例 ID 用于 `entitlement.v1` 独立消费组 `capgate-<instance_id>`）、`CAPGATE_DATABASE_URL`、`CAPGATE_REDIS_URL`（以及 `CAPGATE_REDIS_*` 租约与缓存调优项）、`CAPGATE_KAFKA_BROKERS`（以及 `CAPGATE_KAFKA_*` / `CAPGATE_WORKER_*` 异步结算与 worker 调优项）、`CAPGATE_PROXY_FIRST_OUTPUT_TIMEOUT`、`CAPGATE_MCP_ON_DEMAND_THRESHOLD`、`CAPGATE_AUTH_ADMIN_TOKEN_ENV`、`CAPGATE_AUTH_DELEGATION_PRIVATE_KEY_ENV`、`CAPGATE_AUTH_DELEGATION_KEY_ID`、`CAPGATE_AUTH_DELEGATION_OLD_PUBLIC_KEYS_ENV`、`CAPGATE_KB_ADDRESS` 覆盖 YAML 对应字段，空环境变量也参与覆盖。`cmd/capgate` 启动缺少 `redis.url` 或 `kafka.brokers` 时立即 fail-fast 退出，请求清扫由 `cmd/worker` 独占运行。
 
 `/admin/*` 使用 `auth.admin_token_env` 管理员凭证；`/v1/*`、`/mcp` 与 `/api/kb/*` 使用消费者 API Key（`Authorization: Bearer <key>`），知识库回调 `/v1/embeddings` 与 `/v1/rerank` 强制使用服务令牌与 `X-On-Behalf-Of` 单跳 EdDSA 委托令牌。`X-Client` 与 `X-Trace-Id`（缺省兼容解析 W3C `traceparent`）写入请求记录。`/healthz` 检查进程存活，`/readyz` 在两秒内检查 PostgreSQL（配置 Redis 时同步检查 Redis），`/metrics` 暴露 `capgate_*` 前缀的 Prometheus 指标。响应头 `X-Request-Id` 与请求 context、JSON 请求日志共享新生成的 ID。
 
@@ -125,7 +125,8 @@ curl -N localhost:8080/v1/chat/completions \
 | `internal/requestid` | 请求 ID 的 context 存取 |
 | `internal/admin` | 请求列表与含子请求详情、能力只读、日汇总、单快照只读 SQL 核账（`GET /admin/reconcile`）、多租户管理（含事务性 `entitlement.v1` 出站、幂等充值）与按项目隔离的 `GET /admin/traces/{trace_id}` 联合聚合 JSON 接口 |
 | `internal/ledger` | 请求与尝试持久化、两段态与终态乐观锁、事务内结算钩子与带 `pg_try_advisory_lock` 的过期清扫 |
-| `internal/observe` | 请求结束后的旁路观测写入（`capgate.request_observations`）、流式 `kb://` 引用提取与按 `trace_id` 的 `/v1 × /mcp` 联合聚合 |
+| `internal/mcproxy` | 无状态远程 Streamable HTTP MCP 代理：凭证与 `X-Trace-Id` 隔离、跨源重定向阻断、有状态对端与响应超限拦截、全分页目录缓存与局部降级、单次不重放工具调用与会话重建 |
+| `internal/observe` | 请求结束后的旁路观测写入（`capgate.request_observations`，覆盖 `llm_turn`/`kb_search`/`kb_tool`/`mcp_tool`）、流式 `kb://` 引用提取与按 `trace_id` 的 `/v1 × /mcp` 联合聚合 |
 | `internal/pg` | 单个 GORM 连接池、只读快照事务与 `pg_try_advisory_lock` 封装 |
 | `internal/pg/pgtest` | 测试启动真实 PostgreSQL 并执行迁移 |
 | `internal/server` | Gin 路由与认证/委托中间件、`/v1`、`/mcp` 与 `/api/kb` 文档管理入口、Trace 解析、请求日志与健康检查 |
@@ -139,9 +140,9 @@ curl -N localhost:8080/v1/chat/completions \
 | `deploy` | 网关、Worker、知识库、迁移与压测桩镜像、统一基础 Compose 与双实例分布式覆盖编排及 Nginx 配置 |
 | `scripts` | CI 范围、迁移只追加、汇总判定、本地密钥生成与行为测试 |
 
-## 知识库 MCP 接入
+## 知识库与远程 MCP 接入
 
-Agent 连接 `http://127.0.0.1:8080/mcp`，使用 Streamable HTTP，并将消费者 API Key 放入 `CAPGATE_MCP_TOKEN` 环境变量。知识库工具及其返回字段见 [工具契约](docs/DESIGN.md#64-工具设计-v10任务查询与结构化诊断-v13)。
+Agent 连接 `http://127.0.0.1:8080/mcp`，使用无状态 Streamable HTTP，并将消费者 API Key 放入 `CAPGATE_MCP_TOKEN` 环境变量。知识库工具及其返回字段见 [工具契约](docs/DESIGN.md#64-工具设计-v10任务查询与结构化诊断-v13)；无状态远程 MCP 上游聚合、按需懒加载（`mcp.on_demand_threshold`、`X-MCP-Exposure: deferred|full`、`find_tools` / `call_tool`）与按次计费见 [MCP 聚合设计](docs/DESIGN.md#62-mcp-v10按套餐过滤-v11诊断与任务查询-v13远程聚合与按需懒加载-v14)。
 
 **pi 1.5.2**：
 
