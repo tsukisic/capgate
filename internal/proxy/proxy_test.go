@@ -231,3 +231,15 @@ func newTestProxy() *Proxy {
 		{ID: "responses", MaxConcurrency: 1},
 	}))
 }
+
+func TestTransportConnectionPoolConfig(t *testing.T) {
+	p := New(upstreamslots.New(nil))
+	tr, ok := p.client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("expected *http.Transport, got %T", p.client.Transport)
+	}
+	if tr.MaxIdleConns != 512 || tr.MaxIdleConnsPerHost != 128 || tr.IdleConnTimeout != 90*time.Second || tr.ResponseHeaderTimeout != 60*time.Second {
+		t.Fatalf("unexpected transport pool config: maxIdle=%d maxIdlePerHost=%d idleTimeout=%s headerTimeout=%s",
+			tr.MaxIdleConns, tr.MaxIdleConnsPerHost, tr.IdleConnTimeout, tr.ResponseHeaderTimeout)
+	}
+}

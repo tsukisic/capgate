@@ -35,6 +35,8 @@ type decodedEvent struct {
 	Delta    string          `json:"delta"`
 	Item     decodedItem     `json:"item"`
 	Response decodedResponse `json:"response"`
+	Error    *errorDetail    `json:"error"`
+	Code     string          `json:"code"`
 	Message  string          `json:"message"`
 }
 
@@ -126,10 +128,31 @@ func (d *Decoder) DecodeChunk(data []byte, emit func(ir.Event)) error {
 		d.finish(e.Response, emit)
 	case eventResponseFailed, "error":
 		message := e.Message
-		if e.Response.Error != nil {
-			message = e.Response.Error.Message
+		errCode := e.Code
+		var errType string
+		if e.Error != nil {
+			if e.Error.Message != "" {
+				message = e.Error.Message
+			}
+			if e.Error.Code != "" {
+				errCode = e.Error.Code
+			}
+			if e.Error.Type != "" {
+				errType = e.Error.Type
+			}
 		}
-		emit(ir.Event{Kind: ir.EventError, Text: message})
+		if e.Response.Error != nil {
+			if e.Response.Error.Message != "" {
+				message = e.Response.Error.Message
+			}
+			if e.Response.Error.Code != "" {
+				errCode = e.Response.Error.Code
+			}
+			if e.Response.Error.Type != "" {
+				errType = e.Response.Error.Type
+			}
+		}
+		emit(ir.Event{Kind: ir.EventError, Text: message, ErrorType: errType, ErrorCode: errCode})
 	}
 	return nil
 }
@@ -140,7 +163,7 @@ func (d *Decoder) DecodeResponse(data []byte, emit func(ir.Event)) error {
 		return fmt.Errorf("responses response: %w", err)
 	}
 	if r.Error != nil {
-		emit(ir.Event{Kind: ir.EventError, Text: r.Error.Message})
+		emit(ir.Event{Kind: ir.EventError, Text: r.Error.Message, ErrorType: r.Error.Type, ErrorCode: r.Error.Code})
 		return nil
 	}
 	for i, item := range r.Output {

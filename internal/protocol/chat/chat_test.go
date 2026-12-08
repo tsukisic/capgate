@@ -251,3 +251,50 @@ func TestParseErrorLocation(t *testing.T) {
 		t.Fatalf("error location: %v", err)
 	}
 }
+
+func TestDecodeWireErrorRateLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		payload  string
+		wantRL   bool
+		wantMsg  string
+		wantType string
+		wantCode string
+	}{
+		{
+			name:     "type rate_limit_error",
+			payload:  `{"error":{"message":"slow down","type":"rate_limit_error"}}`,
+			wantRL:   true,
+			wantMsg:  "slow down",
+			wantType: "rate_limit_error",
+		},
+		{
+			name:     "code rate_limit_exceeded",
+			payload:  `{"error":{"message":"quota reached","type":"api_error","code":"rate_limit_exceeded"}}`,
+			wantRL:   true,
+			wantMsg:  "quota reached",
+			wantType: "api_error",
+			wantCode: "rate_limit_exceeded",
+		},
+		{
+			name:     "numeric code non-rate-limit",
+			payload:  `{"error":{"message":"bad upstream","type":"server_error","code":500}}`,
+			wantRL:   false,
+			wantMsg:  "bad upstream",
+			wantType: "server_error",
+			wantCode: "500",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var decoder chat.Decoder
+			var got ir.Event
+			err := decoder.DecodeChunk([]byte(tc.payload), func(ev ir.Event) { got = ev })
+			if err == nil {
+				t.Fatal("expected error from DecodeChunk")
+			}
+			if got.Kind != ir.EventError || got.IsRateLimitError() != tc.wantRL || got.Text != tc.wantMsg || got.ErrorType != tc.wantType || got.ErrorCode != tc.wantCode {
+				t.Fatalf("got %+v (rl=%v), want msg=%q type=%q code=%q rl=%v", got, got.IsRateLimitError(), tc.wantMsg, tc.wantType, tc.wantCode, tc.wantRL)
+			}
+		})
+	}
+}

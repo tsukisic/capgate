@@ -37,8 +37,11 @@ func TestSoftAffinityReordersCandidatesAndObservesMetrics(t *testing.T) {
 		Usage: &ir.Usage{InputTokens: 10, OutputTokens: 5, TotalTokens: 15},
 	}, false)
 	u2Body := encodeUpstream(t, protocol.ProtocolChat, ir.Result{
-		Parts: []ir.Part{{Kind: ir.PartText, Text: "from-u2"}},
-		Stop:  ir.StopReasonStop,
+		Parts: []ir.Part{
+			{Kind: ir.PartText, Text: "from-u2"},
+			{Kind: ir.PartToolCall, CallID: "c1", Name: "search", Args: []byte(`{}`)},
+		},
+		Stop:  ir.StopReasonToolCalls,
 		Usage: &ir.Usage{InputTokens: 10, OutputTokens: 5, TotalTokens: 15, CachedTokens: new(int64(8))},
 	}, false)
 
@@ -255,6 +258,9 @@ func TestSoftAffinitySharedAcrossInstancesViaRedisAndImageTokenEstimate(t *testi
 			{
 				Name: "chat-default",
 				Kind: "chat",
+				Routing: config.RoutingConfig{
+					Affinity: config.AffinitySession,
+				},
 				Candidates: []config.Candidate{
 					{Upstream: "u1", Model: "m1"},
 					{Upstream: "u2", Model: "m2"},

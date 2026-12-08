@@ -206,7 +206,11 @@ v1.1 额外锁定 **3 道正交接缝**，使 **v1.2（Track A 分布式管控�
 
 - **移除非核心支线**：移除前端控制面板（`web/`、`internal/ui/` 及对应构建/CI 作业）、知识库旧版 `overlap_chars` 历史回填逻辑（检索侧统一 `COALESCE(overlap_chars, 0)`），并将 Prometheus 指标前缀统一为 `capgate_*`；
 - **收敛单一鉴权路径**：移除 `single_user` / `DefaultResolver` / `static_token` 双轨分支与未鉴权 `X-Parent-Request-Id` 回退，网关与知识库统一运行在多租户 `api_key` + 单跳 EdDSA 委托架构下（本地开发由 `scripts/dev-env.sh` 生成密钥与密钥对）；保留 `/api/kb/*` 作为多格式文档上传管理 API；
-- **路由层增强**：候选路由支持 `ordered` / `weighted`（Nginx SWRR + 亲和回补权重）、429/5xx 冷却降权及 `within_turn` 工具循环内粘滞；
+- **代理与路由层加固**：
+  - 上游连接池显式配置 `MaxIdleConns=512`、`MaxIdleConnsPerHost=128`、`IdleConnTimeout=90s`；
+  - 候选路由支持 `ordered` / `weighted`（Nginx SWRR + 亲和回补权重）、分层冷却（`429`/HTTP 200 流内 `rate_limit_error` 立即冷却，`401`/`403` 立即按 `max_duration` 冷却并对外收敛为 `502`，`408`/连续 5xx 退避，首字超时独立连续计数）与全路径 `429 Retry-After`（含同协议 Chat/Responses/Embedding/Rerank、跨协议、流内限流耗尽与 `/api/kb/*` 并发超限）；
+  - 缓存价值感知 `auto` 亲和（工具回环必锁、普通跨轮需 `PromptTokens >= 1024 || CachedTokens >= 1024` 且短问答清旧绑定、`ordered` 替补在主节点恢复后回切、向后兼容结构化 Redis 编码）与 `within_turn` / `session` / `off` 模式；
+  - 新增 `proxy.first_output_timeout`（默认 `45s`，覆盖所有读 SSE 的模型尝试，忽略 `: keep-alive` 假活，严格分离父/子 context 取消归因，总截止与首字超时映射 `504`）及 Chat/Responses HTTP 200 SSE 流内 `rate_limit_error` 提交前切备与提交后不重复发错误帧。
 - **结算面收敛与零费用预留闭环**：
   - 零费用终态（失败/取消/免费）、`admitting` 超时及准入后 `PromoteToRunning` 失败均在同一 PG 事务内向 Outbox 写入可重试的 `release` 释放意图事件，由 `settle` 幂等执行 `settle.lua` 清理 Redis `p:<rid>` 与 `pending`，`rollup` 跳过纯释放事件不计入用量；
   - 去除 `capgate.dlq_messages`（追加 `migrations/00009_drop_dlq_messages.sql`）、`usage.v1.dlq` 与人工重放接口；生产端写 Outbox 前校验事件，`settle` 仅对不可恢复的格式/校验毒丸记结构化 `ERROR` 日志并递增 `capgate_settle_poison_messages_total{reason}` 后跳过，`missing_wallet` 与瞬态错保留未提交前缀原位重试；

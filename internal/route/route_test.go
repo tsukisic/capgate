@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tsukisic/capgate/internal/admission/redistest"
 	"github.com/tsukisic/capgate/internal/call"
 	"github.com/tsukisic/capgate/internal/config"
 	"github.com/tsukisic/capgate/internal/metrics"
@@ -210,4 +211,145 @@ func TestRouterConcurrentPlanAndObserveRaceFree(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
+}
+
+func TestCooldownAuth408FirstOutputAndInStreamRateLimit(t *testing.T) {
+	cd := config.CooldownConfig{
+		BaseDuration:     10 * time.Second,
+		MaxDuration:      90 * time.Second,
+		FailureThreshold: 2,
+	}
+	r, now, m := testWeightedRouter([2]int{1, 1}, cd)
+	ctx := context.Background()
+
+	// 1. 401 immediately cools down for MaxDuration with reason="auth_error".
+	r.ObserveAttempt(ctx, "chat-pool", call.Attempt{
+		Upstream: "u1", HTTPStatus: http.StatusUnauthorized, Status: call.StatusUpstreamError,
+	})
+	if rem := r.cooldown.Remaining(ctx, "u1"); rem != 90*time.Second {
+		t.Fatalf("401 cooldown = %v, want 90s", rem)
+	}
+	// 403 immediately cools down for MaxDuration with reason="auth_error".
+	r.ObserveAttempt(ctx, "chat-pool", call.Attempt{
+		Upstream: "u2", HTTPStatus: http.StatusForbidden, Status: call.StatusUpstreamError,
+	})
+	if rem := r.cooldown.Remaining(ctx, "u2"); rem != 90*time.Second {
+		t.Fatalf("403 cooldown = %v, want 90s", rem)
+	}
+
+	// Expire and reset both via success.
+	*now = now.Add(91 * time.Second)
+	r.ObserveAttempt(ctx, "chat-pool", call.Attempt{Upstream: "u1", Status: call.StatusSucceeded})
+	r.ObserveAttempt(ctx, "chat-pool", call.Attempt{Upstream: "u2", Status: call.StatusSucceeded})
+
+	// 2. 408 follows regular timeout backoff (1x no cooldown, 2x base_duration).
+	r.ObserveAttempt(ctx, "chat-pool", call.Attempt{
+		Upstream: "u1", HTTPStatus: http.StatusRequestTimeout, Status: call.StatusUpstreamError,
+	})
+	if rem := r.cooldown.Remaining(ctx, "u1"); rem != 0 {
+		t.Fatalf("single 408 triggered cooldown: %v", rem)
+	}
+	r.ObserveAttempt(ctx, "chat-pool", call.Attempt{
+		Upstream: "u1", HTTPStatus: http.StatusRequestTimeout, Status: call.StatusUpstreamError,
+	})
+	if rem := r.cooldown.Remaining(ctx, "u1"); rem != 10*time.Second {
+		t.Fatalf("second 408 cooldown = %v, want 10s", rem)
+	}
+
+	// Reset u1.
+	*now = now.Add(11 * time.Second)
+	r.ObserveAttempt(ctx, "chat-pool", call.Attempt{Upstream: "u1", Status: call.StatusSucceeded})
+
+	// 3. first_output_timeout has an independent consecutive streak from 5xx/transport.
+	r.ObserveAttempt(ctx, "chat-pool", call.Attempt{
+		Upstream: "u1", Status: call.StatusUpstreamFirstOutputTimeout,
+	})
+	if rem := r.cooldown.Remaining(ctx, "u1"); rem != 0 {
+		t.Fatalf("single first_output_timeout triggered cooldown: %v", rem)
+	}
+	// Interleaved single 503 must NOT share streak with first_output_timeout.
+	r.ObserveAttempt(ctx, "chat-pool", call.Attempt{
+		Upstream: "u1", HTTPStatus: http.StatusServiceUnavailable, Status: call.StatusUpstreamError,
+	})
+	if rem := r.cooldown.Remaining(ctx, "u1"); rem != 0 {
+		t.Fatalf("1x first_output_timeout + 1x 503 unexpectedly triggered cooldown: %v", rem)
+	}
+	// Second consecutive first_output_timeout triggers base_duration cooldown.
+	r.ObserveAttempt(ctx, "chat-pool", call.Attempt{
+		Upstream: "u1", Status: call.StatusUpstreamFirstOutputTimeout,
+	})
+	if rem := r.cooldown.Remaining(ctx, "u1"); rem != 10*time.Second {
+		t.Fatalf("second first_output_timeout cooldown = %v, want 10s", rem)
+	}
+	// Success resets first_output_timeout streak so a subsequent single timeout does not cool down.
+	*now = now.Add(11 * time.Second)
+	r.ObserveAttempt(ctx, "chat-pool", call.Attempt{Upstream: "u1", Status: call.StatusSucceeded})
+	r.ObserveAttempt(ctx, "chat-pool", call.Attempt{
+		Upstream: "u1", Status: call.StatusUpstreamFirstOutputTimeout,
+	})
+	if rem := r.cooldown.Remaining(ctx, "u1"); rem != 0 {
+		t.Fatalf("post-success single first_output_timeout triggered cooldown: %v", rem)
+	}
+
+	// 4. HTTP 200 SSE in-stream rate_limit_error (RateLimited=true) triggers immediate rate_limit cooldown.
+	r.ObserveAttempt(ctx, "chat-pool", call.Attempt{
+		Upstream: "u2", HTTPStatus: http.StatusOK, RateLimited: true, Status: call.StatusUpstreamError,
+	})
+	if rem := r.cooldown.Remaining(ctx, "u2"); rem != 10*time.Second {
+		t.Fatalf("in-stream rate_limit_error cooldown = %v, want 10s", rem)
+	}
+
+	// 5. Plan populates CooldownRemaining on cooling candidates.
+	cands, _ := r.Plan(ctx, "chat-pool", Target{}, false)
+	if cands[0].Upstream.ID != "u1" || cands[0].CooldownRemaining != 0 || cands[1].Upstream.ID != "u2" || cands[1].CooldownRemaining != 10*time.Second {
+		t.Fatalf("unexpected plan cooldown remaining: %+v", cands)
+	}
+
+	// 6. Verify bounded Prometheus metrics labels include auth_error, timeout, first_output_timeout, rate_limit.
+	rec := httptest.NewRecorder()
+	m.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := rec.Body.String()
+	for _, want := range []string{
+		`capgate_upstream_cooldown_total{reason="auth_error",upstream="u1"} 1`,
+		`capgate_upstream_cooldown_total{reason="auth_error",upstream="u2"} 1`,
+		`capgate_upstream_cooldown_total{reason="timeout",upstream="u1"} 1`,
+		`capgate_upstream_cooldown_total{reason="first_output_timeout",upstream="u1"} 1`,
+		`capgate_upstream_cooldown_total{reason="rate_limit",upstream="u2"} 1`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing metric %q in:\n%s", want, body)
+		}
+	}
+}
+
+func TestCooldownRedisMonotonicExtendPreservesAuthErrorTTL(t *testing.T) {
+	rdb, _ := redistest.Start(t)
+	ctx := t.Context()
+
+	cdCfg := config.CooldownConfig{
+		BaseDuration:     5 * time.Second,
+		MaxDuration:      60 * time.Second,
+		FailureThreshold: 2,
+	}
+	trA := newCooldownTracker(rdb, metrics.New(), nil)
+	trB := newCooldownTracker(rdb, metrics.New(), nil)
+
+	// Instance A records a 401 auth_error -> writes 60s TTL in Redis.
+	trA.RecordFailure(ctx, "u-auth", call.Attempt{
+		Upstream: "u-auth", HTTPStatus: http.StatusUnauthorized, Status: call.StatusUpstreamError,
+	}, cdCfg)
+
+	// Instance B (separate replica with cold local state) records a shorter 5s 429 cooldown.
+	trB.RecordFailure(ctx, "u-auth", call.Attempt{
+		Upstream: "u-auth", HTTPStatus: http.StatusTooManyRequests, Status: call.StatusUpstreamError,
+	}, cdCfg)
+
+	// Redis TTL must remain near 60s and never be shortened down to 5s.
+	ttl, err := rdb.PTTL(ctx, cooldownKeyPrefix+"u-auth").Result()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ttl < 50*time.Second {
+		t.Fatalf("shorter 429 cooldown overwrote 60s auth_error TTL in Redis: got %v", ttl)
+	}
 }

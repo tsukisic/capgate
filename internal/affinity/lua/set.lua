@@ -3,7 +3,7 @@
 -- cannot exhaust Redis memory under --maxmemory-policy noeviction.
 --
 -- KEYS[1]: aff:{global}:lru (ZSET member=<cid>:<hash>, score=expires_at_ms)
--- KEYS[2]: aff:{global}:val (HASH field=<cid>:<hash>, value=<upstream>\0<model>)
+-- KEYS[2]: aff:{global}:val (HASH field=<hash>, value=JSON target)
 -- ARGV[1]: member
 -- ARGV[2]: value
 -- ARGV[3]: ttl_ms

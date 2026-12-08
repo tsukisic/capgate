@@ -59,6 +59,7 @@ func registerKB(r *gin.RouterGroup, client *kb.Client, accounting *ledger.Ledger
 				return
 			}
 			if !ok {
+				c.Header("Retry-After", "1")
 				c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"error": "consumer concurrency limit exceeded"})
 				return
 			}

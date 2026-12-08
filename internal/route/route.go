@@ -20,9 +20,10 @@ import (
 )
 
 type Candidate struct {
-	Upstream config.Upstream
-	Model    string
-	Weight   int
+	Upstream          config.Upstream
+	Model             string
+	Weight            int
+	CooldownRemaining time.Duration
 }
 
 // Target identifies a specific (upstream, model) candidate for affinity hints.
@@ -113,12 +114,16 @@ func (r *Router) Plan(ctx context.Context, name string, preferred Target, hasPre
 		return nil, false
 	}
 	cands := capability.Candidates
+	cdEnabled := capability.Routing.Cooldown.EffectiveEnabled()
 	if len(cands) == 1 {
-		matched := hasPreferred && matchesTarget(cands[0], preferred)
-		return slices.Clone(cands), matched
+		out := slices.Clone(cands)
+		if cdEnabled {
+			out[0].CooldownRemaining = r.cooldown.Remaining(ctx, cands[0].Upstream.ID)
+		}
+		matched := hasPreferred && matchesTarget(cands[0], preferred) && out[0].CooldownRemaining == 0
+		return out, matched
 	}
 
-	cdEnabled := capability.Routing.Cooldown.EffectiveEnabled()
 	healthy := make([]int, 0, len(cands))
 	type cooledIdx struct {
 		idx int
@@ -164,9 +169,24 @@ func (r *Router) Plan(ctx context.Context, name string, preferred Target, hasPre
 		out = append(out, cands[idx])
 	}
 	for _, item := range cooling {
-		out = append(out, cands[item.idx])
+		c := cands[item.idx]
+		c.CooldownRemaining = item.rem
+		out = append(out, c)
 	}
 	return out, prefHealthy >= 0
+}
+
+// UpstreamCooldownRemaining reports remaining cooldown duration for upstream
+// under capabilityName (0 if cooldown is disabled or upstream is healthy).
+func (r *Router) UpstreamCooldownRemaining(ctx context.Context, capabilityName, upstreamID string) time.Duration {
+	if r == nil || upstreamID == "" {
+		return 0
+	}
+	capability, ok := r.capabilities[capabilityName]
+	if !ok || !capability.Routing.Cooldown.EffectiveEnabled() {
+		return 0
+	}
+	return r.cooldown.Remaining(ctx, upstreamID)
 }
 
 // ObserveAttempt updates per-upstream cooldown state after an upstream attempt finishes.

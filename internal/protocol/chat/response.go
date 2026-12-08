@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 
 	"github.com/tsukisic/capgate/internal/protocol/ir"
 	"github.com/tsukisic/capgate/internal/protocol/sse"
@@ -90,7 +91,7 @@ func (d *Decoder) DecodeResponse(data []byte, emit func(ir.Event)) error {
 
 func (d *Decoder) decode(w response, emit func(ir.Event)) error {
 	if len(w.Error) > 0 && string(w.Error) != "null" {
-		emit(ir.Event{Kind: ir.EventError, Text: string(w.Error)})
+		emit(decodeWireError(w.Error))
 		return fmt.Errorf("upstream error: %s", w.Error)
 	}
 	if !d.started {
@@ -249,4 +250,36 @@ func EncodeResult(result ir.Result, id, model string, created int64) ([]byte, er
 		w.Usage = encodeUsage(*result.Usage)
 	}
 	return json.Marshal(w)
+}
+
+func decodeWireError(raw json.RawMessage) ir.Event {
+	var detail struct {
+		Message string `json:"message"`
+		Type    string `json:"type"`
+		Code    any    `json:"code"`
+	}
+	if err := json.Unmarshal(raw, &detail); err == nil {
+		text := detail.Message
+		if text == "" {
+			text = string(raw)
+		}
+		return ir.Event{
+			Kind:      ir.EventError,
+			Text:      text,
+			ErrorType: detail.Type,
+			ErrorCode: stringifyErrorCode(detail.Code),
+		}
+	}
+	return ir.Event{Kind: ir.EventError, Text: string(raw)}
+}
+
+func stringifyErrorCode(v any) string {
+	switch c := v.(type) {
+	case string:
+		return c
+	case float64:
+		return strconv.FormatInt(int64(c), 10)
+	default:
+		return ""
+	}
 }

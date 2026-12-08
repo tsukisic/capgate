@@ -128,7 +128,8 @@ func RegisterRoutesWithOptions(router *gin.Engine, cfg config.Config, db *gorm.D
 	recorder := observe.NewRecorder(db, log)
 	registerMCP(mcpRoutes, knowledge, accounting, log, signer, slots, recorder, opts.Metrics)
 
-	forwarder := proxy.New(upstreamslots.New(cfg.Upstreams))
+	forwarder := proxy.New(upstreamslots.New(cfg.Upstreams)).
+		WithFirstOutputTimeout(cfg.Proxy.WithDefaults().FirstOutputTimeout)
 	if admitter != nil {
 		forwarder.WithLeaseSlots(admitter.UpstreamSlots(cfg.Upstreams))
 	}

@@ -113,11 +113,25 @@ func TestStreamFailureDelivery(t *testing.T) {
 						t.Fatal("missing shutdown error code")
 					}
 
-					if entry == protocol.ProtocolChat && (strings.Contains(body, "[DONE]") || !strings.Contains(body, `"type":"gateway_error"`)) {
-						t.Fatal(body)
-					}
-					if entry == protocol.ProtocolResponses && !strings.Contains(body, `"status":"failed"`) {
-						t.Fatal(body)
+					if fault == "error" && entry == upstream {
+						// Same-protocol upstream error frame was already delivered verbatim;
+						// gateway must not append a duplicate second terminal error frame.
+						if strings.Contains(body, `"type":"gateway_error"`) {
+							t.Fatalf("duplicate gateway_error appended after upstream error frame: %s", body)
+						}
+						if entry == protocol.ProtocolChat && strings.Contains(body, "[DONE]") {
+							t.Fatal(body)
+						}
+						if entry == protocol.ProtocolResponses && strings.Count(body, `"type":"response.failed"`) != 1 {
+							t.Fatalf("expected exactly 1 response.failed frame, got: %s", body)
+						}
+					} else {
+						if entry == protocol.ProtocolChat && (strings.Contains(body, "[DONE]") || !strings.Contains(body, `"type":"gateway_error"`)) {
+							t.Fatal(body)
+						}
+						if entry == protocol.ProtocolResponses && !strings.Contains(body, `"status":"failed"`) {
+							t.Fatal(body)
+						}
 					}
 					if fault == "frame" && entry == upstream {
 						return

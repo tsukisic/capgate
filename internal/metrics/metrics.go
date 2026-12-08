@@ -177,7 +177,7 @@ func (m *Metrics) IncUpstreamCooldown(upstream, reason string) {
 		return
 	}
 	switch reason {
-	case "rate_limit", "server_error", "timeout", "transport":
+	case "rate_limit", "auth_error", "server_error", "timeout", "first_output_timeout", "transport":
 	default:
 		reason = "other"
 	}
