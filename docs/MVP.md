@@ -218,7 +218,7 @@ v1.1 额外锁定 **3 道正交接缝**，使 **v1.2（Track A 分布式管控�
   - 移除 `settlement.mode: sync`，生产入口 `cmd/capgate` 缺 Redis/Kafka 配置即 fail-fast，`cmd/worker` 独占请求清扫，并统一基础 `deploy/docker-compose.yml` 与 `-f` 双实例覆盖文件 `deploy/docker-compose.distributed.yml`。
 - **日汇总 AI 观测维度与能力静态路由摘要**：
   - 追加 `migrations/00010_usage_daily_ai_metrics.sql` 为 `capgate.usage_daily` 增加 5 个 `BIGINT NOT NULL DEFAULT 0` 列（`cached_tokens`、`reasoning_tokens`、`rerouted_calls`、`first_output_ms_sum`、`first_output_samples`，升级前存量行以 `0` 为基线；P95/P99 分位保留在 Prometheus）；
-  - 打通 `call.Outcome.Rerouted`（按实际候选计划首位偏离判定，覆盖槽满跳过与提交前切备，与亲和 `StoodIn` 解耦）与 `first_output_ms`（仅 `!= nil` 计样本，显式 `0ms` 计 1 样本）经 `ledger.SettlementEvent` → `outbox.UsageEvent` → `rollup` 到 `GET /admin/usage`，`rollup` 对新增可选观测字段异常值做钳制/告警且兼容旧版 JSON 事件、跳过纯释放事件；
+  - 打通 `call.Outcome.Rerouted`（按实际候选计划首位偏离判定，覆盖槽满跳过与提交前切备，排除未交付请求与同节点重试，与亲和 `StoodIn` 解耦）与 `first_output_ms`（仅 `!= nil` 计样本，显式 `0ms` 计 1 样本，负耗时统一省略）经 `ledger.SettlementEvent` → `outbox.UsageEvent` → `rollup` 到 `GET /admin/usage`（已交付但无 usage 的中断流发出零费用观测事件以保留改道与首字并释放预留）；`rollup` 对新增可选观测字段异常值及 `int64`/`BIGINT` 溢出做批内与 SQL 双层保护并告警，兼容旧版 JSON、跳过纯释放事件，`settle` 仅解码扣费所需字段以防可选字段异常引发跨消费者分歧；
   - `GET /admin/capabilities` 在兼容既有字段的前提下补充候选静态生效权重 `candidate.weight` 与能力静态路由摘要 `capability.routing`（`strategy`、`affinity`），不暴露多实例动态冷却态。
 
 ### 后续可选演进（吃透核心架构后按需选择）

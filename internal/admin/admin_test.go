@@ -9,11 +9,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tsukisic/capgate/internal/call"
 	"github.com/tsukisic/capgate/internal/config"
+	"github.com/tsukisic/capgate/internal/identity"
+	"github.com/tsukisic/capgate/internal/ledger"
 	"github.com/tsukisic/capgate/internal/outbox"
 	"github.com/tsukisic/capgate/internal/pg/pgtest"
+	"github.com/tsukisic/capgate/internal/pricing"
 	"github.com/tsukisic/capgate/internal/protocol"
 	"github.com/tsukisic/capgate/internal/rollup"
+	"github.com/tsukisic/capgate/internal/settlement"
+	"github.com/twmb/franz-go/pkg/kgo"
 )
 
 func TestWriteJSONUnencodableReturns500WithoutPanic(t *testing.T) {
@@ -177,5 +183,68 @@ func TestGetUsageReturnsAIMetrics(t *testing.T) {
 		if !ok || gotVal != want {
 			t.Fatalf("field %q = %v (ok=%t), want %v; full=%+v", k, item[k], ok, want, item)
 		}
+	}
+}
+
+func TestGetUsageIncludesPartialDeliveredStreamWithoutUsage(t *testing.T) {
+	db := pgtest.Open(t)
+	ctx := t.Context()
+
+	l := ledger.New(db)
+	settlement.ConfigureLedger(l, nil, config.Config{}, slog.New(slog.DiscardHandler))
+
+	base := time.Date(2026, 12, 6, 9, 0, 0, 0, time.UTC)
+	firstOut := base.Add(42 * time.Millisecond)
+	p := identity.Principal{ProjectID: "p1", ConsumerID: "carol"}
+	c := call.Call{ID: "req-partial-usage", Protocol: protocol.ProtocolChat, Capability: "chat-default", ReservedAmount: 500, StartedAt: base}
+	if err := l.Start(ctx, c, p, "client", "trace"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.FinishWithResult(c, call.Outcome{
+		Status:        call.StatusBrokenStream,
+		Rerouted:      true,
+		FirstOutputAt: &firstOut,
+		EndedAt:       base.Add(90 * time.Millisecond),
+		Attempts: []call.Attempt{
+			{Upstream: "u1", Model: "m1", Status: call.StatusUpstreamError, HTTPStatus: 503, StartedAt: base, EndedAt: base.Add(10 * time.Millisecond)},
+			{Upstream: "u2", Model: "m2", Status: call.StatusBrokenStream, HTTPStatus: 200, FirstOutputAt: &firstOut, StartedAt: base.Add(10 * time.Millisecond), EndedAt: base.Add(90 * time.Millisecond)},
+		},
+	}, pricing.Snapshot{}); err != nil {
+		t.Fatal(err)
+	}
+
+	var outboxRows []struct {
+		Payload []byte
+	}
+	if err := db.Raw(`SELECT payload FROM capgate.outbox ORDER BY id ASC`).Scan(&outboxRows).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(outboxRows) != 1 {
+		t.Fatalf("outbox payloads = %d, want 1", len(outboxRows))
+	}
+	rec := &kgo.Record{Topic: "usage.v1", Partition: 0, Offset: 1, Key: []byte("carol"), Value: outboxRows[0].Payload}
+	proc := rollup.NewProcessor(db, rollup.Config{Group: "capgate-rollup-partial"}, slog.New(slog.DiscardHandler))
+	if prefix, pending, err := proc.ProcessPartition(ctx, []*kgo.Record{rec}); err != nil || prefix != rec || len(pending) != 0 {
+		t.Fatalf("ProcessPartition: prefix=%v pending=%d err=%v", prefix, len(pending), err)
+	}
+
+	h := New(nil, config.Config{}, slog.New(slog.DiscardHandler)).WithDB(db)
+	httpRec := httptest.NewRecorder()
+	h.GetUsage(httpRec, httptest.NewRequest(http.MethodGet, "/admin/usage?consumer_id=carol&day=2026-12-06", nil))
+	if httpRec.Code != http.StatusOK {
+		t.Fatalf("status = %d body = %s", httpRec.Code, httpRec.Body.String())
+	}
+	var resp struct {
+		Items []rollup.DailyUsage `json:"items"`
+	}
+	if err := json.Unmarshal(httpRec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Items) != 1 {
+		t.Fatalf("items = %+v, want 1", resp.Items)
+	}
+	if got := resp.Items[0]; got.Calls != 1 || got.Cost != 0 || got.ReroutedCalls != 1 ||
+		got.FirstOutputMsSum != 42 || got.FirstOutputSamples != 1 {
+		t.Fatalf("partial stream /admin/usage mismatch: %+v", got)
 	}
 }

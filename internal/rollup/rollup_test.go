@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"log/slog"
+	"math"
 	"testing"
 	"time"
 
@@ -215,5 +216,88 @@ func TestRollupProcessPartitionMixedOldNewAndDefensiveClamping(t *testing.T) {
 		got.CachedTokens != 30 || got.ReasoningTokens != 15 || got.ReroutedCalls != 2 ||
 		got.FirstOutputMsSum != 85 || got.FirstOutputSamples != 2 {
 		t.Fatalf("unexpected mixed rollup daily usage: %+v", got)
+	}
+}
+
+func TestRollupOptionalAIMetricsOverflowGuardedSameBatchAndCrossBatch(t *testing.T) {
+	db := pgtest.Open(t)
+	ctx := t.Context()
+
+	var logs bytes.Buffer
+	proc := rollup.NewProcessor(db, rollup.Config{Group: "capgate-rollup-overflow"}, slog.New(slog.NewJSONHandler(&logs, nil)))
+	day := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+	maxI64 := int64(math.MaxInt64)
+	one := int64(1)
+
+	makeRec := func(offset int64, ev outbox.UsageEvent) *kgo.Record {
+		raw, err := json.Marshal(ev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &kgo.Record{Topic: "usage.v1", Partition: 0, Offset: offset, Key: []byte(ev.ConsumerID), Value: raw}
+	}
+
+	// 1. Same-batch overflow on cached_tokens, reasoning_tokens, and first_output_ms_sum:
+	// second event's overflowing optional fields are dropped with WARN while calls, cost,
+	// input/output tokens, and rerouted_calls are all preserved and committed cleanly.
+	sameBatch := []*kgo.Record{
+		makeRec(1, outbox.UsageEvent{
+			EventID: "ov-same-1", RequestID: "r-ov-1", ConsumerID: "same-user", Capability: "chat-default",
+			InputTokens: 10, OutputTokens: 5, CachedTokens: maxI64, ReasoningTokens: maxI64,
+			Cost: 100, Rerouted: true, FirstOutputMs: &maxI64, FinishedAt: day,
+		}),
+		makeRec(2, outbox.UsageEvent{
+			EventID: "ov-same-2", RequestID: "r-ov-2", ConsumerID: "same-user", Capability: "chat-default",
+			InputTokens: 20, OutputTokens: 8, CachedTokens: 1, ReasoningTokens: 1,
+			Cost: 200, Rerouted: true, FirstOutputMs: &one, FinishedAt: day,
+		}),
+	}
+	prefix, pending, err := proc.ProcessPartition(ctx, sameBatch)
+	if err != nil || prefix != sameBatch[1] || len(pending) != 0 {
+		t.Fatalf("same-batch overflow ProcessPartition: prefix=%v pending=%d err=%v", prefix, len(pending), err)
+	}
+	sameItems, err := rollup.QueryDaily(ctx, db, "same-user", "2026-12-02")
+	if err != nil || len(sameItems) != 1 {
+		t.Fatalf("QueryDaily same-user: items=%+v err=%v", sameItems, err)
+	}
+	if got := sameItems[0]; got.Calls != 2 || got.InputTokens != 30 || got.OutputTokens != 13 || got.Cost != 300 ||
+		got.CachedTokens != maxI64 || got.ReasoningTokens != maxI64 || got.ReroutedCalls != 2 ||
+		got.FirstOutputMsSum != maxI64 || got.FirstOutputSamples != 1 {
+		t.Fatalf("same-batch overflow mismatch: %+v", got)
+	}
+
+	// 2. Cross-batch overflow: batch 1 fills optional columns to MaxInt64; batch 2 adds +1
+	// and must commit cleanly without PostgreSQL BIGINT out-of-range rollback or partition stall.
+	batch1 := []*kgo.Record{
+		makeRec(3, outbox.UsageEvent{
+			EventID: "ov-cross-1", RequestID: "r-ov-3", ConsumerID: "cross-user", Capability: "chat-default",
+			InputTokens: 12, OutputTokens: 4, CachedTokens: maxI64, ReasoningTokens: maxI64,
+			Cost: 150, Rerouted: false, FirstOutputMs: &maxI64, FinishedAt: day,
+		}),
+	}
+	if p1, pend1, err := proc.ProcessPartition(ctx, batch1); err != nil || p1 != batch1[0] || len(pend1) != 0 {
+		t.Fatalf("cross-batch 1: prefix=%v pending=%d err=%v", p1, len(pend1), err)
+	}
+	batch2 := []*kgo.Record{
+		makeRec(4, outbox.UsageEvent{
+			EventID: "ov-cross-2", RequestID: "r-ov-4", ConsumerID: "cross-user", Capability: "chat-default",
+			InputTokens: 18, OutputTokens: 6, CachedTokens: 1, ReasoningTokens: 1,
+			Cost: 250, Rerouted: true, FirstOutputMs: &one, FinishedAt: day,
+		}),
+	}
+	if p2, pend2, err := proc.ProcessPartition(ctx, batch2); err != nil || p2 != batch2[0] || len(pend2) != 0 {
+		t.Fatalf("cross-batch 2: prefix=%v pending=%d err=%v", p2, len(pend2), err)
+	}
+	crossItems, err := rollup.QueryDaily(ctx, db, "cross-user", "2026-12-02")
+	if err != nil || len(crossItems) != 1 {
+		t.Fatalf("QueryDaily cross-user: items=%+v err=%v", crossItems, err)
+	}
+	if got := crossItems[0]; got.Calls != 2 || got.InputTokens != 30 || got.OutputTokens != 10 || got.Cost != 400 ||
+		got.CachedTokens != maxI64 || got.ReasoningTokens != maxI64 || got.ReroutedCalls != 1 ||
+		got.FirstOutputMsSum != maxI64 || got.FirstOutputSamples != 1 {
+		t.Fatalf("cross-batch overflow mismatch: %+v", got)
+	}
+	if !bytes.Contains(logs.Bytes(), []byte("rollup dropping overflowing optional ai metric")) {
+		t.Fatalf("expected structured overflow warnings in logs, got: %s", logs.String())
 	}
 }

@@ -537,7 +537,7 @@ func TestFinishSettlementEventAIMetrics(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 3. Clock-skew negative FirstOutputAt -> omitted (nil) on SettlementEvent.
+	// 3. Clock-skew negative FirstOutputAt (both -5ms and sub-millisecond -500µs) -> NULL in DB and nil on SettlementEvent.
 	c3 := call.Call{ID: "ai-skew", Protocol: protocol.ProtocolChat, Capability: "chat-default", StartedAt: base}
 	if err := l.Start(ctx, c3, p, "c", "t"); err != nil {
 		t.Fatal(err)
@@ -551,7 +551,20 @@ func TestFinishSettlementEventAIMetrics(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 4. ReleaseOnly failed call -> ReleaseOnly=true, Rerouted=false, FirstOutputMs=nil.
+	c3Sub := call.Call{ID: "ai-skew-subms", Protocol: protocol.ProtocolChat, Capability: "chat-default", StartedAt: base}
+	if err := l.Start(ctx, c3Sub, p, "c", "t"); err != nil {
+		t.Fatal(err)
+	}
+	subSkewOut := base.Add(-500 * time.Microsecond)
+	if _, err := l.FinishWithResult(c3Sub, call.Outcome{
+		Status:        call.StatusSucceeded,
+		FirstOutputAt: &subSkewOut,
+		EndedAt:       base.Add(10 * time.Millisecond),
+	}, pricing.Snapshot{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. ReleaseOnly undelivered failed call -> ReleaseOnly=true, Rerouted=false, FirstOutputMs=nil.
 	c4 := call.Call{ID: "ai-rel", Protocol: protocol.ProtocolChat, Capability: "chat-default", ReservedAmount: 100, StartedAt: base}
 	if err := l.Start(ctx, c4, p, "c", "t"); err != nil {
 		t.Fatal(err)
@@ -564,8 +577,27 @@ func TestFinishSettlementEventAIMetrics(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if len(events) != 4 {
-		t.Fatalf("events len = %d, want 4", len(events))
+	// 5. Partial delivered stream without usage (broken_after_output) -> zero-cost usage observation preserving Rerouted & FirstOutputMs.
+	c5 := call.Call{ID: "ai-partial", Protocol: protocol.ProtocolChat, Capability: "chat-default", ReservedAmount: 100, StartedAt: base}
+	if err := l.Start(ctx, c5, p, "c", "t"); err != nil {
+		t.Fatal(err)
+	}
+	partialOut := base.Add(35 * time.Millisecond)
+	if _, err := l.FinishWithResult(c5, call.Outcome{
+		Status:        call.StatusBrokenStream,
+		Rerouted:      true,
+		FirstOutputAt: &partialOut,
+		EndedAt:       base.Add(80 * time.Millisecond),
+		Attempts: []call.Attempt{
+			{Upstream: "u1", Model: "m1", Status: call.StatusUpstreamError, HTTPStatus: 503, StartedAt: base, EndedAt: base.Add(10 * time.Millisecond)},
+			{Upstream: "u2", Model: "m2", Status: call.StatusBrokenStream, HTTPStatus: 200, FirstOutputAt: &partialOut, StartedAt: base.Add(10 * time.Millisecond), EndedAt: base.Add(80 * time.Millisecond)},
+		},
+	}, pricing.Snapshot{}); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(events) != 6 {
+		t.Fatalf("events len = %d, want 6", len(events))
 	}
 	if !events[0].Rerouted || events[0].CachedTokens != 40 || events[0].ReasoningTokens != 15 ||
 		events[0].FirstOutputMs == nil || *events[0].FirstOutputMs != 25 {
@@ -577,7 +609,22 @@ func TestFinishSettlementEventAIMetrics(t *testing.T) {
 	if events[2].FirstOutputMs != nil {
 		t.Fatalf("event 2 (negative clock skew) should have nil FirstOutputMs: %+v", events[2])
 	}
-	if !events[3].ReleaseOnly || events[3].Rerouted || events[3].FirstOutputMs != nil {
-		t.Fatalf("event 3 (release-only) mismatch: %+v", events[3])
+	if events[3].FirstOutputMs != nil {
+		t.Fatalf("event 3 (sub-ms negative clock skew) should have nil FirstOutputMs: %+v", events[3])
+	}
+	for _, reqID := range []string{"ai-skew", "ai-skew-subms"} {
+		var row struct{ FirstOutputMs *int64 }
+		if err := db.Raw(`SELECT first_output_ms FROM capgate.requests WHERE id = ?`, reqID).Scan(&row).Error; err != nil {
+			t.Fatal(err)
+		}
+		if row.FirstOutputMs != nil {
+			t.Fatalf("request %s stored non-nil negative first_output_ms: %d", reqID, *row.FirstOutputMs)
+		}
+	}
+	if !events[4].ReleaseOnly || events[4].Rerouted || events[4].FirstOutputMs != nil {
+		t.Fatalf("event 4 (release-only) mismatch: %+v", events[4])
+	}
+	if events[5].ReleaseOnly || events[5].Cost != 0 || !events[5].Rerouted || events[5].FirstOutputMs == nil || *events[5].FirstOutputMs != 35 {
+		t.Fatalf("event 5 (partial delivered stream without usage) mismatch: %+v", events[5])
 	}
 }

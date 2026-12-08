@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -553,10 +554,10 @@ func TestReroutedFollowsPlannedOrderAndDecouplesFromStoodIn(t *testing.T) {
 	ctx := context.Background()
 	principal := identity.Principal{ProjectID: "alpha", ConsumerID: "alice", Kind: identity.KindEndUser}
 
-	var u1Fail bool
+	var u1Fail atomic.Bool
 	u1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		if u1Fail {
+		if u1Fail.Load() {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_, _ = w.Write([]byte(`{"error":{"message":"u1 down"}}`))
 			return
@@ -681,7 +682,7 @@ func TestReroutedFollowsPlannedOrderAndDecouplesFromStoodIn(t *testing.T) {
 	}
 
 	// 5. Pre-commit failover on candidates[0] (u1 returns 503) -> u2 delivers -> rerouted == true!
-	u1Fail = true
+	u1Fail.Store(true)
 	affFail, outFail := dispatch("chat-ordered", "t-failover")
 	if affFail.candidates[0].Upstream.ID != "u1" || outFail.Status != call.StatusSucceeded || len(outFail.Attempts) != 2 || !outFail.Rerouted {
 		t.Fatalf("pre-commit failover: plan0=%s attempts=%+v rerouted=%t, want u1 + 2 attempts + true",

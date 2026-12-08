@@ -6,10 +6,12 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"slices"
 	"time"
 
@@ -231,7 +233,7 @@ func applyBatch(ctx context.Context, db *gorm.DB, group string, events []outbox.
 			firstOutputMsSum   int64
 			firstOutputSamples int64
 		}
-		buckets := make(map[aggKey]aggVal, len(insertedIDs))
+		grouped := make(map[aggKey][]outbox.UsageEvent, len(insertedIDs))
 		keys := make([]aggKey, 0, len(insertedIDs))
 		for _, eid := range insertedIDs {
 			ev := byEventID[eid]
@@ -240,24 +242,10 @@ func applyBatch(ctx context.Context, db *gorm.DB, group string, events []outbox.
 				day:        ev.FinishedAt.UTC().Format("2006-01-02"),
 				capability: ev.Capability,
 			}
-			v, exists := buckets[k]
-			if !exists {
+			if _, exists := grouped[k]; !exists {
 				keys = append(keys, k)
 			}
-			v.calls++
-			v.inputTokens += ev.InputTokens
-			v.outputTokens += ev.OutputTokens
-			v.cost += ev.Cost
-			v.cachedTokens += ev.CachedTokens
-			v.reasoningTokens += ev.ReasoningTokens
-			if ev.Rerouted {
-				v.reroutedCalls++
-			}
-			if ev.FirstOutputMs != nil {
-				v.firstOutputMsSum += *ev.FirstOutputMs
-				v.firstOutputSamples++
-			}
-			buckets[k] = v
+			grouped[k] = append(grouped[k], ev)
 		}
 
 		// Deterministic lock order prevents deadlocks across concurrent rollup workers.
@@ -272,7 +260,68 @@ func applyBatch(ctx context.Context, db *gorm.DB, group string, events []outbox.
 		})
 
 		for _, k := range keys {
-			v := buckets[k]
+			var base struct {
+				cachedTokens       int64
+				reasoningTokens    int64
+				reroutedCalls      int64
+				firstOutputMsSum   int64
+				firstOutputSamples int64
+			}
+			err := tx.Raw(selectUsageDailyOptionalForUpdateSQL, k.consumerID, k.day, k.capability).Row().Scan(
+				&base.cachedTokens,
+				&base.reasoningTokens,
+				&base.reroutedCalls,
+				&base.firstOutputMsSum,
+				&base.firstOutputSamples,
+			)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			base.cachedTokens = max(base.cachedTokens, 0)
+			base.reasoningTokens = max(base.reasoningTokens, 0)
+			base.reroutedCalls = max(base.reroutedCalls, 0)
+			base.firstOutputMsSum = max(base.firstOutputMsSum, 0)
+			base.firstOutputSamples = max(base.firstOutputSamples, 0)
+
+			var v aggVal
+			for _, ev := range grouped[k] {
+				v.calls++
+				v.inputTokens += ev.InputTokens
+				v.outputTokens += ev.OutputTokens
+				v.cost += ev.Cost
+
+				if ev.CachedTokens > math.MaxInt64-base.cachedTokens-v.cachedTokens {
+					log.Warn("rollup dropping overflowing optional ai metric",
+						"event_id", ev.EventID, "field", "cached_tokens", "value", ev.CachedTokens)
+				} else {
+					v.cachedTokens += ev.CachedTokens
+				}
+				if ev.ReasoningTokens > math.MaxInt64-base.reasoningTokens-v.reasoningTokens {
+					log.Warn("rollup dropping overflowing optional ai metric",
+						"event_id", ev.EventID, "field", "reasoning_tokens", "value", ev.ReasoningTokens)
+				} else {
+					v.reasoningTokens += ev.ReasoningTokens
+				}
+				if ev.Rerouted {
+					if 1 > math.MaxInt64-base.reroutedCalls-v.reroutedCalls {
+						log.Warn("rollup dropping overflowing optional ai metric",
+							"event_id", ev.EventID, "field", "rerouted_calls", "value", 1)
+					} else {
+						v.reroutedCalls++
+					}
+				}
+				if ev.FirstOutputMs != nil {
+					if *ev.FirstOutputMs > math.MaxInt64-base.firstOutputMsSum-v.firstOutputMsSum ||
+						1 > math.MaxInt64-base.firstOutputSamples-v.firstOutputSamples {
+						log.Warn("rollup dropping overflowing optional ai metric",
+							"event_id", ev.EventID, "field", "first_output_ms", "value", *ev.FirstOutputMs)
+					} else {
+						v.firstOutputMsSum += *ev.FirstOutputMs
+						v.firstOutputSamples++
+					}
+				}
+			}
+
 			if err := tx.Exec(
 				upsertUsageDailySQL,
 				k.consumerID, k.day, k.capability,

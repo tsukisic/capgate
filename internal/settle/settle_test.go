@@ -22,6 +22,7 @@ import (
 	"github.com/tsukisic/capgate/internal/outbox/kafkatest"
 	"github.com/tsukisic/capgate/internal/pg/pgtest"
 	"github.com/tsukisic/capgate/internal/pricing"
+	"github.com/tsukisic/capgate/internal/rollup"
 	"github.com/tsukisic/capgate/internal/settle"
 	"github.com/tsukisic/capgate/internal/wallet"
 	"github.com/twmb/franz-go/pkg/kadm"
@@ -612,6 +613,65 @@ func TestPartitionContiguousPrefixPoisonAndMissingWallet(t *testing.T) {
 	walVer, _ := rdb.HGet(ctx, admission.WalletKey("c1"), "version").Result()
 	if walBal != fmt.Sprintf("%d", topRes.Balance) || walVer != fmt.Sprintf("%d", topRes.Version) {
 		t.Fatalf("wallet_sync did not refresh Redis wallet: got bal=%s ver=%s, want bal=%d ver=%d", walBal, walVer, topRes.Balance, topRes.Version)
+	}
+}
+
+func TestSettlerAndRollupConsistentOnMalformedOptionalAIMetrics(t *testing.T) {
+	db := pgtest.Open(t)
+	ctx := t.Context()
+
+	seedConsumerWithWallet(t, db, "p1", "plan1", "alice", 1_000)
+
+	// Exact same raw JSON carrying valid required billing fields (cost=100) alongside
+	// malformed optional observability fields must debit the wallet AND increment usage_daily.
+	raw := []byte(`{
+		"event_id":"ev-malformed-opt",
+		"event_type":"usage",
+		"request_id":"req-malformed-opt",
+		"consumer_id":"alice",
+		"capability":"chat-default",
+		"kind":"chat",
+		"input_tokens":50,
+		"output_tokens":20,
+		"cached_tokens":1.5,
+		"reasoning_tokens":"bad",
+		"rerouted":"yes",
+		"first_output_ms":-10,
+		"cost":100,
+		"finished_at":"2026-12-03T10:00:00Z"
+	}`)
+	rec := &kgo.Record{Topic: "usage.v1", Partition: 0, Offset: 1, Key: []byte("alice"), Value: raw}
+
+	m := metrics.New()
+	settlerProc := settle.NewProcessor(db, nil, settle.Config{Metrics: m}, slog.New(slog.DiscardHandler))
+	sPrefix, sPending, sErr := settlerProc.ProcessPartition(ctx, []*kgo.Record{rec})
+	if sErr != nil || sPrefix != rec || len(sPending) != 0 {
+		t.Fatalf("settler ProcessPartition: prefix=%v pending=%d err=%v", sPrefix, len(sPending), sErr)
+	}
+	if strings.Contains(scrapeMetrics(t, m), `capgate_settle_poison_messages_total{`) {
+		t.Fatalf("valid billed event with bad optional AI fields must not be counted as poison:\n%s", scrapeMetrics(t, m))
+	}
+	var bal int64
+	if err := db.Raw(`SELECT balance FROM capgate.wallets WHERE consumer_id = 'alice'`).Scan(&bal).Error; err != nil {
+		t.Fatal(err)
+	}
+	if bal != 900 {
+		t.Fatalf("wallet balance = %d, want 900 (debited 100)", bal)
+	}
+
+	rollupProc := rollup.NewProcessor(db, rollup.Config{Group: "capgate-rollup-consistency"}, slog.New(slog.DiscardHandler))
+	rPrefix, rPending, rErr := rollupProc.ProcessPartition(ctx, []*kgo.Record{rec})
+	if rErr != nil || rPrefix != rec || len(rPending) != 0 {
+		t.Fatalf("rollup ProcessPartition: prefix=%v pending=%d err=%v", rPrefix, len(rPending), rErr)
+	}
+	items, err := rollup.QueryDaily(ctx, db, "alice", "2026-12-03")
+	if err != nil || len(items) != 1 {
+		t.Fatalf("QueryDaily: items=%+v err=%v", items, err)
+	}
+	if got := items[0]; got.Calls != 1 || got.Cost != 100 || got.InputTokens != 50 || got.OutputTokens != 20 ||
+		got.CachedTokens != 0 || got.ReasoningTokens != 0 || got.ReroutedCalls != 0 ||
+		got.FirstOutputMsSum != 0 || got.FirstOutputSamples != 0 {
+		t.Fatalf("usage_daily mismatch: %+v", got)
 	}
 }
 

@@ -364,7 +364,7 @@ func (l *Ledger) finish(c call.Call, out call.Outcome, status call.RequestStatus
 		if cost != nil && *cost > 0 {
 			costVal = *cost
 		}
-		hasUsage := costVal > 0 || status == call.RequestOK || usageValid
+		hasUsage := costVal > 0 || status == call.RequestOK || status == call.RequestBrokenAfterOutput || usageValid || firstOutputMs != nil
 		releaseOnly := !hasUsage && reservedAmount > 0
 		if (hasUsage || releaseOnly) && hook != nil {
 			ev := SettlementEvent{
@@ -379,7 +379,7 @@ func (l *Ledger) finish(c call.Call, out call.Outcome, status call.RequestStatus
 				FinishedAt:  out.EndedAt.UTC(),
 				ReleaseOnly: releaseOnly,
 			}
-			if !releaseOnly && firstOutputMs != nil && *firstOutputMs >= 0 {
+			if !releaseOnly && firstOutputMs != nil {
 				ev.FirstOutputMs = firstOutputMs
 			}
 			if inputTokens != nil {
@@ -416,7 +416,11 @@ func milliseconds(start time.Time, end *time.Time) *int64 {
 	if end == nil {
 		return nil
 	}
-	return new(end.Sub(start).Milliseconds())
+	d := end.Sub(start)
+	if d < 0 {
+		return nil
+	}
+	return new(d.Milliseconds())
 }
 
 // Sweep marks overdue running requests abandoned using runningCutoff.

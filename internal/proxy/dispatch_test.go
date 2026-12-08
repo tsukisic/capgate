@@ -13,6 +13,7 @@ import (
 
 	"github.com/tsukisic/capgate/internal/call"
 	"github.com/tsukisic/capgate/internal/config"
+	"github.com/tsukisic/capgate/internal/pricing"
 	"github.com/tsukisic/capgate/internal/protocol"
 	"github.com/tsukisic/capgate/internal/protocol/chat"
 	"github.com/tsukisic/capgate/internal/protocol/responses"
@@ -300,4 +301,132 @@ func TestDispatchReroutedSemantics(t *testing.T) {
 			t.Fatalf("candidate 1 broken_after_output: status=%s rerouted=%t, want broken_after_output + true", out.RequestStatus(), out.Rerouted)
 		}
 	})
+
+	t.Run("cross-protocol non-streaming cancel before commit clears delivery, rerouted, usage, and cost", func(t *testing.T) {
+		respSSE := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n")
+			_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":4,\"total_tokens\":14}}}\n\n")
+		}))
+		defer respSSE.Close()
+
+		crossCands := []route.Candidate{
+			cand("u1", chat500.URL, protocol.ProtocolChat),
+			cand("u2", respSSE.URL, protocol.ProtocolResponses),
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		p := proxyFor(crossCands...).WithAttemptObserver(func(_ context.Context, _ string, a call.Attempt) {
+			if a.Upstream == "u2" {
+				// Client disconnects after candidate 1 finishes buffering but before finishDelivery commits.
+				cancel()
+			}
+		})
+		rec := httptest.NewRecorder()
+		out := p.DispatchCandidates(
+			rec, httptest.NewRequest(http.MethodPost, "/", nil).WithContext(ctx),
+			call.Call{Protocol: protocol.ProtocolChat, Stream: false},
+			crossCands,
+			fallbackRequest(t, protocol.ProtocolChat, false),
+		)
+		if rec.Body.Len() != 0 {
+			t.Fatalf("expected uncommitted response body, got %q", rec.Body.String())
+		}
+		if out.Status != call.StatusClientCanceled || out.RequestStatus() != call.RequestClientCanceled {
+			t.Fatalf("status=%s reqStatus=%s, want client_canceled", out.Status, out.RequestStatus())
+		}
+		if out.Rerouted || out.Usage != nil || out.FirstOutputAt != nil {
+			t.Fatalf("uncommitted canceled response should clear rerouted/usage/first_output: %+v", out)
+		}
+		snap := pricing.NewSnapshot(pricing.Rates{Currency: "USD", PerCall: 500})
+		cost, err := snap.Cost(out)
+		if err != nil || cost != nil {
+			t.Fatalf("uncommitted canceled response must not be charged: cost=%v err=%v", cost, err)
+		}
+	})
+
+	t.Run("cross-protocol non-streaming fallback preserves rerouted when final commit write fails", func(t *testing.T) {
+		respSSE := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n")
+			_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":4,\"total_tokens\":14}}}\n\n")
+		}))
+		defer respSSE.Close()
+
+		crossCands := []route.Candidate{
+			cand("u1", chat500.URL, protocol.ProtocolChat),
+			cand("u2", respSSE.URL, protocol.ProtocolResponses),
+		}
+		fw := &failingWriteResponseWriter{header: make(http.Header)}
+		out := proxyFor(crossCands...).DispatchCandidates(
+			fw, httptest.NewRequest(http.MethodPost, "/", nil),
+			call.Call{Protocol: protocol.ProtocolChat, Stream: false},
+			crossCands,
+			fallbackRequest(t, protocol.ProtocolChat, false),
+		)
+		if out.Status != call.StatusClientWriteError || !out.Rerouted {
+			t.Fatalf("final commit write error: status=%s rerouted=%t, want client_write_error + true", out.Status, out.Rerouted)
+		}
+	})
+
+	t.Run("undelivered failed stream with usage frame drops usage from outcome", func(t *testing.T) {
+		usageOnlyBroken := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15,\"prompt_tokens_details\":{\"cached_tokens\":4},\"completion_tokens_details\":{\"reasoning_tokens\":2}}}\n\n")
+		}))
+		defer usageOnlyBroken.Close()
+
+		cands := []route.Candidate{cand("u1", usageOnlyBroken.URL, protocol.ProtocolChat)}
+		rec := httptest.NewRecorder()
+		out := proxyFor(cands...).DispatchCandidates(
+			rec, httptest.NewRequest(http.MethodPost, "/", nil),
+			call.Call{Protocol: protocol.ProtocolChat, Stream: true},
+			cands,
+			fallbackRequest(t, protocol.ProtocolChat, true),
+		)
+		if out.Status != call.StatusBrokenStream || out.Usage != nil || out.Rerouted {
+			t.Fatalf("undelivered failed stream with usage: status=%s usage=%+v rerouted=%t, want broken_stream + nil + false",
+				out.Status, out.Usage, out.Rerouted)
+		}
+	})
+
+	t.Run("duplicate candidate target retry is not counted as rerouted", func(t *testing.T) {
+		var calls int
+		flaky := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			calls++
+			w.Header().Set("Content-Type", "application/json")
+			if calls == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = io.WriteString(w, `{"error":{"message":"transient"}}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}`)
+		}))
+		defer flaky.Close()
+
+		dup := cand("u1", flaky.URL, protocol.ProtocolChat)
+		dupCands := []route.Candidate{dup, dup}
+		out := proxyFor(dup).DispatchCandidates(
+			httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/", nil),
+			call.Call{Protocol: protocol.ProtocolChat},
+			dupCands,
+			fallbackRequest(t, protocol.ProtocolChat, false),
+		)
+		if out.Status != call.StatusSucceeded || len(out.Attempts) != 2 || out.Rerouted {
+			t.Fatalf("duplicate candidate retry: status=%s attempts=%d rerouted=%t, want succeeded + 2 + false",
+				out.Status, len(out.Attempts), out.Rerouted)
+		}
+	})
+}
+
+type failingWriteResponseWriter struct {
+	header http.Header
+	code   int
+}
+
+func (f *failingWriteResponseWriter) Header() http.Header  { return f.header }
+func (f *failingWriteResponseWriter) WriteHeader(code int) { f.code = code }
+func (f *failingWriteResponseWriter) Write([]byte) (int, error) {
+	return 0, errors.New("client write failed")
 }
