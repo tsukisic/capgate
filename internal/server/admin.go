@@ -31,9 +31,6 @@ func RegisterAdminAccess(r *gin.RouterGroup, handler *admin.AccessHandler) {
 	r.DELETE("/keys/:id", accessResource(handler.RevokeKey))
 	r.POST("/consumers/:id/grants", accessResource(handler.AddGrant))
 	r.DELETE("/grants/:id", accessResource(handler.DeleteGrant))
-	r.POST("/dlq/:topic/messages/:id/replay", func(c *gin.Context) {
-		handler.ReplayDLQMessage(c.Writer, c.Request, c.Param("topic"), c.Param("id"))
-	})
 }
 
 func accessResource(handle func(http.ResponseWriter, *http.Request, string)) gin.HandlerFunc {

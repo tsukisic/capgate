@@ -2,17 +2,24 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
 	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
 
 	"github.com/tsukisic/capgate/internal/call"
+	"github.com/tsukisic/capgate/internal/config"
 	"github.com/tsukisic/capgate/internal/healthprobe"
 	"github.com/tsukisic/capgate/internal/server"
 )
@@ -48,7 +55,7 @@ func TestShutdownWaitsForFinalization(t *testing.T) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 	done := make(chan struct{})
-	go func() { shutdown(srv.Config, lifecycle, 0, 20*time.Millisecond, func() {}); close(done) }()
+	go func() { shutdown(srv.Config, lifecycle, 0, 20*time.Millisecond); close(done) }()
 	select {
 	case cause := <-canceled:
 		if !errors.Is(cause, call.ErrShutdown) {
@@ -93,4 +100,68 @@ func TestProbeHealth(t *testing.T) {
 	if err := healthprobe.Probe(context.Background(), "http://127.0.0.1:1"); err == nil {
 		t.Fatal("expected unreachable probe to fail")
 	}
+}
+
+func TestValidateRuntimeDepsAndRunFailFast(t *testing.T) {
+	if err := validateRuntimeDeps(config.Config{
+		Kafka: config.KafkaConfig{Brokers: []string{"kafka:9092"}},
+	}); err == nil || !strings.Contains(err.Error(), "redis.url") {
+		t.Fatalf("expected redis.url error, got %v", err)
+	}
+
+	if err := validateRuntimeDeps(config.Config{
+		Redis: config.RedisConfig{URL: "redis://127.0.0.1:6379/0"},
+	}); err == nil || !strings.Contains(err.Error(), "kafka.brokers") {
+		t.Fatalf("expected kafka.brokers error, got %v", err)
+	}
+
+	if err := validateRuntimeDeps(config.Config{
+		Redis: config.RedisConfig{URL: "redis://127.0.0.1:6379/0"},
+		Kafka: config.KafkaConfig{Brokers: []string{"kafka:9092"}},
+	}); err != nil {
+		t.Fatalf("expected valid deps to pass, got %v", err)
+	}
+
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CAPGATE_TEST_ADMIN", "admin-secret")
+	t.Setenv("CAPGATE_TEST_PRIV", base64.StdEncoding.EncodeToString(priv))
+	t.Setenv("CAPGATE_REDIS_URL", "")
+	t.Setenv("CAPGATE_KAFKA_BROKERS", "")
+
+	baseYAML := `listen: ":8080"
+database:
+  url: postgres://127.0.0.1:5432/capgate?sslmode=disable
+auth:
+  admin_token_env: CAPGATE_TEST_ADMIN
+  delegation:
+    private_key_env: CAPGATE_TEST_PRIV
+    key_id: k1
+`
+	log := slog.New(slog.DiscardHandler)
+
+	t.Run("run fails fast without redis.url", func(t *testing.T) {
+		cfgFile := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(cfgFile, []byte(baseYAML+"kafka:\n  brokers: ['127.0.0.1:9092']\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("CAPGATE_KAFKA_BROKERS", "127.0.0.1:9092")
+		if err := run(cfgFile, log); err == nil || !strings.Contains(err.Error(), "redis.url") {
+			t.Fatalf("expected redis.url fail-fast error, got %v", err)
+		}
+	})
+
+	t.Run("run fails fast without kafka.brokers", func(t *testing.T) {
+		cfgFile := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(cfgFile, []byte(baseYAML+"redis:\n  url: redis://127.0.0.1:6379/0\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("CAPGATE_REDIS_URL", "redis://127.0.0.1:6379/0")
+		t.Setenv("CAPGATE_KAFKA_BROKERS", "")
+		if err := run(cfgFile, log); err == nil || !strings.Contains(err.Error(), "kafka.brokers") {
+			t.Fatalf("expected kafka.brokers fail-fast error, got %v", err)
+		}
+	})
 }

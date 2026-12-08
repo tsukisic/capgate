@@ -62,6 +62,13 @@ func ValidIdempotencyKey(key string) bool {
 
 // TopUp credits a non-service consumer's wallet idempotently by (consumerID, idempotencyKey).
 func TopUp(ctx context.Context, db *gorm.DB, consumerID, idempotencyKey string, amount int64) (TopUpResult, error) {
+	return TopUpWithHook(ctx, db, consumerID, idempotencyKey, amount, nil)
+}
+
+// TopUpWithHook credits a non-service consumer's wallet idempotently by (consumerID, idempotencyKey)
+// and, for non-replayed credits, invokes txHook inside the same PostgreSQL transaction before commit
+// (for example to write a durable wallet_sync intent to capgate.outbox).
+func TopUpWithHook(ctx context.Context, db *gorm.DB, consumerID, idempotencyKey string, amount int64, txHook func(tx *gorm.DB, res TopUpResult) error) (TopUpResult, error) {
 	if amount <= 0 || amount > pricing.MaxSafeAmount {
 		return TopUpResult{}, ErrInvalidAmount
 	}
@@ -145,6 +152,11 @@ func TopUp(ctx context.Context, db *gorm.DB, consumerID, idempotencyKey string, 
 			IdempotencyKey: idempotencyKey,
 			CreatedAt:      createdAt.UTC(),
 			Replayed:       false,
+		}
+		if txHook != nil {
+			if err := txHook(tx, result); err != nil {
+				return err
+			}
 		}
 		return nil
 	})

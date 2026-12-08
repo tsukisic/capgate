@@ -31,6 +31,23 @@ type Usage struct {
 	ReasoningTokens  *int64 `json:"reasoning_tokens,omitempty"`
 }
 
+// Valid reports whether u is non-nil and every reported token counter is non-negative.
+func (u *Usage) Valid() bool {
+	if u == nil {
+		return false
+	}
+	if u.PromptTokens < 0 || u.CompletionTokens < 0 || u.TotalTokens < 0 {
+		return false
+	}
+	if u.CachedTokens != nil && *u.CachedTokens < 0 {
+		return false
+	}
+	if u.ReasoningTokens != nil && *u.ReasoningTokens < 0 {
+		return false
+	}
+	return true
+}
+
 type Attempt struct {
 	Upstream  string
 	Model     string

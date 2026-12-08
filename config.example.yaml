@@ -96,40 +96,37 @@ lifecycle:
   readiness_wait: 5s
   drain_timeout: 120s
 
-# 可选 Redis 分布式准入、租约续期与两级权益缓存配置（默认留空，不配置时沿用单机进程内模式）。
-# 生产多实例部署须在 Redis 侧关闭淘汰策略（--maxmemory-policy noeviction）。
-# redis:
-#   url: redis://127.0.0.1:6379/0 # 可通过 CAPGATE_REDIS_URL 覆盖，支持 redis:// 与 rediss://
-#   dial_timeout: 2s
-#   read_timeout: 2s
-#   write_timeout: 2s
-#   lease_ttl: 30s
-#   renew_interval: 10s
-#   entitlement_l1_ttl: 30s
-#   entitlement_l1_size: 4096
-#   entitlement_l2_ttl: 10m
-#   negative_key_ttl: 60s
-#   negative_key_max_entries: 10000
-#   pg_fallback_timeout: 2s
+# Redis 分布式准入、租约续期与两级权益缓存配置（cmd/capgate 生产启动必填，可通过 CAPGATE_REDIS_URL 覆盖）。
+# 生产部署须在 Redis 侧关闭淘汰策略（--maxmemory-policy noeviction）。
+redis:
+  url: redis://127.0.0.1:6379/0 # 支持 redis:// 与 rediss://
+  dial_timeout: 2s
+  read_timeout: 2s
+  write_timeout: 2s
+  lease_ttl: 30s
+  renew_interval: 10s
+  entitlement_l1_ttl: 30s
+  entitlement_l1_size: 4096
+  entitlement_l2_ttl: 10m
+  negative_key_ttl: 60s
+  negative_key_max_entries: 10000
+  pg_fallback_timeout: 2s
 
-# 可选异步结算模式与 Kafka / Worker 配置（默认 sync，保持单机与 1.2a 同步扣费行为）。
-# settlement:
-#   mode: sync # sync | async（可通过 CAPGATE_SETTLEMENT_MODE 覆盖）
-# kafka:
-#   brokers:
-#     - 127.0.0.1:9092 # 可通过 CAPGATE_KAFKA_BROKERS 逗号分隔覆盖
-#   usage_topic: usage.v1
-#   usage_dlq_topic: usage.v1.dlq
-#   entitlement_topic: entitlement.v1
-#   produce_timeout: 5s
-#   client_id: capgate
-# worker:
-#   relay_interval: 100ms
-#   relay_batch_size: 200
-#   outbox_retention: 168h
-#   settle_group: capgate-settler
-#   rollup_group: capgate-rollup
-#   settle_batch_size: 200
-#   reconcile_interval: 1m
-#   health_listen: ":8081" # 设为空字符串时禁用 worker 健康检查 HTTP 监听
-#   topic_partitions: 3
+# Kafka 与异步结算 Worker 配置（cmd/capgate 与 cmd/worker 生产启动必填，可通过 CAPGATE_KAFKA_BROKERS 逗号分隔覆盖）。
+kafka:
+  brokers:
+    - 127.0.0.1:9092
+  usage_topic: usage.v1
+  entitlement_topic: entitlement.v1
+  produce_timeout: 5s
+  client_id: capgate
+
+worker:
+  relay_interval: 100ms
+  relay_batch_size: 200
+  outbox_retention: 168h
+  settle_group: capgate-settler
+  rollup_group: capgate-rollup
+  settle_batch_size: 200
+  health_listen: ":8081" # 设为空字符串时禁用 worker 健康检查 HTTP 监听
+  topic_partitions: 3

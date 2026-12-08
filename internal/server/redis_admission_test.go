@@ -208,9 +208,14 @@ func TestDualInstanceRedisAdmissionTPMReserveTopUpAndSweep(t *testing.T) {
 		t.Fatalf("expected enforced max_tokens=4096 in forwarded body, got %v (raw=%s)", forwarded["max_tokens"], lastChatBody.Load())
 	}
 
-	// Verify pending returned to 0 and PG wallet balance matches invariant (52000 - 15 = 51985).
+	// Verify finalized pending before settler runs, then settle async outbox and verify pending == 0 and PG balance == 51985.
+	if pending, _ := rdb.HGet(ctx, admission.WalletKey("alice"), "pending").Result(); pending != "15" {
+		t.Fatalf("pending before settle = %q, want 15", pending)
+	}
+	admitter := admission.New(rdb, db, cfg.Redis, metrics.New(), log)
+	drainUsageOutboxToSettler(t, db, admitter)
 	if pending, _ := rdb.HGet(ctx, admission.WalletKey("alice"), "pending").Result(); pending != "0" {
-		t.Fatalf("pending after finish = %q, want 0", pending)
+		t.Fatalf("pending after settle = %q, want 0", pending)
 	}
 	bal, sum, ok, err := wallet.VerifyInvariant(ctx, db, "alice")
 	if err != nil || !ok || bal != 51985 || sum != 51985 {
@@ -310,7 +315,9 @@ func TestDualInstanceRedisAdmissionTPMReserveTopUpAndSweep(t *testing.T) {
 		t.Fatalf("first TPM request code = %d", code)
 	}
 
-	// 4. Sweep post-commit settles PG and clears Redis p:<rid> + updates balance/version.
+	// 4. Sweep post-commit writes outbox, finalizes p:<rid>, and settler clears Redis p:<rid> + updates balance/version.
+	// First settle any pending charges from section 2's concurrent requests so pending baseline is clean.
+	drainUsageOutboxToSettler(t, db, admitter)
 	staleTime := time.Now().Add(-10 * time.Minute)
 	if err := accountingA.StartAdmitting(ctx, call.Call{
 		ID: "req-swept", Protocol: protocol.ProtocolChat, Capability: "priced-chat", ReservedAmount: 500, StartedAt: staleTime,
@@ -327,11 +334,15 @@ func TestDualInstanceRedisAdmissionTPMReserveTopUpAndSweep(t *testing.T) {
 	if err != nil || sweepRes.RunningAbandoned != 1 {
 		t.Fatalf("sweep: res=%+v err=%v", sweepRes, err)
 	}
+	if val, _ := rdb.HGet(ctx, admission.WalletKey("alice"), "p:req-swept").Result(); val != "finalized:500" {
+		t.Fatalf("p:req-swept after sweep = %q, want finalized:500", val)
+	}
+	drainUsageOutboxToSettler(t, db, admitter)
 	if exists, _ := rdb.HExists(ctx, admission.WalletKey("alice"), "p:req-swept").Result(); exists {
-		t.Fatal("p:req-swept should be cleared from Redis after sweep")
+		t.Fatal("p:req-swept should be cleared from Redis after sweep settlement")
 	}
 	if pending, _ := rdb.HGet(ctx, admission.WalletKey("alice"), "pending").Result(); pending != "0" {
-		t.Fatalf("pending after sweep = %q, want 0", pending)
+		t.Fatalf("pending after sweep settlement = %q, want 0", pending)
 	}
 
 	// 5. Verify /readyz (200) and /metrics exposition with bounded labels.
@@ -497,6 +508,8 @@ func TestLeaseRenewalSlowNonStreamingLongStreamAndLeaseLossCancel(t *testing.T) 
 	if !strings.Contains(wStream.Body.String(), "part2") || !strings.Contains(wStream.Body.String(), "[DONE]") {
 		t.Fatalf("long stream truncated: %s", wStream.Body)
 	}
+	// Settle long-stream's async usage event so pending starts at 0 before the lease-loss test.
+	drainUsageOutboxToSettler(t, db, admission.New(rdb, db, cfg.Redis, m, log))
 
 	// 3. Simulated consumer lease loss BEFORE first output -> cancels upstream, returns 502,
 	// persists status='upstream_failed' (NEVER client_canceled), clears p:<rid>.

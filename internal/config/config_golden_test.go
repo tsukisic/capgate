@@ -42,7 +42,6 @@ func defaultExpectedConfig(listen, dbURL string, priv ed25519.PrivateKey) Config
 	want.Lifecycle.ReadinessWait = 5 * time.Second
 	want.Lifecycle.DrainTimeout = 120 * time.Second
 	want.Redis = RedisConfig{}.WithDefaults()
-	want.Settlement = SettlementConfig{Mode: SettlementSync}
 	want.Kafka = KafkaConfig{Brokers: []string{}}.WithDefaults()
 	want.Worker = WorkerConfig{HealthListen: ":8081"}.WithDefaults()
 	return want
@@ -210,11 +209,9 @@ lifecycle:
 		t.Setenv("CAPGATE_REDIS_NEGATIVE_KEY_TTL", "30s")
 		t.Setenv("CAPGATE_REDIS_NEGATIVE_KEY_MAX_ENTRIES", "500")
 		t.Setenv("CAPGATE_REDIS_PG_FALLBACK_TIMEOUT", "3s")
-		// Settlement + Kafka + Worker overrides
-		t.Setenv("CAPGATE_SETTLEMENT_MODE", "async")
+		// Kafka + Worker overrides
 		t.Setenv("CAPGATE_KAFKA_BROKERS", "k1:9092, k2:9092")
 		t.Setenv("CAPGATE_KAFKA_USAGE_TOPIC", "u.v2")
-		t.Setenv("CAPGATE_KAFKA_USAGE_DLQ_TOPIC", "u.v2.dlq")
 		t.Setenv("CAPGATE_KAFKA_ENTITLEMENT_TOPIC", "e.v2")
 		t.Setenv("CAPGATE_KAFKA_PRODUCE_TIMEOUT", "7s")
 		t.Setenv("CAPGATE_KAFKA_CLIENT_ID", "gw-custom")
@@ -224,7 +221,6 @@ lifecycle:
 		t.Setenv("CAPGATE_WORKER_SETTLE_GROUP", "settler-v2")
 		t.Setenv("CAPGATE_WORKER_ROLLUP_GROUP", "rollup-v2")
 		t.Setenv("CAPGATE_WORKER_SETTLE_BATCH_SIZE", "120")
-		t.Setenv("CAPGATE_WORKER_RECONCILE_INTERVAL", "2m")
 		t.Setenv("CAPGATE_WORKER_HEALTH_LISTEN", "127.0.0.1:18081")
 		t.Setenv("CAPGATE_WORKER_TOPIC_PARTITIONS", "6")
 
@@ -264,25 +260,22 @@ lifecycle:
 			NegativeKeyMaxEntries: 500,
 			PGFallbackTimeout:     3 * time.Second,
 		}
-		want.Settlement = SettlementConfig{Mode: SettlementAsync}
 		want.Kafka = KafkaConfig{
 			Brokers:          []string{"k1:9092", "k2:9092"},
 			UsageTopic:       "u.v2",
-			UsageDLQTopic:    "u.v2.dlq",
 			EntitlementTopic: "e.v2",
 			ProduceTimeout:   7 * time.Second,
 			ClientID:         "gw-custom",
 		}
 		want.Worker = WorkerConfig{
-			RelayInterval:     200 * time.Millisecond,
-			RelayBatchSize:    150,
-			OutboxRetention:   48 * time.Hour,
-			SettleGroup:       "settler-v2",
-			RollupGroup:       "rollup-v2",
-			SettleBatchSize:   120,
-			ReconcileInterval: 2 * time.Minute,
-			HealthListen:      "127.0.0.1:18081",
-			TopicPartitions:   6,
+			RelayInterval:   200 * time.Millisecond,
+			RelayBatchSize:  150,
+			OutboxRetention: 48 * time.Hour,
+			SettleGroup:     "settler-v2",
+			RollupGroup:     "rollup-v2",
+			SettleBatchSize: 120,
+			HealthListen:    "127.0.0.1:18081",
+			TopicPartitions: 6,
 		}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("Load() full-env mismatch:\n got: %#v\nwant: %#v", got, want)

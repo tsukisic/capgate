@@ -1,6 +1,6 @@
 // Package settle implements partition-serial batch CTE wallet settlement,
 // unidirectional Redis settlement repair, contiguous per-partition offset
-// commits, and deterministic DLQ persistence.
+// commits, and structured poison-message skipping for unrecoverable payloads.
 package settle
 
 import (
@@ -16,11 +16,18 @@ import (
 	"github.com/tsukisic/capgate/internal/admission"
 	"github.com/tsukisic/capgate/internal/config"
 	"github.com/tsukisic/capgate/internal/kafkaconsumer"
+	"github.com/tsukisic/capgate/internal/metrics"
 	"github.com/tsukisic/capgate/internal/outbox"
 	"github.com/tsukisic/capgate/internal/pg"
 	"github.com/tsukisic/capgate/internal/pricing"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"gorm.io/gorm"
+)
+
+const (
+	PoisonInvalidJSON          = "invalid_json"
+	PoisonMissingRequiredField = "missing_required_field"
+	PoisonInvalidCost          = "invalid_cost"
 )
 
 var (
@@ -38,18 +45,6 @@ type BatchResult struct {
 	AppliedTotal    int64
 }
 
-// DLQEnvelope is the payload written to usage.v1.dlq for deterministic bad records.
-type DLQEnvelope struct {
-	SourceTopic     string    `json:"source_topic"`
-	SourcePartition int32     `json:"source_partition"`
-	SourceOffset    int64     `json:"source_offset"`
-	ConsumerGroup   string    `json:"consumer_group"`
-	MessageKey      string    `json:"message_key"`
-	Payload         string    `json:"payload"`
-	Reason          string    `json:"reason"`
-	FailedAt        time.Time `json:"failed_at"`
-}
-
 // Hooks exposes deterministic chaos/test injection points without polluting business paths.
 type Hooks struct {
 	// AfterPGCommitBeforeRedis runs after ApplyBatchCTE commits in PG and before
@@ -57,24 +52,19 @@ type Hooks struct {
 	// at Breakpoint #2 and prevents offset commit.
 	AfterPGCommitBeforeRedis func(ctx context.Context, events []outbox.UsageEvent) error
 
-	// AfterDLQPersistedBeforeCommit runs after DLQ produce (acks=all) and
-	// capgate.dlq_messages insert succeed, before the source partition offset commits
-	// (Breakpoint #3).
-	AfterDLQPersistedBeforeCommit func(ctx context.Context, env DLQEnvelope) error
-
 	// BeforeRedisSettleConsumer runs before settle.lua for each consumer in a batch,
 	// enabling deterministic transient failure injection on a single consumer.
 	BeforeRedisSettleConsumer func(ctx context.Context, consumerID string, requestIDs []string) error
 }
 
-// Config configures the Settler consumer and DLQ producer.
+// Config configures the Settler consumer.
 type Config struct {
 	Kafka         config.KafkaConfig
 	Group         string
 	BatchSize     int
 	RetryBackoff  time.Duration
 	CommitTimeout time.Duration
-	DLQProducer   outbox.Producer // optional override for testing
+	Metrics       *metrics.Metrics
 	Hooks         Hooks
 }
 
@@ -96,19 +86,19 @@ func (c Config) withDefaults() Config {
 }
 
 // Settler consumes usage.v1 per-partition serially, applies batch CTE wallet debits,
-// repairs Redis via settle.lua, routes deterministic bad data to DLQ, and commits
-// only the contiguous completed offset prefix per partition.
+// repairs Redis via settle.lua (including zero-cost/release intents), skips only
+// unrecoverable payload-format poison messages with structured ERROR logs + metrics,
+// and commits only the contiguous completed offset prefix per partition.
 type Settler struct {
-	db             *gorm.DB
-	admitter       *admission.Admission
-	consumer       *kafkaconsumer.PartitionConsumer
-	dlqProducer    outbox.Producer
-	ownedDLQClient *kgo.Client
-	cfg            Config
-	log            *slog.Logger
+	db       *gorm.DB
+	admitter *admission.Admission
+	consumer *kafkaconsumer.PartitionConsumer
+	metrics  *metrics.Metrics
+	cfg      Config
+	log      *slog.Logger
 }
 
-// New creates a Settler backed by real Kafka consumer and DLQ producer clients.
+// New creates a Settler backed by a real Kafka consumer client.
 func New(db *gorm.DB, admitter *admission.Admission, cfg Config, log *slog.Logger) (*Settler, error) {
 	cfg = cfg.withDefaults()
 	if log == nil {
@@ -121,19 +111,9 @@ func New(db *gorm.DB, admitter *admission.Admission, cfg Config, log *slog.Logge
 	s := &Settler{
 		db:       db,
 		admitter: admitter,
+		metrics:  cfg.Metrics,
 		cfg:      cfg,
 		log:      log,
-	}
-
-	if cfg.DLQProducer != nil {
-		s.dlqProducer = cfg.DLQProducer
-	} else {
-		dlqClient, err := outbox.NewProducer(cfg.Kafka)
-		if err != nil {
-			return nil, err
-		}
-		s.dlqProducer = dlqClient
-		s.ownedDLQClient = dlqClient
 	}
 
 	consumer, err := kafkaconsumer.New(kafkaconsumer.Config{
@@ -147,9 +127,6 @@ func New(db *gorm.DB, admitter *admission.Admission, cfg Config, log *slog.Logge
 		CommitTimeout: cfg.CommitTimeout,
 	}, s.ProcessPartition, log)
 	if err != nil {
-		if s.ownedDLQClient != nil {
-			s.ownedDLQClient.Close()
-		}
 		return nil, err
 	}
 	s.consumer = consumer
@@ -158,17 +135,17 @@ func New(db *gorm.DB, admitter *admission.Admission, cfg Config, log *slog.Logge
 
 // NewProcessor constructs a Settler without opening a Kafka consumer, suitable for
 // direct ProcessPartition unit tests.
-func NewProcessor(db *gorm.DB, admitter *admission.Admission, dlqProducer outbox.Producer, cfg Config, log *slog.Logger) *Settler {
+func NewProcessor(db *gorm.DB, admitter *admission.Admission, cfg Config, log *slog.Logger) *Settler {
 	cfg = cfg.withDefaults()
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
 	return &Settler{
-		db:          db,
-		admitter:    admitter,
-		dlqProducer: dlqProducer,
-		cfg:         cfg,
-		log:         log,
+		db:       db,
+		admitter: admitter,
+		metrics:  cfg.Metrics,
+		cfg:      cfg,
+		log:      log,
 	}
 }
 
@@ -176,9 +153,6 @@ func NewProcessor(db *gorm.DB, admitter *admission.Admission, dlqProducer outbox
 func (s *Settler) Close() {
 	if s.consumer != nil {
 		s.consumer.Close()
-	}
-	if s.ownedDLQClient != nil {
-		s.ownedDLQClient.Close()
 	}
 }
 
@@ -189,7 +163,7 @@ func (s *Settler) Close() {
 func ApplyBatchCTE(ctx context.Context, db *gorm.DB, events []outbox.UsageEvent) (BatchResult, error) {
 	chargeEvents := make([]outbox.UsageEvent, 0, len(events))
 	for _, ev := range events {
-		if ev.Cost > 0 {
+		if !ev.IsRelease() && ev.Cost > 0 {
 			chargeEvents = append(chargeEvents, ev)
 		}
 	}
@@ -240,135 +214,115 @@ type parsedCandidate struct {
 	event outbox.UsageEvent
 }
 
-type badRecord struct {
-	idx    int
-	rec    *kgo.Record
-	reason string
-}
-
 // ProcessPartition processes a single partition's records (in ascending offset order),
 // returning the contiguous completed prefix record, any remaining uncommitted records
-// starting from the first failed record, and the joined transient error (if any).
+// starting from the first failed record, and the joined retryable error (if any).
 func (s *Settler) ProcessPartition(ctx context.Context, records []*kgo.Record) (prefix *kgo.Record, pending []*kgo.Record, err error) {
 	if len(records) == 0 {
 		return nil, nil, nil
 	}
 
 	completed := make([]bool, len(records))
-	var candidates []parsedCandidate
-	var bads []badRecord
+	var chargeCandidates []parsedCandidate
+	var zeroCandidates []parsedCandidate
+	var walletSyncCandidates []parsedCandidate
 
 	for i, rec := range records {
-		ev, badReason := parseAndValidateUsage(rec.Value)
-		if badReason != "" {
-			bads = append(bads, badRecord{idx: i, rec: rec, reason: badReason})
-			continue
-		}
-		if ev.Cost == 0 {
+		ev, poisonReason, detail := parseAndValidateUsage(rec.Value)
+		if poisonReason != "" {
+			s.log.Error("settle skipping poison usage message",
+				"reason", poisonReason,
+				"detail", detail,
+				"topic", rec.Topic,
+				"partition", rec.Partition,
+				"offset", rec.Offset,
+				"message_key", string(rec.Key),
+				"event_id", ev.EventID,
+				"request_id", ev.RequestID,
+				"consumer_id", ev.ConsumerID,
+			)
+			s.metrics.IncSettlePoisonMessage(poisonReason)
 			completed[i] = true
 			continue
 		}
-		candidates = append(candidates, parsedCandidate{idx: i, rec: rec, event: ev})
-	}
-
-	var transientErrs []error
-
-	if len(candidates) > 0 {
-		validCandidates, missingBads, cteErr := s.executeBatchCTEWithFallback(ctx, candidates)
-		bads = append(bads, missingBads...)
-		if cteErr != nil {
-			transientErrs = append(transientErrs, cteErr)
-		} else if len(validCandidates) > 0 {
-			if err := s.repairRedisAfterCommit(ctx, validCandidates, completed); err != nil {
-				transientErrs = append(transientErrs, err)
-			}
-		}
-	}
-
-	// Sort bads in ascending record order for deterministic DLQ handling.
-	slices.SortFunc(bads, func(a, b badRecord) int {
-		return a.idx - b.idx
-	})
-	for _, bad := range bads {
-		if err := s.persistDLQ(ctx, bad.rec, bad.reason); err != nil {
-			transientErrs = append(transientErrs, err)
+		if ev.IsWalletSync() {
+			walletSyncCandidates = append(walletSyncCandidates, parsedCandidate{idx: i, rec: rec, event: ev})
 			continue
 		}
-		completed[bad.idx] = true
+		if ev.IsRelease() || ev.Cost == 0 {
+			zeroCandidates = append(zeroCandidates, parsedCandidate{idx: i, rec: rec, event: ev})
+			continue
+		}
+		chargeCandidates = append(chargeCandidates, parsedCandidate{idx: i, rec: rec, event: ev})
+	}
+
+	var retryErrs []error
+
+	if len(chargeCandidates) > 0 {
+		chargeEvents := make([]outbox.UsageEvent, len(chargeCandidates))
+		for i, c := range chargeCandidates {
+			chargeEvents[i] = c.event
+		}
+		if _, cteErr := ApplyBatchCTE(ctx, s.db, chargeEvents); cteErr != nil {
+			if isMissingWalletOrFKError(cteErr) {
+				s.log.Error("settle blocked on missing wallet or consumer; retaining uncommitted prefix for retry",
+					"count", len(chargeCandidates),
+					"first_offset", chargeCandidates[0].rec.Offset,
+					"error", cteErr,
+				)
+			}
+			retryErrs = append(retryErrs, cteErr)
+		} else if err := s.repairRedisAfterCommit(ctx, chargeCandidates, completed); err != nil {
+			retryErrs = append(retryErrs, err)
+		}
+	}
+
+	if len(zeroCandidates) > 0 {
+		if err := s.repairRedisZeroCost(ctx, zeroCandidates, completed); err != nil {
+			retryErrs = append(retryErrs, err)
+		}
+	}
+
+	if len(walletSyncCandidates) > 0 {
+		if err := s.repairRedisWalletSync(ctx, walletSyncCandidates, completed); err != nil {
+			retryErrs = append(retryErrs, err)
+		}
 	}
 
 	prefix, next := kafkaconsumer.ContiguousCompletedPrefix(records, completed)
 	if next < len(records) {
 		pending = slices.Clone(records[next:])
 	}
-	return prefix, pending, errors.Join(transientErrs...)
+	return prefix, pending, errors.Join(retryErrs...)
 }
 
-func (s *Settler) executeBatchCTEWithFallback(ctx context.Context, candidates []parsedCandidate) (valid []parsedCandidate, missing []badRecord, err error) {
-	events := make([]outbox.UsageEvent, len(candidates))
-	for i, c := range candidates {
-		events[i] = c.event
-	}
-	_, cteErr := ApplyBatchCTE(ctx, s.db, events)
-	if cteErr == nil {
-		return candidates, nil, nil
-	}
-	if !isMissingWalletOrFKError(cteErr) {
-		return nil, nil, cteErr
-	}
-
-	// Deterministic rollback: isolate records whose consumer or wallet is missing.
-	existing, checkErr := s.lookupExistingWallets(ctx, candidates)
-	if checkErr != nil {
-		return nil, nil, checkErr
-	}
-	for _, c := range candidates {
-		if !existing[c.event.ConsumerID] {
-			missing = append(missing, badRecord{
-				idx:    c.idx,
-				rec:    c.rec,
-				reason: fmt.Sprintf("missing_wallet:%s", c.event.ConsumerID),
-			})
-			continue
-		}
-		valid = append(valid, c)
-	}
-	if len(missing) == 0 {
-		// Could not attribute the failure to missing wallets; treat as transient.
-		return nil, nil, cteErr
-	}
-	if len(valid) == 0 {
-		return nil, missing, nil
-	}
-
-	validEvents := make([]outbox.UsageEvent, len(valid))
-	for i, c := range valid {
-		validEvents[i] = c.event
-	}
-	if _, retryErr := ApplyBatchCTE(ctx, s.db, validEvents); retryErr != nil {
-		return nil, missing, retryErr
-	}
-	return valid, missing, nil
+type consumerBatch struct {
+	consumerID string
+	rids       []string
+	ridSeen    map[string]struct{}
+	indices    []int
 }
 
-func (s *Settler) lookupExistingWallets(ctx context.Context, candidates []parsedCandidate) (map[string]bool, error) {
-	seen := make(map[string]struct{}, len(candidates))
-	ids := make([]string, 0, len(candidates))
+func groupCandidatesByConsumer(candidates []parsedCandidate) (map[string]*consumerBatch, []string) {
+	byConsumer := make(map[string]*consumerBatch)
+	order := make([]string, 0)
 	for _, c := range candidates {
-		if _, ok := seen[c.event.ConsumerID]; !ok {
-			seen[c.event.ConsumerID] = struct{}{}
-			ids = append(ids, c.event.ConsumerID)
+		cb, ok := byConsumer[c.event.ConsumerID]
+		if !ok {
+			cb = &consumerBatch{
+				consumerID: c.event.ConsumerID,
+				ridSeen:    make(map[string]struct{}),
+			}
+			byConsumer[c.event.ConsumerID] = cb
+			order = append(order, c.event.ConsumerID)
+		}
+		cb.indices = append(cb.indices, c.idx)
+		if _, dup := cb.ridSeen[c.event.RequestID]; !dup {
+			cb.ridSeen[c.event.RequestID] = struct{}{}
+			cb.rids = append(cb.rids, c.event.RequestID)
 		}
 	}
-	var found []string
-	if err := s.db.WithContext(ctx).Raw(selectExistingWalletsSQL, pg.NewTextArray(ids)).Scan(&found).Error; err != nil {
-		return nil, err
-	}
-	existing := make(map[string]bool, len(found))
-	for _, id := range found {
-		existing[id] = true
-	}
-	return existing, nil
+	return byConsumer, order
 }
 
 func (s *Settler) repairRedisAfterCommit(ctx context.Context, valid []parsedCandidate, completed []bool) error {
@@ -388,30 +342,7 @@ func (s *Settler) repairRedisAfterCommit(ctx context.Context, valid []parsedCand
 		return nil
 	}
 
-	type consumerBatch struct {
-		consumerID string
-		rids       []string
-		ridSeen    map[string]struct{}
-		indices    []int
-	}
-	byConsumer := make(map[string]*consumerBatch)
-	consumerOrder := make([]string, 0)
-	for _, c := range valid {
-		cb, ok := byConsumer[c.event.ConsumerID]
-		if !ok {
-			cb = &consumerBatch{
-				consumerID: c.event.ConsumerID,
-				ridSeen:    make(map[string]struct{}),
-			}
-			byConsumer[c.event.ConsumerID] = cb
-			consumerOrder = append(consumerOrder, c.event.ConsumerID)
-		}
-		cb.indices = append(cb.indices, c.idx)
-		if _, dup := cb.ridSeen[c.event.RequestID]; !dup {
-			cb.ridSeen[c.event.RequestID] = struct{}{}
-			cb.rids = append(cb.rids, c.event.RequestID)
-		}
-	}
+	byConsumer, consumerOrder := groupCandidatesByConsumer(valid)
 
 	type snap struct {
 		balance int64
@@ -464,50 +395,94 @@ func (s *Settler) repairRedisAfterCommit(ctx context.Context, valid []parsedCand
 	return errors.Join(errs...)
 }
 
-func (s *Settler) persistDLQ(ctx context.Context, rec *kgo.Record, reason string) error {
-	env := DLQEnvelope{
-		SourceTopic:     rec.Topic,
-		SourcePartition: rec.Partition,
-		SourceOffset:    rec.Offset,
-		ConsumerGroup:   s.cfg.Group,
-		MessageKey:      string(rec.Key),
-		Payload:         string(rec.Value),
-		Reason:          reason,
-		FailedAt:        time.Now().UTC(),
+func (s *Settler) repairRedisZeroCost(ctx context.Context, candidates []parsedCandidate, completed []bool) error {
+	if s.admitter == nil {
+		for _, c := range candidates {
+			completed[c.idx] = true
+		}
+		return nil
 	}
-	raw, err := json.Marshal(env)
+
+	byConsumer, consumerOrder := groupCandidatesByConsumer(candidates)
+	var errs []error
+	for _, cid := range consumerOrder {
+		cb := byConsumer[cid]
+		if s.cfg.Hooks.BeforeRedisSettleConsumer != nil {
+			if err := s.cfg.Hooks.BeforeRedisSettleConsumer(ctx, cid, cb.rids); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+		}
+		if err := s.admitter.Settle(ctx, cid, cb.rids, 0, 0); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		for _, idx := range cb.indices {
+			completed[idx] = true
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (s *Settler) repairRedisWalletSync(ctx context.Context, candidates []parsedCandidate, completed []bool) error {
+	if s.admitter == nil {
+		for _, c := range candidates {
+			completed[c.idx] = true
+		}
+		return nil
+	}
+
+	byConsumer, consumerOrder := groupCandidatesByConsumer(candidates)
+
+	type snap struct {
+		balance int64
+		version int64
+	}
+	snaps := make(map[string]snap, len(consumerOrder))
+	rows, err := s.db.WithContext(ctx).Raw(selectWalletSnapshotsSQL, pg.NewTextArray(consumerOrder)).Rows()
 	if err != nil {
 		return err
 	}
-	dlqRec := &kgo.Record{
-		Topic: s.cfg.Kafka.UsageDLQTopic,
-		Key:   rec.Key,
-		Value: raw,
-	}
-	produceCtx, cancel := context.WithTimeout(ctx, s.cfg.Kafka.ProduceTimeout)
-	defer cancel()
-	if err := s.dlqProducer.ProduceSync(produceCtx, dlqRec).FirstErr(); err != nil {
-		return fmt.Errorf("dlq produce: %w", err)
-	}
-	if err := s.db.WithContext(ctx).Exec(
-		insertDLQMessageSQL,
-		s.cfg.Kafka.UsageDLQTopic,
-		env.SourceTopic,
-		env.SourcePartition,
-		env.SourceOffset,
-		env.ConsumerGroup,
-		env.MessageKey,
-		env.Payload,
-		env.Reason,
-	).Error; err != nil {
-		return fmt.Errorf("dlq db persist: %w", err)
-	}
-	if s.cfg.Hooks.AfterDLQPersistedBeforeCommit != nil {
-		if err := s.cfg.Hooks.AfterDLQPersistedBeforeCommit(ctx, env); err != nil {
+	for rows.Next() {
+		var cid string
+		var bal, ver int64
+		if err := rows.Scan(&cid, &bal, &ver); err != nil {
+			_ = rows.Close()
 			return err
 		}
+		snaps[cid] = snap{balance: bal, version: ver}
 	}
-	return nil
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+
+	var errs []error
+	for _, cid := range consumerOrder {
+		cb := byConsumer[cid]
+		ws, ok := snaps[cid]
+		if !ok {
+			errs = append(errs, fmt.Errorf("settle: wallet snapshot missing for wallet_sync %s", cid))
+			continue
+		}
+		if s.cfg.Hooks.BeforeRedisSettleConsumer != nil {
+			if err := s.cfg.Hooks.BeforeRedisSettleConsumer(ctx, cid, nil); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+		}
+		if err := s.admitter.RefreshBalance(ctx, cid, ws.balance, ws.version); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		for _, idx := range cb.indices {
+			completed[idx] = true
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // PollOnce retries any pending partitions and polls one batch of records from Kafka,
@@ -521,24 +496,78 @@ func (s *Settler) Run(ctx context.Context) {
 	s.consumer.Run(ctx)
 }
 
-func parseAndValidateUsage(raw []byte) (outbox.UsageEvent, string) {
-	var ev outbox.UsageEvent
-	if err := json.Unmarshal(raw, &ev); err != nil {
-		return outbox.UsageEvent{}, fmt.Sprintf("invalid_json: %v", err)
+type rawUsageEvent struct {
+	EventID         string    `json:"event_id"`
+	EventType       string    `json:"event_type,omitempty"`
+	RequestID       string    `json:"request_id"`
+	ConsumerID      string    `json:"consumer_id"`
+	Capability      string    `json:"capability"`
+	Kind            string    `json:"kind"`
+	InputTokens     int64     `json:"input_tokens"`
+	CachedTokens    int64     `json:"cached_tokens"`
+	ReasoningTokens int64     `json:"reasoning_tokens"`
+	OutputTokens    int64     `json:"output_tokens"`
+	UsageStatus     string    `json:"usage_status"`
+	Cost            *int64    `json:"cost"`
+	FinishedAt      time.Time `json:"finished_at"`
+}
+
+func parseAndValidateUsage(raw []byte) (outbox.UsageEvent, string, string) {
+	var rev rawUsageEvent
+	if err := json.Unmarshal(raw, &rev); err != nil {
+		var partial struct {
+			EventID    string `json:"event_id"`
+			RequestID  string `json:"request_id"`
+			ConsumerID string `json:"consumer_id"`
+		}
+		_ = json.Unmarshal(raw, &partial)
+		return outbox.UsageEvent{
+			EventID:    partial.EventID,
+			RequestID:  partial.RequestID,
+			ConsumerID: partial.ConsumerID,
+		}, PoisonInvalidJSON, err.Error()
+	}
+	ev := outbox.UsageEvent{
+		EventID:         rev.EventID,
+		EventType:       rev.EventType,
+		RequestID:       rev.RequestID,
+		ConsumerID:      rev.ConsumerID,
+		Capability:      rev.Capability,
+		Kind:            rev.Kind,
+		InputTokens:     rev.InputTokens,
+		CachedTokens:    rev.CachedTokens,
+		ReasoningTokens: rev.ReasoningTokens,
+		OutputTokens:    rev.OutputTokens,
+		UsageStatus:     rev.UsageStatus,
+		FinishedAt:      rev.FinishedAt,
+	}
+	if rev.Cost != nil {
+		ev.Cost = *rev.Cost
+	}
+	switch ev.EventType {
+	case "", outbox.UsageEventTypeUsage, outbox.UsageEventTypeRelease, outbox.UsageEventTypeWalletSync:
+	default:
+		return ev, PoisonInvalidJSON, fmt.Sprintf("unknown event_type %q", ev.EventType)
 	}
 	if ev.EventID == "" {
-		return outbox.UsageEvent{}, "missing_required_field: event_id"
-	}
-	if ev.RequestID == "" {
-		return outbox.UsageEvent{}, "missing_required_field: request_id"
+		return ev, PoisonMissingRequiredField, "event_id"
 	}
 	if ev.ConsumerID == "" {
-		return outbox.UsageEvent{}, "missing_required_field: consumer_id"
+		return ev, PoisonMissingRequiredField, "consumer_id"
+	}
+	if !ev.IsWalletSync() && ev.RequestID == "" {
+		return ev, PoisonMissingRequiredField, "request_id"
+	}
+	if !ev.IsNonUsage() && rev.Cost == nil {
+		return ev, PoisonMissingRequiredField, "cost"
 	}
 	if ev.Cost < 0 || ev.Cost > pricing.MaxSafeAmount {
-		return outbox.UsageEvent{}, fmt.Sprintf("invalid_cost: %d", ev.Cost)
+		return ev, PoisonInvalidCost, fmt.Sprintf("cost=%d", ev.Cost)
 	}
-	return ev, ""
+	if ev.IsNonUsage() && ev.Cost != 0 {
+		return ev, PoisonInvalidCost, fmt.Sprintf("non-usage event cost=%d", ev.Cost)
+	}
+	return ev, "", ""
 }
 
 func isMissingWalletOrFKError(err error) bool {

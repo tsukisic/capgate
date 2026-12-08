@@ -24,9 +24,6 @@ import (
 const DevelopmentKBServiceToken = "local-kb-development"
 
 const (
-	SettlementSync  = "sync"
-	SettlementAsync = "async"
-
 	RouteOrdered  = "ordered"
 	RouteWeighted = "weighted"
 
@@ -36,22 +33,9 @@ const (
 	AffinityOff        = "off"
 )
 
-type SettlementConfig struct {
-	Mode string `mapstructure:"mode"`
-}
-
-// EffectiveMode returns the configured settlement mode, defaulting to sync.
-func (s SettlementConfig) EffectiveMode() string {
-	if s.Mode == "" {
-		return SettlementSync
-	}
-	return s.Mode
-}
-
 type KafkaConfig struct {
 	Brokers          []string      `mapstructure:"brokers"`
 	UsageTopic       string        `mapstructure:"usage_topic"`
-	UsageDLQTopic    string        `mapstructure:"usage_dlq_topic"`
 	EntitlementTopic string        `mapstructure:"entitlement_topic"`
 	ProduceTimeout   time.Duration `mapstructure:"produce_timeout"`
 	ClientID         string        `mapstructure:"client_id"`
@@ -61,9 +45,6 @@ type KafkaConfig struct {
 func (k KafkaConfig) WithDefaults() KafkaConfig {
 	if k.UsageTopic == "" {
 		k.UsageTopic = "usage.v1"
-	}
-	if k.UsageDLQTopic == "" {
-		k.UsageDLQTopic = "usage.v1.dlq"
 	}
 	if k.EntitlementTopic == "" {
 		k.EntitlementTopic = "entitlement.v1"
@@ -78,15 +59,14 @@ func (k KafkaConfig) WithDefaults() KafkaConfig {
 }
 
 type WorkerConfig struct {
-	RelayInterval     time.Duration `mapstructure:"relay_interval"`
-	RelayBatchSize    int           `mapstructure:"relay_batch_size"`
-	OutboxRetention   time.Duration `mapstructure:"outbox_retention"`
-	SettleGroup       string        `mapstructure:"settle_group"`
-	RollupGroup       string        `mapstructure:"rollup_group"`
-	SettleBatchSize   int           `mapstructure:"settle_batch_size"`
-	ReconcileInterval time.Duration `mapstructure:"reconcile_interval"`
-	HealthListen      string        `mapstructure:"health_listen"`
-	TopicPartitions   int32         `mapstructure:"topic_partitions"`
+	RelayInterval   time.Duration `mapstructure:"relay_interval"`
+	RelayBatchSize  int           `mapstructure:"relay_batch_size"`
+	OutboxRetention time.Duration `mapstructure:"outbox_retention"`
+	SettleGroup     string        `mapstructure:"settle_group"`
+	RollupGroup     string        `mapstructure:"rollup_group"`
+	SettleBatchSize int           `mapstructure:"settle_batch_size"`
+	HealthListen    string        `mapstructure:"health_listen"`
+	TopicPartitions int32         `mapstructure:"topic_partitions"`
 }
 
 // WithDefaults fills unset zero-valued WorkerConfig fields with production defaults.
@@ -108,9 +88,6 @@ func (w WorkerConfig) WithDefaults() WorkerConfig {
 	}
 	if w.SettleBatchSize == 0 {
 		w.SettleBatchSize = 200
-	}
-	if w.ReconcileInterval == 0 {
-		w.ReconcileInterval = time.Minute
 	}
 	if w.TopicPartitions == 0 {
 		w.TopicPartitions = 3
@@ -180,14 +157,13 @@ type Config struct {
 		ReadinessWait      time.Duration `mapstructure:"readiness_wait"`
 		DrainTimeout       time.Duration `mapstructure:"drain_timeout"`
 	} `mapstructure:"lifecycle"`
-	Redis        RedisConfig      `mapstructure:"redis"`
-	Settlement   SettlementConfig `mapstructure:"settlement"`
-	Kafka        KafkaConfig      `mapstructure:"kafka"`
-	Worker       WorkerConfig     `mapstructure:"worker"`
-	Upstreams    []Upstream       `mapstructure:"upstreams"`
-	Capabilities []Capability     `mapstructure:"capabilities"`
-	Listen       string           `mapstructure:"listen"`
-	InstanceID   string           `mapstructure:"instance_id"`
+	Redis        RedisConfig  `mapstructure:"redis"`
+	Kafka        KafkaConfig  `mapstructure:"kafka"`
+	Worker       WorkerConfig `mapstructure:"worker"`
+	Upstreams    []Upstream   `mapstructure:"upstreams"`
+	Capabilities []Capability `mapstructure:"capabilities"`
+	Listen       string       `mapstructure:"listen"`
+	InstanceID   string       `mapstructure:"instance_id"`
 	Database     struct {
 		URL string `mapstructure:"url"`
 	} `mapstructure:"database"`
@@ -234,10 +210,8 @@ func Load(path string) (Config, error) {
 		"redis.negative_key_ttl":         redisDefaults.NegativeKeyTTL,
 		"redis.negative_key_max_entries": redisDefaults.NegativeKeyMaxEntries,
 		"redis.pg_fallback_timeout":      redisDefaults.PGFallbackTimeout,
-		"settlement.mode":                SettlementSync,
 		"kafka.brokers":                  []string{},
 		"kafka.usage_topic":              kafkaDefaults.UsageTopic,
-		"kafka.usage_dlq_topic":          kafkaDefaults.UsageDLQTopic,
 		"kafka.entitlement_topic":        kafkaDefaults.EntitlementTopic,
 		"kafka.produce_timeout":          kafkaDefaults.ProduceTimeout,
 		"kafka.client_id":                kafkaDefaults.ClientID,
@@ -247,7 +221,6 @@ func Load(path string) (Config, error) {
 		"worker.settle_group":            workerDefaults.SettleGroup,
 		"worker.rollup_group":            workerDefaults.RollupGroup,
 		"worker.settle_batch_size":       workerDefaults.SettleBatchSize,
-		"worker.reconcile_interval":      workerDefaults.ReconcileInterval,
 		"worker.health_listen":           ":8081",
 		"worker.topic_partitions":        workerDefaults.TopicPartitions,
 	} {
@@ -264,12 +237,11 @@ func Load(path string) (Config, error) {
 		"redis.lease_ttl", "redis.renew_interval",
 		"redis.entitlement_l1_ttl", "redis.entitlement_l1_size", "redis.entitlement_l2_ttl",
 		"redis.negative_key_ttl", "redis.negative_key_max_entries", "redis.pg_fallback_timeout",
-		"settlement.mode",
-		"kafka.brokers", "kafka.usage_topic", "kafka.usage_dlq_topic", "kafka.entitlement_topic",
+		"kafka.brokers", "kafka.usage_topic", "kafka.entitlement_topic",
 		"kafka.produce_timeout", "kafka.client_id",
 		"worker.relay_interval", "worker.relay_batch_size", "worker.outbox_retention",
 		"worker.settle_group", "worker.rollup_group", "worker.settle_batch_size",
-		"worker.reconcile_interval", "worker.health_listen", "worker.topic_partitions",
+		"worker.health_listen", "worker.topic_partitions",
 	} {
 		if err := v.BindEnv(key); err != nil {
 			return cfg, err
@@ -438,7 +410,7 @@ func (c Config) validate() error {
 	); err != nil {
 		return err
 	}
-	for _, fn := range []func() error{c.validateRedis, c.validateSettlement, c.validateKafka, c.validateWorker} {
+	for _, fn := range []func() error{c.validateRedis, c.validateKafka, c.validateWorker} {
 		if err := fn(); err != nil {
 			return err
 		}
@@ -481,13 +453,6 @@ func normalizeBrokers(brokers []string) []string {
 	return out
 }
 
-func (c Config) validateSettlement() error {
-	if c.Settlement.Mode != SettlementSync && c.Settlement.Mode != SettlementAsync {
-		return fmt.Errorf("settlement.mode: must be sync or async")
-	}
-	return nil
-}
-
 func (c Config) validateKafka() error {
 	k := c.Kafka
 	for i, broker := range k.Brokers {
@@ -497,7 +462,6 @@ func (c Config) validateKafka() error {
 	}
 	if err := checkNoWhitespace(
 		struct{ name, value string }{"kafka.usage_topic", k.UsageTopic},
-		struct{ name, value string }{"kafka.usage_dlq_topic", k.UsageDLQTopic},
 		struct{ name, value string }{"kafka.entitlement_topic", k.EntitlementTopic},
 		struct{ name, value string }{"kafka.client_id", k.ClientID},
 	); err != nil {
@@ -511,7 +475,6 @@ func (c Config) validateWorker() error {
 	if err := checkDurations(
 		durationRule{"worker.relay_interval", w.RelayInterval, time.Minute, false, "1m"},
 		durationRule{"worker.outbox_retention", w.OutboxRetention, 365 * 24 * time.Hour, true, "8760h"},
-		durationRule{"worker.reconcile_interval", w.ReconcileInterval, time.Hour, false, "1h"},
 	); err != nil {
 		return err
 	}

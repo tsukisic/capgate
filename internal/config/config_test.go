@@ -433,7 +433,7 @@ func TestRedisConfigValidationAndEnv(t *testing.T) {
 	}
 }
 
-func TestSettlementKafkaWorkerConfigValidationAndEnv(t *testing.T) {
+func TestKafkaWorkerConfigValidationAndEnv(t *testing.T) {
 	seedTestAuthEnv(t)
 	const base = "listen: ':8080'\ndatabase:\n  url: postgres://localhost/db\n" + testAuthYAML
 
@@ -446,10 +446,8 @@ func TestSettlementKafkaWorkerConfigValidationAndEnv(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if cfg.Settlement.Mode != SettlementSync ||
-			len(cfg.Kafka.Brokers) != 0 ||
+		if len(cfg.Kafka.Brokers) != 0 ||
 			cfg.Kafka.UsageTopic != "usage.v1" ||
-			cfg.Kafka.UsageDLQTopic != "usage.v1.dlq" ||
 			cfg.Kafka.EntitlementTopic != "entitlement.v1" ||
 			cfg.Kafka.ProduceTimeout != 5*time.Second ||
 			cfg.Kafka.ClientID != "capgate" ||
@@ -459,10 +457,9 @@ func TestSettlementKafkaWorkerConfigValidationAndEnv(t *testing.T) {
 			cfg.Worker.SettleGroup != "capgate-settler" ||
 			cfg.Worker.RollupGroup != "capgate-rollup" ||
 			cfg.Worker.SettleBatchSize != 200 ||
-			cfg.Worker.ReconcileInterval != time.Minute ||
 			cfg.Worker.HealthListen != ":8081" ||
 			cfg.Worker.TopicPartitions != 3 {
-			t.Fatalf("unexpected defaults: settlement=%+v kafka=%+v worker=%+v", cfg.Settlement, cfg.Kafka, cfg.Worker)
+			t.Fatalf("unexpected defaults: kafka=%+v worker=%+v", cfg.Kafka, cfg.Worker)
 		}
 	})
 
@@ -471,10 +468,8 @@ func TestSettlementKafkaWorkerConfigValidationAndEnv(t *testing.T) {
 		if err := os.WriteFile(file, []byte(base), 0600); err != nil {
 			t.Fatal(err)
 		}
-		t.Setenv("CAPGATE_SETTLEMENT_MODE", "async")
 		t.Setenv("CAPGATE_KAFKA_BROKERS", "kafka-1:9092, kafka-2:9093")
 		t.Setenv("CAPGATE_KAFKA_USAGE_TOPIC", "custom.usage.v1")
-		t.Setenv("CAPGATE_KAFKA_USAGE_DLQ_TOPIC", "custom.usage.v1.dlq")
 		t.Setenv("CAPGATE_KAFKA_PRODUCE_TIMEOUT", "8s")
 		t.Setenv("CAPGATE_WORKER_RELAY_INTERVAL", "250ms")
 		t.Setenv("CAPGATE_WORKER_RELAY_BATCH_SIZE", "50")
@@ -482,7 +477,6 @@ func TestSettlementKafkaWorkerConfigValidationAndEnv(t *testing.T) {
 		t.Setenv("CAPGATE_WORKER_SETTLE_GROUP", "custom-settler")
 		t.Setenv("CAPGATE_WORKER_ROLLUP_GROUP", "custom-rollup")
 		t.Setenv("CAPGATE_WORKER_SETTLE_BATCH_SIZE", "100")
-		t.Setenv("CAPGATE_WORKER_RECONCILE_INTERVAL", "30s")
 		t.Setenv("CAPGATE_WORKER_HEALTH_LISTEN", "127.0.0.1:18081")
 		t.Setenv("CAPGATE_WORKER_TOPIC_PARTITIONS", "6")
 
@@ -490,12 +484,10 @@ func TestSettlementKafkaWorkerConfigValidationAndEnv(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if cfg.Settlement.Mode != SettlementAsync ||
-			len(cfg.Kafka.Brokers) != 2 ||
+		if len(cfg.Kafka.Brokers) != 2 ||
 			cfg.Kafka.Brokers[0] != "kafka-1:9092" ||
 			cfg.Kafka.Brokers[1] != "kafka-2:9093" ||
 			cfg.Kafka.UsageTopic != "custom.usage.v1" ||
-			cfg.Kafka.UsageDLQTopic != "custom.usage.v1.dlq" ||
 			cfg.Kafka.ProduceTimeout != 8*time.Second ||
 			cfg.Worker.RelayInterval != 250*time.Millisecond ||
 			cfg.Worker.RelayBatchSize != 50 ||
@@ -503,10 +495,9 @@ func TestSettlementKafkaWorkerConfigValidationAndEnv(t *testing.T) {
 			cfg.Worker.SettleGroup != "custom-settler" ||
 			cfg.Worker.RollupGroup != "custom-rollup" ||
 			cfg.Worker.SettleBatchSize != 100 ||
-			cfg.Worker.ReconcileInterval != 30*time.Second ||
 			cfg.Worker.HealthListen != "127.0.0.1:18081" ||
 			cfg.Worker.TopicPartitions != 6 {
-			t.Fatalf("env override mismatch: settlement=%+v kafka=%+v worker=%+v", cfg.Settlement, cfg.Kafka, cfg.Worker)
+			t.Fatalf("env override mismatch: kafka=%+v worker=%+v", cfg.Kafka, cfg.Worker)
 		}
 
 		t.Setenv("CAPGATE_WORKER_HEALTH_LISTEN", "")
@@ -561,7 +552,9 @@ func TestSettlementKafkaWorkerConfigValidationAndEnv(t *testing.T) {
 	for _, tc := range []struct {
 		name, yaml, want string
 	}{
-		{"bad settlement mode", "settlement:\n  mode: batch\n", "settlement.mode"},
+		{"removed settlement key", "settlement:\n  mode: sync\n", "settlement"},
+		{"removed usage_dlq_topic", "kafka:\n  usage_dlq_topic: usage.v1.dlq\n", "usage_dlq_topic"},
+		{"removed reconcile_interval", "worker:\n  reconcile_interval: 1m\n", "reconcile_interval"},
 		{"bad broker", "kafka:\n  brokers: ['not-a-hostport']\n", "kafka.brokers[0]"},
 		{"bad broker port", "kafka:\n  brokers: ['kafka:70000']\n", "kafka.brokers[0]"},
 		{"empty usage topic", "kafka:\n  usage_topic: ''\n", "kafka.usage_topic"},
@@ -571,8 +564,6 @@ func TestSettlementKafkaWorkerConfigValidationAndEnv(t *testing.T) {
 		{"negative retention", "worker:\n  outbox_retention: -1h\n", "worker.outbox_retention"},
 		{"empty settle group", "worker:\n  settle_group: ''\n", "worker.settle_group"},
 		{"zero settle batch", "worker:\n  settle_batch_size: 0\n", "worker.settle_batch_size"},
-		{"zero reconcile interval", "worker:\n  reconcile_interval: 0s\n", "worker.reconcile_interval"},
-		{"overlong reconcile interval", "worker:\n  reconcile_interval: 2h\n", "worker.reconcile_interval"},
 		{"bad health listen", "worker:\n  health_listen: 'bad'\n", "worker.health_listen"},
 		{"bad health listen port", "worker:\n  health_listen: ':70000'\n", "worker.health_listen"},
 		{"zero topic partitions", "worker:\n  topic_partitions: 0\n", "worker.topic_partitions"},

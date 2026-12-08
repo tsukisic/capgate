@@ -27,6 +27,7 @@ type Metrics struct {
 	upstreamCooldownTotal     *prometheus.CounterVec
 	firstOutputDuration       *prometheus.HistogramVec
 	kbSearchTotal             *prometheus.CounterVec
+	settlePoisonMessagesTotal *prometheus.CounterVec
 }
 
 func New() *Metrics {
@@ -83,6 +84,10 @@ func New() *Metrics {
 			Name: "capgate_kb_search_total",
 			Help: "Knowledge search calls by rerank status and degrade reason.",
 		}, []string{"reranked", "degrade_reason"}),
+		settlePoisonMessagesTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "capgate_settle_poison_messages_total",
+			Help: "Unrecoverable malformed or invalid usage messages skipped by the settler.",
+		}, []string{"reason"}),
 	}
 	reg.MustRegister(
 		m.requestsTotal,
@@ -97,6 +102,7 @@ func New() *Metrics {
 		m.upstreamCooldownTotal,
 		m.firstOutputDuration,
 		m.kbSearchTotal,
+		m.settlePoisonMessagesTotal,
 	)
 	return m
 }
@@ -190,6 +196,18 @@ func (m *Metrics) IncKBSearch(reranked bool, degradeReason string) {
 		return
 	}
 	m.kbSearchTotal.WithLabelValues(strconv.FormatBool(reranked), normalizeDegradeReason(degradeReason)).Inc()
+}
+
+func (m *Metrics) IncSettlePoisonMessage(reason string) {
+	if m == nil {
+		return
+	}
+	switch reason {
+	case "invalid_json", "missing_required_field", "invalid_cost":
+	default:
+		reason = "other"
+	}
+	m.settlePoisonMessagesTotal.WithLabelValues(reason).Inc()
 }
 
 func normalizeDegradeReason(reason string) string {

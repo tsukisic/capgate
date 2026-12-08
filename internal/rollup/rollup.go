@@ -137,6 +137,20 @@ func New(db *gorm.DB, cfg Config, log *slog.Logger) (*Rollup, error) {
 	return r, nil
 }
 
+// NewProcessor constructs a Rollup without opening a Kafka consumer, suitable for
+// direct ProcessPartition unit tests.
+func NewProcessor(db *gorm.DB, cfg Config, log *slog.Logger) *Rollup {
+	cfg = cfg.withDefaults()
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
+	}
+	return &Rollup{
+		db:  db,
+		cfg: cfg,
+		log: log,
+	}
+}
+
 // Close shuts down the Kafka consumer cleanly.
 func (r *Rollup) Close() {
 	if r.consumer != nil {
@@ -145,22 +159,28 @@ func (r *Rollup) Close() {
 }
 
 // ApplyBatch deduplicates events against capgate.processed_events for group and upserts
-// only newly seen events into capgate.usage_daily inside one PostgreSQL transaction.
+// only newly seen non-release usage events into capgate.usage_daily inside one PostgreSQL transaction.
 func ApplyBatch(ctx context.Context, db *gorm.DB, group string, events []outbox.UsageEvent) (int, error) {
 	if len(events) == 0 {
 		return 0, nil
 	}
 
-	// Deduplicate within the batch first so a duplicate event_id in the same poll
-	// cannot be aggregated twice.
+	// Filter out reservation-release-only events and deduplicate within the batch first
+	// so a release intent or duplicate event_id in the same poll cannot inflate usage.
 	byEventID := make(map[string]outbox.UsageEvent, len(events))
 	eventIDs := make([]string, 0, len(events))
 	for _, ev := range events {
+		if ev.IsNonUsage() {
+			continue
+		}
 		if _, dup := byEventID[ev.EventID]; dup {
 			continue
 		}
 		byEventID[ev.EventID] = ev
 		eventIDs = append(eventIDs, ev.EventID)
+	}
+	if len(eventIDs) == 0 {
+		return 0, nil
 	}
 
 	var applied int
@@ -241,10 +261,14 @@ func (r *Rollup) ProcessPartition(ctx context.Context, records []*kgo.Record) (p
 	validIndices := make([]int, 0, len(records))
 
 	for i, rec := range records {
-		ev, badReason := parseRollupEvent(rec.Value)
+		ev, releaseOnly, badReason := parseRollupEvent(rec.Value)
 		if badReason != "" {
 			r.log.Warn("rollup skipping malformed usage record",
 				"topic", rec.Topic, "partition", rec.Partition, "offset", rec.Offset, "reason", badReason)
+			completed[i] = true
+			continue
+		}
+		if releaseOnly {
 			completed[i] = true
 			continue
 		}
@@ -280,16 +304,55 @@ func (r *Rollup) Run(ctx context.Context) {
 	r.consumer.Run(ctx)
 }
 
-func parseRollupEvent(raw []byte) (outbox.UsageEvent, string) {
-	var ev outbox.UsageEvent
-	if err := json.Unmarshal(raw, &ev); err != nil {
-		return outbox.UsageEvent{}, fmt.Sprintf("invalid_json: %v", err)
+type rawRollupEvent struct {
+	EventID         string    `json:"event_id"`
+	EventType       string    `json:"event_type,omitempty"`
+	RequestID       string    `json:"request_id"`
+	ConsumerID      string    `json:"consumer_id"`
+	Capability      string    `json:"capability"`
+	Kind            string    `json:"kind"`
+	InputTokens     int64     `json:"input_tokens"`
+	CachedTokens    int64     `json:"cached_tokens"`
+	ReasoningTokens int64     `json:"reasoning_tokens"`
+	OutputTokens    int64     `json:"output_tokens"`
+	UsageStatus     string    `json:"usage_status"`
+	Cost            *int64    `json:"cost"`
+	FinishedAt      time.Time `json:"finished_at"`
+}
+
+func parseRollupEvent(raw []byte) (outbox.UsageEvent, bool, string) {
+	var rev rawRollupEvent
+	if err := json.Unmarshal(raw, &rev); err != nil {
+		return outbox.UsageEvent{}, false, fmt.Sprintf("invalid_json: %v", err)
 	}
-	if ev.EventID == "" || ev.ConsumerID == "" || ev.Capability == "" || ev.FinishedAt.IsZero() {
-		return outbox.UsageEvent{}, "missing_required_field"
+	ev := outbox.UsageEvent{
+		EventID:         rev.EventID,
+		EventType:       rev.EventType,
+		RequestID:       rev.RequestID,
+		ConsumerID:      rev.ConsumerID,
+		Capability:      rev.Capability,
+		Kind:            rev.Kind,
+		InputTokens:     rev.InputTokens,
+		CachedTokens:    rev.CachedTokens,
+		ReasoningTokens: rev.ReasoningTokens,
+		OutputTokens:    rev.OutputTokens,
+		UsageStatus:     rev.UsageStatus,
+		FinishedAt:      rev.FinishedAt,
+	}
+	if rev.Cost != nil {
+		ev.Cost = *rev.Cost
+	}
+	if ev.IsNonUsage() {
+		return ev, true, ""
+	}
+	if ev.EventType != "" && ev.EventType != outbox.UsageEventTypeUsage {
+		return outbox.UsageEvent{}, false, fmt.Sprintf("invalid_event_type: %s", ev.EventType)
+	}
+	if ev.EventID == "" || ev.ConsumerID == "" || ev.Capability == "" || ev.FinishedAt.IsZero() || rev.Cost == nil {
+		return outbox.UsageEvent{}, false, "missing_required_field"
 	}
 	if ev.Cost < 0 || ev.Cost > pricing.MaxSafeAmount || ev.InputTokens < 0 || ev.OutputTokens < 0 {
-		return outbox.UsageEvent{}, "invalid_numeric_field"
+		return outbox.UsageEvent{}, false, "invalid_numeric_field"
 	}
-	return ev, ""
+	return ev, false, ""
 }

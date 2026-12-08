@@ -28,7 +28,10 @@ const (
 	ReasonConsumerConcurrency RejectReason = "consumer_concurrency"
 	ReasonTPMExceeded         RejectReason = "tpm_exceeded"
 	ReasonInsufficientBalance RejectReason = "insufficient_balance"
+	ReasonAlreadySettled      RejectReason = "already_settled"
 )
+
+const settledTombstoneTTL = 24 * time.Hour
 
 type Request struct {
 	RequestID      string
@@ -68,23 +71,17 @@ type CompleteParams struct {
 	TPM             int64
 	EstimatedTokens int64
 	ActualTokens    int64 // < 0 means unknown usage; skip TPM adjustment
-	NewBalance      int64
-	NewVersion      int64
-	BalanceApplied  bool
-	AsyncSettlement bool
 }
 
 // CompletionPlan explicitly enumerates the independent post-finish Redis actions
 // derived from CompleteParams. Finalize and Settle remain independent booleans
-// (not a mutually exclusive enum) so synchronous completion still attempts
-// Settle after a Finalize error (settle.lua can remove reserved: entries).
+// (not a mutually exclusive enum) so zero-cost completion still attempts Settle
+// after a Finalize error (settle.lua can remove reserved: entries).
 type CompletionPlan struct {
 	RunFinalize bool
 	HadReserve  bool
 	RunSettle   bool
 	SettleRIDs  []string
-	Balance     int64
-	Version     int64
 }
 
 // PlanCompletion evaluates the post-finish Redis action truth table for params.
@@ -94,19 +91,13 @@ func PlanCompletion(params CompleteParams) CompletionPlan {
 		RunFinalize: hadReserve || (params.TPM > 0 && params.ActualTokens >= 0),
 		HadReserve:  hadReserve,
 	}
-	if params.AsyncSettlement && params.ActualCost > 0 {
-		// Async positive charges stay in finalized:<cost> until the settler worker settles them.
+	if params.ActualCost > 0 {
+		// Positive charges stay in finalized:<cost> until the settler worker settles them.
 		return plan
 	}
-	if hadReserve || params.BalanceApplied {
+	if hadReserve {
 		plan.RunSettle = true
-		if hadReserve {
-			plan.SettleRIDs = []string{params.RequestID}
-		}
-		if params.BalanceApplied {
-			plan.Balance = params.NewBalance
-			plan.Version = params.NewVersion
-		}
+		plan.SettleRIDs = []string{params.RequestID}
 	}
 	return plan
 }
@@ -262,6 +253,7 @@ func (a *Admission) evalAdmit(ctx context.Context, consumerID, leaseID string, c
 		ConsumerLeaseKey(consumerID),
 		RateLimitKey(consumerID),
 		WalletKey(consumerID),
+		SettledKey(consumerID),
 	}
 	raw, err := scriptAdmit.Run(ctx, a.redis, keys,
 		leaseID,
@@ -373,7 +365,11 @@ func (a *Admission) LoadWallet(ctx context.Context, consumerID string) error {
 			args = append(args, it.id, it.state)
 		}
 
-		raw, err := scriptLoadWallet.Run(loadCtx, a.redis, []string{WalletKey(consumerID)}, args...).Slice()
+		raw, err := scriptLoadWallet.Run(loadCtx, a.redis, []string{
+			WalletKey(consumerID),
+			SettledKey(consumerID),
+			WalletVersionKey(consumerID),
+		}, args...).Slice()
 		if err != nil {
 			a.metrics.IncWalletColdLoad("error")
 			return nil, err
@@ -439,7 +435,7 @@ func (a *Admission) Finalize(ctx context.Context, consumerID, requestID string, 
 		hadReserveFlag = 1
 	}
 	raw, err := scriptFinalize.Run(ctx, a.redis,
-		[]string{WalletKey(consumerID), RateLimitKey(consumerID)},
+		[]string{WalletKey(consumerID), RateLimitKey(consumerID), TPMAdjustKey(consumerID, requestID)},
 		requestID, actualCost, tpm, estTokens, actualTokens, hadReserveFlag,
 	).Slice()
 	if err != nil {
@@ -459,14 +455,19 @@ func (a *Admission) Finalize(ctx context.Context, consumerID, requestID string, 
 	return status, nil
 }
 
-// Settle runs settle.lua to remove p:<rid> entries and monotonically refresh balance/version.
+// Settle runs settle.lua to remove p:<rid> entries, record bounded settled tombstones,
+// and monotonically refresh balance/version.
 func (a *Admission) Settle(ctx context.Context, consumerID string, requestIDs []string, newBalance, newVersion int64) error {
-	args := make([]any, 0, 2+len(requestIDs))
-	args = append(args, newBalance, newVersion)
+	args := make([]any, 0, 3+len(requestIDs))
+	args = append(args, newBalance, newVersion, settledTombstoneTTL.Milliseconds())
 	for _, rid := range requestIDs {
 		args = append(args, rid)
 	}
-	raw, err := scriptSettle.Run(ctx, a.redis, []string{WalletKey(consumerID)}, args...).Slice()
+	raw, err := scriptSettle.Run(ctx, a.redis, []string{
+		WalletKey(consumerID),
+		SettledKey(consumerID),
+		WalletVersionKey(consumerID),
+	}, args...).Slice()
 	if err != nil {
 		return err
 	}
@@ -487,8 +488,8 @@ func (a *Admission) RefreshBalance(ctx context.Context, consumerID string, newBa
 	return a.Settle(ctx, consumerID, nil, newBalance, newVersion)
 }
 
-// Complete applies post-finish TPM adjustment (via finalize.lua) and, when planned,
-// clears p:<rid> while monotonically refreshing balance/version (via settle.lua).
+// Complete applies post-finish TPM adjustment (via finalize.lua) and, for
+// zero-cost reserved completions, immediately clears p:<rid> via settle.lua.
 func (a *Admission) Complete(ctx context.Context, params CompleteParams) error {
 	plan := PlanCompletion(params)
 	var errs []error
@@ -498,7 +499,7 @@ func (a *Admission) Complete(ctx context.Context, params CompleteParams) error {
 		}
 	}
 	if plan.RunSettle {
-		if err := a.Settle(ctx, params.ConsumerID, plan.SettleRIDs, plan.Balance, plan.Version); err != nil {
+		if err := a.Settle(ctx, params.ConsumerID, plan.SettleRIDs, 0, 0); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -516,7 +517,6 @@ func (a *Admission) CancelReservation(ctx context.Context, consumerID, requestID
 		TPM:             tpm,
 		EstimatedTokens: estTokens,
 		ActualTokens:    0,
-		BalanceApplied:  false,
 	})
 }
 

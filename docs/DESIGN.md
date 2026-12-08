@@ -34,7 +34,7 @@
 | 单跳委托令牌 | 网关 → 知识库 → 网关（EdDSA）[v1.1] | 知识库代用户调用 embedding 和 rerank，费用记到 `sub` 名下、并发走服务槽防嵌套死锁，知识库无法冒用他人身份 |
 | Agentic RAG × 联合观测 | 知识库三段式重排管线 + MCP 工具 + 旁路观测表 [v1.0 / v1.3] | 修复 BM25 召回并经短事务安全接入 `/v1/rerank`；打通 `/v1 × /mcp` 调用树、检索漏斗、缓存命中与引用可追溯闭环 |
 
-准入与结算在传统预扣异步落库模式上推进三步：消息通过 Transactional Outbox 与账本同事务落盘再由 relay 投递 Kafka；预留按估算冻结、结束后按单向状态机补差并由 settler/reconcile 共用脚本原子核销；并发槽按带 TTL 的租约管理并由存活方校验未过期后续期，失租即取消本地上游调用。
+准入与结算在传统预扣异步落库模式上推进三步：消息通过 Transactional Outbox 与账本同事务落盘（含零费用终态与准入中断的 `release` 释放意图）再由 relay 投递 Kafka；预留按估算冻结、结束后按单向状态机补差并由 settler 经 `settle.lua` 原子核销；并发槽按带 TTL 的租约管理并由存活方校验未过期后续期，失租即取消本地上游调用。
 
 ### 1.4 不做
 
@@ -56,7 +56,7 @@ Agent 循环编排与容器沙箱、Graph RAG、自动参数搜索（RSI）、�
 2. 每个进入账本的请求在 PG 里有且只有一行 `requests`，通过条件终态更新保证至多一个赢家写入 `attempts` 与扣费事件；每个实际计费的请求最终至多产生一条扣费流水（`wallet_entries.request_id` 唯一）。
 3. 健康稳态下，一个消费者在途请求数不超过套餐并发上限（v1.1 进程内按槽位键执行，委托回调走 `svc:kb` 服务槽；v1.2 起由 Redis 共享租约覆盖全部网关实例），一个上游账户的在途尝试数不超过其 `max_concurrency`（0.3.0 进程内按上游 ID 执行；v1.2 起由 Redis 共享租约覆盖全部网关实例）。租约失效时网关主动取消本地上游调用；极端进程暂停或网络分区下的上游实际停止窗口超出网关控制，另行测量。
 4. 钱包余额 = 充值合计 − 扣费合计，可以随时用一条 SQL 校验。
-5. 正常稳态下透支有上界：仅在实际用量超过预留量时发生，单次超出量受 `max_tokens` 约束。Redis 发生极端全灭重建瞬间的短暂漂移由定时对账与 PG 权威流水平账。
+5. 正常稳态下透支有上界：仅在实际用量超过预留量时发生，单次超出量受 `max_tokens` 约束。零费用终态与准入中断均同事务落盘可重试释放意图由 settler 收敛 Redis 挂起项；PG 账实不变量通过只读 `GET /admin/reconcile` 随时核验。
 6. 知识库的所有读写与任务查询 RPC 均按显式可见文档谓词执行项目与权限隔离；知识库代用户发起的子调用只能使用委托令牌与当前套餐交集内的能力，费用记到令牌的 `sub` 名下；系统承诺文档发布幂等与网关请求级扣费幂等。
 
 ### 2.3 一次请求的生命周期
@@ -99,7 +99,7 @@ gw 实例                                 Redis                    PostgreSQL   
       ├──── Redis ─────┤   租约、TPM、余额预留、两级权益水位缓存、冷却与软亲和 [v1.2]
       │                │
       └── PostgreSQL ──┘   requests、attempts、request_observations、plans/keys/grants、
-              │            wallets、wallet_entries、outbox、usage_daily、processed_events、dlq_messages
+              │            wallets、wallet_entries、outbox、usage_daily、processed_events
               ▼  outbox relay [v1.2]
             Kafka  ── usage.v1 ──────▶ settler（分区批量扣余额）、rollup（日汇总）
                    ── entitlement.v1 ▶ 每个 capgate 实例（独立 group，推高版本水位）
@@ -107,9 +107,9 @@ gw 实例                                 Redis                    PostgreSQL   
 
 进程：
 
-- `cmd/capgate`：纯后端对外入口，v1.2 起部署两个实例 `capgate-a` 和 `capgate-b`。
-- `cmd/worker`（v1.2）：outbox relay、settler、rollup、请求清扫与每分钟对账，支持多实例（清扫与对账由 `pg_try_advisory_lock` 防重扫）。v1.2 之前清扫在网关进程内定时执行。
-- [`cmd/benchstub`](../cmd/benchstub/main.go)（v1.2）：仅标准库的本地可控 SSE 压测桩，支持 Chat/Responses、embedding、rerank、延迟覆盖与 `/stats` 峰值并发计数，用于压测中剥离外网抖动与上游限流，测量网关附加延迟与同步/异步结算对照；日常功能验收与 Agentic RAG 评测使用真实上游。
+- `cmd/capgate`：纯后端对外入口，生产启动强校验 Redis 与 Kafka 配置，可单实例或双实例（`capgate-a`/`capgate-b`）运行。
+- `cmd/worker`（v1.2）：outbox relay、settler、rollup 与独占请求清扫，支持多实例（清扫由 `pg_try_advisory_lock` 防重扫）。
+- [`cmd/benchstub`](../cmd/benchstub/main.go)（v1.2）：仅标准库的本地可控 SSE 压测桩，支持 Chat/Responses、embedding、rerank、延迟覆盖与 `/stats` 峰值并发计数，用于压测中剥离外网抖动与上游限流，测量网关附加延迟与异步结算吞吐；日常功能验收与 Agentic RAG 评测使用真实上游。
 - `kb/`（Python）：知识库服务，包含 gRPC 服务端和入库 worker，经网关 `/v1` 调用 embedding 与 rerank。
 
 两个网关实例是 Redis 租约存在的理由：滚动升级时旧实例还在跑长时间的流式请求，新实例已经开始接新请求，两边必须看到同一个消费者与上游账户的在途占用。单实例时进程内信号量就够用。
@@ -117,8 +117,8 @@ gw 实例                                 Redis                    PostgreSQL   
 ### 3.1 健康检查与优雅停机 [v1.0；配合负载均衡排空 v1.2]
 
 - `/healthz`：进程存活即返回 200，供容器重启策略使用。
-- `/readyz`：0.1.0 检查 PG，探测超时为 2s；PG 可达返回 200，否则返回 503。0.1.0 排空时返回 503；v1.2 起在配置 `redis.url` 后同时探测 Redis，任一不可达返回 503（实现见 [基础设施路由](../internal/server/server.go) 与 [网关入口](../cmd/capgate/main.go)）。
-- `/metrics`：v1.2 起暴露有限基数 `capgate_*` Prometheus 指标（请求计数/耗时、准入结果、权益与 API Key 缓存、租约续期与失租、钱包冷加载、上游尝试与冷却计数、首包耗时与知识库重排降级计数，见 [指标包](../internal/metrics/metrics.go)）。
+- `/readyz`：检查 PG 与 Redis，探测超时为 2s，任一不可达或处于排空期返回 503（实现见 [基础设施路由](../internal/server/server.go) 与 [网关入口](../cmd/capgate/main.go)）。
+- `/metrics`：暴露有限基数 `capgate_*` Prometheus 指标（请求计数/耗时、准入结果、权益与 API Key 缓存、租约续期与失租、钱包冷加载、上游尝试与冷却计数、首包耗时、知识库重排降级计数及 `capgate_settle_poison_messages_total{reason}`，见 [指标包](../internal/metrics/metrics.go)）。
 
 HTTP 生命周期由 [server.Lifecycle](../internal/server/lifecycle.go) 持有排空状态、请求时限、根 context 和在途 handler 计数；[shutdown](../cmd/capgate/main.go) 按以下顺序协调停机。关闭连接后继续等待 handler 的独立限时记账完成，随后关闭连接池。
 
@@ -127,9 +127,9 @@ HTTP 生命周期由 [server.Lifecycle](../internal/server/lifecycle.go) 持有�
 1. 标记为排空中，`/readyz` 改为返回 503，等待负载均衡摘除（默认 5s）。
 2. 调用 `http.Server.Shutdown`：停止接受新连接，等待在途请求结束。流式请求的 handler 返回前连接都算活跃，所以 Shutdown 会等它们输出完。
 3. 超过排空上限（默认 120s）后取消剩余请求的 `context`，已输出的请求按断流记为 `broken_after_output`，尚未输出的记为 `upstream_failed`。
-4. 0.1.0 等待 handler 完成独立限时记账后关闭 PG；清扫任务随停机取消并等待退出。0.3.0 的上游槽由候选循环随尝试退出释放。v1.2 由 Redis 租约接替；`async` 模式下请求清扫由 [cmd/worker](../cmd/worker/main.go) 统一接管，worker 暴露轻量健康监听（`worker.health_listen`，默认 `:8081`，提供 `/healthz` 与检查 PG/Redis 的 `/readyz`）供 `-healthcheck-url` 探针检查，停机时停止拉取、完成当前 `Relay`/`Settler`/`Rollup`/`Sweep`/`Reconcile` 批次并按分区连续完成前缀提交 offset 后退出。
+4. 网关等待 handler 完成独立限时记账后关闭 PG、Redis 与权益订阅。请求清扫由 [cmd/worker](../cmd/worker/main.go) 独占运行；worker 暴露轻量健康与指标监听（`worker.health_listen`，默认 `:8081`，提供 `/healthz`、检查 PG/Redis 的 `/readyz` 与 `/metrics`）供 `-healthcheck-url` 探针检查，停机时停止拉取、完成当前 `Relay`/`Settler`/`Rollup`/`Sweep` 批次并按分区连续完成前缀提交 offset 后退出。
 
-[配置示例](../config.example.yaml) 维护生命周期默认值，[配置校验](../internal/config/) 维护允许范围。v1.2 起清扫年龄须留出 `max_request_duration + 落账宽限`，避免与正常结束的写库窗口冲突。Compose 的停机宽限覆盖就绪等待和排空时限；自定义这两个时限时同步调整 [单机 Compose](../deploy/docker-compose.yml) 与 [双实例分布式 Compose](../deploy/docker-compose.distributed.yml) 的宽限。distroless 网关与 worker 容器分别通过 [网关入口](../cmd/capgate/main.go) 与 [Worker 入口](../cmd/worker/main.go) 的 `-healthcheck-url` 探针子模式探测 `/readyz`，配合 [Nginx 配置](../deploy/nginx.conf)（关闭流式缓冲、仅在连接失败时切换实例）完成双实例负载均衡与排空。
+[配置示例](../config.example.yaml) 维护生命周期默认值，[配置校验](../internal/config/) 维护允许范围。清扫年龄须留出 `max_request_duration + 落账宽限`，避免与正常结束的写库窗口冲突。Compose 的停机宽限覆盖就绪等待和排空时限；自定义这两个时限时同步调整 [基础 Compose](../deploy/docker-compose.yml) 与 [双实例分布式覆盖](../deploy/docker-compose.distributed.yml) 的宽限。distroless 网关与 worker 容器分别通过 [网关入口](../cmd/capgate/main.go) 与 [Worker 入口](../cmd/worker/main.go) 的 `-healthcheck-url` 探针子模式探测 `/readyz`，配合 [Nginx 配置](../deploy/nginx.conf)（关闭流式缓冲、仅在连接失败时切换实例）完成双实例负载均衡与排空。
 
 ## 4. 协议层 [v1.0]
 
@@ -393,7 +393,7 @@ requests.protocol_in 记录客户端入口协议，attempts.protocol_out 记录�
 
 一个 PostgreSQL 实例，`capgate` schema 归网关和 worker 写。迁移用纯 SQL，执行方式和改表规则见第 7.2 节。
 
-各表的引入版本：v1.0 有 `projects`、`consumers`（只有默认行和 `svc:kb`）、`requests`、`attempts`，以及全部 `kb` 表；v1.1 加 `plans`、`api_keys`、`kb_grants` 及 `requests` 的 `cached_tokens`/`reasoning_tokens`/`tool_call_id`；v1.2 加 `wallets`、`wallet_entries`、`outbox`、`usage_daily`、`processed_events`、`dlq_messages`；v1.3 加独立旁路表 `request_observations`。归属列（`project_id`、`consumer_id`）从 v1.0 起就在，加身份时不需要改表。
+各表的引入版本：v1.0 有 `projects`、`consumers`（只有默认行和 `svc:kb`）、`requests`、`attempts`，以及全部 `kb` 表；v1.1 加 `plans`、`api_keys`、`kb_grants` 及 `requests` 的 `cached_tokens`/`reasoning_tokens`/`tool_call_id`；v1.2 加 `wallets`、`wallet_entries`、`outbox`、`usage_daily`、`processed_events`（历史 `dlq_messages` 表由 `migrations/00009_drop_dlq_messages.sql` 移除）；v1.3 加独立旁路表 `request_observations`。归属列（`project_id`、`consumer_id`）从 v1.0 起就在，加身份时不需要改表。
 
 基础表 `projects`、`consumers` 与默认行定义见 [初始化迁移](../migrations/00001_init.sql)。[多租户迁移](../migrations/00004_auth_plans_grants.sql)创建套餐、API Key 和文档授权表，回填默认消费者套餐并为 `plan_id` 建立外键与必填约束，同时预留请求计费与工具调用列。默认套餐覆盖示例配置的模型能力和内置 MCP 工具，服务套餐包含默认 embedding。文档授权由管理员显式签发。
 
@@ -401,11 +401,11 @@ API Key 明文仅在签发时返回，数据库保存 SHA-256 摘要和供识别
 
 请求与尝试表见 [请求迁移](../migrations/00002_requests.sql)。0.4.0 的上传账本以 `kind=ingest` 记录任务提交结果。知识库的 embedding 子请求通过 `parent_request_id` 关联上传请求，`caller_id` 写 `svc:kb`，项目与消费者继承父请求。普通请求的 `caller_id` 取消费者 ID。按父请求读取直接子请求使用 [父请求索引](../migrations/00003_requests_parent_index.sql)。`cost` 随请求终态写入，计费契约见 [模型](#61-模型-v10rerank-与微单位计费-v11)。`reserved_amount` 供 v1.2 预留与结算使用。`trace_id` 优先取 `X-Trace-Id`，缺省时兼容解析 W3C `traceparent`。
 
-`requests.status` 在 v1.0 使用 `running | ok | rejected | upstream_failed | broken_after_output | client_canceled | abandoned`，v1.2 起新增 `admitting` 区分“正在申请准入”与“已获准发上游”；`attempts.outcome` 使用 `ok | retryable_error | fatal_error | timeout | broken_after_output | canceled`。v1.2 起 `Finish` 与 `Sweep` 事务首句均按预期前态执行 `UPDATE capgate.requests ... WHERE id = $1 AND status = <预期前态> RETURNING ...`，仅赢家继续写入 `attempts` 并触发事务内结算钩子（1.2a 同步扣费接入 [wallet.ChargeTx](../internal/wallet/wallet.go)，1.2b 切换为写 `capgate.outbox`），输家立即退出或回滚，杜绝双算与脏尝试；实现见 [账本写入](../internal/ledger/ledger.go) 与 [条件更新 SQL](../internal/ledger/queries.go)。
+`requests.status` 在 v1.0 使用 `running | ok | rejected | upstream_failed | broken_after_output | client_canceled | abandoned`，v1.2 起新增 `admitting` 区分“正在申请准入”与“已获准发上游”；`attempts.outcome` 使用 `ok | retryable_error | fatal_error | timeout | broken_after_output | canceled`。`Finish` 与 `Sweep` 事务首句均按预期前态执行 `UPDATE capgate.requests ... WHERE id = $1 AND status = <预期前态> RETURNING ...`，仅赢家继续写入 `attempts` 并同事务插入 `capgate.outbox`（正常用量/扣费事件或零费用/准入中断的 `release` 释放意图事件），输家立即退出或回滚，杜绝双算与脏尝试；实现见 [账本写入](../internal/ledger/ledger.go)、[条件更新 SQL](../internal/ledger/queries.go) 与 [异步结算装配](../internal/settlement/settlement.go)。
 
-钱包表 `capgate.wallets`、不可变流水表 `capgate.wallet_entries`、存量消费者 `0` 余额回填与两段态清扫部分索引定义见 [钱包迁移](../migrations/00005_wallets.sql)，幂等充值、同事务扣费与账实不变量校验见 [钱包包](../internal/wallet/wallet.go)。新建消费者在 [管理写入](../internal/admin/access.go) 同一事务内初始化 `0` 余额钱包。`capgate.wallet_entries` 按 `request_id` 唯一保证单请求至多扣费一次，按 `(consumer_id, idempotency_key)` 唯一保证充值幂等。
+钱包表 `capgate.wallets`、不可变流水表 `capgate.wallet_entries`、存量消费者 `0` 余额回填与两段态清扫部分索引定义见 [钱包迁移](../migrations/00005_wallets.sql)，幂等充值、流水扣费与账实不变量校验见 [钱包包](../internal/wallet/wallet.go)。新建消费者在 [管理写入](../internal/admin/access.go) 同一事务内初始化 `0` 余额钱包。`capgate.wallet_entries` 按 `request_id` 唯一保证单请求至多扣费一次，按 `(consumer_id, idempotency_key)` 唯一保证充值幂等。
 
-事务发件箱表 `capgate.outbox`（带未发布部分索引 `gw_outbox_unpublished_idx`）、日汇总表 `capgate.usage_daily`、非幂等消费去重表 `capgate.processed_events`、确定性死信审计表 `capgate.dlq_messages`（按 `(source_topic, source_partition, source_offset, consumer_group)` 唯一保障重放幂等）以及权益单调序号 `capgate.entitlement_epoch_seq` 与 `consumers`/`plans` 的 `entitlement_epoch` 列定义见 [Outbox 与日汇总迁移](../migrations/00006_outbox_rollup.sql)。
+事务发件箱表 `capgate.outbox`（带未发布部分索引 `gw_outbox_unpublished_idx`）、日汇总表 `capgate.usage_daily`、非幂等消费去重表 `capgate.processed_events` 以及权益单调序号 `capgate.entitlement_epoch_seq` 与 `consumers`/`plans` 的 `entitlement_epoch` 列定义见 [Outbox 与日汇总迁移](../migrations/00006_outbox_rollup.sql)；历史 `capgate.dlq_messages` 表由 [删除死信表迁移](../migrations/00009_drop_dlq_messages.sql) 移除。
 
 旁路观测摘要表 `capgate.request_observations` 及内置默认套餐补齐 `get_job_status` 定义见 [旁路观测迁移](../migrations/00007_request_observations.sql)；请求结束后的最佳努力写入、流式 `kb://` 引用提取与 Trace 聚合实现见 [旁路观测包](../internal/observe/observe.go)、[引用提取器](../internal/observe/citation.go) 与 [Trace 聚合](../internal/observe/trace.go)，管理查询入口见 [只读管理接口](../internal/admin/admin.go)（`GET /admin/traces/{trace_id}`）。
 
@@ -416,15 +416,15 @@ API Key 明文仅在签发时返回，数据库保存 SHA-256 摘要和供识别
 - **引用可追溯提取**：复用 Chat/Responses 解码出的可见文本事件（流式与非流式共用同一提取器，每个 candidate 独立收集，仅发布最终交付候选，排除 reasoning、工具参数与失败回退候选），兼容含空格合法路径，优先与本次 Trace 此前已交付的规范 `kb://` 句柄匹配，细分状态为 `精确到块 / 仅文档 / 未交付`。纯代码聚合计算**引用可追溯率 / 未交付引用率**、重复检索次数与按父请求拆分的端到端成本（`llm_cost`、检索工具父请求下的 `retrieval_subcall_cost` 与入库/保存父请求下的 `ingest_subcall_cost`，无父请求的独立 `/v1/embeddings` 与 `/v1/rerank` 仅计入 `total_cost`），不将句柄比对夸大为事实幻觉判定。
 - **缓存命中观测**：按实际交付的 `candidate/model` 统计供应商报告的 `cached_tokens` 命中率与字段缺失率（不做输入桶构成估算）。
 
-v1.2 完整结算流程的写入时机：
+完整异步结算流程的写入时机：
 
-- 准入前插入 `requests(admitting, reserved_amount)`；Redis 明确拒绝时即时以 `admitting` 抢终态记 `rejected`（收费 0）。
-- Redis 准入成功后条件更新 `admitting → running`，仅赢家允许发上游；若 `Sweep` 已赢则释放预留停止。
-- 请求结束时在事务首句以 `running` 抢终态，仅赢家插入 `attempts` 并插入 `usage.v1` outbox 事件。
+- 准入前插入 `requests(admitting, reserved_amount)`；Redis 明确拒绝时即时以 `admitting` 抢终态记 `rejected`（收费 0，未写预留则无需出站）；Redis 准入异常（结果未知）时记 `rejected` 并在 `reserved_amount > 0` 时同事务写 `event_type="release"` 释放意图。
+- Redis 准入成功后条件更新 `admitting → running`，仅赢家允许发上游；若 `PromoteToRunning` 失败，尝试同事务记 `rejected` 并写 `event_type="release"` 释放意图（同时最佳努力立即清理 Redis 预留；若 PG 不可用则留待 `admitting` 超时清扫兜底）；若 `Sweep` 已赢则释放预留停止。
+- 请求结束时在事务首句以 `running` 抢终态，仅赢家插入 `attempts` 并同事务插入 `usage.v1` outbox 事件（正费用或正常完成/上报用量为 `usage`，失败/取消等零费用终态且 `reserved_amount > 0` 为 `release` 释放意图）。
 
-清扫任务（`async` 模式下由 [cmd/worker](../cmd/worker/main.go) 运行，经 [SweepWithAdvisoryLock](../internal/ledger/ledger.go) 在独立连接上以 `pg_try_advisory_lock` 防多实例重扫；`sync` 模式保留网关进程内清扫）：
-- 超时 `admitting` 行按 `admitting` 抢终态，收费 0 并核销 Redis `p:<rid>`；
-- 开始时间早于“最长请求时长 + 落账宽限”的 `running` 行按 `running` 抢终态标为 `abandoned`，按约定的未知用量政策结算并插入用量事件，随后由结算流程核销 Redis 挂起项。
+清扫任务（由 [cmd/worker](../cmd/worker/main.go) 独占运行，经 [SweepWithAdvisoryLock](../internal/ledger/ledger.go) 在独立连接上以 `pg_try_advisory_lock` 防多实例重扫）：
+- 超时 `admitting` 行按 `admitting` 抢终态，收费 0，当 `reserved_amount > 0` 时同事务写 `event_type="release"` 释放意图（并最佳努力立即核销 Redis `p:<rid>`）；
+- 开始时间早于“最长请求时长 + 落账宽限”的 `running` 行按 `running` 抢终态标为 `abandoned`，按预留额写入用量事件，随后由结算流程核销 Redis 挂起项。
 
 ### 7.1 `kb` schema [0.4.0]
 
@@ -500,8 +500,8 @@ cool:{upstream}      STRING 上游冷却截止时间戳（ms），429/连续 5xx
 | [`upstream_acquire.lua`](../internal/admission/lua/upstream_acquire.lua) | 每次 candidate attempt 前（及委托服务槽、`/mcp`、`/api/kb`） | 清理过期成员，未满则 `ZADD`，满了返回 `upstream_capacity`，调用方换下一个候选；Redis 故障 fail-closed 返回 503 |
 | [`renew.lua`](../internal/admission/lua/renew.lua) | 长流式与慢速非流式（embedding/rerank）每 `renew_interval`（默认 10s） | **专用 Lua 脚本**：先校验 `ZSCORE` 存在且 `> redis_now`，满足才 `ZADD XX` 刷新并返回成功；已过期或已缺失返回失租状态（避免裸 `ZADD XX` 复活已过期成员） |
 | [`release.lua`](../internal/admission/lua/release.lua) | 尝试结束 / 请求结束（`context.WithoutCancel`） | `ZREM` 自己的 `lease_id`，不删他人槽位 |
-| [`finalize.lua`](../internal/admission/lua/finalize.lua) | 请求结束事务提交后 | **单向状态机**：仅当 `p:<rid>` 仍存在且处于 `reserved` 时更新为 `finalized:<实际金额>`、`pending` 加差值并执行唯一一次 TPM 补差；若已被结算删除或已 `finalized` 则直接 noop，杜绝复活已结算预留 |
-| [`settle.lua`](../internal/admission/lua/settle.lua) | 1.2a 同步 `ChargeTx`/`Sweep`/`TopUp` 提交后；1.2b settler / reconcile | **共用结算脚本**：对批次每个 `rid`，存在则 `HDEL` 并扣减 `pending`；仅当 `incoming.version > existing.version` 且 `wal:{cid}` 已加载 `balance` 时刷新 `balance`/`version`，保留其他并发请求的 `p:*` |
+| [`finalize.lua`](../internal/admission/lua/finalize.lua) | 请求结束事务提交后 | **单向预留流转 + 独立 TPM 去重**：仅当 `p:<rid>` 仍存在且处于 `reserved` 时更新为 `finalized:<实际金额>` 并按差值调整 `pending`，若已被结算删除或已 `finalized` 则绝不复活预留；TPM 补差由独立短 TTL 键 `tpmadj:{cid}:<rid>`（120s 窗口）守卫在窗口内至多执行一次，即使零费用结算先于热路径清理 `p:<rid>` 也能完成补差 |
+| [`settle.lua`](../internal/admission/lua/settle.lua) | `TopUp` 提交后；零费用终态/准入取消热路径；settler 消费 `usage`/`release`/`wallet_sync` 事件后 | **共用结算脚本**：对批次每个 `rid`，存在则 `HDEL` 并扣减 `pending`，同时在 `settled:{cid}` 记录有界墓碑（24h TTL）阻断迟到 `admit.lua` / 冷加载复活；`new_version > 0` 时单调更新水位 `walver:{cid}`（防冷加载写回旧余额），且在 `wal:{cid}` 已加载 `balance` 时单调刷新 `balance`/`version`，保留其他并发请求的 `p:*` |
 
 **失租处理**：续期返回失租或发生 Redis 故障时，[租约续期器](../internal/admission/lease.go) 以 [`call.ErrLeaseLost`](../internal/call/call.go) 主动 `cancel()` 取消本地上游调用并进入同一套终态竞争（输出前记 `upstream_failed`，已输出按 §4.1 断流与错误帧规则记 `broken_after_output`，不误记为 `client_canceled`），保持并发上限语义一致。极端进程暂停或网络分区下上游实际停止窗口超出网关控制。
 
@@ -517,9 +517,9 @@ cool:{upstream}      STRING 上游冷却截止时间戳（ms），429/连续 5xx
 | 请求结束补差 | 不变 | 仅当仍为 `reserved` 时转为 `finalized:<实际金额>`；若已被删则 noop |
 | settler 提交后 | 单调 `version` 刷新为已扣余额 | `HDEL` 删除并扣减 `pending` |
 
-结算与对账共用 `settle.lua`，单次原子执行同时删挂起项并刷余额，杜绝“已扣余额但挂起项复活”的少放行与“只删挂起项不刷余额”的多放行。重复投递即使 CTE `RETURNING` 为空，也按输入批次的 `(consumer_id, rid)` 读取最新余额执行 `settle.lua` 修复 Redis。
+热路径最佳努力释放与 settler 异步核销共用 `settle.lua`，单次原子执行同时删挂起项并按单调版本刷余额，杜绝“已扣余额但挂起项复活”的少放行与“只删挂起项不刷余额”的多放行。重复投递即使 CTE `RETURNING` 为空，也按输入批次的 `(consumer_id, rid)` 读取最新余额执行 `settle.lua` 修复 Redis；零费用终态与准入中断即使跳过或丢失热路径 `Complete`，也通过同事务落盘的 `release` 事件由 settler 幂等调用 `settle.lua(bal=0, ver=0)` 清理 `p:<rid>` 与 `pending`。
 
-**极端全灭边界**：本设计不做全 Redis `epoch` 关闸在线无损重建；Redis 发生极端全灭重建瞬间允许存在有界短暂漂移窗口，由每分钟对账任务（实现见 [对账包](../internal/reconcile/reconcile.go) 与 [对账查询](../internal/reconcile/queries.go)，在独立 `*sql.Conn` 上以 `pg_try_advisory_lock` 防多 worker 重扫，并通过 `SCAN` 遍历 `wal:{*}` 调用共用 `settle.lua` 清理已结算/零成本终态/超宽限孤儿 `p:<rid>` 并单调刷新余额）按 PG 权威流水收敛归零，混沌验收中如实记录窗口偏差与收敛时间。
+**核账与极端全灭边界**：本设计不做全 Redis `epoch` 关闸在线无损重建，也不运行后台 `SCAN` 扫描修复循环；PG 账实一致性由 [只读 SQL 核账](../internal/admin/reconcile.go) 在单次 `REPEATABLE READ READ ONLY` 快照中核对 3 条不变量（`wallet_mismatches`、`unsettled_terminal_requests`、`outbox_backlog`），经 `GET /admin/reconcile` 暴露。
 
 ### 8.5 Redis 不可用
 
@@ -534,7 +534,7 @@ cool:{upstream}      STRING 上游冷却截止时间戳（ms），429/连续 5xx
 | `usage.v1` | `consumer_id` | 请求结束事务、清扫事务 | `settler`、`rollup` |
 | `entitlement.v1` | `consumer_id` 或 `plan_id` | 管理接口修改套餐、消费者、Key、授权的事务 | 每个网关实例（独立 consumer group `capgate-<instance_id>`） |
 
-`usage.v1` 事件体携带 `event_id`、`request_id`、`consumer_id`、`capability`、`kind`、`input_tokens`、`cached_tokens`、`reasoning_tokens`、`output_tokens`、`usage_status`、`cost`、`finished_at`。`entitlement.v1` 事件体（定义见 [outbox.go](../internal/outbox/outbox.go) 与 [subscriber.go](../internal/entitlement/subscriber.go)）携带 `event_id`、`scope_kind`（`consumer`/`plan`）、`scope_id`、`consumer_id`、`plan_id`、`key_hash`（撤销 Key 时）、`action`（`plan_updated`/`consumer_disabled`/`key_revoked`/`grant_added`/`grant_deleted`）、`epoch` 与 `occurred_at`。
+`usage.v1` 事件体携带 `event_id`、可选 `event_type`（缺省或 `usage` 为正常用量/计费事件，要求显式非空整数 `cost`；`release` 为零费用预留释放意图；`wallet_sync` 为充值事务同写的持久单调余额刷新意图，保持对旧版无 `event_type` JSON 的兼容）、`request_id`、`consumer_id`、`capability`、`kind`、`input_tokens`、`cached_tokens`、`reasoning_tokens`、`output_tokens`、`usage_status`、`cost`、`finished_at`，生产端在写入 `capgate.outbox` 前执行契约校验（上游上报负 token 等非法用量在写库前降级为 `usage_status="unknown"`，避免回滚终态导致清扫按预留额误扣）。`entitlement.v1` 事件体（定义见 [outbox.go](../internal/outbox/outbox.go) 与 [subscriber.go](../internal/entitlement/subscriber.go)）携带 `event_id`、`scope_kind`（`consumer`/`plan`）、`scope_id`、`consumer_id`、`plan_id`、`key_hash`（撤销 Key 时）、`action`（`plan_updated`/`consumer_disabled`/`key_revoked`/`grant_added`/`grant_deleted`）、`epoch` 与 `occurred_at`。
 
 ### 9.2 为什么结算走异步
 
@@ -551,28 +551,35 @@ cool:{upstream}      STRING 上游冷却截止时间戳（ms），429/连续 5xx
 
 ### 9.4 Settler
 
-实现见 [批量 CTE 结算与死信处理](../internal/settle/settle.go)与 [SQL 定义](../internal/settle/queries.go)，单条死信精确重放与审计见 [管理写入](../internal/admin/access.go)。
+实现见 [批量 CTE 结算与毒丸过滤](../internal/settle/settle.go)与 [SQL 定义](../internal/settle/queries.go)。
 
-1. 每次 poll 按分区串行批处理：对 `cost > 0` 的合法事件在单个 PG 事务内执行批量 CTE（`ON CONFLICT (request_id) DO NOTHING` 去重插流水 → 按 `consumer_id` `GROUP BY` 汇总 → 合并更新 `capgate.wallets`），断言 `updated_wallets == expected_wallets` 且 `applied_total == expected_total`；缺失钱包或外键违例时整笔回滚，并精准识别批内坏消息送入 DLQ 后对其余合法事件重新执行批量 CTE。
-2. PG 提交后对**输入批次涉及的每个有效 `(consumer_id, rid)`**（包括本批全部重复导致 `RETURNING` 为空的情形），读取最新 `balance`/`version` 并执行共用 `settle.lua`（第 8.3 节）。
+1. 每次 poll 按分区串行批处理：对 `cost > 0` 的合法事件在单个 PG 事务内执行批量 CTE（`ON CONFLICT (request_id) DO NOTHING` 去重插流水 → 按 `consumer_id` `GROUP BY` 汇总 → 合并更新 `capgate.wallets`），断言 `updated_wallets == expected_wallets` 且 `applied_total == expected_total`；缺失钱包或外键违例时整笔回滚并按可恢复的数据完整性异常保留未提交前缀原位重试。
+2. PG 提交后对**输入批次涉及的每个有效计费 `(consumer_id, rid)`**（包括本批全部重复导致 `RETURNING` 为空的情形），读取最新 `balance`/`version` 并执行 `settle.lua`（第 8.3 节）；对合法的零费用或 `event_type="release"` 事件，即使不做 PG 钱包扣款，也幂等执行 `settle.lua(bal=0, ver=0)` 清理 Redis `p:<rid>` 与 `pending` 并在 `settled:{cid}` 写入有界墓碑（24h TTL）以阻断迟到的 `admit.lua` 或冷加载 `load_wallet.lua` 复活已结算预留；对 `event_type="wallet_sync"` 事件读取当前 PG 钱包快照并单调刷新 Redis 余额与版本水位（`walver:{cid}` 同步防冷加载写回旧余额）。`finalize.lua` 使用独立短 TTL 键 `tpmadj:{cid}:<rid>` 守卫 TPM 补差在 120s 窗口内至多执行一次，即使零费用结算先于热路径清理了 `p:<rid>` 也不会漏做 TPM 补差。`cmd/worker` 与 `cmd/capgate` 同样要求非空 `redis.url` 与 `kafka.brokers` 启动即 fail-fast，且 worker `/readyz` 始终探活 PG 与 Redis。
 3. **按每分区连续处理完的前缀提交 Kafka offset**（rebalance 时释放已撤回分区的待重试队列并仅提交仍持有分区的已完成前缀；绝不在某条记录失败时把同分区后续 offset 一并提交导致丢消息）。
 
-**错误分级与精简死信**：
-- **暂时性错误**（PG/Redis 抖动、超时）：不提交该分区失败记录及之后的 offset，暂停该分区拉取并退避重试。
-- **确定性/永久性错误**（payload 畸形、字段缺失、金额越界、消费者或钱包不存在）：不盲重试，直接将原消息连同错误原因、原 `topic/partition/offset` 与 `consumer_group` 写入 `usage.v1.dlq`（`acks=all`）并幂等落库 `capgate.dlq_messages`，**确认 DLQ 持久化完成后再推进源分区 offset**，防止分区队头阻塞。
-- 管理面仅提供按原消息身份精确单条重放与审计（`POST /admin/dlq/{topic}/messages/{id}/replay`，同事务重写 `capgate.outbox` 并递增 `replay_count`，靠 `request_id` 幂等），不做整 topic 一键重放。`/admin/reconcile` 暴露死信数。
+**错误分级**：
+- **不可恢复的格式/校验毒丸**（仅限 `invalid_json`、`missing_required_field`（含正常用量事件缺失或 `null` 的 `cost`）、`invalid_cost`）：记结构化 `ERROR` 日志（尽量包含可解析的 `event_id`/`request_id`）并递增固定标签计数器 `capgate_settle_poison_messages_total{reason}` 后跳过推进，避免坏格式阻塞分区；不再维护独立 DLQ 表、DLQ topic 或人工重放接口。
+- **可恢复异常（含 `missing_wallet` 与 DB/Redis 瞬态错）**：`missing_wallet` 属于可修复的数据完整性异常，绝不按毒丸跳过；与 PG/Redis 抖动、超时同样保留在未提交前缀中阻塞、记 `ERROR` 报警并由 Kafka 原位退避重试，修复钱包或基础设施恢复后原位落账。
 
 ### 9.5 Rollup
 
-实现见 [日汇总消费与查询](../internal/rollup/rollup.go)与 [SQL 定义](../internal/rollup/queries.go)，管理查询接口见 [只读管理接口](../internal/admin/admin.go)（`GET /admin/usage?consumer_id=&day=`）。独立消费组使用 `capgate.processed_events(consumer_group, event_id)` 去重后按 UTC 日期累加 `capgate.usage_daily`，跳过确定性畸形消息防队头阻塞，并独立维护按分区连续完成前缀提交。
+实现见 [日汇总消费与查询](../internal/rollup/rollup.go)与 [SQL 定义](../internal/rollup/queries.go)，管理查询接口见 [只读管理接口](../internal/admin/admin.go)（`GET /admin/usage?consumer_id=&day=`）。独立消费组使用 `capgate.processed_events(consumer_group, event_id)` 去重后按 UTC 日期累加 `capgate.usage_daily`，直接跳过 `event_type="release"` 与 `event_type="wallet_sync"` 非用量事件（不计入 `calls` 或任何用量汇总），与 settler 一致跳过缺失/`null` `cost` 等确定性畸形消息防队头阻塞，并独立维护按分区连续完成前缀提交。
 
 ### 9.6 为什么用 Kafka 与单节点边界
 
 选 Kafka 是为了日志按保留期落盘支持新 consumer group 重放、多 group 独立维护 offset，以及按分区键实现单消费者串行。Go 客户端使用 `github.com/twmb/franz-go`（默认开启幂等 producer）。部署采用单节点 KRaft Kafka，实验与验收证明进程重启与重放不丢不重，**不宣称 broker 主机级高可用**。
 
-### 9.7 Kafka 不可用
+### 9.7 Kafka 不可用与升级注意
 
-网关热路径不直连 Kafka：停机期间请求照常完成并写入 `capgate.outbox`，Redis `pending` 随挂起消耗累计，准入按 `balance − pending` 持续防透支；冷加载时同样把“已终态但尚无扣费流水”的应扣额纳入快照。恢复后按 4 项核对归零（可经 `GET /admin/reconcile` 观测与校验）：outbox 积压归零、流水无重复、钱包余额等于充值减扣费、Redis 无残留 `p:<rid>`。权益变更在停 Kafka 期间按从禁用提交起算的 L1/L2 真实剩余 TTL 生效。
+网关热路径不直连 Kafka：停机期间请求照常完成并写入 `capgate.outbox`，Redis `pending` 随挂起消耗累计，准入按 `balance − pending` 持续防透支；冷加载时同样把“已终态但尚无扣费流水”的应扣额纳入快照。恢复排空后按两层核对归零：
+- **PG 侧（可经 `GET /admin/reconcile` 只读核验 `clean=true`）**：`outbox_backlog == 0`、`unsettled_terminal_requests == 0`、`wallet_mismatches == []`（钱包余额等于充值减扣费、流水无重复）；
+- **Redis 侧（独立检查 `wal:{cid}`）**：各消费者 `pending == 0` 且无残留 `p:<rid>`（`GET /admin/reconcile` 只查 PG 快照，不包含 Redis 检查）。
+权益变更在停 Kafka 期间按从禁用提交起算的 L1/L2 真实剩余 TTL 生效。
+
+**运维与升级约束**：
+- **晋升边界**：若 `PromoteToRunning` 已提交但响应丢失，网关通过 `AbortBeforeDispatchWithRelease` 回收 `admitting`/`running` 行并写释放意图；仅在 PG 持续不可达直至补偿超时的极端故障下，Redis 保留 `p:<rid>` 待 PG 恢复后由 `Sweep` 按状态兜底收敛（`admitting` 释放、`running` 按预留额保守计费）。
+- **迁移 `00009` 升级顺序**：从含 `capgate.dlq_messages` 的旧版本升级时，须先停旧 worker、重放或导出表内所有未处理行（确认 `SELECT count(*) FROM capgate.dlq_messages` 为 0）再执行 `mise run db:migrate`（`00009_drop_dlq_messages.sql`）并启动新 worker。
+- **配置严格校验**：由于配置加载采用 `yaml.UnmarshalExact`，升级时须移除已删除的 `settlement`、`kafka.usage_dlq_topic` 与 `worker.reconcile_interval` 字段，否则进程会在启动校验阶段拒绝未知字段。
 
 ## 10. 对外接口
 
@@ -614,10 +621,9 @@ cool:{upstream}      STRING 上游冷却截止时间戳（ms），429/连续 5xx
 | `POST /admin/consumers`、`POST /admin/consumers/{id}/disable` | v1.1 | 创建消费者（v1.2 起同事务建 0 余额钱包）；禁用并推高权限版本 |
 | `POST /admin/consumers/{id}/keys`、`DELETE /admin/keys/{id}` | v1.1 | 签发 Key（明文仅返回一次）、撤销并提升消费者权限版本 |
 | `POST /admin/consumers/{id}/grants`、`DELETE /admin/grants/{id}` | v1.1 | 授予、收回文档读写权限，同语句提升消费者权限版本 |
-| `POST /admin/consumers/{id}/topup` | v1.2 | 带调用方可重用 `Idempotency-Key` 充值流水并更新钱包（首次 `201 Created`，同键同额重放 `200 OK`，同键异额 `409 Conflict`）；接入 Redis 后随后刷缓存 |
+| `POST /admin/consumers/{id}/topup` | v1.2 | 带调用方可重用 `Idempotency-Key` 充值流水并更新钱包（首次 `201 Created`，同键同额重放 `200 OK`，同键异额 `409 Conflict`）；同事务写入 `usage.v1` `wallet_sync` 持久刷新意图，接入 Redis 后同时触发热路径即时刷新 |
 | `GET /admin/usage?consumer_id=&day=` | v1.2 | 读取 `usage_daily` |
-| `GET /admin/reconcile` | v1.2 | 默认只读返回余额差、已终态未扣费请求数、outbox 积压数、死信数（未重放/总数）与 Redis 残留挂起项统计；可选 `?repair=true` 经 `pg_try_advisory_lock` 触发一次共用 `settle.lua` 修复并返回修复后报告（实现见 [只读管理接口](../internal/admin/admin.go) 与 [对账包](../internal/reconcile/reconcile.go)） |
-| `POST /admin/dlq/{topic}/messages/{id}/replay` | v1.2 | 按原消息身份精确重放单条死信并留审计记录 |
+| `GET /admin/reconcile` | v1.2 | 单次 `REPEATABLE READ READ ONLY` 快照只读核对 3 项 PG 账务不变量：`wallet_mismatches`（钱包余额与流水和不一致）、`unsettled_terminal_requests`（已终态正费用请求缺少匹配消费者、请求 ID 与 `amount = -cost` 的扣费流水）与 `outbox_backlog`（未发布 outbox 行数），返回 `ReconcileReport{..., Clean}`（实现见 [只读核账](../internal/admin/reconcile.go)） |
 | `GET /admin/traces/{trace_id}` | v1.3 | 按项目隔离聚合一次 Trace 的调用树、检索漏斗、缓存命中与引用可追溯指标 |
 
 创建消费者时必须使用同项目的套餐，并在同一事务中初始化 `0` 余额钱包。`POST /admin/consumers/{id}/topup` 要求单个有效 `Idempotency-Key` 头与正整数微单位 `amount`（校验 `0 < amount <= 2^53 - 1` 且充值后余额不溢出），拒绝服务身份与不存在消费者返回 `404`。签发响应包含 `key`、`id` 和 `prefix`，并使用 `Cache-Control: no-store`。接口与字段见 [管理写入](../internal/admin/access.go)、[只读接口](../internal/admin/admin.go) 与 [钱包包](../internal/wallet/wallet.go)。
@@ -667,7 +673,7 @@ v1.0 的验收见 [MVP.md](MVP.md) 第 2.4 节；压测中仅用本地可控 SSE
 - **网关附加延迟**：同一客户端直连 `cmd/benchstub` 与经网关对比**首个有效文本**延迟（P50/P99），分同协议/跨协议、热连接与并发档位。
 - **稳态准入与崩溃回收**：双实例 `gw-a`/`gw-b` 并发压测在 Redis 稳态下在途不超过上限；`kill -9 gw-a` 后 30s 内租约回收；滚动重启不断流。
 - **同步 vs 异步结算对照（三条时间线）**：因 `Dispatch` 在 `Finish` 前已向客户端交付首包，**不用 HTTP TTFT 衡量钱包行锁**。在相同开放环到达率下，对单热点钱包与分散钱包分别测量三条时间线（客户端完成、`handler/Finish` 完成、结算落库），对齐连接池与事务持久性，公开批大小分布、积压增长与停流排空时间；仅在取得可归属 PG 锁等待证据（如 `wait_event`）时标注“锁等待 P99”。
-- **三断点确定性混沌与 Kafka 停机**：锁定三个断点——① 准入后、发上游前；② PG 扣费提交后、Redis 修复前；③ DLQ 持久化确认后、源 offset 提交前（自动化确定性故障注入见 [chaos_test.go](../internal/server/chaos_test.go)）；另基于 [双实例分布式 Compose](../deploy/docker-compose.distributed.yml)（含单节点 KRaft `kafka` 与 `worker`）跑 Kafka 停机 5 分钟持续流量与双实例滚动重启。每项除排空后 4 项核对归零（outbox 积压=0、流水无重、余额与流水一致、Redis 无残留 `p:<rid>`）外，同时报告故障期最大超放/误拒与恢复耗时。
+- **确定性断点混沌与 Kafka 停机**：覆盖准入后发上游前崩溃、PG 扣费提交后 Redis 修复前崩溃、毒丸跳过与 `missing_wallet` 阻塞原位恢复（自动化确定性故障注入见 [chaos_test.go](../internal/server/chaos_test.go) 与 [settle_test.go](../internal/settle/settle_test.go)）；另基于 [基础 Compose](../deploy/docker-compose.yml) + [双实例分布式覆盖](../deploy/docker-compose.distributed.yml)（含单节点 KRaft `kafka` 与 `worker`）跑 Kafka 停机恢复与双实例滚动重启，验证排空后 3 项 PG 核账不变量与 Redis `pending` 归零。
 - **缓存与撤权**：统计重复无效 Key 的负缓存命中率；验证双实例预热后禁用 Key `<1s` 两端同时拒绝，以及“挂起旧读 v7 撞禁用广播 v8 拒写”确定性测试；在固定路由下补 1 组只改变前缀字段的配对实验观察 `cached_tokens` 变化。
 
 ### 14.2 检索与 Agentic RAG 定量评测 [后续可选]

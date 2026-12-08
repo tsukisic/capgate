@@ -30,24 +30,8 @@ SELECT
     (SELECT coalesce(sum(a.total), 0) FROM agg a JOIN upd u ON u.consumer_id = a.consumer_id) AS applied_total
 `
 
-const selectExistingWalletsSQL = `
-SELECT w.consumer_id
-FROM capgate.wallets w
-JOIN capgate.consumers c ON c.id = w.consumer_id
-WHERE w.consumer_id = ANY(?::text[])
-`
-
 const selectWalletSnapshotsSQL = `
 SELECT consumer_id, balance, version
 FROM capgate.wallets
 WHERE consumer_id = ANY(?::text[])
-`
-
-const insertDLQMessageSQL = `
-INSERT INTO capgate.dlq_messages (
-    dlq_topic, source_topic, source_partition, source_offset,
-    consumer_group, message_key, payload, reason
-)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT (source_topic, source_partition, source_offset, consumer_group) DO NOTHING
 `

@@ -15,7 +15,6 @@ import (
 	"github.com/tsukisic/capgate/internal/ledger"
 	"github.com/tsukisic/capgate/internal/observe"
 	"github.com/tsukisic/capgate/internal/protocol"
-	"github.com/tsukisic/capgate/internal/reconcile"
 	"github.com/tsukisic/capgate/internal/requestid"
 	"github.com/tsukisic/capgate/internal/rollup"
 	"gorm.io/gorm"
@@ -120,32 +119,21 @@ type Handler struct {
 	ledger       *ledger.Ledger
 	log          *slog.Logger
 	capabilities Capabilities
-	reconciler   *reconcile.Reconciler
 	db           *gorm.DB
 }
 
 func New(l *ledger.Ledger, cfg config.Config, log *slog.Logger) *Handler {
-	var rec *reconcile.Reconciler
 	var db *gorm.DB
 	if l != nil && l.DB() != nil {
 		db = l.DB()
-		rec = reconcile.New(db, nil, nil, reconcile.Config{}, log)
 	}
-	return &Handler{ledger: l, log: log, capabilities: capabilitiesFrom(cfg), reconciler: rec, db: db}
+	return &Handler{ledger: l, log: log, capabilities: capabilitiesFrom(cfg), db: db}
 }
 
-// WithDB attaches the database used by GET /admin/traces/{trace_id}.
+// WithDB attaches the database used by GET /admin/traces/{trace_id} and GET /admin/reconcile.
 func (h *Handler) WithDB(db *gorm.DB) *Handler {
 	if db != nil {
 		h.db = db
-	}
-	return h
-}
-
-// WithReconciler attaches a Reconciler (with optional Redis/Admission clients) for GET /admin/reconcile.
-func (h *Handler) WithReconciler(r *reconcile.Reconciler) *Handler {
-	if r != nil {
-		h.reconciler = r
 	}
 	return h
 }
@@ -245,40 +233,6 @@ func (h *Handler) GetUsage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, UsageDailyList{Items: items})
-}
-
-func (h *Handler) GetReconcile(w http.ResponseWriter, r *http.Request) {
-	repair := false
-	if !parseQuery(w, r, map[string]func(string) bool{
-		"repair": func(value string) bool {
-			if value != "true" && value != "false" {
-				return false
-			}
-			repair = value == "true"
-			return true
-		},
-	}) {
-		return
-	}
-	if h.reconciler == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "reconciler not configured"})
-		return
-	}
-	var (
-		report reconcile.Report
-		err    error
-	)
-	if repair {
-		report, err = h.reconciler.RunOnce(r.Context())
-	} else {
-		report, err = h.reconciler.Check(r.Context())
-	}
-	if err != nil {
-		h.log.Error("admin reconcile failed", "repair", repair, "error", err, "request_id", requestid.FromContext(r.Context()))
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "reconcile failed"})
-		return
-	}
-	writeJSON(w, http.StatusOK, report)
 }
 func capabilitiesFrom(cfg config.Config) Capabilities {
 	result := Capabilities{Upstreams: []Upstream{}, Capabilities: []Capability{}}
