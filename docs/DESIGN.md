@@ -317,8 +317,8 @@ v1.1 引入微单位计费（`int64`，1 主单位 = `1,000,000` 微单位，避
 [网关入口](../internal/server/mcp.go) 用官方 SDK 提供无状态 Streamable HTTP。每个 POST 创建临时会话，工具响应使用 `application/json`。v1.0 附带五个知识库工具，见 §6.4；v1.1 起按 `Plan + kb_grants` 过滤 `tools/list` 并在 `tools/call` 再次验权；v1.3 补充 `get_job_status` 并在 `search_knowledge` 透出紧凑检索诊断；随后补齐 HTTP 多格式上传服务端指引、异常态单行检索漏斗提示与按权限动态注册的轻量通用 Prompt `kb_usage_guide`。
 
 - POST 需要 `Content-Type: application/json`，`Accept` 同时包含 `application/json` 与 `text/event-stream`。缺少前者返回 415，`Accept` 不完整返回 400。GET、DELETE 返回 405。SDK 保持默认的 DNS rebinding 防护，本机可通过 `127.0.0.1` 或 `localhost` 连接。
-- 接收中间件只为 `tools/call` 申请消费者并发槽并建账；单次 HTTP POST 批处理多个 `tools/call` 时，每次调用分配独立请求 ID 与 `tool_call_id` 关联（不共用同一 HTTP 头导致错绑）。SDK 协议错误和工具结果的 `isError` 均参与终态判定。参数与文档版本错误记为 `rejected`，服务故障或 RPC 超时记为 `upstream_failed`，客户端取消传播至工具时记为 `client_canceled`。`tools/list`、`prompts/list` 与 `prompts/get`（含批处理内调用）均不创建账本记录、不占用消费者并发槽。
-- `kb_usage_guide` 在单请求会话构造与接收中间件 `prompts/get` 复用同一授权谓词（要求具备 KB `read` 授权且套餐包含至少一个授权 KB 读工具：`search_knowledge`、`grep_knowledge`、`read_document`、`list_knowledge`），未授权时不在 `prompts/list` 暴露且直接按名调用 `prompts/get` 返回 JSON-RPC `-32602` 错误，避免跨租户泄漏与越权绕过。
+- 接收中间件只为 `tools/call` 申请消费者并发槽并建账；在支持 JSON-RPC 批处理的协议版本（`2025-03-26`；`2025-06-18` 及之后版本按规范由 SDK 传输层返回 HTTP 400）下，单次 HTTP POST 批处理多个 `tools/call` 时，每次调用分配独立请求 ID 与 `tool_call_id` 关联（不共用同一 HTTP 头导致错绑）。SDK 协议错误和工具结果的 `isError` 均参与终态判定。参数与文档版本错误记为 `rejected`，服务故障或 RPC 超时记为 `upstream_failed`，客户端取消传播至工具时记为 `client_canceled`。`tools/list`、`prompts/list` 与 `prompts/get`（含 `2025-03-26` 批处理内调用）均不创建账本记录、不占用消费者并发槽。
+- `kb_usage_guide` 在单请求会话构造与接收中间件 `prompts/get` 复用同一授权谓词（要求具备 KB `read` 授权且套餐包含至少一个授权 KB 读工具：`search_knowledge`、`grep_knowledge`、`read_document`、`list_knowledge`），未授权时不在 `prompts/list` 暴露且直接按名调用 `prompts/get` 返回 JSON-RPC `-32602` 错误，且返回的指引仅列出该消费者实际已授权的工具，避免跨租户泄漏与越权绕过。
 - `PropagateRequestCancellation` 自 MCP 协议 `2026-07-28` 起传播 HTTP 断连。旧版本的取消通知和在途调用各处于独立的临时会话，知识库调用依靠 15 秒 gRPC deadline 结束。
 
 pi 1.5.2 和 Codex CLI 0.171.0 使用独立配置及 Bearer 认证连接 go-sdk v1.8.0。两端的 `initialize`、`tools/list`、`tools/call` 均返回 200，`notifications/initialized` 返回 202。pi 探测 GET 时收到 405，随后继续使用 POST。

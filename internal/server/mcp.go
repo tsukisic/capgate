@@ -32,9 +32,9 @@ const mcpServerInstructions = "Knowledge base over kb:// virtual paths. Follow p
 	"call read_document with outline=true (L1) to inspect a long document's section-to-chunk map before reading chunks, " +
 	"and call read_document (L2) to read specific chunk ranges. " +
 	"When citing retrieved knowledge in your answer, include verbatim kb://<path>#chunk-N references so citations remain traceable. " +
-	"To upload local PDF, HTML, Markdown (MD), or plain text (TXT) files up to 10 MiB, send multipart/form-data " +
+	"To upload local PDF, HTML, Markdown (MD), or plain text (TXT) files up to 10 MiB (requires KB write access), send multipart/form-data " +
 	"(fields: path, file, optional repeated tags) to POST /api/kb/documents using the same Bearer API key, " +
-	"then poll the returned job_id with get_job_status (or GET /api/kb/jobs/:id)."
+	"then poll the returned job_id with get_job_status (when enabled in your plan) or GET /api/kb/jobs/:id."
 
 type knowledgeTools struct {
 	client     *kb.Client

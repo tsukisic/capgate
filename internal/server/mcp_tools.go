@@ -31,27 +31,6 @@ const (
 
 var kbReadTools = []string{searchKnowledge, grepKnowledge, readDocument, listKnowledge}
 
-const kbUsageGuideBase = `Knowledge Base Usage Guide (kb:// virtual paths)
-
-Tools:
-- list_knowledge: list immediate directories and documents (L0) to discover paths and pick a scope or tags.
-- search_knowledge: hybrid semantic and keyword retrieval for natural-language queries.
-- grep_knowledge: exact literal or regex line match (up to 50 lines) for error codes, commands, identifiers, or config keys.
-- read_document: set outline=true (L1) to inspect a long document's section-to-chunk map first, then read specific chunks (L2) and pass next_chunk with version_seq to continue in the same version.
-- get_job_status: poll an ingestion job by job_id for pending, running, done, or failed status and resulting version_seq.
-Always cite retrieved passages with verbatim kb://<path>#chunk-N references.
-
-Search Anomaly Fallback Checklist:
-- bm25=0: narrow the query to concrete keywords or switch to grep_knowledge for exact strings.
-- results=0: widen or clear scope/tags, call list_knowledge to confirm paths, or retry with grep_knowledge.
-- reranked=false: ranking fell back to RRF order (check degrade); verify multiple top hits and expand key passages with read_document.
-- truncated=true: call read_document with the hit's kb://<path>#chunk-N URI (and version_seq when continuing) to read the complete chunk.`
-
-const (
-	kbUsageGuideWriteHintWithSave = "To write or update documents, use save_knowledge for Markdown notes or POST /api/kb/documents (multipart/form-data with path, file, optional tags; PDF/HTML/MD/TXT up to 10 MiB; same Bearer API key), then poll job_id with get_job_status or GET /api/kb/jobs/:id."
-	kbUsageGuideWriteHintHTTPOnly = "To upload documents, send multipart/form-data (fields: path, file, optional tags; PDF/HTML/MD/TXT up to 10 MiB) to POST /api/kb/documents using the same Bearer API key, then poll job_id with GET /api/kb/jobs/:id or get_job_status."
-)
-
 // canUseKBGuidePrompt is the single shared entitlement predicate for both
 // registering kb_usage_guide and authorizing direct prompts/get calls.
 func canUseKBGuidePrompt(access *entitlement.Snapshot) bool {
@@ -85,14 +64,64 @@ func (tools knowledgeTools) allowsPrompt(name string) bool {
 	return false
 }
 
-func kbUsageGuideText(access *entitlement.Snapshot) string {
-	if !hasKBGrant(access, entitlement.Write) {
-		return kbUsageGuideBase
+func kbUsageGuideText(tools knowledgeTools) string {
+	var b strings.Builder
+	b.WriteString("Knowledge Base Usage Guide (kb:// virtual paths)\n\nTools:\n")
+	if tools.allows(listKnowledge) {
+		b.WriteString("- list_knowledge: list immediate directories and documents (L0) to discover paths and pick a scope or tags.\n")
 	}
-	if access == nil || access.AllowsTool(saveKnowledge, entitlement.Write) {
-		return kbUsageGuideBase + "\n\n" + kbUsageGuideWriteHintWithSave
+	if tools.allows(searchKnowledge) {
+		b.WriteString("- search_knowledge: hybrid semantic and keyword retrieval for natural-language queries.\n")
 	}
-	return kbUsageGuideBase + "\n\n" + kbUsageGuideWriteHintHTTPOnly
+	if tools.allows(grepKnowledge) {
+		b.WriteString("- grep_knowledge: exact literal or regex line match (up to 50 lines) for error codes, commands, identifiers, or config keys.\n")
+	}
+	if tools.allows(readDocument) {
+		b.WriteString("- read_document: set outline=true (L1) to inspect a long document's section-to-chunk map first, then read specific chunks (L2) and pass the response's next_chunk as from_chunk together with the original version_seq to continue in the same version.\n")
+	}
+	if tools.allows(getJobStatus) {
+		b.WriteString("- get_job_status: poll an ingestion job by job_id for pending, running, done, or failed status and resulting version_seq.\n")
+	}
+	b.WriteString("Always cite retrieved passages with verbatim kb://<path>#chunk-N references.\n\n")
+	b.WriteString("Search Anomaly Fallback Checklist:\n")
+
+	if tools.allows(grepKnowledge) {
+		b.WriteString("- bm25=0: narrow the query to concrete keywords or switch to grep_knowledge for exact strings.\n")
+	} else {
+		b.WriteString("- bm25=0: narrow the query to concrete keywords or exact terms.\n")
+	}
+
+	b.WriteString("- results=0: widen or clear scope/tags")
+	if tools.allows(listKnowledge) {
+		b.WriteString(", call list_knowledge to confirm paths")
+	}
+	if tools.allows(grepKnowledge) {
+		b.WriteString(", or retry with grep_knowledge")
+	}
+	b.WriteString(".\n")
+
+	if tools.allows(readDocument) {
+		b.WriteString("- reranked=false: ranking fell back to RRF order (check degrade); verify multiple top hits and expand key passages with read_document.\n")
+		b.WriteString("- truncated=true: call read_document with the hit's kb://<path>#chunk-N URI (passing next_chunk as from_chunk together with version_seq when continuing) to read the complete chunk.")
+	} else {
+		b.WriteString("- reranked=false: ranking fell back to RRF order (check degrade); verify multiple top hits carefully.\n")
+		b.WriteString("- truncated=true: note the hit's kb://<path>#chunk-N URI was truncated and narrow the query if key context is cut off.")
+	}
+
+	if hasKBGrant(tools.access, entitlement.Write) {
+		pollHint := "GET /api/kb/jobs/:id"
+		if tools.allows(getJobStatus) {
+			pollHint = "get_job_status or GET /api/kb/jobs/:id"
+		}
+		if tools.allows(saveKnowledge) {
+			b.WriteString("\n\nTo write or update documents, use save_knowledge for Markdown notes or POST /api/kb/documents (multipart/form-data with path, file, optional tags; PDF/HTML/MD/TXT up to 10 MiB; same Bearer API key), then poll job_id with ")
+		} else {
+			b.WriteString("\n\nTo upload documents, send multipart/form-data (fields: path, file, optional tags; PDF/HTML/MD/TXT up to 10 MiB) to POST /api/kb/documents using the same Bearer API key, then poll job_id with ")
+		}
+		b.WriteString(pollHint)
+		b.WriteByte('.')
+	}
+	return b.String()
 }
 
 func (tools knowledgeTools) allows(name string) bool {
@@ -135,7 +164,7 @@ func (tools knowledgeTools) register(server *mcp.Server) {
 		Annotations: readOnly,
 	}, tools.grep)
 	addKnowledgeTool(tools, server, &mcp.Tool{
-		Name: readDocument, Description: "Read consecutive whole chunks from a kb:// citation, or set outline=true to inspect the document's section-to-chunk map (L1) first. Use next_chunk and version_seq to continue in the same version.",
+		Name: readDocument, Description: "Read consecutive whole chunks from a kb:// citation, or set outline=true to inspect the document's section-to-chunk map (L1) first. Pass next_chunk as from_chunk together with version_seq to continue in the same version.",
 		Annotations: readOnly,
 	}, tools.read)
 	addKnowledgeTool(tools, server, &mcp.Tool{
@@ -168,7 +197,7 @@ func (tools knowledgeTools) kbUsageGuide(_ context.Context, _ *mcp.GetPromptRequ
 		Description: "General-purpose knowledge base usage guide.",
 		Messages: []*mcp.PromptMessage{{
 			Role:    "user",
-			Content: &mcp.TextContent{Text: kbUsageGuideText(tools.access)},
+			Content: &mcp.TextContent{Text: kbUsageGuideText(tools)},
 		}},
 	}, nil
 }
@@ -215,8 +244,10 @@ func isSearchDiagnosticsAnomaly(resultCount int, diagnostics knowledgeSearchDiag
 	return resultCount == 0 || diagnostics.BM25Hits == 0 || diagnostics.VecHits == 0 || !diagnostics.Reranked
 }
 
+var singleLineReplacer = strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ")
+
 func formatSearchDiagnosticsLine(diagnostics knowledgeSearchDiagnostics) string {
-	degrade := strings.TrimSpace(diagnostics.DegradeReason)
+	degrade := strings.TrimSpace(singleLineReplacer.Replace(diagnostics.DegradeReason))
 	if degrade == "" {
 		degrade = "none"
 	}

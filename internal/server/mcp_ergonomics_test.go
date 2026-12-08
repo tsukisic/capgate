@@ -176,8 +176,8 @@ func TestMCPPromptEntitlementIsolationAndZeroOverhead(t *testing.T) {
 			},
 			"read-only": {
 				principal: identity.Principal{ProjectID: "p1", ConsumerID: "c-read-only", CallerID: "c-read-only"},
-				// Plan includes save_knowledge, but grants only allow read; write hint must still be omitted.
-				snapshot: testEntitlementSnapshot("c-read-only", 1, []string{searchKnowledge, saveKnowledge, getJobStatus}, readGrant),
+				// Plan includes all KB read tools plus save_knowledge, but grants only allow read; write hint must still be omitted.
+				snapshot: testEntitlementSnapshot("c-read-only", 1, []string{listKnowledge, searchKnowledge, grepKnowledge, readDocument, saveKnowledge, getJobStatus}, readGrant),
 			},
 			"read-write-full": {
 				principal: identity.Principal{ProjectID: "p2", ConsumerID: "c-rw-full", CallerID: "c-rw-full"},
@@ -287,6 +287,26 @@ func TestMCPPromptEntitlementIsolationAndZeroOverhead(t *testing.T) {
 		}
 	}
 
+	listTools := func(token string) map[string]bool {
+		t.Helper()
+		rec := callMCP(token, "2025-11-25", `{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}`)
+		var resp struct {
+			Result mcp.ListToolsResult `json:"result"`
+			Error  *jsonrpc.Error      `json:"error"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal tools/list (%s): %v (%s)", token, err, rec.Body)
+		}
+		if resp.Error != nil {
+			t.Fatalf("unexpected tools/list error (%s): %+v", token, resp.Error)
+		}
+		allowed := make(map[string]bool, len(resp.Result.Tools))
+		for _, tool := range resp.Result.Tools {
+			allowed[tool.Name] = true
+		}
+		return allowed
+	}
+
 	// 2. Read-only consumer: sees kb_usage_guide, gets full read guide + 4-line fallback checklist, NO write/upload hint.
 	if names := listPrompts("read-only"); !slices.Equal(names, []string{kbUsageGuidePrompt}) {
 		t.Fatalf("read-only prompts/list = %v, want [%s]", names, kbUsageGuidePrompt)
@@ -296,7 +316,7 @@ func TestMCPPromptEntitlementIsolationAndZeroOverhead(t *testing.T) {
 		t.Fatalf("read-only prompts/get failed: %+v", rpcErr)
 	}
 	for _, want := range []string{
-		listKnowledge, searchKnowledge, grepKnowledge, readDocument, "outline=true", "version_seq", getJobStatus,
+		listKnowledge, searchKnowledge, grepKnowledge, readDocument, "outline=true", "from_chunk", "version_seq", getJobStatus,
 		"kb://<path>#chunk-N",
 		"bm25=0", "results=0", "reranked=false", "truncated=true",
 	} {
@@ -310,27 +330,46 @@ func TestMCPPromptEntitlementIsolationAndZeroOverhead(t *testing.T) {
 		}
 	}
 
-	// 3. Read+Write consumer (with save_knowledge capability): includes 1-sentence write/upload hint.
+	// 3. Read+Write consumer (with save_knowledge capability): includes 1-sentence write/upload hint
+	// and mentions ONLY tools present in tools/list.
 	if names := listPrompts("read-write-full"); !slices.Equal(names, []string{kbUsageGuidePrompt}) {
 		t.Fatalf("read-write-full prompts/list = %v, want [%s]", names, kbUsageGuidePrompt)
 	}
+	rwFullTools := listTools("read-write-full")
 	rwFullText, rpcErr := getPrompt("read-write-full", kbUsageGuidePrompt)
 	if rpcErr != nil {
 		t.Fatalf("read-write-full prompts/get failed: %+v", rpcErr)
 	}
-	for _, want := range []string{saveKnowledge, "POST /api/kb/documents", "multipart/form-data", "10 MiB", "Bearer"} {
+	for _, want := range []string{listKnowledge, saveKnowledge, getJobStatus, "POST /api/kb/documents", "multipart/form-data", "10 MiB", "Bearer"} {
 		if !strings.Contains(rwFullText, want) {
 			t.Fatalf("read-write-full prompt missing %q:\n%s", want, rwFullText)
 		}
 	}
+	for _, toolName := range []string{listKnowledge, searchKnowledge, grepKnowledge, readDocument, saveKnowledge, getJobStatus} {
+		if !rwFullTools[toolName] && strings.Contains(rwFullText, toolName) {
+			t.Fatalf("read-write-full prompt recommended unauthorized tool %q (tools/list=%v):\n%s", toolName, rwFullTools, rwFullText)
+		}
+	}
 
-	// 4. Read+Write consumer (without save_knowledge capability): includes HTTP upload hint, does not suggest save_knowledge.
+	// 4. Read+Write consumer (only grep_knowledge in plan): includes HTTP upload + GET /api/kb/jobs/:id hint,
+	// and never recommends unauthorized MCP tools (save_knowledge, get_job_status, list/search/read).
+	rwHTTPTools := listTools("read-write-http-only")
 	rwHTTPText, rpcErr := getPrompt("read-write-http-only", kbUsageGuidePrompt)
 	if rpcErr != nil {
 		t.Fatalf("read-write-http-only prompts/get failed: %+v", rpcErr)
 	}
-	if !strings.Contains(rwHTTPText, "POST /api/kb/documents") || strings.Contains(rwHTTPText, saveKnowledge) {
-		t.Fatalf("read-write-http-only prompt unexpected write hint:\n%s", rwHTTPText)
+	for _, want := range []string{grepKnowledge, "POST /api/kb/documents", "GET /api/kb/jobs/:id"} {
+		if !strings.Contains(rwHTTPText, want) {
+			t.Fatalf("read-write-http-only prompt missing %q:\n%s", want, rwHTTPText)
+		}
+	}
+	for _, toolName := range []string{listKnowledge, searchKnowledge, readDocument, saveKnowledge, getJobStatus} {
+		if rwHTTPTools[toolName] {
+			t.Fatalf("expected %q not in read-write-http-only tools/list: %v", toolName, rwHTTPTools)
+		}
+		if strings.Contains(rwHTTPText, toolName) {
+			t.Fatalf("read-write-http-only prompt recommended unauthorized tool %q:\n%s", toolName, rwHTTPText)
+		}
 	}
 
 	// 5. Unknown prompt name returns a clean JSON-RPC error even for authorized consumers.
@@ -378,6 +417,45 @@ func TestMCPPromptEntitlementIsolationAndZeroOverhead(t *testing.T) {
 	}
 	if got := slots.acquireCalls.Load(); got != 1 {
 		t.Fatalf("expected exactly 1 slot acquisition from tools/call, got %d", got)
+	}
+
+	// 9. Mixed 2025-03-26 JSON-RPC batch [prompts/list, prompts/get, tools/call]: prompts succeed
+	// with zero slot overhead while ONLY the single tools/call acquires 1 consumer slot.
+	mixedBatch := `[` +
+		`{"jsonrpc":"2.0","id":20,"method":"prompts/list","params":{}},` +
+		`{"jsonrpc":"2.0","id":21,"method":"prompts/get","params":{"name":"kb_usage_guide"}},` +
+		`{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"search_knowledge","arguments":{"query":"x"}}}` +
+		`]`
+	mixedRec := callMCP("read-only", "2025-03-26", mixedBatch)
+	var mixedItems []struct {
+		ID     int             `json:"id"`
+		Result json.RawMessage `json:"result"`
+		Error  *jsonrpc.Error  `json:"error"`
+	}
+	if err := json.Unmarshal(mixedRec.Body.Bytes(), &mixedItems); err != nil || len(mixedItems) != 3 {
+		t.Fatalf("unexpected mixed batch response: err=%v body=%s", err, mixedRec.Body)
+	}
+	byID := make(map[int]struct {
+		Result string
+		Err    *jsonrpc.Error
+	}, 3)
+	for _, item := range mixedItems {
+		byID[item.ID] = struct {
+			Result string
+			Err    *jsonrpc.Error
+		}{Result: string(item.Result), Err: item.Error}
+	}
+	if byID[20].Err != nil || !strings.Contains(byID[20].Result, kbUsageGuidePrompt) {
+		t.Fatalf("mixed batch id=20 prompts/list mismatch: %+v", byID[20])
+	}
+	if byID[21].Err != nil || !strings.Contains(byID[21].Result, "from_chunk") {
+		t.Fatalf("mixed batch id=21 prompts/get mismatch: %+v", byID[21])
+	}
+	if byID[22].Err != nil || !strings.Contains(byID[22].Result, "consumer_concurrency") {
+		t.Fatalf("mixed batch id=22 tools/call mismatch: %+v", byID[22])
+	}
+	if got := slots.acquireCalls.Load(); got != 2 {
+		t.Fatalf("expected exactly 1 additional slot acquisition from mixed batch tools/call (total=2), got %d", got)
 	}
 }
 
@@ -454,6 +532,11 @@ func TestMCPSearchKnowledgeDiagnostics(t *testing.T) {
 				Results:     []*pb.SearchResult{hit(true)},
 				Reranked:    false,
 				Diagnostics: &pb.SearchDiagnostics{Bm25Hits: 4, VecHits: 3, FusedHits: 5, Reranked: false, DegradeReason: ""},
+			},
+			"not-reranked-multiline": {
+				Results:     []*pb.SearchResult{hit(false)},
+				Reranked:    false,
+				Diagnostics: &pb.SearchDiagnostics{Bm25Hits: 4, VecHits: 3, FusedHits: 5, Reranked: false, DegradeReason: "upstream\nerror"},
 			},
 		},
 	}
@@ -584,6 +667,12 @@ func TestMCPSearchKnowledgeDiagnostics(t *testing.T) {
 			query:          "not-reranked-truncated",
 			wantText:       baseTruncatedHitText + "\n[search_diagnostics: bm25=4 vec=3 fused=5 reranked=false degrade=none]",
 			wantStructured: `{"diagnostics":{"bm25_hits":4,"vec_hits":3,"fused_hits":5,"reranked":false,"degrade_reason":""},"reranked":false,"results":[` + hitJSONTrue + `]}`,
+		},
+		{
+			name:           "anomaly !reranked multiline degrade sanitized in text only",
+			query:          "not-reranked-multiline",
+			wantText:       baseHitText + "\n[search_diagnostics: bm25=4 vec=3 fused=5 reranked=false degrade=upstream error]",
+			wantStructured: `{"diagnostics":{"bm25_hits":4,"vec_hits":3,"fused_hits":5,"reranked":false,"degrade_reason":"upstream\nerror"},"reranked":false,"results":[` + hitJSONFalse + `]}`,
 		},
 	}
 
