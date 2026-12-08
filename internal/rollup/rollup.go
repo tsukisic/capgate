@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -260,23 +259,30 @@ func applyBatch(ctx context.Context, db *gorm.DB, group string, events []outbox.
 		})
 
 		for _, k := range keys {
-			var base struct {
-				cachedTokens       int64
-				reasoningTokens    int64
-				reroutedCalls      int64
-				firstOutputMsSum   int64
-				firstOutputSamples int64
+			// Ensure the row exists before acquiring FOR UPDATE so concurrent first-insert
+			// transactions serialize on the exact committed baseline rather than both seeing
+			// an empty row.
+			if err := tx.Exec(ensureUsageDailyRowSQL, k.consumerID, k.day, k.capability).Error; err != nil {
+				return err
 			}
-			err := tx.Raw(selectUsageDailyOptionalForUpdateSQL, k.consumerID, k.day, k.capability).Row().Scan(
+			var base aggVal
+			if err := tx.Raw(selectUsageDailyForUpdateSQL, k.consumerID, k.day, k.capability).Row().Scan(
+				&base.calls,
+				&base.inputTokens,
+				&base.outputTokens,
+				&base.cost,
 				&base.cachedTokens,
 				&base.reasoningTokens,
 				&base.reroutedCalls,
 				&base.firstOutputMsSum,
 				&base.firstOutputSamples,
-			)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			); err != nil {
 				return err
 			}
+			base.calls = max(base.calls, 0)
+			base.inputTokens = max(base.inputTokens, 0)
+			base.outputTokens = max(base.outputTokens, 0)
+			base.cost = max(base.cost, 0)
 			base.cachedTokens = max(base.cachedTokens, 0)
 			base.reasoningTokens = max(base.reasoningTokens, 0)
 			base.reroutedCalls = max(base.reroutedCalls, 0)
@@ -285,10 +291,33 @@ func applyBatch(ctx context.Context, db *gorm.DB, group string, events []outbox.
 
 			var v aggVal
 			for _, ev := range grouped[k] {
-				v.calls++
-				v.inputTokens += ev.InputTokens
-				v.outputTokens += ev.OutputTokens
-				v.cost += ev.Cost
+				inputTokens := max(ev.InputTokens, 0)
+				outputTokens := max(ev.OutputTokens, 0)
+				cost := max(ev.Cost, 0)
+				if 1 > math.MaxInt64-base.calls-v.calls {
+					log.Warn("rollup dropping overflowing metric",
+						"event_id", ev.EventID, "field", "calls", "value", 1)
+				} else {
+					v.calls++
+				}
+				if inputTokens > math.MaxInt64-base.inputTokens-v.inputTokens {
+					log.Warn("rollup dropping overflowing metric",
+						"event_id", ev.EventID, "field", "input_tokens", "value", inputTokens)
+				} else {
+					v.inputTokens += inputTokens
+				}
+				if outputTokens > math.MaxInt64-base.outputTokens-v.outputTokens {
+					log.Warn("rollup dropping overflowing metric",
+						"event_id", ev.EventID, "field", "output_tokens", "value", outputTokens)
+				} else {
+					v.outputTokens += outputTokens
+				}
+				if cost > math.MaxInt64-base.cost-v.cost {
+					log.Warn("rollup dropping overflowing metric",
+						"event_id", ev.EventID, "field", "cost", "value", cost)
+				} else {
+					v.cost += cost
+				}
 
 				if ev.CachedTokens > math.MaxInt64-base.cachedTokens-v.cachedTokens {
 					log.Warn("rollup dropping overflowing optional ai metric",
@@ -323,11 +352,17 @@ func applyBatch(ctx context.Context, db *gorm.DB, group string, events []outbox.
 			}
 
 			if err := tx.Exec(
-				upsertUsageDailySQL,
+				updateUsageDailySQL,
+				v.calls, v.calls,
+				v.inputTokens, v.inputTokens,
+				v.outputTokens, v.outputTokens,
+				v.cost, v.cost,
+				v.cachedTokens, v.cachedTokens,
+				v.reasoningTokens, v.reasoningTokens,
+				v.reroutedCalls, v.reroutedCalls,
+				v.firstOutputMsSum, v.firstOutputSamples, v.firstOutputMsSum,
+				v.firstOutputMsSum, v.firstOutputSamples, v.firstOutputSamples,
 				k.consumerID, k.day, k.capability,
-				v.calls, v.inputTokens, v.outputTokens, v.cost,
-				v.cachedTokens, v.reasoningTokens, v.reroutedCalls,
-				v.firstOutputMsSum, v.firstOutputSamples,
 			).Error; err != nil {
 				return err
 			}

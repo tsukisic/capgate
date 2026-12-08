@@ -163,9 +163,15 @@ func (p *Proxy) DispatchCandidates(w http.ResponseWriter, r *http.Request, c cal
 	delivered := deliveredBeforeFinish || (succeededBeforeFinish && delivery != nil && delivery.phase == deliveryCommitted)
 	if !delivered {
 		// Undelivered attempts never report usage, TTFT, or citations to accounting/rollup.
+		// Also clear the last attempt's FirstOutputAt so RequestStatus() does not classify
+		// an uncommitted buffered response (e.g. cross-protocol shutdown/deadline before commit)
+		// as RequestBrokenAfterOutput.
 		result.Usage = nil
 		result.FirstOutputAt = nil
 		result.Citations = nil
+		if len(attempts) > 0 {
+			attempts[len(attempts)-1].FirstOutputAt = nil
+		}
 	}
 	result.Attempts = attempts
 	reroutedTarget := lastIdx > 0 && len(candidates) > 0 &&

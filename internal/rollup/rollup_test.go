@@ -237,18 +237,18 @@ func TestRollupOptionalAIMetricsOverflowGuardedSameBatchAndCrossBatch(t *testing
 		return &kgo.Record{Topic: "usage.v1", Partition: 0, Offset: offset, Key: []byte(ev.ConsumerID), Value: raw}
 	}
 
-	// 1. Same-batch overflow on cached_tokens, reasoning_tokens, and first_output_ms_sum:
-	// second event's overflowing optional fields are dropped with WARN while calls, cost,
-	// input/output tokens, and rerouted_calls are all preserved and committed cleanly.
+	// 1. Same-batch overflow on input_tokens, output_tokens, cached_tokens, reasoning_tokens, and first_output_ms_sum:
+	// second event's overflowing fields are dropped with WARN while calls, cost, and rerouted_calls
+	// are all preserved and committed cleanly.
 	sameBatch := []*kgo.Record{
 		makeRec(1, outbox.UsageEvent{
 			EventID: "ov-same-1", RequestID: "r-ov-1", ConsumerID: "same-user", Capability: "chat-default",
-			InputTokens: 10, OutputTokens: 5, CachedTokens: maxI64, ReasoningTokens: maxI64,
+			InputTokens: maxI64, OutputTokens: maxI64, CachedTokens: maxI64, ReasoningTokens: maxI64,
 			Cost: 100, Rerouted: true, FirstOutputMs: &maxI64, FinishedAt: day,
 		}),
 		makeRec(2, outbox.UsageEvent{
 			EventID: "ov-same-2", RequestID: "r-ov-2", ConsumerID: "same-user", Capability: "chat-default",
-			InputTokens: 20, OutputTokens: 8, CachedTokens: 1, ReasoningTokens: 1,
+			InputTokens: 1, OutputTokens: 1, CachedTokens: 1, ReasoningTokens: 1,
 			Cost: 200, Rerouted: true, FirstOutputMs: &one, FinishedAt: day,
 		}),
 	}
@@ -260,18 +260,18 @@ func TestRollupOptionalAIMetricsOverflowGuardedSameBatchAndCrossBatch(t *testing
 	if err != nil || len(sameItems) != 1 {
 		t.Fatalf("QueryDaily same-user: items=%+v err=%v", sameItems, err)
 	}
-	if got := sameItems[0]; got.Calls != 2 || got.InputTokens != 30 || got.OutputTokens != 13 || got.Cost != 300 ||
+	if got := sameItems[0]; got.Calls != 2 || got.InputTokens != maxI64 || got.OutputTokens != maxI64 || got.Cost != 300 ||
 		got.CachedTokens != maxI64 || got.ReasoningTokens != maxI64 || got.ReroutedCalls != 2 ||
 		got.FirstOutputMsSum != maxI64 || got.FirstOutputSamples != 1 {
 		t.Fatalf("same-batch overflow mismatch: %+v", got)
 	}
 
-	// 2. Cross-batch overflow: batch 1 fills optional columns to MaxInt64; batch 2 adds +1
+	// 2. Cross-batch overflow: batch 1 fills token/TTFT columns to MaxInt64; batch 2 adds +1
 	// and must commit cleanly without PostgreSQL BIGINT out-of-range rollback or partition stall.
 	batch1 := []*kgo.Record{
 		makeRec(3, outbox.UsageEvent{
 			EventID: "ov-cross-1", RequestID: "r-ov-3", ConsumerID: "cross-user", Capability: "chat-default",
-			InputTokens: 12, OutputTokens: 4, CachedTokens: maxI64, ReasoningTokens: maxI64,
+			InputTokens: maxI64, OutputTokens: maxI64, CachedTokens: maxI64, ReasoningTokens: maxI64,
 			Cost: 150, Rerouted: false, FirstOutputMs: &maxI64, FinishedAt: day,
 		}),
 	}
@@ -281,7 +281,7 @@ func TestRollupOptionalAIMetricsOverflowGuardedSameBatchAndCrossBatch(t *testing
 	batch2 := []*kgo.Record{
 		makeRec(4, outbox.UsageEvent{
 			EventID: "ov-cross-2", RequestID: "r-ov-4", ConsumerID: "cross-user", Capability: "chat-default",
-			InputTokens: 18, OutputTokens: 6, CachedTokens: 1, ReasoningTokens: 1,
+			InputTokens: 1, OutputTokens: 1, CachedTokens: 1, ReasoningTokens: 1,
 			Cost: 250, Rerouted: true, FirstOutputMs: &one, FinishedAt: day,
 		}),
 	}
@@ -292,7 +292,7 @@ func TestRollupOptionalAIMetricsOverflowGuardedSameBatchAndCrossBatch(t *testing
 	if err != nil || len(crossItems) != 1 {
 		t.Fatalf("QueryDaily cross-user: items=%+v err=%v", crossItems, err)
 	}
-	if got := crossItems[0]; got.Calls != 2 || got.InputTokens != 30 || got.OutputTokens != 10 || got.Cost != 400 ||
+	if got := crossItems[0]; got.Calls != 2 || got.InputTokens != maxI64 || got.OutputTokens != maxI64 || got.Cost != 400 ||
 		got.CachedTokens != maxI64 || got.ReasoningTokens != maxI64 || got.ReroutedCalls != 1 ||
 		got.FirstOutputMsSum != maxI64 || got.FirstOutputSamples != 1 {
 		t.Fatalf("cross-batch overflow mismatch: %+v", got)

@@ -558,7 +558,7 @@ cool:{upstream}      STRING 上游冷却截止时间戳（ms），429/流内限�
 3. **按每分区连续处理完的前缀提交 Kafka offset**（rebalance 时释放已撤回分区的待重试队列并仅提交仍持有分区的已完成前缀；绝不在某条记录失败时把同分区后续 offset 一并提交导致丢消息）。
 
 **错误分级**：
-- **不可恢复的格式/校验毒丸**（仅限 `invalid_json`、`missing_required_field`（含正常用量事件缺失或 `null` 的 `cost`）、`invalid_cost`）：结算解码仅提取扣费与释放所需字段（`event_id`、`event_type`、`request_id`、`consumer_id`、`cost`），避免可选观测字段异常导致结算漏扣；对坏格式记结构化 `ERROR` 日志（尽量包含可解析的 `event_id`/`request_id`）并递增固定标签计数器 `capgate_settle_poison_messages_total{reason}` 后跳过推进，避免坏格式阻塞分区；不再维护独立 DLQ 表、DLQ topic 或人工重放接口。
+- **不可恢复的格式/校验毒丸**（仅限 `invalid_json`、`missing_required_field`（含正常用量事件缺失或 `null` 的 `cost`）、`invalid_cost`）：结算解码与 `rollup` 保持一致的核心字段契约，仅忽略 4 个可选 AI 观测字段（`cached_tokens`、`reasoning_tokens`、`rerouted`、`first_output_ms`），避免可选观测字段异常导致跨消费者分歧；对坏格式记结构化 `ERROR` 日志（尽量包含可解析的 `event_id`/`request_id`）并递增固定标签计数器 `capgate_settle_poison_messages_total{reason}` 后跳过推进，避免坏格式阻塞分区；不再维护独立 DLQ 表、DLQ topic 或人工重放接口。
 - **可恢复异常（含 `missing_wallet` 与 DB/Redis 瞬态错）**：`missing_wallet` 属于可修复的数据完整性异常，绝不按毒丸跳过；与 PG/Redis 抖动、超时同样保留在未提交前缀中阻塞、记 `ERROR` 报警并由 Kafka 原位退避重试，修复钱包或基础设施恢复后原位落账。
 
 ### 9.5 Rollup

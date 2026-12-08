@@ -418,6 +418,83 @@ func TestDispatchReroutedSemantics(t *testing.T) {
 				out.Status, len(out.Attempts), out.Rerouted)
 		}
 	})
+
+	t.Run("cross-protocol non-streaming shutdown before finishAttempt clears attempt FirstOutputAt", func(t *testing.T) {
+		respSSE := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n")
+			_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":4,\"total_tokens\":14}}}\n\n")
+		}))
+		defer respSSE.Close()
+
+		crossCands := []route.Candidate{
+			cand("u1", chat500.URL, protocol.ProtocolChat),
+			cand("u2", respSSE.URL, protocol.ProtocolResponses),
+		}
+		ctx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+
+		p := proxyFor(crossCands...)
+		baseTransport := p.client.Transport
+		if baseTransport == nil {
+			baseTransport = http.DefaultTransport
+		}
+		p.client = &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				resp, err := baseTransport.RoundTrip(req)
+				if err != nil {
+					return nil, err
+				}
+				if resp.StatusCode == http.StatusOK {
+					// Cancel with ErrShutdown inside resp.Body.Close(), which runs after
+					// cross.go sets a.FirstOutputAt on the uncommitted buffer and before
+					// attemptUpstream's deferred finishAttempt classifies the attempt.
+					resp.Body = &onCloseReadCloser{
+						ReadCloser: resp.Body,
+						onClose:    func() { cancel(call.ErrShutdown) },
+					}
+				}
+				return resp, nil
+			}),
+		}
+
+		rec := httptest.NewRecorder()
+		out := p.DispatchCandidates(
+			rec, httptest.NewRequest(http.MethodPost, "/", nil).WithContext(ctx),
+			call.Call{Protocol: protocol.ProtocolChat, Stream: false},
+			crossCands,
+			fallbackRequest(t, protocol.ProtocolChat, false),
+		)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status code = %d, want 503; body=%s", rec.Code, rec.Body.String())
+		}
+		if out.RequestStatus() == call.RequestBrokenAfterOutput {
+			t.Fatalf("uncommitted shutdown must not be classified as broken_after_output: %+v", out)
+		}
+		if out.FirstOutputAt != nil || out.Usage != nil || out.Rerouted {
+			t.Fatalf("uncommitted shutdown should clear FirstOutputAt/Usage/Rerouted: %+v", out)
+		}
+		if last := out.Attempts[len(out.Attempts)-1]; last.FirstOutputAt != nil {
+			t.Fatalf("last attempt kept FirstOutputAt on uncommitted shutdown: %+v", last)
+		}
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+type onCloseReadCloser struct {
+	io.ReadCloser
+	onClose func()
+}
+
+func (c *onCloseReadCloser) Close() error {
+	err := c.ReadCloser.Close()
+	if c.onClose != nil {
+		c.onClose()
+	}
+	return err
 }
 
 type failingWriteResponseWriter struct {

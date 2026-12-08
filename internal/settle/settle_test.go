@@ -673,6 +673,35 @@ func TestSettlerAndRollupConsistentOnMalformedOptionalAIMetrics(t *testing.T) {
 		got.FirstOutputMsSum != 0 || got.FirstOutputSamples != 0 {
 		t.Fatalf("usage_daily mismatch: %+v", got)
 	}
+
+	// Malformed core fields (input_tokens wrong type, finished_at invalid timestamp) must be
+	// rejected symmetrically by BOTH settler (poison, no debit) and rollup (skip, no usage_daily).
+	badCoreRecords := []*kgo.Record{
+		{
+			Topic: "usage.v1", Partition: 0, Offset: 2, Key: []byte("alice"),
+			Value: []byte(`{"event_id":"ev-bad-in","request_id":"req-bad-in","consumer_id":"alice","capability":"chat-default","input_tokens":"not-int","cost":100,"finished_at":"2026-12-03T11:00:00Z"}`),
+		},
+		{
+			Topic: "usage.v1", Partition: 0, Offset: 3, Key: []byte("alice"),
+			Value: []byte(`{"event_id":"ev-bad-ts","request_id":"req-bad-ts","consumer_id":"alice","capability":"chat-default","input_tokens":10,"cost":100,"finished_at":"not-a-timestamp"}`),
+		},
+	}
+	if p, pend, err := settlerProc.ProcessPartition(ctx, badCoreRecords); err != nil || p != badCoreRecords[1] || len(pend) != 0 {
+		t.Fatalf("settler bad core records: prefix=%v pending=%d err=%v", p, len(pend), err)
+	}
+	if p, pend, err := rollupProc.ProcessPartition(ctx, badCoreRecords); err != nil || p != badCoreRecords[1] || len(pend) != 0 {
+		t.Fatalf("rollup bad core records: prefix=%v pending=%d err=%v", p, len(pend), err)
+	}
+	if err := db.Raw(`SELECT balance FROM capgate.wallets WHERE consumer_id = 'alice'`).Scan(&bal).Error; err != nil {
+		t.Fatal(err)
+	}
+	if bal != 900 {
+		t.Fatalf("wallet balance changed after malformed core records = %d, want 900", bal)
+	}
+	itemsAfter, err := rollup.QueryDaily(ctx, db, "alice", "2026-12-03")
+	if err != nil || len(itemsAfter) != 1 || itemsAfter[0].Calls != 1 || itemsAfter[0].Cost != 100 {
+		t.Fatalf("usage_daily changed after malformed core records: items=%+v err=%v", itemsAfter, err)
+	}
 }
 
 func makeUsageRecord(topic string, partition int32, offset int64, ev outbox.UsageEvent) *kgo.Record {

@@ -496,16 +496,22 @@ func (s *Settler) Run(ctx context.Context) {
 	s.consumer.Run(ctx)
 }
 
-// rawUsageEvent intentionally decodes only the fields required for wallet debit
-// and Redis reservation settlement so malformed optional observability fields
-// (e.g. cached_tokens, reasoning_tokens, first_output_ms) never cause settler
-// to skip a valid billed event as poison while rollup aggregates its cost.
+// rawUsageEvent decodes the core UsageEvent fields that rollup also validates strictly,
+// intentionally omitting the optional AI observability fields (cached_tokens,
+// reasoning_tokens, rerouted, first_output_ms) that rollup parses defensively via
+// json.RawMessage so malformed optional AI fields never cause settler/rollup divergence.
 type rawUsageEvent struct {
-	EventID    string `json:"event_id"`
-	EventType  string `json:"event_type,omitempty"`
-	RequestID  string `json:"request_id"`
-	ConsumerID string `json:"consumer_id"`
-	Cost       *int64 `json:"cost"`
+	EventID      string    `json:"event_id"`
+	EventType    string    `json:"event_type,omitempty"`
+	RequestID    string    `json:"request_id"`
+	ConsumerID   string    `json:"consumer_id"`
+	Capability   string    `json:"capability"`
+	Kind         string    `json:"kind"`
+	InputTokens  int64     `json:"input_tokens"`
+	OutputTokens int64     `json:"output_tokens"`
+	UsageStatus  string    `json:"usage_status"`
+	Cost         *int64    `json:"cost"`
+	FinishedAt   time.Time `json:"finished_at"`
 }
 
 func parseAndValidateUsage(raw []byte) (outbox.UsageEvent, string, string) {
@@ -524,10 +530,16 @@ func parseAndValidateUsage(raw []byte) (outbox.UsageEvent, string, string) {
 		}, PoisonInvalidJSON, err.Error()
 	}
 	ev := outbox.UsageEvent{
-		EventID:    rev.EventID,
-		EventType:  rev.EventType,
-		RequestID:  rev.RequestID,
-		ConsumerID: rev.ConsumerID,
+		EventID:      rev.EventID,
+		EventType:    rev.EventType,
+		RequestID:    rev.RequestID,
+		ConsumerID:   rev.ConsumerID,
+		Capability:   rev.Capability,
+		Kind:         rev.Kind,
+		InputTokens:  rev.InputTokens,
+		OutputTokens: rev.OutputTokens,
+		UsageStatus:  rev.UsageStatus,
+		FinishedAt:   rev.FinishedAt,
 	}
 	if rev.Cost != nil {
 		ev.Cost = *rev.Cost
