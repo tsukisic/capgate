@@ -508,11 +508,18 @@ func TestFinishSettlementEventAIMetrics(t *testing.T) {
 		t.Fatal(err)
 	}
 	firstOut1 := base.Add(25 * time.Millisecond)
+	okAttempt := func(firstOut *time.Time, endedAt time.Time) []call.Attempt {
+		return []call.Attempt{{
+			Upstream: "u1", Model: "m1", Status: call.StatusSucceeded, HTTPStatus: 200,
+			FirstOutputAt: firstOut, StartedAt: base, EndedAt: endedAt,
+		}}
+	}
 	if _, err := l.FinishWithResult(c1, call.Outcome{
 		Status:        call.StatusSucceeded,
 		Rerouted:      true,
 		FirstOutputAt: &firstOut1,
 		EndedAt:       base.Add(100 * time.Millisecond),
+		Attempts:      okAttempt(&firstOut1, base.Add(100*time.Millisecond)),
 		Usage: &call.Usage{
 			PromptTokens:     100,
 			CompletionTokens: 30,
@@ -533,6 +540,7 @@ func TestFinishSettlementEventAIMetrics(t *testing.T) {
 		Status:        call.StatusSucceeded,
 		FirstOutputAt: &base,
 		EndedAt:       base.Add(10 * time.Millisecond),
+		Attempts:      okAttempt(&base, base.Add(10*time.Millisecond)),
 	}, pricing.Snapshot{}); err != nil {
 		t.Fatal(err)
 	}
@@ -547,6 +555,7 @@ func TestFinishSettlementEventAIMetrics(t *testing.T) {
 		Status:        call.StatusSucceeded,
 		FirstOutputAt: &skewOut,
 		EndedAt:       base.Add(10 * time.Millisecond),
+		Attempts:      okAttempt(&skewOut, base.Add(10*time.Millisecond)),
 	}, pricing.Snapshot{}); err != nil {
 		t.Fatal(err)
 	}
@@ -560,6 +569,7 @@ func TestFinishSettlementEventAIMetrics(t *testing.T) {
 		Status:        call.StatusSucceeded,
 		FirstOutputAt: &subSkewOut,
 		EndedAt:       base.Add(10 * time.Millisecond),
+		Attempts:      okAttempt(&subSkewOut, base.Add(10*time.Millisecond)),
 	}, pricing.Snapshot{}); err != nil {
 		t.Fatal(err)
 	}
