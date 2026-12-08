@@ -2,13 +2,12 @@ package affinity
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 	"github.com/tsukisic/capgate/internal/admission/redistest"
-	"github.com/tsukisic/capgate/internal/config"
-	"github.com/tsukisic/capgate/internal/route"
 )
 
 func TestKeyPriority(t *testing.T) {
@@ -37,26 +36,66 @@ func TestKeyPriority(t *testing.T) {
 	}
 }
 
-func TestReorderPreservesFallbackOrder(t *testing.T) {
-	candidates := []route.Candidate{
-		{Upstream: config.Upstream{ID: "u1"}, Model: "m1"},
-		{Upstream: config.Upstream{ID: "u2"}, Model: "m2"},
-		{Upstream: config.Upstream{ID: "u3"}, Model: "m3"},
+func TestTargetEncodingMixedVersionCompatibility(t *testing.T) {
+	// Structured JSON round-trip preserves all fields without raw NUL bytes.
+	want := Target{Upstream: "u2", Model: "gpt-4o", CrossTurnEligible: true, StoodIn: true}
+	encoded := encodeTarget(want)
+	if strings.ContainsRune(encoded, 0) {
+		t.Fatalf("encoded target must never contain NUL byte (would corrupt legacy strings.Cut): %q", encoded)
 	}
-	reordered, hit := Reorder(candidates, Target{Upstream: "u2", Model: "m2"})
-	if !hit {
-		t.Fatal("expected hit")
+	// Legacy parser calling strings.Cut(encoded, "\x00") must cleanly miss rather than corrupt Model.
+	if _, _, legacyOK := strings.Cut(encoded, "\x00"); legacyOK {
+		t.Fatalf("legacy NUL parser unexpectedly matched structured payload: %q", encoded)
 	}
-	if reordered[0].Upstream.ID != "u2" || reordered[1].Upstream.ID != "u1" || reordered[2].Upstream.ID != "u3" {
-		t.Fatalf("unexpected order: %+v", reordered)
-	}
-	// Original slice must not be mutated.
-	if candidates[0].Upstream.ID != "u1" {
-		t.Fatalf("original slice mutated: %+v", candidates)
+	got, ok := parseTarget(encoded)
+	if !ok || got != want {
+		t.Fatalf("parseTarget(%q) = %+v %v, want %+v true", encoded, got, ok, want)
 	}
 
-	if _, hit := Reorder(candidates, Target{Upstream: "u2", Model: "other"}); hit {
-		t.Fatal("unexpected hit for mismatched model")
+	// Legacy NUL-delimited entry written by an older gateway instance deserializes cleanly.
+	legacyGot, ok := parseTarget("u1\x00deepseek-v4")
+	if !ok || legacyGot.Upstream != "u1" || legacyGot.Model != "deepseek-v4" || !legacyGot.CrossTurnEligible || legacyGot.StoodIn {
+		t.Fatalf("legacy parseTarget got %+v %v", legacyGot, ok)
+	}
+
+	// Corrupted legacy value with extra NUL fields must be rejected instead of corrupting Model.
+	if bad, ok := parseTarget("u1\x00deepseek-v4\x00extra"); ok {
+		t.Fatalf("expected extra-NUL payload to fail, got %+v", bad)
+	}
+}
+
+func TestForgetInMemory(t *testing.T) {
+	store := New(nil, Config{TTL: 5 * time.Minute, MaxEntries: 4}, nil)
+	store.Remember(t.Context(), "c1", "chat", "trace:1", Target{Upstream: "u1", Model: "m1", CrossTurnEligible: true})
+	store.Forget(t.Context(), "c1", "chat", "trace:1")
+	if _, ok := store.Lookup(t.Context(), "c1", "chat", "trace:1"); ok {
+		t.Fatal("expected forgotten in-memory entry to miss")
+	}
+}
+
+func TestRedisStoreForgetAndMixedVersion(t *testing.T) {
+	rdb, _ := redistest.Start(t)
+	rStore := New(rdb, Config{TTL: 2 * time.Minute}, nil)
+	rStore.Remember(t.Context(), "c1", "chat-default", "trace:f1", Target{Upstream: "u2", Model: "m2", CrossTurnEligible: true, StoodIn: true})
+	if got, ok := rStore.Lookup(t.Context(), "c1", "chat-default", "trace:f1"); !ok || !got.StoodIn || !got.CrossTurnEligible {
+		t.Fatalf("before forget got %+v %v", got, ok)
+	}
+	rStore.Forget(t.Context(), "c1", "chat-default", "trace:f1")
+	if _, ok := rStore.Lookup(t.Context(), "c1", "chat-default", "trace:f1"); ok {
+		t.Fatal("expected forgotten Redis entry to miss")
+	}
+
+	// Verify mixed-version Redis key written by legacy format reads cleanly via Store.Lookup.
+	member := buildMember("c1", "chat-default", "trace:legacy")
+	nowMs := float64(time.Now().Add(time.Minute).UnixMilli())
+	if err := rdb.ZAdd(t.Context(), redisLRUKey, redis.Z{Score: nowMs, Member: member}).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := rdb.HSet(t.Context(), redisValKey, member, "u-legacy\x00m-legacy").Err(); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := rStore.Lookup(t.Context(), "c1", "chat-default", "trace:legacy"); !ok || got.Upstream != "u-legacy" || got.Model != "m-legacy" || !got.CrossTurnEligible {
+		t.Fatalf("mixed-version Redis lookup got %+v %v", got, ok)
 	}
 }
 

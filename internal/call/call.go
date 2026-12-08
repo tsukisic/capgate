@@ -3,6 +3,7 @@ package call
 
 import (
 	"errors"
+	"net/http"
 	"time"
 
 	"github.com/tsukisic/capgate/internal/protocol"
@@ -61,8 +62,12 @@ type Attempt struct {
 	HTTPStatus    int
 	// RetryAfter carries an upstream Retry-After hint (e.g. on 429) for routing cooldown.
 	RetryAfter time.Duration
-	Status     Status
-	Usage      *Usage
+	// RateLimited records that an HTTP 200 stream/body carried an upstream rate_limit error.
+	RateLimited bool
+	// HasToolCall records whether the decoded response emitted EventToolCallStart.
+	HasToolCall bool
+	Status      Status
+	Usage       *Usage
 }
 
 // Citation is a structured kb:// reference extracted from delivered answer text.
@@ -107,6 +112,8 @@ const (
 	StatusSSEFrameTooLarge Status = "sse_frame_too_large"
 	// StatusUpstreamIdleTimeout means the stream idle timer canceled the upstream request.
 	StatusUpstreamIdleTimeout Status = "upstream_idle_timeout"
+	// StatusUpstreamFirstOutputTimeout means the upstream emitted no effective output before first_output_timeout expired.
+	StatusUpstreamFirstOutputTimeout Status = "upstream_first_output_timeout"
 	// StatusRequestTimeout means the overall request deadline expired.
 	StatusRequestTimeout Status = "request_timeout"
 	// StatusGatewayShutdown means shutdown canceled the request before its first attempt.
@@ -193,7 +200,12 @@ func (a Attempt) Retryable() bool {
 		return false
 	}
 	if !a.isHTTP2xxOrUnset() {
-		return a.HTTPStatus == 429 || a.HTTPStatus >= 500
+		switch a.HTTPStatus {
+		case http.StatusUnauthorized, http.StatusForbidden, http.StatusRequestTimeout, http.StatusTooManyRequests:
+			return true
+		default:
+			return a.HTTPStatus >= 500
+		}
 	}
 	return true
 }

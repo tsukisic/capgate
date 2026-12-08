@@ -44,3 +44,57 @@ func TestCustomWholeAndStream(t *testing.T) {
 		t.Fatalf("whole %+v stream %+v", got, streamed)
 	}
 }
+
+func TestDecodeInStreamRateLimitError(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		payload  string
+		wantRL   bool
+		wantMsg  string
+		wantType string
+		wantCode string
+	}{
+		{
+			name:     "top-level error with code",
+			payload:  `{"type":"error","code":"rate_limit_exceeded","message":"too many requests"}`,
+			wantRL:   true,
+			wantMsg:  "too many requests",
+			wantCode: "rate_limit_exceeded",
+		},
+		{
+			name:     "top-level error with nested error object",
+			payload:  `{"type":"error","error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"nested limit"}}`,
+			wantRL:   true,
+			wantMsg:  "nested limit",
+			wantType: "rate_limit_error",
+			wantCode: "rate_limit_exceeded",
+		},
+		{
+			name:     "response.failed with response.error",
+			payload:  `{"type":"response.failed","response":{"status":"failed","error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"failed limit"}}}`,
+			wantRL:   true,
+			wantMsg:  "failed limit",
+			wantType: "rate_limit_error",
+			wantCode: "rate_limit_exceeded",
+		},
+		{
+			name:     "response.failed non-rate-limit",
+			payload:  `{"type":"response.failed","response":{"status":"failed","error":{"type":"server_error","code":"internal","message":"boom"}}}`,
+			wantRL:   false,
+			wantMsg:  "boom",
+			wantType: "server_error",
+			wantCode: "internal",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var decoder Decoder
+			var got ir.Event
+			if err := decoder.DecodeChunk([]byte(tc.payload), func(ev ir.Event) { got = ev }); err != nil {
+				t.Fatalf("DecodeChunk error: %v", err)
+			}
+			if got.Kind != ir.EventError || got.IsRateLimitError() != tc.wantRL || got.Text != tc.wantMsg || got.ErrorType != tc.wantType || got.ErrorCode != tc.wantCode {
+				t.Fatalf("got %+v (rl=%v), want msg=%q type=%q code=%q rl=%v", got, got.IsRateLimitError(), tc.wantMsg, tc.wantType, tc.wantCode, tc.wantRL)
+			}
+		})
+	}
+}

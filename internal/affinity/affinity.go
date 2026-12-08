@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	_ "embed"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"strings"
@@ -17,7 +18,6 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
-	"github.com/tsukisic/capgate/internal/route"
 )
 
 const (
@@ -37,15 +37,21 @@ var (
 	setLua string
 	//go:embed lua/get.lua
 	getLua string
+	//go:embed lua/del.lua
+	delLua string
 
 	scriptSet = redis.NewScript(setLua)
 	scriptGet = redis.NewScript(getLua)
+	scriptDel = redis.NewScript(delLua)
 )
 
-// Target identifies a specific (upstream, model) candidate.
+// Target identifies a specific (upstream, model) candidate and its cache-aware
+// affinity metadata.
 type Target struct {
-	Upstream string
-	Model    string
+	Upstream          string `json:"u"`
+	Model             string `json:"m"`
+	CrossTurnEligible bool   `json:"c,omitempty"`
+	StoodIn           bool   `json:"s,omitempty"`
 }
 
 // Config configures Store bounds and TTLs.
@@ -89,33 +95,6 @@ func KeyFunc(promptCacheKey, traceID string, fingerprint func() string) string {
 		}
 	}
 	return ""
-}
-
-// Reorder moves target to the front of candidates when present, preserving the
-// relative order of all remaining candidates as fallback. It returns whether
-// target matched an eligible candidate.
-func Reorder(candidates []route.Candidate, target Target) ([]route.Candidate, bool) {
-	if target.Upstream == "" || target.Model == "" {
-		return candidates, false
-	}
-	index := -1
-	for i, c := range candidates {
-		if c.Upstream.ID == target.Upstream && c.Model == target.Model {
-			index = i
-			break
-		}
-	}
-	if index < 0 {
-		return candidates, false
-	}
-	if index == 0 {
-		return candidates, true
-	}
-	reordered := make([]route.Candidate, 0, len(candidates))
-	reordered = append(reordered, candidates[index])
-	reordered = append(reordered, candidates[:index]...)
-	reordered = append(reordered, candidates[index+1:]...)
-	return reordered, true
 }
 
 type lruEntry struct {
@@ -242,19 +221,58 @@ func (s *Store) Remember(ctx context.Context, consumerID, capability, key string
 	}
 }
 
+// Forget removes any remembered binding for (consumerID, capability, key).
+// Redis errors fail open and only log a warning.
+func (s *Store) Forget(ctx context.Context, consumerID, capability, key string) {
+	if s == nil || key == "" || capability == "" {
+		return
+	}
+	member := buildMember(consumerID, capability, key)
+	if s.rdb != nil {
+		opCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.cfg.RedisTimeout)
+		defer cancel()
+		if err := scriptDel.Run(opCtx, s.rdb, []string{redisLRUKey, redisValKey}, member).Err(); err != nil {
+			s.log.Warn("affinity redis delete failed; failing open", "error", err)
+		}
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if elem, ok := s.entries[member]; ok {
+		s.order.Remove(elem)
+		delete(s.entries, member)
+	}
+}
+
 func buildMember(consumerID, capability, key string) string {
 	sum := sha256.Sum256([]byte(consumerID + "\x00" + capability + "\x00" + key))
 	return hex.EncodeToString(sum[:16])
 }
 
 func encodeTarget(target Target) string {
-	return target.Upstream + "\x00" + target.Model
+	raw, err := json.Marshal(target)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
 }
 
 func parseTarget(raw string) (Target, bool) {
+	if strings.HasPrefix(raw, "{") {
+		var target Target
+		if err := json.Unmarshal([]byte(raw), &target); err != nil {
+			return Target{}, false
+		}
+		if target.Upstream == "" || target.Model == "" {
+			return Target{}, false
+		}
+		return target, true
+	}
+	// Legacy NUL-delimited format ("<upstream>\x00<model>") written by older instances.
 	upstream, model, ok := strings.Cut(raw, "\x00")
-	if !ok || upstream == "" || model == "" {
+	if !ok || upstream == "" || model == "" || strings.ContainsRune(model, 0) {
 		return Target{}, false
 	}
-	return Target{Upstream: upstream, Model: model}, true
+	return Target{Upstream: upstream, Model: model, CrossTurnEligible: true}, true
 }

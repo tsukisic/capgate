@@ -28,8 +28,9 @@ type Request struct {
 
 type candidateResult struct {
 	call.Outcome
-	failure   protocol.StreamFailureWriter
-	errorCode gatewayErrorCode
+	failure                protocol.StreamFailureWriter
+	errorCode              gatewayErrorCode
+	upstreamErrorDelivered bool
 }
 
 const maxAttempts = 3
@@ -114,7 +115,7 @@ func (p *Proxy) DispatchCandidates(w http.ResponseWriter, r *http.Request, c cal
 	}
 	if !clientGone(r.Context()) {
 		shutdown := errors.Is(context.Cause(r.Context()), call.ErrShutdown)
-		if err := finishDelivery(w, delivery, c, request, last, result, shutdown); err != nil {
+		if err := finishDelivery(w, delivery, c, request, candidates, last, result, shutdown); err != nil {
 			result.Status = call.StatusClientWriteError
 			if len(attempts) > 0 {
 				attempts[len(attempts)-1].Status = call.StatusClientWriteError
@@ -157,10 +158,10 @@ func continueCandidates(out call.Outcome, committed bool) bool {
 }
 
 // finishDelivery is the sole client error boundary. Failed private output is discarded.
-func finishDelivery(w http.ResponseWriter, delivery *bufferedResponse, c call.Call, request Request, candidate route.Candidate, result candidateResult, shutdown bool) error {
+func finishDelivery(w http.ResponseWriter, delivery *bufferedResponse, c call.Call, request Request, candidates []route.Candidate, candidate route.Candidate, result candidateResult, shutdown bool) error {
 	out := result.Outcome
 	if delivery.phase == deliveryCommitted {
-		if c.Stream && out.Status != call.StatusSucceeded && out.Status != call.StatusClientWriteError && result.failure != nil {
+		if c.Stream && out.Status != call.StatusSucceeded && out.Status != call.StatusClientWriteError && !result.upstreamErrorDelivered && result.failure != nil {
 			return result.failure.WriteFailure(streamFailureCode(out, shutdown), streamFailureMessage(out, shutdown))
 		}
 		return nil
@@ -169,16 +170,32 @@ func finishDelivery(w http.ResponseWriter, delivery *bufferedResponse, c call.Ca
 		return delivery.commit()
 	}
 	status, code := http.StatusBadGateway, "upstream_error"
+	message := out.ErrorMessage
+	var retryAfter string
 	if len(out.Attempts) > 0 {
 		attempt := out.Attempts[len(out.Attempts)-1]
-		upstreamRejected := attempt.HTTPStatus >= 300
-		// Same protocol: the private output already holds the upstream error body verbatim.
-		if upstreamRejected && request.Protocol == candidate.Upstream.Protocol {
-			return delivery.commit()
-		}
-		// Cross protocol: keep the upstream status code with its error message in the client format.
-		if upstreamRejected {
+		switch {
+		case out.Status == call.StatusRequestTimeout || attempt.Status == call.StatusRequestTimeout ||
+			out.Status == call.StatusUpstreamFirstOutputTimeout || attempt.Status == call.StatusUpstreamFirstOutputTimeout:
+			status, code = http.StatusGatewayTimeout, string(protocol.StreamErrorTimeout)
+		case isUpstreamAuthError(attempt.HTTPStatus):
+			// Never leak upstream credential errors (401/403) to gateway clients.
+			status, code = http.StatusBadGateway, "upstream_error"
+			message = "upstream authentication failed"
+		case attempt.RateLimited && attempt.FirstOutputAt == nil:
+			// Pre-commit HTTP 200 SSE rate_limit_error exhaustion converges to 429 + Retry-After.
+			status, code = http.StatusTooManyRequests, "rate_limit_error"
+			retryAfter = retryAfterSeconds(attempt.RetryAfter)
+		case attempt.HTTPStatus >= 300:
+			// Same protocol: the private output already holds the upstream error body verbatim.
+			if request.Protocol == candidate.Upstream.Protocol {
+				return delivery.commit()
+			}
+			// Cross protocol: keep the upstream status code with its error message in the client format.
 			status = attempt.HTTPStatus
+			if status == http.StatusTooManyRequests {
+				retryAfter = retryAfterSeconds(attempt.RetryAfter)
+			}
 		}
 	} else {
 		switch out.Status {
@@ -188,7 +205,6 @@ func finishDelivery(w http.ResponseWriter, delivery *bufferedResponse, c call.Ca
 			status, code = http.StatusServiceUnavailable, string(protocol.StreamErrorShutdown)
 		}
 	}
-	message := out.ErrorMessage
 	if message == "" {
 		message = string(out.Status)
 	}
@@ -199,11 +215,42 @@ func finishDelivery(w http.ResponseWriter, delivery *bufferedResponse, c call.Ca
 		status, code = http.StatusBadRequest, "invalid_request"
 		if result.errorCode == gatewayErrorUpstreamCapacity {
 			status, code = http.StatusTooManyRequests, string(gatewayErrorUpstreamCapacity)
+			if minCooldown, allCooling := minCandidateCooldown(candidates); allCooling {
+				retryAfter = retryAfterSeconds(minCooldown)
+			} else {
+				retryAfter = "1"
+			}
 		}
 	}
 	response := newBufferedResponse(w)
+	if status == http.StatusTooManyRequests {
+		if retryAfter == "" {
+			retryAfter = "1"
+		}
+		response.Header().Set("Retry-After", retryAfter)
+	}
 	protocol.WriteError(response, status, code, message)
 	return response.commit()
+}
+
+func isUpstreamAuthError(status int) bool {
+	return status == http.StatusUnauthorized || status == http.StatusForbidden
+}
+
+func minCandidateCooldown(candidates []route.Candidate) (time.Duration, bool) {
+	if len(candidates) == 0 {
+		return 0, false
+	}
+	var minRem time.Duration
+	for _, c := range candidates {
+		if c.CooldownRemaining <= 0 {
+			return 0, false
+		}
+		if minRem == 0 || c.CooldownRemaining < minRem {
+			minRem = c.CooldownRemaining
+		}
+	}
+	return minRem, true
 }
 
 // dispatchCandidate builds the upstream request and selects passthrough or conversion.
@@ -226,8 +273,8 @@ func (p *Proxy) dispatchCandidate(delivery *bufferedResponse, r *http.Request, c
 			failure = responseFailure
 			observeFrame = responseFailure.ObserveFrame
 		}
-		out := p.forwardSameProtocol(delivery, r, c, candidate, body, observeFrame, observe.NewCitationExtractor())
-		return candidateResult{Outcome: out, failure: failure}
+		out, upstreamErrorDelivered := p.forwardSameProtocolDetailed(delivery, r, c, candidate, body, observeFrame, observe.NewCitationExtractor())
+		return candidateResult{Outcome: out, failure: failure, upstreamErrorDelivered: upstreamErrorDelivered}
 	}
 	var output interface {
 		clientOutput
@@ -282,7 +329,7 @@ func streamFailureCode(out call.Outcome, shutdown bool) protocol.StreamErrorCode
 		return protocol.StreamErrorShutdown
 	}
 	switch out.Status {
-	case call.StatusUpstreamIdleTimeout, call.StatusRequestTimeout:
+	case call.StatusUpstreamIdleTimeout, call.StatusUpstreamFirstOutputTimeout, call.StatusRequestTimeout:
 		return protocol.StreamErrorTimeout
 	case call.StatusUpstreamError:
 		return protocol.StreamErrorUpstream

@@ -137,7 +137,7 @@ HTTP 生命周期由 [server.Lifecycle](../internal/server/lifecycle.go) 持有�
 
 [Chat](../internal/server/chat.go) 与 [Responses](../internal/server/responses.go) 分别提供解析、错误码与调度请求。两者共用 [入口流程](../internal/server/v1.go)，依次限长读取、解析校验、查找候选、开始记账、调度、写入终态并记录 `call` 日志。解析错误的 message 保留字段位置。入口协议、原始字节、IR 与 custom 表组成请求值。[候选调度](../internal/proxy/dispatch.go) 按候选独立构造上游正文，请求值在候选之间保持不变。SSE 按行读取、空行结束一帧并 Flush，Chat 以 `[DONE]` 标记正常结束，Responses 以 response.completed 或 response.incomplete 标记正常结束；EOF 提前出现记为 broken_stream。选定的同协议响应保留上游状态与正文；流式有效内容边界和失败交付见 §4.3。
 
-HTTP Client 整体超时为零；Transport 等响应头上限 60 秒；流读取有独立的 120 秒空闲计时器，收到一行后重置，超时取消上游 context。SSE 单行上限 8 MiB，超过上限（含 scanner 缓冲超限）记为 sse_line_too_large；一帧内各 data 行累计上限 8 MiB，上游一直不发空行分隔时内存有界，超过记为 sse_frame_too_large；流空闲到期记为 upstream_idle_timeout，其余读错误或缺少协议终止帧的 EOF 记为 broken_stream。流在读错误或 EOF 处留下的未以换行结束的尾部按 SSE 规则丢弃，不转发给客户端。入口请求体上限 32 MiB，超过上限返回 413，其他正文读取失败返回 400。两种读取失败都在 JSON 错误体的 message 中保留读取原因。客户端 context 取消会关闭上游请求，最终状态为 client_canceled；代理返回前关闭响应体并停止计时器。
+HTTP Client 整体超时为零；克隆自 `http.DefaultTransport` 的 `*http.Transport` 显式配置连接池参数（`MaxIdleConns=512`、`MaxIdleConnsPerHost=128`、`IdleConnTimeout=90s`）与响应头上限 60 秒；流读取有独立的 120 秒空闲计时器，收到一行后重置，超时取消上游 context。所有读 SSE 的模型尝试（含跨协议下游非流式）额外受 `proxy.first_output_timeout`（默认 45s，范围 `1s..10m`）约束：仅在首个有效 IR/SSE 输出事件（`Event.StartsOutput()`）到达时停表，SSE 注释行（如 `: keep-alive`）或空心跳/纯角色帧不会停表；取消归因严格分层——父 context 专责客户端取消、停机、失租与总截止 `MaxRequestDuration`，子 attempt context 专责 `FirstOutputTimeout`，并与首个有效输出到达加锁同步消除竞态。SSE 单行上限 8 MiB，超过上限（含 scanner 缓冲超限）记为 `sse_line_too_large`；一帧内各 data 行累计上限 8 MiB，上游一直不发空行分隔时内存有界，超过记为 `sse_frame_too_large`；首字超时记为 `upstream_first_output_timeout`，流空闲到期记为 `upstream_idle_timeout`，其余读错误或缺少协议终止帧的 EOF 记为 `broken_stream`。流在读错误或 EOF 处留下的未以换行结束的尾部按 SSE 规则丢弃，不转发给客户端。入口请求体上限 32 MiB，超过上限返回 413，其他正文读取失败返回 400。两种读取失败都在 JSON 错误体的 message 中保留读取原因。客户端 context 取消会关闭上游请求，最终状态为 `client_canceled`；代理返回前关闭响应体并停止计时器。
 
 [call 契约](../internal/call/call.go) 定义 Call、Attempt、Outcome 与内部传输原因 Status，持久化终态由 Attempt.Terminal 统一映射。Outcome 返回终态、可选 usage、可选首包观察时间、结束时间与 attempts；每次 attempt 包含上游、模型、协议、起止时间、HTTP 状态和用量。Attempt.FirstByteAt 由代理首次读到上游响应正文字节时设置，写入 attempts.first_byte_ms。Attempt.FirstOutputAt 与 Outcome.FirstOutputAt 在流式交付首个有效内容，或含有效内容的非流式整包就绪时设置，写入 requests.first_output_ms。角色帧、空内容与纯 usage 帧到达时，首字节可已有值，首个有效内容时间保持为空。跨协议非流式请求通过 IR 收集上游流，整包就绪前断流按输出前失败处理。Attempt.Terminal 使用 FirstOutputAt 判定部分输出失败。usage 缺失保持 nil，流式使用上游提供的 usage 帧；网关对 Chat 上游的 stream:true 设置 stream_options.include_usage:true，保留其他 stream_options 字段，因为兼容上游依赖此选项才在流末报告 usage；usage 帧原样透传。报告用量时 usage_status=reported，否则 unknown。handler 在 DispatchCandidates 前创建请求记录，返回后用独立于客户端取消的 context 持久化 Outcome，代理层保持与账本解耦。身份与记账由入口组装。
 
@@ -214,18 +214,18 @@ Command Code 的 deepseek/deepseek-v4-flash 接受任意名称 custom 工具：e
 
 [Codex 请求录制](../testdata/responses/) 包含初始请求及两轮 function_call/function_call_output/reasoning 历史；请求文本中的本地路径和称呼已匿名化，prompt_cache_key 使用固定占位值。录制中的 function 工具映射，namespace 工具拒绝，gw profile 关闭应用、MCP、多代理和搜索后只发送本地函数工具。profile 配置见 [README](../README.md#codex-接入)。
 
-候选耗尽或停止回退后，同协议非 2xx 沿用上游状态码与原始正文；跨协议非 2xx 由候选循环按客户端协议格式返回，沿用上游状态码，code 为 upstream_error，message 保留上游 error.message；最多读取 64 KiB 错误正文，提取 error.message，缺失时使用 HTTP 状态文本。上游 2xx 后读取失败（断流、空闲超时、行或帧超限）且客户端尚未收到任何字节时，返回 502 `upstream_error`，message 为失败原因；流式输出已开始时客户端保留已收到的部分，并收到 §4.1 定义的错误帧。解析错误通过 ErrUnsupportedFeature 分类，400 message 保留字段位置。网关保存请求与尝试元数据，响应内容由客户端携带历史。
+候选耗尽或停止回退后，上游 `401`/`403` 在提交前于同协议与跨协议路径统一拦截，返回网关生成的 `502 Bad Gateway`（`code=upstream_error`），避免泄露渠道凭证错误；其余同协议非 2xx 沿用上游状态码与原始正文，其中 Chat/Responses/Embedding/Rerank 429 均透传并规范 `Retry-After`（缺失或非正/非法值默认 `1`）；跨协议非 2xx 由候选循环按客户端协议格式返回，沿用上游状态码，code 为 `upstream_error`，message 保留上游 `error.message`（429 同样输出规范 `Retry-After`）；最多读取 64 KiB 错误正文，提取 `error.message`，缺失时使用 HTTP 状态文本。提交前触发整体总截止 `MaxRequestDuration` 或最终候选 `FirstOutputTimeout` 统一返回 `504 Gateway Timeout`（`upstream_timeout`）；提交前检测到 HTTP 200 SSE 流内 `rate_limit_error` 耗尽所有候选时返回网关 `429 Too Many Requests`（`rate_limit_error`）与 `Retry-After`。上游 2xx 后读取失败（断流、空闲超时、行或帧超限）且客户端尚未收到任何字节时，返回 502 `upstream_error`，message 为失败原因；流式输出已开始时客户端保留已收到的部分，若原上游错误 SSE 帧已交付给客户端则不再追加第二个终止错误帧，否则补写 §4.1 定义的错误帧。解析错误通过 ErrUnsupportedFeature 分类，400 message 保留字段位置。网关保存请求与尝试元数据，响应内容由客户端携带历史。
 
 对照：higress `plugins/wasm-go/extensions/ai-proxy/provider/claude_to_openai.go` 为每对协议写一个直接转换器，N 种协议需要 N² 个；IR 方案需要 2N 个编解码器。
 
 ### 4.3 回退规则 [0.3.0；分布式租约 v1.2]
 
-- 能力声明候选列表与可选路由策略（[路由包](../internal/route/route.go)与[冷却跟踪](../internal/route/cooldown.go)）：支持 `ordered`（默认有序主备）与 `weighted`（Nginx 平滑加权轮询 SWRR，亲和命中时回补权重防流量倾斜），并按 429(`Retry-After`) 立即冷却与连续 5xx 指数退避将故障候选降权排到队尾（配置 Redis 时通过 `cool:{upstream}` 跨实例共享，独立 500ms 短超时、strict fail-open）。[候选调度](../internal/proxy/dispatch.go)按规划顺序最多发起三次尝试，共用请求的整体时限。
-- **软前缀缓存亲和（Soft Prompt-Cache Affinity）**：多候选 Chat/Responses 能力在调度前由 [亲和存储](../internal/affinity/affinity.go) 惰性按 `prompt_cache_key > trace_id > ir.Request.AffinityFingerprint()` 解析亲和键（仅在显式键均为空时计算前缀指纹；单机使用有界内存 LRU，配置 Redis 时以共享 `{global}` hash tag 的 `aff:{global}:lru` + `aff:{global}:val` 经 Lua 脚本执行全局硬容量 4096 条 LRU 淘汰与 5 分钟 TTL，独立 500ms 短 socket 超时且严格 fail-open，杜绝在 `noeviction` 下耗尽准入 Redis 内存）。支持 `auto`（默认跨轮软亲和）、`within_turn`（仅在 Agent 工具回环 `IR.InToolLoop()` 内锁上游，新用户轮次按策略重新分流）、`session` 与 `off` 模式；命中且未冷却时将上次成功交付的 `(upstream, model)` 置顶为第一候选，其余候选作为兜底，旁路 `TurnPayload` 记录 `affinity_hit` 与 `in_tool_loop`。
-- [暂存与提交](../internal/proxy/buffer.go) 在候选之间隔离响应头和正文。流式在首个有效内容处提交；非流式在整包就绪后交付。同协议的角色帧、空内容和纯 usage 帧可在首个有效内容前暂存；成功结束时，即使只有元数据也交付响应。
-- [尝试分类](../internal/call/call.go) 统一驱动回退和记账。首个有效内容前的连接失败、响应头超时、429、5xx、提前 EOF、空闲超时、行或帧超限、缺失上游密钥记为 `retryable_error`，候选循环继续。400/401/403/404 等不可重试的上游 HTTP 错误记为 `fatal_error`，直接交付该错误。整体 deadline、客户端取消和停机结束候选遍历。
-- 流式有效内容已提交或非流式整包已就绪后停止回退。中断记为 `broken_after_output`，已提交的流按 §4.1 写客户端协议的错误帧。已报告的 usage 保留，缺失时记 `unknown`。客户端断开会取消上游请求，账本记录 `client_canceled` 与 `canceled`。
-- [进程内槽](../internal/upstreamslots/slots.go) 在每次尝试前按上游 ID 非阻塞获取，尝试结束时释放。容量满时跳过该候选，跳过项无 attempt，也不计入三次上限。全部候选因容量满跳过时，按客户端协议返回 429 `upstream_capacity`，请求记 `rejected`，attempts 为空。有实际尝试时，候选耗尽后交付最后一次尝试的结果。v1.2 以 Redis 共享租约接替进程内槽。
+- 能力声明候选列表与可选路由策略（[路由包](../internal/route/route.go)与[冷却跟踪](../internal/route/cooldown.go)）：支持 `ordered`（默认有序主备）与 `weighted`（Nginx 平滑加权轮询 SWRR，亲和命中时回补权重防流量倾斜）。冷却分级处理：HTTP `429` 与 HTTP 200 SSE 流内 `rate_limit_error` 按 `reason="rate_limit"` 立即冷却（解析 `Retry-After` 并夹紧到 `[base_duration, max_duration]`）；HTTP `401`/`403` 按 `reason="auth_error"` 立即冷却 `max_duration`；HTTP `408` 与空闲超时走 `reason="timeout"` 常规退避，连续 5xx 走 `reason="server_error"` 指数退避；`FirstOutputTimeout` 维护独立于 5xx/transport/timeout 的连续失败计数（单次仅切备不冷却，连续达到 `failure_threshold` 触发 `reason="first_output_timeout"` 冷却，任一成功重置全部连续计数）。配置 Redis 时通过 `cool:{upstream}` 跨实例共享，独立 500ms 短超时、strict fail-open。[候选调度](../internal/proxy/dispatch.go)按规划顺序最多发起三次尝试，共用请求的整体时限。
+- **缓存价值感知软亲和（Soft Prompt-Cache Affinity）**：多候选 Chat/Responses 能力在调度前由 [亲和存储](../internal/affinity/affinity.go) 惰性按 `prompt_cache_key > trace_id > ir.Request.AffinityFingerprint()` 解析亲和键（仅在显式键均为空时计算前缀指纹；单机使用有界内存 LRU，配置 Redis 时以共享 `{global}` hash tag 的 `aff:{global}:lru` + `aff:{global}:val` 经 Lua 脚本执行全局硬容量 4096 条 LRU 淘汰与 5 分钟 TTL，值采用结构化 JSON 存储 `Target{Upstream, Model, CrossTurnEligible, StoodIn}` 并向后兼容旧版 NUL 分隔 `upstream\0model` 条目，避免滚动升级期模型名错位；独立 500ms 短 socket 超时且严格 fail-open，杜绝在 `noeviction` 下耗尽准入 Redis 内存）。支持 `auto`（默认缓存价值感知亲和）、`within_turn`（仅在 Agent 工具回环 `IR.InToolLoop()` 内锁上游，新用户轮次按策略重新分流）、`session`（跨轮无条件粘滞）与 `off` 模式。在 `auto` 模式下：上一响应发出 `EventToolCallStart` 或本次处于 `IR.InToolLoop()` 时始终写入/维持交付节点且工具回环必锁（不受 token 阈值与 `StoodIn` 影响）；普通非工具回环轮次仅在 `PromptTokens >= 1024 || CachedTokens >= 1024` 时标记 `CrossTurnEligible=true`，短普通问答结束后清除旧绑定，读路径在普通轮次忽略 `CrossTurnEligible==false`；`ordered` 策略下非主节点交付标记 `StoodIn=true`，普通轮次命中 `StoodIn==true` 且主节点已过冷却可再试时放弃替补亲和回切主节点（`weighted` 每请求仅推进一次 SWRR，不触发 `StoodIn` 回切）。旁路 `TurnPayload` 记录 `affinity_hit` 与 `in_tool_loop`。
+- [暂存与提交](../internal/proxy/buffer.go) 在候选之间隔离响应头和正文。流式在首个有效内容处提交；非流式（含跨协议非流式收集上游 SSE，在首个有效 IR 事件停 `FirstOutputTimeout` 表但保持提交前可切备）在整包就绪后交付。同协议的角色帧、空内容和纯 usage 帧可在首个有效内容前暂存；成功结束时，即使只有元数据也交付响应。
+- [尝试分类](../internal/call/call.go) 统一驱动回退和记账。首个有效内容前的连接失败、响应头超时、`401`/`403`/`408`/`429`、5xx、HTTP 200 SSE 流内 `rate_limit_error`、提前 EOF、`FirstOutputTimeout`、空闲超时、行或帧超限、缺失上游密钥记为 `retryable_error`，候选循环继续。`400`/`404` 等不可重试的上游 HTTP 错误记为 `fatal_error`，直接交付该错误。整体 deadline（`StatusRequestTimeout`）、客户端取消和停机不可重试并结束候选遍历。
+- 流式有效内容已提交或非流式整包已就绪后停止回退。中断记为 `broken_after_output`；若为同协议流内上游错误帧（含 `rate_limit_error`）且已向客户端交付则不追加第二个终止错误帧（流内 `rate_limit_error` 照常触发立即 `rate_limit` 冷却），其余已提交中断按 §4.1 补写客户端协议的错误帧。已报告的 usage 保留，缺失时记 `unknown`。客户端断开会取消上游请求，账本记录 `client_canceled` 与 `canceled`。
+- [进程内槽](../internal/upstreamslots/slots.go) 在每次尝试前按上游 ID 非阻塞获取，尝试结束时释放。容量满时跳过该候选，跳过项无 attempt，也不计入三次上限。全部候选跳过时返回 429 `upstream_capacity` 并附带 `Retry-After`（默认 `1`；若全部候选均处于冷却中则取最小剩余冷却秒数且不少于 `1`），请求记 `rejected`，attempts 为空。有实际尝试时，候选耗尽后交付最后一次尝试的结果。v1.2 以 Redis 共享租约接替进程内槽。
 - 请求的首个有效内容耗时以请求开始为基准，取最终尝试的观察时间。
 
 ## 5. 身份与权益 [默认身份 v1.0，多租户与委托 v1.1，水位缓存与广播 v1.2]
@@ -475,8 +475,8 @@ ent:{cid}            STRING 权益 JSON（带 version），TTL 10min ± 抖动
 ent:wm:{scope}       STRING 单调版本水位（consumer:{cid} / plan:{pid} / key:{sha256}，保留期 ≥ L2 TTL，防删空后旧读回填）
 key:{sha256}         STRING 鉴权摘要（含 entitlement_epoch）或 none（不存在），TTL 60s（配合 key:neg:lru 容量有界）
 aff:{global}:lru     ZSET   软前缀缓存亲和全局有界 LRU（member=hash(cid,cap,key), score=到期 ms），上限 4096 条
-aff:{global}:val     HASH   软前缀缓存亲和目标（field=member → upstream\0model），与 lru 同 slot 原子淘汰，TTL 5min（fail-open）
-cool:{upstream}      STRING 上游冷却截止时间戳（ms），429/连续 5xx 退避降权跨实例共享（fail-open）
+aff:{global}:val     HASH   软前缀缓存亲和目标（field=member → JSON {u,m,c,s}，兼容旧版 upstream\0model），与 lru 同 slot 原子淘汰，TTL 5min（fail-open）
+cool:{upstream}      STRING 上游冷却截止时间戳（ms），429/流内限流、401/403、408/5xx/首字超时降权跨实例共享（fail-open）
 ```
 
 `{cid}` 是 hash tag：同一消费者的租约、TPM 和钱包落在同一个 slot，准入脚本可以原子操作三者，迁到 Redis Cluster 同样成立。上游租约按另一个 slot 单独获取。钱包 `version` 与权益版本水位独立定义，互不混淆。
@@ -490,7 +490,7 @@ cool:{upstream}      STRING 上游冷却截止时间戳（ms），429/连续 5xx
 - 预留额由 [EstimateReserve](../internal/pricing/pricing.go) 按准入锁定的价格快照计算。Chat/Responses 入口的输入估算由 [IR.EstimateInputTokensWithRaw](../internal/protocol/ir/ir.go) 取语义估算（图片采用固定视觉预算且同消息多段工具结果共享 `call_id` 只计一次）与剔除图片 URL 字节后的原始正文下界之较大值，既避免 base64 图片膨胀误杀准入，又防止 `response_format.json_schema` 等同协议透传字段绕过预留；embedding/rerank 入口沿用请求体字节数 / 3；输出估算取 `max_tokens`（chat/responses 未指定时取 4096，并在 `enforce_balance` 开启时向转发请求注入对应输出上限使预留与实际转发一致；embedding/rerank 输出估算为 0，按次能力取单次价格），总估算超出 53 位安全整数上限时在建账前直接返回 400 `invalid_request`。
 - `need_load` 务实冷加载：Go 侧按 `consumer_id` 走 `singleflight`，在**同一 PG 只读快照（`REPEATABLE READ, READ ONLY`）**中读取钱包 `balance`/`version`、`status='running'` 的预留额，以及 **1.2b 已终态但尚无 `wallet_entries` 扣费流水的应扣额**（`admitting` 行不统一加总），经 [`load_wallet.lua`](../internal/admission/lua/load_wallet.lua) 原子“仅在 `balance` 仍缺失时安装”，不覆盖并发新写入的现存 `p:<rid>`，也不复活已结算项，随后重试准入。
 - TPM 和余额是同一个模式：准入时按估算扣，结束时按实际补差（至多一次）。
-- 拒绝时返回 429（`consumer_concurrency`、`tpm_exceeded`，后者带向上取整秒且不少于 1 秒的 `Retry-After`）或 402（`insufficient_balance`），错误体用 OpenAI 错误格式。
+- 拒绝时返回 429（`consumer_concurrency` 默认 `Retry-After: 1`；`tpm_exceeded` 带向上取整秒且不少于 1 秒的 `Retry-After`）或 402（`insufficient_balance`），错误体用 OpenAI 错误格式。
 - 委托子调用（第 5.3 节）两步准入：先经 [`upstream_acquire.lua`](../internal/admission/lua/upstream_acquire.lua) 取服务租约 `lease:c:{svc:kb}`，再对 `sub` 执行不占并发槽的 `admit.lua`（TPM 与余额预留）；第二步明确失败时立即释放前者；第二步超时（结果未知）时释放服务槽并按同一 `rid` 做幂等清理补偿，随后 fail-closed 返回 503。
 
 ### 8.3 其余脚本
@@ -595,7 +595,7 @@ cool:{upstream}      STRING 上游冷却截止时间戳（ms），429/连续 5xx
 | [`POST /v1/embeddings`](../internal/server/embeddings.go) | [0.4.0] 非流式，复用候选回退与并发槽。账本记录 `kind=embedding`，v1.1 起校验套餐能力并支持双凭据委托回调 |
 | [`POST /v1/rerank`](../internal/server/rerank.go) | [v1.1] 非流式。请求体包含非空 `model`、`query`、非空字符串列表 `documents` 与可选的正整数 `top_n`。网关改写上游 `model`，账本记录 `kind=rerank`。 |
 
-[共用入口流程](../internal/server/v1.go) 定义正文读取、路由和账本错误码。Chat 和 Responses 入口接收 `kind: chat`，embeddings 入口接收 `kind: embedding`，rerank 入口接收 `kind: rerank`。能力种类不匹配返回 400 `capability_kind_mismatch`。身份校验失败返回 401，未授权能力返回 403 `forbidden`，委托验签失败返回 401 `invalid_delegation`。消费者并发超限返回 429 `consumer_concurrency`，上游候选全部因容量满跳过返回 429 `upstream_capacity`。v1.2 准入错误沿用 OpenAI 错误格式：`tpm_exceeded`、`insufficient_balance`、`admission_unavailable`。每个响应带 `X-Request-Id`，请求 ID 也存入 [request context](../internal/requestid/requestid.go)。
+[共用入口流程](../internal/server/v1.go) 定义正文读取、路由和账本错误码。Chat 和 Responses 入口接收 `kind: chat`，embeddings 入口接收 `kind: embedding`，rerank 入口接收 `kind: rerank`。能力种类不匹配返回 400 `capability_kind_mismatch`。身份校验失败返回 401，未授权能力返回 403 `forbidden`，委托验签失败返回 401 `invalid_delegation`。所有网关自建 429（消费者并发超限 `consumer_concurrency`、TPM 限流 `tpm_exceeded`、上游容量满/全冷却 `upstream_capacity` 以及 `/api/kb/*` 并发超限）均返回规范 `Retry-After` 响应头（默认 `1`，TPM 按令牌恢复向上取整秒，全冷却按最小剩余冷却秒数向上取整）。v1.2 准入错误沿用 OpenAI 错误格式：`tpm_exceeded`、`insufficient_balance`、`admission_unavailable`。每个响应带 `X-Request-Id`，请求 ID 也存入 [request context](../internal/requestid/requestid.go)。
 
 流中错误码由 [StreamErrorCode](../internal/protocol/failure.go) 定义：`upstream_stream_broken`、`upstream_timeout`、`upstream_error`、`gateway_shutdown`。
 
@@ -605,7 +605,7 @@ cool:{upstream}      STRING 上游冷却截止时间戳（ms），429/连续 5xx
 
 ### 10.3 知识库管理 [0.4.0；读写授权 v1.1]
 
-文档管理接口（`/api/kb/documents`、`/api/kb/jobs/:id`）见 [HTTP handler](../internal/server/kb.go) 与 [gRPC 客户端](../internal/tools/kb/client.go)，承载多格式文件（Markdown/纯文本/HTML/PDF）上传与目录维护，与 `/mcp` 面向 Agent 的检索工具接口互补。所有接口经消费者并发槽与单跳委托令牌传递到知识库，对列表、切块预览、上传、标签更新、删除与任务查询全部执行项目与读写授权校验，覆写上传不提前修改旧生效版本的标签与软删状态；知识库返回的 `PermissionDenied` 映射为 HTTP `403`，`Unauthenticated` 映射为 HTTP `401`，上传被拒时账本记为 `rejected`。
+文档管理接口（`/api/kb/documents`、`/api/kb/jobs/:id`）见 [HTTP handler](../internal/server/kb.go) 与 [gRPC 客户端](../internal/tools/kb/client.go)，承载多格式文件（Markdown/纯文本/HTML/PDF）上传与目录维护，与 `/mcp` 面向 Agent 的检索工具接口互补。所有接口经消费者并发槽（超限时返回 `429` 并附带 `Retry-After: 1`）与单跳委托令牌传递到知识库，对列表、切块预览、上传、标签更新、删除与任务查询全部执行项目与读写授权校验，覆写上传不提前修改旧生效版本的标签与软删状态；知识库返回的 `PermissionDenied` 映射为 HTTP `403`，`Unauthenticated` 映射为 HTTP `401`，上传被拒时账本记为 `rejected`。
 
 ### 10.4 `/admin`
 

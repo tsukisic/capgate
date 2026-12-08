@@ -25,8 +25,17 @@ import (
 )
 
 const (
-	responseHeaderTimeout = 60 * time.Second
-	streamIdleTimeout     = 120 * time.Second
+	responseHeaderTimeout     = 60 * time.Second
+	streamIdleTimeout         = 120 * time.Second
+	defaultFirstOutputTimeout = 45 * time.Second
+	maxIdleConns              = 512
+	maxIdleConnsPerHost       = 128
+	idleConnTimeout           = 90 * time.Second
+)
+
+var (
+	errFirstOutputTimeout = errors.New("upstream first output timeout")
+	errStreamIdleTimeout  = errors.New("upstream stream idle timeout")
 )
 
 type upstreamSlots interface {
@@ -41,24 +50,42 @@ type UpstreamLeaseSlots interface {
 }
 
 type Proxy struct {
-	slots           upstreamSlots
-	leaseSlots      UpstreamLeaseSlots
-	attemptObserver func(ctx context.Context, capability string, attempt call.Attempt)
-	client          *http.Client
-	idleTimeout     time.Duration
+	slots              upstreamSlots
+	leaseSlots         UpstreamLeaseSlots
+	attemptObserver    func(ctx context.Context, capability string, attempt call.Attempt)
+	client             *http.Client
+	idleTimeout        time.Duration
+	firstOutputTimeout time.Duration
 }
 
 // New configures the HTTP client and the upstream slots used for every attempt.
 func New(slots upstreamSlots) *Proxy {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.ResponseHeaderTimeout = responseHeaderTimeout
+	transport.MaxIdleConns = maxIdleConns
+	transport.MaxIdleConnsPerHost = maxIdleConnsPerHost
+	transport.IdleConnTimeout = idleConnTimeout
 	client := &http.Client{
 		Transport: transport,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
-	return &Proxy{slots: slots, client: client, idleTimeout: streamIdleTimeout}
+	return &Proxy{
+		slots:              slots,
+		client:             client,
+		idleTimeout:        streamIdleTimeout,
+		firstOutputTimeout: defaultFirstOutputTimeout,
+	}
+}
+
+// WithFirstOutputTimeout sets the maximum duration an SSE-reading model attempt
+// may wait for its first substantive output event.
+func (p *Proxy) WithFirstOutputTimeout(d time.Duration) *Proxy {
+	if d > 0 {
+		p.firstOutputTimeout = d
+	}
+	return p
 }
 
 // WithLeaseSlots configures a distributed lease-backed upstream slot limiter.
@@ -84,66 +111,94 @@ func (p *Proxy) acquireUpstream(ctx context.Context, upstream string) (context.C
 
 // forwardSameProtocol copies the upstream status and body and observes usage and timing.
 func (p *Proxy) forwardSameProtocol(w http.ResponseWriter, r *http.Request, c call.Call, candidate route.Candidate, body []byte, observeFrame func(sse.Frame), extractor *observe.CitationExtractor) call.Outcome {
+	out, _ := p.forwardSameProtocolDetailed(w, r, c, candidate, body, observeFrame, extractor)
+	return out
+}
+
+func (p *Proxy) forwardSameProtocolDetailed(w http.ResponseWriter, r *http.Request, c call.Call, candidate route.Candidate, body []byte, observeFrame func(sse.Frame), extractor *observe.CitationExtractor) (call.Outcome, bool) {
 	var message string
-	out := p.attemptUpstream(r, candidate, body, func(resp *http.Response, reader io.Reader, cancel context.CancelFunc, a *call.Attempt) call.Status {
-		writeUpstreamHeaders(w, resp, c.Protocol == protocol.ProtocolEmbedding)
+	var upstreamErrorDelivered bool
+	out := p.attemptUpstream(r, candidate, body, c.Stream, func(resp *http.Response, reader io.Reader, cancel context.CancelCauseFunc, firstOut *firstOutputTimer, a *call.Attempt) call.Status {
+		writeUpstreamHeaders(w, resp)
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 || !c.Stream {
 			return copyBody(w, reader, resp.StatusCode, a, func(data []byte, a *call.Attempt) bool {
 				return observeModelBody(data, a, extractor)
 			})
 		}
-		status, failureMessage := copyStream(w, reader, cancel, a, p.idleTimeout, observeFrame, extractor)
+		status, failureMessage, errorDelivered := copyStream(w, reader, cancel, firstOut, a, p.idleTimeout, observeFrame, extractor)
 		message = failureMessage
+		upstreamErrorDelivered = errorDelivered
 		return status
 	})
 	if message != "" {
 		out.ErrorMessage = message
 	}
 	out.Citations = extractor.Citations()
-	return out
+	return out, upstreamErrorDelivered
 }
 
 // attemptUpstream sends one HTTP request, delivers the response and records the attempt outcome.
-func (p *Proxy) attemptUpstream(r *http.Request, candidate route.Candidate, body []byte, deliver func(*http.Response, io.Reader, context.CancelFunc, *call.Attempt) call.Status) (out call.Outcome) {
+func (p *Proxy) attemptUpstream(
+	r *http.Request,
+	candidate route.Candidate,
+	body []byte,
+	useFirstOutputTimeout bool,
+	deliver func(*http.Response, io.Reader, context.CancelCauseFunc, *firstOutputTimer, *call.Attempt) call.Status,
+) (out call.Outcome) {
+	parentCtx := r.Context()
 	a := call.Attempt{Upstream: candidate.Upstream.ID, Model: candidate.Model, Protocol: candidate.Upstream.Protocol, StartedAt: time.Now(), Status: call.StatusUpstreamError}
-	defer func() { out = finishAttempt(r.Context(), a) }()
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
-	req, status := newUpstreamRequest(ctx, candidate, body)
+	attemptCtx, attemptCancel := context.WithCancelCause(parentCtx)
+	defer attemptCancel(nil)
+	var firstOut *firstOutputTimer
+	if useFirstOutputTimeout && p.firstOutputTimeout > 0 {
+		firstOut = newFirstOutputTimer(p.firstOutputTimeout, attemptCancel)
+		defer firstOut.stop()
+	}
+	defer func() { out = finishAttempt(parentCtx, firstOut, a) }()
+	req, status := newUpstreamRequest(attemptCtx, candidate, body)
 	if status != "" {
 		a.Status = status
 		return
 	}
 	resp, err := p.client.Do(req)
 	if err != nil {
+		if parentCtx.Err() == nil && firstOut.expired() {
+			a.Status = call.StatusUpstreamFirstOutputTimeout
+		}
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
 	a.HTTPStatus = resp.StatusCode
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		firstOut.stop()
+	}
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
 		a.RetryAfter = parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 	}
 	reader := &firstByteReader{Reader: resp.Body, attempt: &a}
-	a.Status = deliver(resp, reader, cancel, &a)
+	a.Status = deliver(resp, reader, attemptCancel, firstOut, &a)
 	return
 }
 
-func finishAttempt(ctx context.Context, a call.Attempt) call.Outcome {
-	cause := context.Cause(ctx)
+func finishAttempt(parentCtx context.Context, firstOut *firstOutputTimer, a call.Attempt) call.Outcome {
+	cause := context.Cause(parentCtx)
 	var errMsg string
-	if errors.Is(cause, call.ErrShutdown) {
+	switch {
+	case errors.Is(cause, call.ErrShutdown):
 		a.Status = call.StatusBrokenStream
-	} else if errors.Is(cause, call.ErrLeaseLost) {
+	case errors.Is(cause, call.ErrLeaseLost):
 		if a.FirstOutputAt != nil {
 			a.Status = call.StatusBrokenStream
 		} else {
 			a.Status = call.StatusUpstreamError
 		}
 		errMsg = call.ErrLeaseLost.Error()
-	} else if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+	case errors.Is(parentCtx.Err(), context.DeadlineExceeded):
 		a.Status = call.StatusRequestTimeout
-	} else if ctx.Err() != nil {
+	case parentCtx.Err() != nil:
 		a.Status = call.StatusClientCanceled
+	case a.Status != call.StatusSucceeded && a.FirstOutputAt == nil && firstOut.expired():
+		a.Status = call.StatusUpstreamFirstOutputTimeout
 	}
 	a.EndedAt = time.Now()
 	return call.Outcome{ErrorMessage: errMsg, Status: a.Status, Usage: a.Usage, FirstOutputAt: a.FirstOutputAt, EndedAt: a.EndedAt, Attempts: []call.Attempt{a}}
@@ -196,10 +251,26 @@ func newUpstreamRequest(ctx context.Context, candidate route.Candidate, body []b
 	return req, ""
 }
 
-func writeUpstreamHeaders(w http.ResponseWriter, resp *http.Response, forwardRetryAfter bool) {
+func normalizedRetryAfterHeader(raw string, now time.Time) string {
+	raw = strings.TrimSpace(raw)
+	if parseRetryAfter(raw, now) > 0 {
+		return raw
+	}
+	return "1"
+}
+
+func retryAfterSeconds(d time.Duration) string {
+	if d <= 0 {
+		return "1"
+	}
+	secs := max(int((d+time.Second-1)/time.Second), 1)
+	return strconv.Itoa(secs)
+}
+
+func writeUpstreamHeaders(w http.ResponseWriter, resp *http.Response) {
 	w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
-	if delay := resp.Header.Get("Retry-After"); forwardRetryAfter && resp.StatusCode == http.StatusTooManyRequests && delay != "" {
-		w.Header().Set("Retry-After", delay)
+	if resp.StatusCode == http.StatusTooManyRequests {
+		w.Header().Set("Retry-After", normalizedRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now()))
 	}
 	w.WriteHeader(resp.StatusCode)
 }
@@ -241,7 +312,7 @@ func observeModelBody(data []byte, a *call.Attempt, extractor *observe.CitationE
 	return !decoder.Failed()
 }
 
-func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelFunc, a *call.Attempt, timeout time.Duration, observeFrame func(sse.Frame), extractor *observe.CitationExtractor) (status call.Status, message string) {
+func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelCauseFunc, firstOut *firstOutputTimer, a *call.Attempt, timeout time.Duration, observeFrame func(sse.Frame), extractor *observe.CitationExtractor) (status call.Status, message string, upstreamErrorDelivered bool) {
 	idle := newIdleTimer(cancel, timeout)
 	defer idle.stop()
 	lines := sse.NewLineReader(reader, idle.reset)
@@ -257,38 +328,49 @@ func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelFu
 		line := bytes.TrimSuffix(bytes.TrimSuffix(rawLine, []byte("\n")), []byte("\r"))
 		frame, complete, err := framer.AddLine(rawLine)
 		if err != nil {
-			return classifyStreamReadFailure(err, idle), message
+			return classifyStreamReadFailure(err, idle, firstOut), message, false
 		}
 		if complete {
+			var firstOutputTimedOut bool
 			// Observation never interrupts forwarding: a frame the observer cannot decode is still sent to the client.
 			_ = decoder.Observe(frame, func(ev ir.Event) {
+				if firstOutputTimedOut {
+					return
+				}
+				if ev.StartsOutput() && !firstOut.markOutput() {
+					firstOutputTimedOut = true
+					return
+				}
 				observeEvent(a, ev)
 				extractor.Observe(ev)
 				if ev.Kind == ir.EventError {
 					message = ev.Text
 				}
 			})
+			if firstOutputTimedOut {
+				return call.StatusUpstreamFirstOutputTimeout, "", false
+			}
 			if observeFrame != nil {
 				observeFrame(frame)
 			}
 		}
 		if a.FirstOutputAt != nil {
 			if err := commitResponse(w); err != nil {
-				return call.StatusClientWriteError, message
+				return call.StatusClientWriteError, message, false
 			}
 		}
 		if _, err := w.Write(rawLine); err != nil {
-			return call.StatusClientWriteError, message
+			return call.StatusClientWriteError, message, false
 		}
 		if len(line) == 0 {
 			if err := http.NewResponseController(w).Flush(); err != nil {
-				return call.StatusClientWriteError, message
+				return call.StatusClientWriteError, message, false
 			}
 			if decoder.Failed() {
-				return call.StatusUpstreamError, message
+				return call.StatusUpstreamError, message, isCommitted(w)
 			}
 			if decoder.Completed() {
-				return call.StatusSucceeded, message
+				return call.StatusSucceeded, message, false
 			}
 		}
 	}
@@ -297,7 +379,73 @@ func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelFu
 	if pending, ok := framer.Pending(); ok && observeFrame != nil {
 		observeFrame(pending)
 	}
-	return classifyStreamReadFailure(readErr, idle), message
+	return classifyStreamReadFailure(readErr, idle, firstOut), message, false
+}
+
+// firstOutputTimer enforces FirstOutputTimeout on a child attempt context and
+// synchronizes expiry against first substantive output arrival to eliminate races.
+type firstOutputTimer struct {
+	mu       sync.Mutex
+	timer    *time.Timer
+	stopped  bool
+	timedOut bool
+}
+
+func newFirstOutputTimer(timeout time.Duration, cancel context.CancelCauseFunc) *firstOutputTimer {
+	t := &firstOutputTimer{}
+	t.timer = time.AfterFunc(timeout, func() {
+		t.mu.Lock()
+		if t.stopped {
+			t.mu.Unlock()
+			return
+		}
+		t.timedOut = true
+		t.mu.Unlock()
+		cancel(errFirstOutputTimeout)
+	})
+	return t
+}
+
+// markOutput records that the first substantive output arrived before timeout.
+// It returns false if the timer already fired so the caller aborts without committing.
+func (t *firstOutputTimer) markOutput() bool {
+	if t == nil {
+		return true
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.timedOut {
+		return false
+	}
+	if !t.stopped {
+		t.stopped = true
+		if t.timer != nil {
+			t.timer.Stop()
+		}
+	}
+	return true
+}
+
+func (t *firstOutputTimer) stop() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.stopped = true
+	timer := t.timer
+	t.mu.Unlock()
+	if timer != nil {
+		timer.Stop()
+	}
+}
+
+func (t *firstOutputTimer) expired() bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.timedOut
 }
 
 // idleTimer serializes expiry and reset so a late reset cannot revive a timed-out stream.
@@ -305,23 +453,28 @@ type idleTimer struct {
 	mu       sync.Mutex
 	timer    *time.Timer
 	timeout  time.Duration
+	stopped  bool
 	timedOut bool
 }
 
-func newIdleTimer(cancel context.CancelFunc, timeout time.Duration) *idleTimer {
+func newIdleTimer(cancel context.CancelCauseFunc, timeout time.Duration) *idleTimer {
 	idle := &idleTimer{timeout: timeout}
 	idle.timer = time.AfterFunc(timeout, func() {
 		idle.mu.Lock()
-		defer idle.mu.Unlock()
+		if idle.stopped {
+			idle.mu.Unlock()
+			return
+		}
 		idle.timedOut = true
-		cancel()
+		idle.mu.Unlock()
+		cancel(errStreamIdleTimeout)
 	})
 	return idle
 }
 func (idle *idleTimer) reset() {
 	idle.mu.Lock()
 	defer idle.mu.Unlock()
-	if !idle.timedOut {
+	if !idle.timedOut && !idle.stopped {
 		idle.timer.Reset(idle.timeout)
 	}
 }
@@ -330,7 +483,15 @@ func (idle *idleTimer) expired() bool {
 	defer idle.mu.Unlock()
 	return idle.timedOut
 }
-func (idle *idleTimer) stop() { idle.timer.Stop() }
+func (idle *idleTimer) stop() {
+	idle.mu.Lock()
+	idle.stopped = true
+	timer := idle.timer
+	idle.mu.Unlock()
+	if timer != nil {
+		timer.Stop()
+	}
+}
 
 func newResponseObserver(proto protocol.Protocol) responseObserver {
 	if proto == protocol.ProtocolResponses {
@@ -345,6 +506,12 @@ func observeEvent(a *call.Attempt, ev ir.Event) {
 			PromptTokens: ev.Usage.InputTokens, CompletionTokens: ev.Usage.OutputTokens, TotalTokens: ev.Usage.TotalTokens,
 			CachedTokens: ev.Usage.CachedTokens, ReasoningTokens: ev.Usage.ReasoningTokens,
 		}
+	}
+	if ev.Kind == ir.EventToolCallStart {
+		a.HasToolCall = true
+	}
+	if ev.IsRateLimitError() {
+		a.RateLimited = true
 	}
 	if ev.StartsOutput() && a.FirstOutputAt == nil {
 		a.FirstOutputAt = new(time.Now())

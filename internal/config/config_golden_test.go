@@ -41,6 +41,7 @@ func defaultExpectedConfig(listen, dbURL string, priv ed25519.PrivateKey) Config
 	want.Lifecycle.AdmittingTimeout = 2 * time.Minute
 	want.Lifecycle.ReadinessWait = 5 * time.Second
 	want.Lifecycle.DrainTimeout = 120 * time.Second
+	want.Proxy = ProxyConfig{}.WithDefaults()
 	want.Redis = RedisConfig{}.WithDefaults()
 	want.Kafka = KafkaConfig{Brokers: []string{}}.WithDefaults()
 	want.Worker = WorkerConfig{HealthListen: ":8081"}.WithDefaults()
@@ -196,6 +197,8 @@ lifecycle:
 		t.Setenv("CAPGATE_LIFECYCLE_MAX_REQUEST_DURATION", "1s")
 		t.Setenv("CAPGATE_LIFECYCLE_SWEEP_INTERVAL", "1s")
 		t.Setenv("CAPGATE_LIFECYCLE_DRAIN_TIMEOUT", "1s")
+		// Proxy override
+		t.Setenv("CAPGATE_PROXY_FIRST_OUTPUT_TIMEOUT", "30s")
 		// Redis overrides
 		t.Setenv("CAPGATE_REDIS_URL", "rediss://redis.prod:6380/2")
 		t.Setenv("CAPGATE_REDIS_DIAL_TIMEOUT", "3s")
@@ -246,6 +249,7 @@ lifecycle:
 		want.Lifecycle.AdmittingTimeout = 45 * time.Second
 		want.Lifecycle.ReadinessWait = 3 * time.Second
 		want.Lifecycle.DrainTimeout = 60 * time.Second
+		want.Proxy = ProxyConfig{FirstOutputTimeout: 30 * time.Second}
 		want.Redis = RedisConfig{
 			URL:                   "rediss://redis.prod:6380/2",
 			DialTimeout:           3 * time.Second,

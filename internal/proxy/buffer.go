@@ -81,6 +81,13 @@ func commitResponse(w http.ResponseWriter) error {
 	return nil
 }
 
+func isCommitted(w http.ResponseWriter) bool {
+	if buffered, ok := w.(*bufferedResponse); ok {
+		return buffered.phase == deliveryCommitted
+	}
+	return true
+}
+
 // candidateOutput commits streaming output when Consume receives effective content.
 type candidateOutput struct {
 	clientOutput

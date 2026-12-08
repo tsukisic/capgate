@@ -20,10 +20,21 @@ const (
 )
 
 type cooldownEntry struct {
-	until     time.Time
-	failures  int
-	checkedAt time.Time
+	until               time.Time
+	failures            int
+	firstOutputFailures int
+	checkedAt           time.Time
 }
+
+type cooldownMode uint8
+
+const (
+	cooldownNone cooldownMode = iota
+	cooldownThreshold
+	cooldownImmediateBackoff
+	cooldownImmediateMax
+	cooldownFirstOutputThreshold
+)
 
 // CooldownTracker tracks per-upstream failure streaks and temporary cooldown
 // windows. When Redis is configured, cooldown windows are shared across gateway
@@ -104,9 +115,10 @@ func (t *CooldownTracker) RecordSuccess(ctx context.Context, upstream string) {
 	}
 	t.mu.Lock()
 	entry := t.entries[upstream]
-	hadState := entry != nil && (entry.failures > 0 || !entry.until.IsZero())
+	hadState := entry != nil && (entry.failures > 0 || entry.firstOutputFailures > 0 || !entry.until.IsZero())
 	if entry != nil {
 		entry.failures = 0
+		entry.firstOutputFailures = 0
 		entry.until = time.Time{}
 		entry.checkedAt = t.now()
 	}
@@ -122,13 +134,14 @@ func (t *CooldownTracker) RecordSuccess(ctx context.Context, upstream string) {
 }
 
 // RecordFailure records an attempt failure and activates cooldown when triggered
-// (immediately on HTTP 429, or once consecutive retryable failures reach threshold).
+// (immediately on HTTP 429 / in-stream rate_limit_error / HTTP 401 / HTTP 403,
+// or once consecutive retryable failures reach threshold).
 func (t *CooldownTracker) RecordFailure(ctx context.Context, upstream string, attempt call.Attempt, cfg config.CooldownConfig) time.Duration {
 	if t == nil || upstream == "" || !cfg.EffectiveEnabled() {
 		return 0
 	}
-	reason, immediate := classifyCooldownFailure(attempt)
-	if reason == "" {
+	reason, mode := classifyCooldownFailure(attempt)
+	if reason == "" || mode == cooldownNone {
 		return 0
 	}
 	cfg = cfg.WithDefaults()
@@ -140,18 +153,29 @@ func (t *CooldownTracker) RecordFailure(ctx context.Context, upstream string, at
 		entry = &cooldownEntry{}
 		t.entries[upstream] = entry
 	}
-	entry.failures++
-	failures := entry.failures
 
 	var dur time.Duration
-	if immediate {
+	switch mode {
+	case cooldownImmediateMax:
+		entry.failures++
+		dur = cfg.MaxDuration
+	case cooldownImmediateBackoff:
+		entry.failures++
 		if attempt.RetryAfter > 0 {
 			dur = clampDuration(attempt.RetryAfter, cfg.BaseDuration, cfg.MaxDuration)
 		} else {
-			dur = backoffDuration(cfg.BaseDuration, cfg.MaxDuration, failures-1)
+			dur = backoffDuration(cfg.BaseDuration, cfg.MaxDuration, entry.failures-1)
 		}
-	} else if failures >= cfg.FailureThreshold {
-		dur = backoffDuration(cfg.BaseDuration, cfg.MaxDuration, failures-cfg.FailureThreshold)
+	case cooldownThreshold:
+		entry.failures++
+		if entry.failures >= cfg.FailureThreshold {
+			dur = backoffDuration(cfg.BaseDuration, cfg.MaxDuration, entry.failures-cfg.FailureThreshold)
+		}
+	case cooldownFirstOutputThreshold:
+		entry.firstOutputFailures++
+		if entry.firstOutputFailures >= cfg.FailureThreshold {
+			dur = backoffDuration(cfg.BaseDuration, cfg.MaxDuration, entry.firstOutputFailures-cfg.FailureThreshold)
+		}
 	}
 
 	if dur > 0 {
@@ -177,29 +201,37 @@ func (t *CooldownTracker) RecordFailure(ctx context.Context, upstream string, at
 	return dur
 }
 
-func classifyCooldownFailure(a call.Attempt) (reason string, immediate bool) {
+func classifyCooldownFailure(a call.Attempt) (reason string, mode cooldownMode) {
 	if a.Status == call.StatusSucceeded || a.Status == call.StatusClientCanceled || a.Status == call.StatusClientWriteError || a.Status == call.StatusRejected {
-		return "", false
+		return "", cooldownNone
 	}
-	if a.HTTPStatus == http.StatusTooManyRequests {
-		return "rate_limit", true
+	if a.HTTPStatus == http.StatusUnauthorized || a.HTTPStatus == http.StatusForbidden {
+		return "auth_error", cooldownImmediateMax
+	}
+	if a.HTTPStatus == http.StatusTooManyRequests || a.RateLimited {
+		return "rate_limit", cooldownImmediateBackoff
+	}
+	if a.HTTPStatus == http.StatusRequestTimeout {
+		return "timeout", cooldownThreshold
 	}
 	if a.HTTPStatus >= 500 {
-		return "server_error", false
+		return "server_error", cooldownThreshold
 	}
 	if a.HTTPStatus >= 400 && a.HTTPStatus < 500 {
-		return "", false
+		return "", cooldownNone
 	}
 	switch a.Status {
+	case call.StatusUpstreamFirstOutputTimeout:
+		return "first_output_timeout", cooldownFirstOutputThreshold
 	case call.StatusUpstreamIdleTimeout:
-		return "timeout", false
+		return "timeout", cooldownThreshold
 	case call.StatusUpstreamError, call.StatusBrokenStream, call.StatusUpstreamKeyMissing:
-		return "transport", false
+		return "transport", cooldownThreshold
 	default:
 		if a.Retryable() {
-			return "transport", false
+			return "transport", cooldownThreshold
 		}
-		return "", false
+		return "", cooldownNone
 	}
 }
 

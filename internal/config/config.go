@@ -148,6 +148,18 @@ func (r RedisConfig) WithDefaults() RedisConfig {
 	return r
 }
 
+type ProxyConfig struct {
+	FirstOutputTimeout time.Duration `mapstructure:"first_output_timeout"`
+}
+
+// WithDefaults fills unset zero-valued ProxyConfig fields with production defaults.
+func (p ProxyConfig) WithDefaults() ProxyConfig {
+	if p.FirstOutputTimeout == 0 {
+		p.FirstOutputTimeout = 45 * time.Second
+	}
+	return p
+}
+
 type Config struct {
 	Lifecycle struct {
 		MaxRequestDuration time.Duration `mapstructure:"max_request_duration"`
@@ -157,6 +169,7 @@ type Config struct {
 		ReadinessWait      time.Duration `mapstructure:"readiness_wait"`
 		DrainTimeout       time.Duration `mapstructure:"drain_timeout"`
 	} `mapstructure:"lifecycle"`
+	Proxy        ProxyConfig  `mapstructure:"proxy"`
 	Redis        RedisConfig  `mapstructure:"redis"`
 	Kafka        KafkaConfig  `mapstructure:"kafka"`
 	Worker       WorkerConfig `mapstructure:"worker"`
@@ -189,6 +202,7 @@ func Load(path string) (Config, error) {
 	var cfg Config
 	v := viper.New()
 	v.SetConfigFile(path)
+	proxyDefaults := ProxyConfig{}.WithDefaults()
 	redisDefaults := RedisConfig{}.WithDefaults()
 	kafkaDefaults := KafkaConfig{}.WithDefaults()
 	workerDefaults := WorkerConfig{}.WithDefaults()
@@ -199,6 +213,7 @@ func Load(path string) (Config, error) {
 		"lifecycle.admitting_timeout":    "2m",
 		"lifecycle.readiness_wait":       "5s",
 		"lifecycle.drain_timeout":        "120s",
+		"proxy.first_output_timeout":     proxyDefaults.FirstOutputTimeout,
 		"redis.dial_timeout":             redisDefaults.DialTimeout,
 		"redis.read_timeout":             redisDefaults.ReadTimeout,
 		"redis.write_timeout":            redisDefaults.WriteTimeout,
@@ -233,6 +248,7 @@ func Load(path string) (Config, error) {
 		"listen", "instance_id", "database.url", "auth.admin_token_env",
 		"auth.delegation.private_key_env", "auth.delegation.key_id", "auth.delegation.old_public_keys_env",
 		"kb.address",
+		"proxy.first_output_timeout",
 		"redis.url", "redis.dial_timeout", "redis.read_timeout", "redis.write_timeout",
 		"redis.lease_ttl", "redis.renew_interval",
 		"redis.entitlement_l1_ttl", "redis.entitlement_l1_size", "redis.entitlement_l2_ttl",
@@ -409,6 +425,9 @@ func (c Config) validate() error {
 		durationRule{"lifecycle.drain_timeout", c.Lifecycle.DrainTimeout, time.Hour, false, "1h"},
 	); err != nil {
 		return err
+	}
+	if c.Proxy.FirstOutputTimeout < time.Second || c.Proxy.FirstOutputTimeout > 10*time.Minute {
+		return fmt.Errorf("proxy.first_output_timeout: must be 1s..10m")
 	}
 	for _, fn := range []func() error{c.validateRedis, c.validateKafka, c.validateWorker} {
 		if err := fn(); err != nil {

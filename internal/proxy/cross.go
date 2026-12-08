@@ -33,7 +33,7 @@ type deliveryError struct{ error }
 func (p *Proxy) forwardCrossProtocol(r *http.Request, candidate route.Candidate, body []byte, source eventReader, stream bool, output clientOutput, extractor *observe.CitationExtractor) call.Outcome {
 	var message string
 	var upstreamFailed bool
-	out := p.attemptUpstream(r, candidate, body, func(resp *http.Response, reader io.Reader, cancel context.CancelFunc, a *call.Attempt) call.Status {
+	out := p.attemptUpstream(r, candidate, body, true, func(resp *http.Response, reader io.Reader, cancel context.CancelCauseFunc, firstOut *firstOutputTimer, a *call.Attempt) call.Status {
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			message = upstreamErrorMessage(reader, resp.StatusCode)
 			return call.StatusUpstreamError
@@ -43,8 +43,14 @@ func (p *Proxy) forwardCrossProtocol(r *http.Request, candidate route.Candidate,
 		lines := sse.NewLineReader(reader, idle.reset)
 		var collectedContent bool
 		consume := func(ev ir.Event) error {
+			if ev.StartsOutput() && !firstOut.markOutput() {
+				return errFirstOutputTimeout
+			}
 			// The collected non-stream response is still delivered answer text.
 			extractor.Observe(ev)
+			if ev.Kind == ir.EventToolCallStart {
+				a.HasToolCall = true
+			}
 			if !stream && ev.StartsOutput() {
 				collectedContent = true
 			} else {
@@ -53,6 +59,9 @@ func (p *Proxy) forwardCrossProtocol(r *http.Request, candidate route.Candidate,
 			if ev.Kind == ir.EventError {
 				upstreamFailed = true
 				message = ev.Text
+				if ev.IsRateLimitError() {
+					a.RateLimited = true
+				}
 				return nil
 			}
 			if err := output.Consume(ev); err != nil {
@@ -61,13 +70,16 @@ func (p *Proxy) forwardCrossProtocol(r *http.Request, candidate route.Candidate,
 			return nil
 		}
 		if err := source.Read(lines, consume); err != nil {
+			if errors.Is(err, errFirstOutputTimeout) {
+				return call.StatusUpstreamFirstOutputTimeout
+			}
 			if _, ok := errors.AsType[deliveryError](err); ok {
 				return call.StatusClientWriteError
 			}
 			if upstreamFailed {
 				return call.StatusUpstreamError
 			}
-			return classifyStreamReadFailure(err, idle)
+			return classifyStreamReadFailure(err, idle, firstOut)
 		}
 		if err := output.Close(); err != nil {
 			return call.StatusClientWriteError
@@ -85,14 +97,16 @@ func (p *Proxy) forwardCrossProtocol(r *http.Request, candidate route.Candidate,
 }
 
 // classifyStreamReadFailure is the single classifier mapping upstream SSE read
-// termination causes (line too long, frame too large, idle timeout, broken stream)
-// to call.Status across both same-protocol and cross-protocol streams.
-func classifyStreamReadFailure(err error, idle *idleTimer) call.Status {
+// termination causes (line too long, frame too large, first-output timeout, idle timeout,
+// broken stream) to call.Status across both same-protocol and cross-protocol streams.
+func classifyStreamReadFailure(err error, idle *idleTimer, firstOut *firstOutputTimer) call.Status {
 	switch {
 	case errors.Is(err, bufio.ErrTooLong):
 		return call.StatusSSELineTooLarge
 	case errors.Is(err, sse.ErrFrameTooLarge):
 		return call.StatusSSEFrameTooLarge
+	case firstOut.expired():
+		return call.StatusUpstreamFirstOutputTimeout
 	case idle.expired():
 		return call.StatusUpstreamIdleTimeout
 	default:

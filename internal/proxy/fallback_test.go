@@ -303,7 +303,7 @@ func TestDeadlineBeforeContentDeliversError(t *testing.T) {
 	writer := httptest.NewRecorder()
 	candidate := fallbackCandidate(up.URL, protocol.ProtocolChat)
 	out := newTestProxy().DispatchCandidates(writer, httptest.NewRequest("POST", "/", nil).WithContext(ctx), call.Call{Protocol: protocol.ProtocolChat, Stream: true}, []route.Candidate{candidate, candidate}, fallbackRequest(t, protocol.ProtocolChat, true))
-	if out.Status != call.StatusRequestTimeout || len(out.Attempts) != 1 || writer.Code != http.StatusBadGateway || !strings.Contains(writer.Body.String(), "request_timeout") {
+	if out.Status != call.StatusRequestTimeout || len(out.Attempts) != 1 || writer.Code != http.StatusGatewayTimeout || !strings.Contains(writer.Body.String(), "request_timeout") {
 		t.Fatalf("%+v %d %s", out, writer.Code, writer.Body.String())
 	}
 }

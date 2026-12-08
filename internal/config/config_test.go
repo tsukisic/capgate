@@ -244,10 +244,49 @@ func TestLoadAPIKeyAuth(t *testing.T) {
 		t.Setenv("CAPGATE_KB_SERVICE_TOKEN", "example-kb-secret")
 		t.Setenv("CAPGATE_DELEGATION_PRIVATE_KEY", privB64)
 		cfg, err := Load(filepath.Join("..", "..", "config.example.yaml"))
-		if err != nil || cfg.Auth.AdminToken != "example-admin-secret" || cfg.Auth.Delegation.KeyID != "k1" {
-			t.Fatalf("example config failed to load: %+v, %v", cfg.Auth, err)
+		if err != nil || cfg.Auth.AdminToken != "example-admin-secret" || cfg.Auth.Delegation.KeyID != "k1" || cfg.Proxy.FirstOutputTimeout != 45*time.Second {
+			t.Fatalf("example config failed to load: %+v proxy=%+v, %v", cfg.Auth, cfg.Proxy, err)
 		}
 	})
+}
+
+func TestProxyFirstOutputTimeoutValidation(t *testing.T) {
+	seedTestAuthEnv(t)
+	const base = "listen: ':8080'\ndatabase:\n  url: postgres://localhost/db\n" + testAuthYAML
+	for _, tc := range []struct {
+		name    string
+		extra   string
+		wantErr string
+		want    time.Duration
+	}{
+		{"default", "", "", 45 * time.Second},
+		{"min bound", "proxy:\n  first_output_timeout: 1s\n", "", time.Second},
+		{"max bound", "proxy:\n  first_output_timeout: 10m\n", "", 10 * time.Minute},
+		{"below min", "proxy:\n  first_output_timeout: 999ms\n", "proxy.first_output_timeout", 0},
+		{"zero", "proxy:\n  first_output_timeout: 0s\n", "proxy.first_output_timeout", 0},
+		{"negative", "proxy:\n  first_output_timeout: -1s\n", "proxy.first_output_timeout", 0},
+		{"above max", "proxy:\n  first_output_timeout: 10m1s\n", "proxy.first_output_timeout", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(file, []byte(base+tc.extra), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := Load(file)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("want %q, got %v", tc.wantErr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Proxy.FirstOutputTimeout != tc.want {
+				t.Fatalf("got %s, want %s", cfg.Proxy.FirstOutputTimeout, tc.want)
+			}
+		})
+	}
 }
 
 func TestLifecycleSweepGraceAndAdmittingTimeout(t *testing.T) {

@@ -311,13 +311,32 @@ type Usage struct {
 }
 
 type Event struct {
-	Kind   EventKind
-	Index  int
-	Text   string
-	CallID string
-	Name   string
-	Stop   StopReason
-	Usage  Usage
+	Kind      EventKind
+	Index     int
+	Text      string
+	ErrorType string
+	ErrorCode string
+	CallID    string
+	Name      string
+	Stop      StopReason
+	Usage     Usage
+}
+
+// IsRateLimitError reports whether an EventError indicates upstream rate limiting.
+func (e Event) IsRateLimitError() bool {
+	if e.Kind != EventError {
+		return false
+	}
+	return isRateLimitErrorToken(e.ErrorType) || isRateLimitErrorToken(e.ErrorCode)
+}
+
+func isRateLimitErrorToken(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "rate_limit_error", "rate_limit_exceeded", "rate_limit", "too_many_requests", "tokens_limit_reached", "requests_limit_reached":
+		return true
+	default:
+		return false
+	}
 }
 
 // StartsOutput reports whether this event exposes effective content to the client.

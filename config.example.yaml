@@ -42,8 +42,10 @@ capabilities:
   - name: chat-default
     kind: chat
     # 可选动态路由策略：ordered（默认主备）| weighted（Nginx 平滑加权轮询 SWRR）
-    # affinity：auto（默认跨轮软亲和）| within_turn（仅 Agent 工具循环内锁上游）| session | off
-    # cooldown：429（解析 Retry-After）立即冷却，连续 5xx 达阈值指数退避降权
+    # affinity：auto（默认缓存价值感知亲和：工具回环必锁、普通跨轮需 prompt/cached >= 1024、ordered 替补主节点恢复后回切）
+    #          | within_turn（仅 Agent 工具循环内锁上游）| session | off
+    # cooldown：429 / HTTP 200 流内 rate_limit_error 立即冷却，401/403 立即按 max_duration 冷却，
+    #          408 / 连续 5xx 退避降权，首字超时独立连续计数达到阈值后冷却
     # routing:
     #   strategy: weighted
     #   affinity: within_turn
@@ -95,6 +97,10 @@ lifecycle:
   admitting_timeout: 2m
   readiness_wait: 5s
   drain_timeout: 120s
+
+# 代理首字超时配置（覆盖所有读 SSE 的模型尝试，范围 1s..10m，可通过 CAPGATE_PROXY_FIRST_OUTPUT_TIMEOUT 覆盖）
+proxy:
+  first_output_timeout: 45s
 
 # Redis 分布式准入、租约续期与两级权益缓存配置（cmd/capgate 生产启动必填，可通过 CAPGATE_REDIS_URL 覆盖）。
 # 生产部署须在 Redis 侧关闭淘汰策略（--maxmemory-policy noeviction）。

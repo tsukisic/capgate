@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -9,14 +10,18 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/tsukisic/capgate/internal/affinity"
 	"github.com/tsukisic/capgate/internal/call"
 	"github.com/tsukisic/capgate/internal/config"
+	"github.com/tsukisic/capgate/internal/consumerslots"
+	"github.com/tsukisic/capgate/internal/entitlement"
 	"github.com/tsukisic/capgate/internal/identity"
 	"github.com/tsukisic/capgate/internal/protocol"
 	"github.com/tsukisic/capgate/internal/protocol/ir"
 	"github.com/tsukisic/capgate/internal/proxy"
 	"github.com/tsukisic/capgate/internal/route"
+	"github.com/tsukisic/capgate/internal/tools/kb"
 	"github.com/tsukisic/capgate/internal/upstreamslots"
 )
 
@@ -204,5 +209,240 @@ func TestCooldownUpdatesImmediatelyWhenAttemptFinishesBeforeFallbackStreamEnds(t
 	outcome := <-done
 	if outcome.Status != call.StatusSucceeded || len(outcome.Attempts) != 2 {
 		t.Fatalf("outcome = %+v, want succeeded after 2 attempts", outcome)
+	}
+}
+
+func TestCacheAwareAutoAffinity(t *testing.T) {
+	ctx := context.Background()
+	principal := identity.Principal{ProjectID: "alpha", ConsumerID: "alice", Kind: identity.KindEndUser}
+	userReq := func(capName string) proxy.Request {
+		return proxy.Request{
+			Protocol: protocol.ProtocolChat,
+			IR: ir.Request{
+				Model:    capName,
+				Messages: []ir.Message{{Role: ir.RoleUser, Parts: []ir.Part{{Kind: ir.PartText, Text: "hello"}}}},
+			},
+		}
+	}
+	toolLoopReq := func(capName string) proxy.Request {
+		return proxy.Request{
+			Protocol: protocol.ProtocolChat,
+			IR: ir.Request{
+				Model: capName,
+				Messages: []ir.Message{
+					{Role: ir.RoleUser, Parts: []ir.Part{{Kind: ir.PartText, Text: "hello"}}},
+					{Role: ir.RoleTool, Parts: []ir.Part{{Kind: ir.PartToolResult, CallID: "c1", Text: "ok"}}},
+				},
+			},
+		}
+	}
+
+	t.Run("ordered_short_cleanup_long_stick_tool_lock_and_stoodin_switchback", func(t *testing.T) {
+		cfg := config.Config{
+			Upstreams: []config.Upstream{
+				{ID: "u1", BaseURL: "https://u1.test/v1", Protocol: protocol.ProtocolChat, MaxConcurrency: 4},
+				{ID: "u2", BaseURL: "https://u2.test/v1", Protocol: protocol.ProtocolChat, MaxConcurrency: 4},
+			},
+			Capabilities: []config.Capability{
+				{
+					Name: "chat-ord",
+					Kind: config.CapabilityChat,
+					Routing: config.RoutingConfig{
+						Strategy: config.RouteOrdered,
+						Affinity: config.AffinityAuto,
+						Cooldown: config.CooldownConfig{
+							BaseDuration:     15 * time.Second,
+							MaxDuration:      time.Minute,
+							FailureThreshold: 2,
+						},
+					},
+					Candidates: []config.Candidate{
+						{Upstream: "u1", Model: "m1"},
+						{Upstream: "u2", Model: "m2"},
+					},
+				},
+			},
+		}
+		rtr := route.New(cfg)
+		affStore := affinity.New(nil, affinity.Config{}, slog.New(slog.DiscardHandler))
+		v1 := NewV1(slog.New(slog.DiscardHandler), rtr, nil, nil).WithAffinity(affStore)
+		capInfo, _ := rtr.Lookup("chat-ord")
+
+		// 1. Seed a stale cross-turn binding, then finish a short ordinary Q&A (<1024 tokens, no tool call):
+		// stale binding must be cleared.
+		affStore.Remember(ctx, principal.ConsumerID, "chat-ord", "trace:t-short", affinity.Target{
+			Upstream: "u2", Model: "m2", CrossTurnEligible: true,
+		})
+		affShort := v1.resolveAffinity(ctx, principal, userReq("chat-ord"), capInfo, "t-short")
+		v1.finishAffinity(ctx, principal, call.Call{Capability: "chat-ord"}, call.Outcome{
+			Status:   call.StatusSucceeded,
+			Usage:    &call.Usage{PromptTokens: 200, CompletionTokens: 20, TotalTokens: 220},
+			Attempts: []call.Attempt{{Upstream: "u1", Model: "m1", Status: call.StatusSucceeded}},
+		}, affShort)
+		if _, ok := affStore.Lookup(ctx, principal.ConsumerID, "chat-ord", "trace:t-short"); ok {
+			t.Fatal("short ordinary turn must clear stale affinity binding")
+		}
+
+		// 2. Short turn emitting EventToolCallStart writes CrossTurnEligible=false, StoodIn=true (on u2):
+		//    - InToolLoop() pins to u2 regardless of token size or StoodIn (even when u1 is healthy!).
+		//    - Ordinary turn ignores CrossTurnEligible==false and routes to primary u1.
+		affToolInit := v1.resolveAffinity(ctx, principal, userReq("chat-ord"), capInfo, "t-tool")
+		v1.finishAffinity(ctx, principal, call.Call{Capability: "chat-ord"}, call.Outcome{
+			Status:   call.StatusSucceeded,
+			Usage:    &call.Usage{PromptTokens: 120, CompletionTokens: 10, TotalTokens: 130},
+			Attempts: []call.Attempt{{Upstream: "u2", Model: "m2", HasToolCall: true, Status: call.StatusSucceeded}},
+		}, affToolInit)
+		stored, ok := affStore.Lookup(ctx, principal.ConsumerID, "chat-ord", "trace:t-tool")
+		if !ok || stored.Upstream != "u2" || stored.CrossTurnEligible || !stored.StoodIn {
+			t.Fatalf("unexpected tool-call binding: %+v ok=%v", stored, ok)
+		}
+		affInLoop := v1.resolveAffinity(ctx, principal, toolLoopReq("chat-ord"), capInfo, "t-tool")
+		if !affInLoop.hasPreferred || affInLoop.candidates[0].Upstream.ID != "u2" {
+			t.Fatalf("tool loop must stay pinned to stand-in u2: %+v", affInLoop)
+		}
+		affOrd := v1.resolveAffinity(ctx, principal, userReq("chat-ord"), capInfo, "t-tool")
+		if affOrd.hasPreferred || affOrd.candidates[0].Upstream.ID != "u1" {
+			t.Fatalf("ordinary turn must ignore CrossTurnEligible==false tool-loop binding: %+v", affOrd)
+		}
+
+		// 3. Long ordinary turn (>=1024 PromptTokens or >=1024 CachedTokens) on stand-in u2 while u1 is cooling:
+		//    - Marks CrossTurnEligible=true, StoodIn=true.
+		//    - While u1 is cooling, ordinary turn stays on u2 (affinity hit).
+		//    - Once u1 recovers (success clears cooldown), ordinary turn drops stand-in and switches back to u1,
+		//      while tool-loop turn still stays pinned on u2!
+		rtr.ObserveAttempt(ctx, "chat-ord", call.Attempt{
+			Upstream: "u1", HTTPStatus: http.StatusTooManyRequests, RetryAfter: 30 * time.Second, Status: call.StatusUpstreamError,
+		})
+		affStandIn := v1.resolveAffinity(ctx, principal, userReq("chat-ord"), capInfo, "t-stood")
+		v1.finishAffinity(ctx, principal, call.Call{Capability: "chat-ord"}, call.Outcome{
+			Status:   call.StatusSucceeded,
+			Usage:    &call.Usage{PromptTokens: 500, CachedTokens: new(int64(1024)), CompletionTokens: 10, TotalTokens: 510},
+			Attempts: []call.Attempt{{Upstream: "u2", Model: "m2", Status: call.StatusSucceeded}},
+		}, affStandIn)
+		storedStandIn, ok := affStore.Lookup(ctx, principal.ConsumerID, "chat-ord", "trace:t-stood")
+		if !ok || !storedStandIn.CrossTurnEligible || !storedStandIn.StoodIn {
+			t.Fatalf("expected CrossTurnEligible=true, StoodIn=true; got %+v ok=%v", storedStandIn, ok)
+		}
+		// Still cooling -> ordinary turn sticks to u2.
+		affStillCooling := v1.resolveAffinity(ctx, principal, userReq("chat-ord"), capInfo, "t-stood")
+		if !affStillCooling.hasPreferred || affStillCooling.candidates[0].Upstream.ID != "u2" {
+			t.Fatalf("while u1 is cooling, ordinary turn should stick to u2: %+v", affStillCooling)
+		}
+		// Primary u1 recovers -> tool-loop stays on u2, ordinary turn switches back to u1.
+		rtr.ObserveAttempt(ctx, "chat-ord", call.Attempt{Upstream: "u1", Status: call.StatusSucceeded})
+		affLoopAfterRecover := v1.resolveAffinity(ctx, principal, toolLoopReq("chat-ord"), capInfo, "t-stood")
+		if !affLoopAfterRecover.hasPreferred || affLoopAfterRecover.candidates[0].Upstream.ID != "u2" {
+			t.Fatalf("tool loop must ignore StoodIn switchback and stay pinned on u2: %+v", affLoopAfterRecover)
+		}
+		affSwitchback := v1.resolveAffinity(ctx, principal, userReq("chat-ord"), capInfo, "t-stood")
+		if affSwitchback.hasPreferred || affSwitchback.candidates[0].Upstream.ID != "u1" {
+			t.Fatalf("ordinary turn must switch back to recovered primary u1: %+v", affSwitchback)
+		}
+	})
+
+	t.Run("weighted_never_sets_stoodin_and_advances_swrr_once_per_request", func(t *testing.T) {
+		cfg := config.Config{
+			Upstreams: []config.Upstream{
+				{ID: "u1", BaseURL: "https://u1.test/v1", Protocol: protocol.ProtocolChat, MaxConcurrency: 4},
+				{ID: "u2", BaseURL: "https://u2.test/v1", Protocol: protocol.ProtocolChat, MaxConcurrency: 4},
+			},
+			Capabilities: []config.Capability{
+				{
+					Name: "chat-w",
+					Kind: config.CapabilityChat,
+					Routing: config.RoutingConfig{
+						Strategy: config.RouteWeighted,
+						Affinity: config.AffinityAuto,
+					},
+					Candidates: []config.Candidate{
+						{Upstream: "u1", Model: "m1", Weight: 3},
+						{Upstream: "u2", Model: "m2", Weight: 1},
+					},
+				},
+			},
+		}
+		rtr := route.New(cfg)
+		affStore := affinity.New(nil, affinity.Config{}, slog.New(slog.DiscardHandler))
+		v1 := NewV1(slog.New(slog.DiscardHandler), rtr, nil, nil).WithAffinity(affStore)
+		capInfo, _ := rtr.Lookup("chat-w")
+
+		// Verify 4 unpinned requests follow exact 3:1 SWRR sequence [u1, u1, u2, u1] (proving Plan advances SWRR once per request).
+		var picks []string
+		for i := range 4 {
+			res := v1.resolveAffinity(ctx, principal, userReq("chat-w"), capInfo, "t-unpinned-"+string(rune('a'+i)))
+			picks = append(picks, res.candidates[0].Upstream.ID)
+		}
+		if got := strings.Join(picks, ","); got != "u1,u1,u2,u1" {
+			t.Fatalf("weighted SWRR sequence = %s, want u1,u1,u2,u1 (single advance per request)", got)
+		}
+
+		// Long turn delivered by u2 under weighted must NOT set StoodIn=true and stays pinned on next ordinary turn.
+		affW := v1.resolveAffinity(ctx, principal, userReq("chat-w"), capInfo, "t-w-long")
+		v1.finishAffinity(ctx, principal, call.Call{Capability: "chat-w"}, call.Outcome{
+			Status:   call.StatusSucceeded,
+			Usage:    &call.Usage{PromptTokens: 2048, CompletionTokens: 50, TotalTokens: 2098},
+			Attempts: []call.Attempt{{Upstream: "u2", Model: "m2", Status: call.StatusSucceeded}},
+		}, affW)
+		stored, ok := affStore.Lookup(ctx, principal.ConsumerID, "chat-w", "trace:t-w-long")
+		if !ok || !stored.CrossTurnEligible || stored.StoodIn {
+			t.Fatalf("weighted binding must have CrossTurnEligible=true, StoodIn=false; got %+v ok=%v", stored, ok)
+		}
+		affW2 := v1.resolveAffinity(ctx, principal, userReq("chat-w"), capInfo, "t-w-long")
+		if !affW2.hasPreferred || affW2.candidates[0].Upstream.ID != "u2" {
+			t.Fatalf("weighted long cross-turn must stay pinned to u2: %+v", affW2)
+		}
+	})
+}
+
+func TestGateway429RetryAfterHeaders(t *testing.T) {
+	slots := consumerslots.New()
+	release, ok := slots.TryAcquire(t.Context(), "c-busy", 1)
+	if !ok {
+		t.Fatal("failed to pre-occupy consumer slot")
+	}
+	defer release()
+
+	attachBusyAccess := func(c *gin.Context) {
+		access := &entitlement.Snapshot{
+			SlotKey:   "c-busy",
+			SlotLimit: 1,
+			Plan:      entitlement.Plan{Capabilities: map[string]json.RawMessage{"chat-cap": json.RawMessage(`{}`)}},
+		}
+		ctx := identity.WithContext(c.Request.Context(), identity.Principal{
+			ProjectID: "alpha", ConsumerID: "c-busy", Kind: identity.KindEndUser,
+		})
+		ctx = entitlement.WithContext(ctx, access)
+		c.Request = c.Request.WithContext(ctx)
+		c.Next()
+	}
+
+	// 1. /v1 consumer_concurrency 429 emits Retry-After: 1.
+	cfg := config.Config{
+		Upstreams:    []config.Upstream{{ID: "u1", BaseURL: "http://127.0.0.1:1", Protocol: protocol.ProtocolChat, MaxConcurrency: 1}},
+		Capabilities: []config.Capability{{Name: "chat-cap", Kind: config.CapabilityChat, Candidates: []config.Candidate{{Upstream: "u1", Model: "m1"}}}},
+	}
+	v1Engine := gin.New()
+	v1Group := v1Engine.Group("/v1", attachBusyAccess)
+	NewV1(slog.New(slog.DiscardHandler), route.New(cfg), proxy.New(upstreamslots.New(cfg.Upstreams)), nil).
+		WithConsumerSlots(slots).
+		Register(v1Group)
+
+	recV1 := httptest.NewRecorder()
+	reqV1 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"chat-cap","messages":[{"role":"user","content":"hi"}]}`))
+	reqV1.Header.Set("Content-Type", "application/json")
+	v1Engine.ServeHTTP(recV1, reqV1)
+	if recV1.Code != http.StatusTooManyRequests || recV1.Header().Get("Retry-After") != "1" || !strings.Contains(recV1.Body.String(), `"code":"consumer_concurrency"`) {
+		t.Fatalf("/v1 consumer_concurrency: code=%d ra=%q body=%s", recV1.Code, recV1.Header().Get("Retry-After"), recV1.Body.String())
+	}
+
+	// 2. /api/kb/* concurrency 429 emits Retry-After: 1.
+	kbEngine := gin.New()
+	kbGroup := kbEngine.Group("/api/kb", attachBusyAccess)
+	registerKB(kbGroup, &kb.Client{}, nil, slog.New(slog.DiscardHandler), nil, slots)
+
+	recKB := httptest.NewRecorder()
+	kbEngine.ServeHTTP(recKB, httptest.NewRequest(http.MethodGet, "/api/kb/documents", nil))
+	if recKB.Code != http.StatusTooManyRequests || recKB.Header().Get("Retry-After") != "1" {
+		t.Fatalf("/api/kb concurrency: code=%d ra=%q body=%s", recKB.Code, recKB.Header().Get("Retry-After"), recKB.Body.String())
 	}
 }
