@@ -20,16 +20,16 @@ type requestWire struct {
 	Model          string          `json:"model"`
 	PromptCacheKey string          `json:"prompt_cache_key"`
 	Instructions   string          `json:"instructions"`
-	Input        json.RawMessage `json:"input"`
-	Previous     json.RawMessage `json:"previous_response_id"`
-	Tools        []tool          `json:"tools"`
-	ToolChoice   json.RawMessage `json:"tool_choice"`
-	MaxTokens    int             `json:"max_output_tokens"`
-	Temperature  *float64        `json:"temperature"`
-	TopP         *float64        `json:"top_p"`
-	Parallel     *bool           `json:"parallel_tool_calls"`
-	Stream       bool            `json:"stream"`
-	Reasoning    struct {
+	Input          json.RawMessage `json:"input"`
+	Previous       json.RawMessage `json:"previous_response_id"`
+	Tools          []tool          `json:"tools"`
+	ToolChoice     json.RawMessage `json:"tool_choice"`
+	MaxTokens      int             `json:"max_output_tokens"`
+	Temperature    *float64        `json:"temperature"`
+	TopP           *float64        `json:"top_p"`
+	Parallel       *bool           `json:"parallel_tool_calls"`
+	Stream         bool            `json:"stream"`
+	Reasoning      struct {
 		Effort ir.ReasoningEffort `json:"effort"`
 	} `json:"reasoning"`
 }

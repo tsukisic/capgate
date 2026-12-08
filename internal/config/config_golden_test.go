@@ -14,21 +14,16 @@ import (
 
 func unsetGWEnv(t *testing.T) {
 	t.Helper()
-	saved := map[string]string{}
 	for _, kv := range os.Environ() {
-		k, v, ok := strings.Cut(kv, "=")
+		k, _, ok := strings.Cut(kv, "=")
 		if ok && strings.HasPrefix(k, "CAPGATE_") {
-			saved[k] = v
+			// Register automatic restoration with testing.T before unsetting.
+			t.Setenv(k, "")
 			if err := os.Unsetenv(k); err != nil {
 				t.Fatal(err)
 			}
 		}
 	}
-	t.Cleanup(func() {
-		for k, v := range saved {
-			_ = os.Setenv(k, v)
-		}
-	})
 }
 
 func defaultExpectedConfig(listen, dbURL string, priv ed25519.PrivateKey) Config {

@@ -140,6 +140,7 @@ func run(log *slog.Logger) error {
 		BaseContext:       lifecycle.BaseContext,
 		Handler:           router,
 		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()

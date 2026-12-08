@@ -71,8 +71,8 @@ func TestSnapshotCopiesRates(t *testing.T) {
 
 func TestEstimateReserve(t *testing.T) {
 	tokenRates := NewSnapshot(Rates{
-		Currency:     "CNY",
-		InputPerMTok: 2_000_000,
+		Currency:      "CNY",
+		InputPerMTok:  2_000_000,
 		OutputPerMTok: 8_000_000,
 	})
 	perCallRates := NewSnapshot(Rates{Currency: "CNY", PerCall: 1000})

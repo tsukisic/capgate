@@ -296,11 +296,12 @@ func capabilitiesFrom(cfg config.Config) Capabilities {
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
 	data, err := json.Marshal(value)
 	if err != nil {
-		panic(err)
+		http.Error(w, "internal encoding error", http.StatusInternalServerError)
+		return
 	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
 	_, _ = w.Write(data)
 }

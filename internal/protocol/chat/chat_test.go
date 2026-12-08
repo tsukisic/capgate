@@ -3,6 +3,7 @@ package chat_test
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -155,7 +156,7 @@ func TestStreamFraming(t *testing.T) {
 	if err != nil || len(r.Parts) != 1 || r.Parts[0].Text != "hello" {
 		t.Fatalf("%+v %v", r, err)
 	}
-	if err = chat.Decode(strings.NewReader("data: {}\n\n"), func(ir.Event) {}); err != io.ErrUnexpectedEOF {
+	if err = chat.Decode(strings.NewReader("data: {}\n\n"), func(ir.Event) {}); !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatal(err)
 	}
 }

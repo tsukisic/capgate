@@ -1,9 +1,10 @@
 package server
 
 import (
+	"net/http"
+
 	"github.com/gin-gonic/gin"
 	"github.com/tsukisic/capgate/internal/admin"
-	"net/http"
 )
 
 func RegisterAdmin(r *gin.RouterGroup, handler *admin.Handler) {

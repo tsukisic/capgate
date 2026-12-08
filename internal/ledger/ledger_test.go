@@ -179,7 +179,7 @@ func TestCancellationBeforeFirstAttemptPersistence(t *testing.T) {
 				t.Fatal(err)
 			}
 			var ctx context.Context
-			if tc.cause == context.DeadlineExceeded {
+			if errors.Is(tc.cause, context.DeadlineExceeded) {
 				deadlineCtx, stop := context.WithDeadline(t.Context(), invocation.StartedAt)
 				defer stop()
 				ctx = deadlineCtx

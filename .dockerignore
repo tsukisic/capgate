@@ -5,3 +5,8 @@ reference
 **/.env.*
 config.yaml
 bin
+kb/.venv
+.ruff_cache
+docs
+testdata
+

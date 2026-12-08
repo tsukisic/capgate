@@ -19,9 +19,9 @@ import (
 )
 
 const (
-	WriteTimeout          = 5 * time.Second
-	sweepBatchSize        = 200
-	sweepAdvisoryLockKey  = int64(0x67775f7377656570) // "gw_sweep"
+	WriteTimeout         = 5 * time.Second
+	sweepBatchSize       = 200
+	sweepAdvisoryLockKey = int64(0x67775f7377656570) // "gw_sweep"
 )
 
 // SettlementEvent carries the finalized usage and charge written inside the
@@ -244,7 +244,7 @@ func (l *Ledger) FinishWithoutAttemptsWithResult(c call.Call, status call.Reques
 }
 
 func (l *Ledger) finish(c call.Call, out call.Outcome, status call.RequestStatus, cost *int64) (FinishResult, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), WriteTimeout)
+	ctx, cancel := pg.DetachedTimeout(context.Background(), WriteTimeout)
 	defer cancel()
 
 	var inputTokens, outputTokens, cachedTokens, reasoningTokens *int64

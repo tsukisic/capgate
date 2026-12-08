@@ -416,7 +416,7 @@ func TestMCPKnowledge(t *testing.T) {
 		if err == nil {
 			body, readErr := io.ReadAll(resp.Body)
 			_ = resp.Body.Close()
-			err = fmt.Errorf("HTTP %d: %s (%v)", resp.StatusCode, body, readErr)
+			err = fmt.Errorf("HTTP %d: %s (%w)", resp.StatusCode, body, readErr)
 		}
 		httpResult <- err
 	}()

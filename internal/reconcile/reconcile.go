@@ -332,7 +332,13 @@ func (r *Reconciler) reconcileConsumerWallet(
 	_, balanceLoaded := fields["balance"]
 	var redisVersion int64
 	if rawVer, ok := fields["version"]; ok {
-		redisVersion, _ = strconv.ParseInt(rawVer, 10, 64)
+		parsed, parseErr := strconv.ParseInt(rawVer, 10, 64)
+		if parseErr != nil {
+			r.log.Warn("reconcile: invalid redis wallet version; forcing balance refresh",
+				"consumer_id", consumerID, "raw_version", rawVer, "error", parseErr)
+		} else {
+			redisVersion = parsed
+		}
 	}
 	needsBalanceRefresh := balanceLoaded && hasPGWallet && pgVersion > redisVersion
 

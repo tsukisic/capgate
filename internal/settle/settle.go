@@ -69,13 +69,13 @@ type Hooks struct {
 
 // Config configures the Settler consumer and DLQ producer.
 type Config struct {
-	Kafka          config.KafkaConfig
-	Group          string
-	BatchSize      int
-	RetryBackoff   time.Duration
-	CommitTimeout  time.Duration
-	DLQProducer    outbox.Producer // optional override for testing
-	Hooks          Hooks
+	Kafka         config.KafkaConfig
+	Group         string
+	BatchSize     int
+	RetryBackoff  time.Duration
+	CommitTimeout time.Duration
+	DLQProducer   outbox.Producer // optional override for testing
+	Hooks         Hooks
 }
 
 func (c Config) withDefaults() Config {

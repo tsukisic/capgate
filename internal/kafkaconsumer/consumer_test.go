@@ -111,9 +111,9 @@ func TestPartitionConsumerPauseResumeAndBoundedPoll(t *testing.T) {
 	}
 
 	c := &PartitionConsumer{
-		client: fc,
-		cfg:    Config{Name: "test", BatchSize: 10, RetryBackoff: 50 * time.Millisecond, CommitTimeout: 100 * time.Millisecond},
-		log:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		client:  fc,
+		cfg:     Config{Name: "test", BatchSize: 10, RetryBackoff: 50 * time.Millisecond, CommitTimeout: 100 * time.Millisecond},
+		log:     slog.New(slog.NewTextHandler(io.Discard, nil)),
 		pending: make(map[topicPartition][]*kgo.Record),
 		process: func(_ context.Context, recs []*kgo.Record) (*kgo.Record, []*kgo.Record, error) {
 			callNum++

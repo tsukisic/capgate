@@ -11,16 +11,16 @@ type upstreamRequest struct {
 	Model          string             `json:"model"`
 	PromptCacheKey string             `json:"prompt_cache_key,omitempty"`
 	Instructions   string             `json:"instructions,omitempty"`
-	Input        []inputItem        `json:"input"`
-	Tools        []tool             `json:"tools,omitempty"`
-	ToolChoice   json.RawMessage    `json:"tool_choice,omitempty"`
-	MaxTokens    int                `json:"max_output_tokens,omitempty"`
-	Temperature  *float64           `json:"temperature,omitempty"`
-	TopP         *float64           `json:"top_p,omitempty"`
-	Parallel     *bool              `json:"parallel_tool_calls,omitempty"`
-	Reasoning    *upstreamReasoning `json:"reasoning,omitempty"`
-	Stream       bool               `json:"stream"`
-	Store        bool               `json:"store"`
+	Input          []inputItem        `json:"input"`
+	Tools          []tool             `json:"tools,omitempty"`
+	ToolChoice     json.RawMessage    `json:"tool_choice,omitempty"`
+	MaxTokens      int                `json:"max_output_tokens,omitempty"`
+	Temperature    *float64           `json:"temperature,omitempty"`
+	TopP           *float64           `json:"top_p,omitempty"`
+	Parallel       *bool              `json:"parallel_tool_calls,omitempty"`
+	Reasoning      *upstreamReasoning `json:"reasoning,omitempty"`
+	Stream         bool               `json:"stream"`
+	Store          bool               `json:"store"`
 }
 
 type upstreamReasoning struct {

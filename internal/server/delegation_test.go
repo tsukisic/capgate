@@ -225,12 +225,12 @@ func TestDelegationCallbacksAndRevocation(t *testing.T) {
 	expiredTok := mint(curSigner, delegation.CapsForSearch(), -time.Second)
 	wrongParentTok, _ := curSigner.Sign(delegation.IssueParams{
 		ConsumerID: "alice", ProjectID: "alpha", RequestID: "missing-parent",
-		ACL: delegation.ACL{Read: delegation.ReadACL{Mode: delegation.ACLDenyAll}, Write: delegation.WriteACL{Mode: delegation.ACLDenyAll}},
+		ACL:  delegation.ACL{Read: delegation.ReadACL{Mode: delegation.ACLDenyAll}, Write: delegation.WriteACL{Mode: delegation.ACLDenyAll}},
 		Caps: delegation.CapsForSearch(), PermVersion: currentVersions(), ExpiresAt: time.Now().Add(time.Minute),
 	})
 	wrongOwnerTok, _ := curSigner.Sign(delegation.IssueParams{
 		ConsumerID: "other", ProjectID: "alpha", RequestID: parentID,
-		ACL: delegation.ACL{Read: delegation.ReadACL{Mode: delegation.ACLDenyAll}, Write: delegation.WriteACL{Mode: delegation.ACLDenyAll}},
+		ACL:  delegation.ACL{Read: delegation.ReadACL{Mode: delegation.ACLDenyAll}, Write: delegation.WriteACL{Mode: delegation.ACLDenyAll}},
 		Caps: delegation.CapsForSearch(), PermVersion: currentVersions(), ExpiresAt: time.Now().Add(time.Minute),
 	})
 	badIssTok := func() string {
@@ -918,9 +918,9 @@ func (f resolverFunc) Resolve(r *http.Request) (identity.Principal, bool) { retu
 func TestTraceparentAndMCPBatchToolCallID(t *testing.T) {
 	// 1. Unit cases for strict W3C traceparent parsing.
 	validCases := map[string]string{
-		"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01":            "4bf92f3577b34da6a3ce929d0e0e4736",
-		" 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00 ":          "4bf92f3577b34da6a3ce929d0e0e4736",
-		"01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-futureext":  "4bf92f3577b34da6a3ce929d0e0e4736",
+		"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01":           "4bf92f3577b34da6a3ce929d0e0e4736",
+		" 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00 ":         "4bf92f3577b34da6a3ce929d0e0e4736",
+		"01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-futureext": "4bf92f3577b34da6a3ce929d0e0e4736",
 	}
 	for raw, want := range validCases {
 		got, ok := parseTraceparent(raw)

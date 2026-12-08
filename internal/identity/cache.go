@@ -350,10 +350,12 @@ func (c *APIKeyCache) ResolveKey(ctx context.Context, rawKey string) (Principal,
 		negTTL := c.negTTL
 		if c.redis != nil {
 			wCtx, wCancel := context.WithTimeout(context.Background(), c.pgFallbackTimeout)
-			_ = scriptNegKeySet.Run(wCtx, c.redis,
+			if err := scriptNegKeySet.Run(wCtx, c.redis,
 				[]string{negKeyLRUKey, KeyCacheKey(hexHash)},
 				hexHash, negTTL.Milliseconds(), c.negMaxEntries,
-			).Err()
+			).Err(); err != nil {
+				c.metrics.IncAPIKeyCache("error")
+			}
 			wCancel()
 		}
 		nowWrite := c.now()

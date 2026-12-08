@@ -3,6 +3,7 @@ package chat
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 
@@ -158,7 +159,7 @@ func Decode(r io.Reader, emit func(ir.Event)) error {
 	var decoder Decoder
 	for {
 		frame, err := reader.Next()
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			return io.ErrUnexpectedEOF
 		}
 		if err != nil {
