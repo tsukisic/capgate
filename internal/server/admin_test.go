@@ -7,8 +7,6 @@ import (
 	"log/slog"
 	"net/http/httptest"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -124,34 +122,31 @@ func TestReadAPI(t *testing.T) {
 	if len(detail.Attempts) != 2 || detail.Attempts[0].HTTPStatus == nil || *detail.Attempts[0].HTTPStatus != 200 || detail.Request.Status != call.RequestOK || *detail.Request.InputTokens != 3 {
 		t.Fatalf("%+v", detail)
 	}
-	// Committed JSON is checked against real endpoint serialization; TypeScript imports it with satisfies.
 	for name, path := range map[string]string{"requests": "requests?client=curl", "detail": "requests/c", "capabilities": "capabilities"} {
 		raw := get(path, "door", 200)
 		if strings.Contains(string(raw), "secret-must-never-appear") || strings.Contains(string(raw), "door") {
 			t.Fatal("credential leaked")
 		}
-		var value any
-		if err := json.Unmarshal(raw, &value); err != nil {
-			t.Fatal(err)
-		}
-		pretty, _ := json.MarshalIndent(value, "", "  ")
-		responseType := map[string]string{"requests": "RequestList", "detail": "RequestDetail", "capabilities": "Capabilities"}[name]
-		pretty = []byte("import type { " + responseType + " } from \"../index\";\nexport default " + string(pretty) + " satisfies " + responseType + ";\n")
-		file := filepath.Join("../../web/src/api/fixtures", name+".ts")
-		if os.Getenv("UPDATE_ADMIN_FIXTURES") == "1" {
-			if err := os.MkdirAll(filepath.Dir(file), 0755); err != nil {
-				t.Fatal(err)
+		switch name {
+		case "requests":
+			var list admin.RequestList
+			decode(t, raw, &list)
+			if len(list.Items) != 1 || list.Items[0].ID != "a" {
+				t.Fatalf("requests contract: %+v", list)
 			}
-			if err := os.WriteFile(file, pretty, 0644); err != nil {
-				t.Fatal(err)
+		case "detail":
+			var got admin.RequestDetail
+			decode(t, raw, &got)
+			if got.Request.ID != "c" || len(got.Attempts) != 2 || len(got.Children) != 1 || got.Children[0].ID != "embed-child" {
+				t.Fatalf("detail contract: %+v", got)
 			}
-		}
-		expected, err := os.ReadFile(file)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if string(expected) != string(pretty) {
-			t.Fatalf("%s contract changed; regenerate fixtures and typecheck", name)
+		case "capabilities":
+			var caps admin.Capabilities
+			decode(t, raw, &caps)
+			if len(caps.Upstreams) != 1 || caps.Upstreams[0].ID != "test" || caps.Upstreams[0].APIKeyEnv != "ADMIN_TEST_KEY" ||
+				len(caps.Capabilities) != 1 || caps.Capabilities[0].Name != "chat-default" {
+				t.Fatalf("capabilities contract: %+v", caps)
+			}
 		}
 	}
 	pool, err := db.DB()

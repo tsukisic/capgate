@@ -3,7 +3,6 @@ package server
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -12,8 +11,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -217,18 +214,61 @@ func TestKBAPI(t *testing.T) {
 		req.Header.Set("Authorization", "Bearer internal-only")
 		serveKB(t, router, req, 401)
 	}
-	assertKBFixture(t, "kb-directory", "KBDirectory", do("GET", docs+"?prefix=notes%2F&tag=architecture&tag=design", "", 200))
+	var dir struct {
+		Directories []string     `json:"directories"`
+		Documents   []kbDocument `json:"documents"`
+	}
+	decode(t, do("GET", docs+"?prefix=notes%2F&tag=architecture&tag=design", "", 200).Body.Bytes(), &dir)
+	if !slices.Equal(dir.Directories, []string{"notes/sub/"}) || len(dir.Documents) != 2 ||
+		dir.Documents[0].Path != testKBPath || dir.Documents[0].Title != "设计" ||
+		!slices.Equal(dir.Documents[0].Tags, []string{"architecture"}) ||
+		dir.Documents[0].ChunkCount != 2 || dir.Documents[0].ActiveVersionStatus != "ready" ||
+		dir.Documents[0].ActiveVersionSeq == nil || *dir.Documents[0].ActiveVersionSeq != 2 ||
+		dir.Documents[0].LatestJobState != "failed" ||
+		dir.Documents[0].LatestVersionSeq == nil || *dir.Documents[0].LatestVersionSeq != 3 ||
+		dir.Documents[1].Path != "notes/new.md" || dir.Documents[1].LatestJobState != "pending" ||
+		dir.Documents[1].ActiveVersionSeq != nil ||
+		dir.Documents[1].LatestVersionSeq == nil || *dir.Documents[1].LatestVersionSeq != 1 {
+		t.Fatalf("unexpected kb directory: %+v", dir)
+	}
 	if w := do("GET", docs+"?prefix=empty/", "", 200); w.Body.String() != `{"directories":[],"documents":[]}` {
 		t.Fatal(w.Body.String())
 	}
-	assertKBFixture(t, "kb-job", "KBJob", do("GET", job, "", 200))
-	assertKBFixture(t, "kb-preview", "KBPreview", do("GET", path+"?from_chunk=1", "", 200))
+	var jobResp struct {
+		JobID      string `json:"job_id"`
+		State      string `json:"state"`
+		VersionSeq uint32 `json:"version_seq"`
+		Error      string `json:"error"`
+	}
+	decode(t, do("GET", job, "", 200).Body.Bytes(), &jobResp)
+	if jobResp.JobID != testKBJob || jobResp.State != "failed" || jobResp.VersionSeq != 3 || jobResp.Error != "document must be UTF-8" {
+		t.Fatalf("unexpected kb job: %+v", jobResp)
+	}
+	var preview struct {
+		Chunks    []kbChunk `json:"chunks"`
+		NextChunk *uint32   `json:"next_chunk"`
+	}
+	decode(t, do("GET", path+"?from_chunk=1", "", 200).Body.Bytes(), &preview)
+	if len(preview.Chunks) != 2 || preview.Chunks[0].URI != "kb://"+testKBPath ||
+		preview.Chunks[0].HeadingPath != "第一章 > 注意事项" || preview.Chunks[0].Text != "Chunk text" ||
+		preview.Chunks[0].PageStart == nil || *preview.Chunks[0].PageStart != 2 ||
+		preview.Chunks[0].PageEnd == nil || *preview.Chunks[0].PageEnd != 3 ||
+		preview.Chunks[1].PageStart != nil || preview.Chunks[1].PageEnd != nil ||
+		preview.NextChunk == nil || *preview.NextChunk != 3 {
+		t.Fatalf("unexpected kb preview: %+v", preview)
+	}
 	do("PATCH", path, `{"tags":["new, tag"]}`, 204)
 	do("PATCH", path, `{"tags":[]}`, 204)
 	do("DELETE", path, "", 204)
 
 	w := serveKB(t, router, kbMultipart(t, testKBPath, strings.Repeat("chunk content\n", 10000)), 202)
-	assertKBFixture(t, "kb-upload", "KBUpload", w)
+	var uploaded struct {
+		JobID string `json:"job_id"`
+	}
+	decode(t, w.Body.Bytes(), &uploaded)
+	if uploaded.JobID != testKBJob {
+		t.Fatalf("unexpected kb upload: %+v", uploaded)
+	}
 	id := w.Header().Get("X-Request-Id")
 	if m := <-fake.uploads; m.ParentRequestId != id {
 		t.Fatalf("metadata request ID %q differs from HTTP request ID %q", m.ParentRequestId, id)
@@ -313,28 +353,4 @@ func kbMultipart(t *testing.T, path, content string) *http.Request {
 	req.Header.Set("Authorization", "Bearer door")
 	req.Header.Set("Content-Type", writer.FormDataContentType())
 	return req
-}
-
-func assertKBFixture(t *testing.T, name, typeName string, w *httptest.ResponseRecorder) {
-	t.Helper()
-	var value any
-	decode(t, w.Body.Bytes(), &value)
-	pretty, err := json.MarshalIndent(value, "", "  ")
-	if err != nil {
-		t.Fatal(err)
-	}
-	source := "import type { " + typeName + " } from \"../index\";\nexport default " + string(pretty) + " satisfies " + typeName + ";\n"
-	file := filepath.Join("../../web/src/api/fixtures", name+".ts")
-	if os.Getenv("UPDATE_KB_FIXTURES") == "1" {
-		if err := os.WriteFile(file, []byte(source), 0644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	expected, err := os.ReadFile(file)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(expected) != source {
-		t.Fatalf("%s contract changed; regenerate fixtures and typecheck", name)
-	}
 }

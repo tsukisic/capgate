@@ -97,12 +97,14 @@ async def test_upload_read_and_list(client, start_workers, gateway, settings):
     assert job.state == DONE, job.error
     assert job.version_seq == 1
     digest = hashlib.sha256(text.encode()).hexdigest()
+    # Multi-tenant delegation binds created_by to the verified token subject ("me"),
+    # ignoring the caller-supplied metadata.consumer_id ("writer").
     assert await version(settings.database_url, job_id) == (
         "ready",
         1,
         "BAAI/bge-m3",
         digest,
-        "writer",
+        "me",
     )
     assert (settings.storage_dir / digest).read_text() == text
     assert list(settings.storage_dir.iterdir()) == [settings.storage_dir / digest]
