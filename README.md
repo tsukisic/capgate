@@ -23,11 +23,11 @@ docker compose -f deploy/docker-compose.yml exec kb python -m kb_service.healthc
 docker compose -f deploy/docker-compose.yml exec postgres psql -U capgate -d capgate -c 'table capgate.projects'
 ```
 
-Compose 等待 ParadeDB（PG 17）、Redis（`--maxmemory-policy noeviction`）与单节点 KRaft Kafka（`apache/kafka:3.9.1`，默认 3 分区）健康，依次执行 `capgate` 与 `kb` 迁移，再启动 `kb`、`worker`（启动自动建 topic、运行 `Relay`/`Settler`/`Rollup`/`Sweep` 并通过 `/app/worker -healthcheck-url=http://127.0.0.1:8081/readyz` 做就绪检查）与单实例网关 `capgate`。数据库保存在 `pgdata` 卷中，知识库原文件目录挂载 `kbdata` 卷。网关经 Compose 网络连接 `kb:50051`，知识库 gRPC 端口只在该网络内监听。容器内默认使用镜像附带的 [config.example.yaml](config.example.yaml)，运行配置可挂载到 `/app/config.yaml`。网关与知识库就绪后，使用 `CAPGATE_ADMIN_TOKEN` 调用 `/admin` 创建项目、套餐、消费者并签发 API Key 与文档授权；支持经 `POST /api/kb/documents` 上传 Markdown、纯文本、HTML 或带文字层的 PDF，或经 MCP `save_knowledge` 写入 Markdown 笔记。
+Compose 等待 ParadeDB（PG 17）、Redis（`--maxmemory-policy noeviction`）与单节点 KRaft Kafka（`apache/kafka:3.9.1`，默认 3 分区）健康，依次执行 `capgate` 与 `kb` 迁移，再启动 `kb`、`worker`（启动自动建 topic、运行 `Relay`/`Settler`/`Rollup`/`Sweep` 并通过 `/app/worker -healthcheck-url=http://127.0.0.1:8081/readyz` 做就绪检查）与单实例网关 `capgate`。数据库保存在 `pgdata` 卷中，知识库原文件目录挂载 `kbdata` 卷，Kafka KRaft 日志（`/var/lib/kafka/data`）挂载 `kafkadata` 卷。网关经 Compose 网络连接 `kb:50051`，知识库 gRPC 端口只在该网络内监听。容器内默认使用镜像附带的 [config.example.yaml](config.example.yaml)，运行配置可挂载到 `/app/config.yaml`。网关与知识库就绪后，使用 `CAPGATE_ADMIN_TOKEN` 调用 `/admin` 创建项目、套餐、消费者并签发 API Key 与文档授权；支持经 `POST /api/kb/documents` 上传 Markdown、纯文本、HTML 或带文字层的 PDF，或经 MCP `save_knowledge` 写入 Markdown 笔记。
 
 ### 双实例分布式运行（Compose 覆盖：capgate-a + capgate-b + Nginx）
 
-需要验证多实例共享准入、水位广播与负载均衡排空时，将 [deploy/docker-compose.distributed.yml](deploy/docker-compose.distributed.yml) 作为覆盖文件叠加在基础 [deploy/docker-compose.yml](deploy/docker-compose.yml) 之上（先按上述步骤准备好 `deploy/.env`）。覆盖文件停用单实例 `capgate` 入口，改为启动 `capgate-a`/`capgate-b`（注入 `CAPGATE_INSTANCE_ID`）与 `nginx`（关闭流式缓冲、通过 `/app/capgate -healthcheck-url=http://127.0.0.1:8080/readyz` 就绪探针摘除），并将 `kb` 回调地址指向 `http://nginx:8080`，复用 `pgdata`/`kbdata` 卷且无宿主端口冲突：
+需要验证多实例共享准入、水位广播与负载均衡排空时，将 [deploy/docker-compose.distributed.yml](deploy/docker-compose.distributed.yml) 作为覆盖文件叠加在基础 [deploy/docker-compose.yml](deploy/docker-compose.yml) 之上（先按上述步骤准备好 `deploy/.env`）。覆盖文件停用单实例 `capgate` 入口，改为启动 `capgate-a`/`capgate-b`（注入 `CAPGATE_INSTANCE_ID`）与 `nginx`（关闭流式缓冲、通过 `/app/capgate -healthcheck-url=http://127.0.0.1:8080/readyz` 就绪探针摘除），并将 `kb` 回调地址指向 `http://nginx:8080`，复用 `pgdata`/`kbdata`/`kafkadata` 卷且无宿主端口冲突：
 
 ```bash
 docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.distributed.yml up --build -d
