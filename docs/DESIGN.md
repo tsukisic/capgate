@@ -130,7 +130,7 @@ HTTP 生命周期由 [server.Lifecycle](../internal/server/lifecycle.go) 持有�
 3. 超过排空上限（默认 120s）后取消剩余请求的 `context`，已输出的请求按断流记为 `broken_after_output`，尚未输出的记为 `upstream_failed`。
 4. 网关等待 handler 完成独立限时记账后关闭 PG、Redis 与权益订阅。请求清扫由 [cmd/worker](../cmd/worker/main.go) 独占运行；worker 暴露轻量健康与指标监听（`worker.health_listen`，默认 `:8081`，提供 `/healthz`、检查 PG/Redis 的 `/readyz` 与 `/metrics`）供 `-healthcheck-url` 探针检查，停机时停止拉取、完成当前 `Relay`/`Settler`/`Rollup`/`Sweep` 批次并按分区连续完成前缀提交 offset 后退出。
 
-[配置示例](../config.example.yaml) 维护生命周期默认值，[配置校验](../internal/config/) 维护允许范围。清扫年龄须留出 `max_request_duration + 落账宽限`，避免与正常结束的写库窗口冲突。Compose 的停机宽限覆盖就绪等待和排空时限；自定义这两个时限时同步调整 [基础 Compose](../deploy/docker-compose.yml) 与 [双实例分布式覆盖](../deploy/docker-compose.distributed.yml) 的宽限。distroless 网关与 worker 容器分别通过 [网关入口](../cmd/capgate/main.go) 与 [Worker 入口](../cmd/worker/main.go) 的 `-healthcheck-url` 探针子模式探测 `/readyz`，配合 [Nginx 配置](../deploy/nginx.conf)（关闭流式缓冲、仅在连接失败时切换实例）完成双实例负载均衡与排空。
+[配置示例](../config.example.yaml) 维护生命周期默认值，[配置校验](../internal/config/) 维护允许范围。清扫年龄须留出 `max_request_duration + 落账宽限`，避免与正常结束的写库窗口冲突。Compose 的停机宽限覆盖就绪等待和排空时限；自定义这两个时限时同步调整 [基础 Compose](../deploy/docker-compose.yml) 与 [双实例分布式覆盖](../deploy/docker-compose.distributed.yml) 的宽限。distroless 网关与 worker 容器分别通过 [网关入口](../cmd/capgate/main.go) 与 [Worker 入口](../cmd/worker/main.go) 的 `-healthcheck-url` 探针子模式探测 `/readyz`（[基础 Compose](../deploy/docker-compose.yml) 将 `worker` 容器内的 `CAPGATE_WORKER_HEALTH_LISTEN` 固定为 `":8081"` 以与探针保持对齐；非 Compose 运行形态仍支持通过配置或环境变量自定义或置空关闭 `worker.health_listen`），配合 [Nginx 配置](../deploy/nginx.conf)（关闭流式缓冲、仅在连接失败时切换实例）完成双实例负载均衡与排空。
 
 ## 4. 协议层 [v1.0]
 
@@ -581,7 +581,7 @@ cool:{upstream}      STRING 上游冷却截止时间戳（ms），429/流内限�
 
 ### 9.6 为什么用 Kafka 与单节点边界
 
-选 Kafka 是为了日志按保留期落盘支持新 consumer group 重放、多 group 独立维护 offset，以及按分区键实现单消费者串行。Go 客户端使用 `github.com/twmb/franz-go`（默认开启幂等 producer）。部署采用单节点 KRaft Kafka，实验与验收证明进程重启与重放不丢不重，**不宣称 broker 主机级高可用**。
+选 Kafka 是为了日志按保留期落盘支持新 consumer group 重放、多 group 独立维护 offset，以及按分区键实现单消费者串行。Go 客户端使用 `github.com/twmb/franz-go`（默认开启幂等 producer）。部署采用单节点 KRaft Kafka，[基础 Compose](../deploy/docker-compose.yml) 将 `KAFKA_LOG_DIRS` 显式指向 `/var/lib/kafka/data` 并绑定命名卷 `kafkadata`（固定 `CLUSTER_ID`），确保常规 `docker compose down` → `up` 重建容器时已发布待消费事件与 offset 不丢失；自动化容器销毁重建验证见 [async_settlement_test.go](../internal/server/async_settlement_test.go)（`TestAsyncSettlementSurvivesKafkaContainerRecreate`）与 [kafkatest.go](../internal/outbox/kafkatest/kafkatest.go)。该单节点拓扑验证进程重启、保留命名卷的容器重建与重放不丢不重，**不宣称 broker 主机级高可用**。
 
 ### 9.7 Kafka 不可用与升级注意
 
@@ -687,7 +687,7 @@ v1.0 的验收见 [MVP.md](MVP.md) 第 2.4 节；压测中仅用本地可控 SSE
 - **网关附加延迟**：同一客户端直连 `cmd/benchstub` 与经网关对比**首个有效文本**延迟（P50/P99），分同协议/跨协议、热连接与并发档位。
 - **稳态准入与崩溃回收**：双实例 `gw-a`/`gw-b` 并发压测在 Redis 稳态下在途不超过上限；`kill -9 gw-a` 后 30s 内租约回收；滚动重启不断流。
 - **同步 vs 异步结算对照（三条时间线）**：因 `Dispatch` 在 `Finish` 前已向客户端交付首包，**不用 HTTP TTFT 衡量钱包行锁**。在相同开放环到达率下，对单热点钱包与分散钱包分别测量三条时间线（客户端完成、`handler/Finish` 完成、结算落库），对齐连接池与事务持久性，公开批大小分布、积压增长与停流排空时间；仅在取得可归属 PG 锁等待证据（如 `wait_event`）时标注“锁等待 P99”。
-- **确定性断点混沌与 Kafka 停机**：覆盖准入后发上游前崩溃、PG 扣费提交后 Redis 修复前崩溃、毒丸跳过与 `missing_wallet` 阻塞原位恢复（自动化确定性故障注入见 [chaos_test.go](../internal/server/chaos_test.go) 与 [settle_test.go](../internal/settle/settle_test.go)）；另基于 [基础 Compose](../deploy/docker-compose.yml) + [双实例分布式覆盖](../deploy/docker-compose.distributed.yml)（含单节点 KRaft `kafka` 与 `worker`）跑 Kafka 停机恢复与双实例滚动重启，验证排空后 3 项 PG 核账不变量与 Redis `pending` 归零。
+- **确定性断点混沌与 Kafka 停机**：覆盖准入后发上游前崩溃、PG 扣费提交后 Redis 修复前崩溃、毒丸跳过与 `missing_wallet` 阻塞原位恢复（自动化确定性故障注入见 [chaos_test.go](../internal/server/chaos_test.go) 与 [settle_test.go](../internal/settle/settle_test.go)）；另基于命名卷持久化覆盖“Outbox 已发布未消费时销毁并重建 Kafka 容器”的结算与日汇总恢复验证（见 [async_settlement_test.go](../internal/server/async_settlement_test.go)），并可基于 [基础 Compose](../deploy/docker-compose.yml) + [双实例分布式覆盖](../deploy/docker-compose.distributed.yml)（含单节点 KRaft `kafka` 与 `worker`）跑 Kafka 停机恢复与双实例滚动重启，验证排空后 3 项 PG 核账不变量与 Redis `pending` 归零。
 - **缓存与撤权**：统计重复无效 Key 的负缓存命中率；验证双实例预热后禁用 Key `<1s` 两端同时拒绝，以及“挂起旧读 v7 撞禁用广播 v8 拒写”确定性测试；在固定路由下补 1 组只改变前缀字段的配对实验观察 `cached_tokens` 变化。
 
 ### 14.2 检索与 Agentic RAG 定量评测 [后续可选]
