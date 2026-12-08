@@ -105,7 +105,6 @@ func TestAsyncSettlementEndToEndWithRelaySettlerRollupAndDLQReplay(t *testing.T)
 			},
 		},
 	}
-	cfg.Auth.Mode = config.AuthAPIKey
 	cfg.Auth.AdminToken = adminToken
 	cfg.Auth.KBServiceToken = serviceToken
 	cfg.Auth.Delegation.KeyID = "k1"

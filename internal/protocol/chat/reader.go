@@ -2,6 +2,7 @@ package chat
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 
@@ -17,7 +18,7 @@ func (EventReader) Read(lines *sse.LineReader, consume func(ir.Event) error) err
 	var decoder Decoder
 	for {
 		frame, err := frames.Next()
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			return fmt.Errorf("chat stream: missing DONE: %w", io.ErrUnexpectedEOF)
 		}
 		if err != nil {

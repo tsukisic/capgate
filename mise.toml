@@ -1,7 +1,8 @@
 [tools]
-go = "1.27.1"
+go = "1.27.4"
 node = "24.21.0"
 "go:github.com/pressly/goose/v3/cmd/goose" = "3.26.0"
+"go:golang.org/x/vuln/cmd/govulncheck" = "1.10.0"
 golangci-lint = "2.15.0"
 python = "3.12.15"
 uv = "0.12.23"
@@ -10,11 +11,33 @@ buf = "1.75.0"
 "go:google.golang.org/grpc/cmd/protoc-gen-go-grpc" = "1.6.0"
 
 [tasks.check]
-description = "检查 Go、知识库、契约与 CI 规则"
+description = "全量检查 Go（含容器集成测试）、知识库、契约与 CI 规则"
 depends = ["go:check", "kb:check", "proto:check", "ci:check"]
 
+[tasks."check:fast"]
+description = "本地快环检查（无需 Docker）：Go 格式、vet、lint、-short 单测与 CI 规则"
+depends = ["go:check:fast", "ci:check"]
+
+[tasks."go:check:fast"]
+description = "无需 Docker 的 Go 秒级快环检查"
+run = [
+    "golangci-lint fmt --diff ./...",
+    "go vet ./...",
+    "golangci-lint run ./...",
+    "go test -short -race -shuffle=on -count=1 ./...",
+]
+
 [tasks."go:check"]
-run = ["go vet ./...", "golangci-lint run", "go test -race ./..."]
+description = "Go 全量门禁（含容器集成测试、依赖完整性与漏洞扫描）"
+run = [
+    "golangci-lint fmt --diff ./...",
+    "go vet ./...",
+    "golangci-lint run ./...",
+    "go test -race -shuffle=on -count=1 ./...",
+    "go mod tidy -diff",
+    "go mod verify",
+    "govulncheck ./...",
+]
 
 [tasks."kb:check"]
 run = ["uv run --project kb --locked ruff check kb", "uv run --project kb --locked pytest kb"]

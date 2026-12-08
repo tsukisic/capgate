@@ -85,7 +85,6 @@ func TestAdminTopUpAndMultiTenantSyncCharging(t *testing.T) {
 			},
 		},
 	}
-	cfg.Auth.Mode = config.AuthAPIKey
 	cfg.Auth.AdminToken = adminToken
 	cfg.Auth.KBServiceToken = serviceToken
 	cfg.Auth.Delegation.KeyID = "k1"
@@ -304,14 +303,4 @@ func TestAdminTopUpAndMultiTenantSyncCharging(t *testing.T) {
 	if err != nil || svcSnap.Balance != 0 || svcSnap.Version != 0 {
 		t.Fatalf("svc:kb wallet should remain zero: %+v, %v", svcSnap, err)
 	}
-
-	// single_user mode does not register /admin/consumers/:id/topup.
-	singleCfg := config.Config{}
-	singleCfg.Auth.StaticToken = "door"
-	singleRouter := New(log, nil)
-	RegisterRoutes(singleRouter, singleCfg, db, nil, ledger.New(db), log)
-	req := httptest.NewRequest("POST", "/admin/consumers/me/topup", strings.NewReader(`{"amount":100}`))
-	req.Header.Set("Authorization", "Bearer door")
-	req.Header.Set("Idempotency-Key", "single-user")
-	serveKB(t, singleRouter, req, 404)
 }

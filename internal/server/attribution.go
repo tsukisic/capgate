@@ -1,20 +1,19 @@
 package server
 
 import (
-	"errors"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
 	"github.com/tsukisic/capgate/internal/delegation"
 	"github.com/tsukisic/capgate/internal/identity"
-	"github.com/tsukisic/capgate/internal/ledger"
 	"github.com/tsukisic/capgate/internal/protocol"
-	"github.com/tsukisic/capgate/internal/requestid"
 )
 
+// attributeCaller enforces that non-service callers never spoof delegation or
+// parent-request headers, and that service callers arrive with a verified
+// single-hop delegation context (set by verifyServiceDelegation).
 func (v *V1) attributeCaller(c *gin.Context) {
-	ctx := c.Request.Context()
-	principal := identity.FromContext(ctx)
+	principal := identity.FromContext(c.Request.Context())
 	if principal.ParentRequestID != nil {
 		return
 	}
@@ -31,28 +30,6 @@ func (v *V1) attributeCaller(c *gin.Context) {
 		}
 		return
 	}
-	if len(parents) != 1 || parents[0] == "" {
-		protocol.WriteError(c.Writer, http.StatusBadRequest, "invalid_parent_request", "X-Parent-Request-Id must contain one parent request ID")
-		c.Abort()
-		return
-	}
-	project, consumer, parentTrace, err := v.accounting.OwnerWithTrace(ctx, parents[0])
-	if err != nil {
-		if errors.Is(err, ledger.ErrNotFound) {
-			protocol.WriteError(c.Writer, http.StatusBadRequest, "invalid_parent_request", "parent request not found")
-		} else {
-			v.log.Error("ledger parent lookup", "request_id", requestid.FromContext(ctx), "error", err)
-			protocol.WriteError(c.Writer, http.StatusServiceUnavailable, "ledger_unavailable", "ledger_unavailable")
-		}
-		c.Abort()
-		return
-	}
-	principal.ProjectID = project
-	principal.ConsumerID = consumer
-	principal.ParentRequestID = &parents[0]
-	ctx = identity.WithContext(ctx, principal)
-	if parentTrace != "" {
-		ctx = withDelegatedTrace(ctx, parentTrace)
-	}
-	c.Request = c.Request.WithContext(ctx)
+	protocol.WriteError(c.Writer, http.StatusUnauthorized, "invalid_delegation", "service callbacks require a valid X-On-Behalf-Of delegation token")
+	c.Abort()
 }

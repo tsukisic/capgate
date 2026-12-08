@@ -426,10 +426,12 @@ func (s *Subscriber) Run(ctx context.Context) {
 					}
 					s.log.Warn("entitlement subscriber apply event failed; retrying",
 						"group", s.group, "event_id", ev.EventID, "action", ev.Action, "epoch", ev.Epoch, "error", err)
+					timer := time.NewTimer(s.cfg.RetryBackoff)
 					select {
 					case <-ctx.Done():
+						timer.Stop()
 						return
-					case <-time.After(s.cfg.RetryBackoff):
+					case <-timer.C:
 					}
 					continue
 				}

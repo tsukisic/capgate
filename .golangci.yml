@@ -1,5 +1,28 @@
 version: "2"
+
+run:
+  tests: true
+
 linters:
   default: standard
   enable:
     - modernize
+    - errorlint
+    - nilerr
+    - bodyclose
+  exclusions:
+    generated: lax
+    paths:
+      - ^reference/
+      - ^kb/
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  exclusions:
+    generated: lax
+    paths:
+      - ^reference/
+      - ^kb/
+

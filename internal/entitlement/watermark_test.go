@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -253,7 +254,7 @@ func TestDeterministicAntiResurrectionSuspendedV7VsBroadcastV8(t *testing.T) {
 	if p, ok := keyCache.ResolveKey(ctx, aliceKey); ok {
 		t.Fatalf("disabled consumer's API key resurrected: %+v", p)
 	}
-	if snap, err := entCache.Load(ctx, alicePrincipalV7); err != sql.ErrNoRows {
+	if snap, err := entCache.Load(ctx, alicePrincipalV7); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("disabled consumer's entitlement resurrected: snap=%+v err=%v", snap, err)
 	}
 
@@ -261,10 +262,10 @@ func TestDeterministicAntiResurrectionSuspendedV7VsBroadcastV8(t *testing.T) {
 	metricsRec := httptest.NewRecorder()
 	m.Handler().ServeHTTP(metricsRec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	metricsBody := metricsRec.Body.String()
-	if !strings.Contains(metricsBody, `gateway_entitlement_watermark_total{result="rejected_stale"} 2`) {
+	if !strings.Contains(metricsBody, `capgate_entitlement_watermark_total{result="rejected_stale"} 2`) {
 		t.Fatalf("expected rejected_stale=2 in /metrics, got:\n%s", metricsBody)
 	}
-	if !strings.Contains(metricsBody, `gateway_entitlement_watermark_total{result="advanced"}`) {
+	if !strings.Contains(metricsBody, `capgate_entitlement_watermark_total{result="advanced"}`) {
 		t.Fatalf("expected advanced counter in /metrics, got:\n%s", metricsBody)
 	}
 
@@ -417,7 +418,7 @@ func TestAdvanceWatermarkMonotonicityAndDelegatedAuthoritativeBypass(t *testing.
 	}
 	// Disable consumer directly in PG without publishing any broadcast -> LoadDelegated MUST fail immediately.
 	db.Exec(`UPDATE capgate.consumers SET disabled_at = now() WHERE id = 'alice'`)
-	if _, _, err := entitlement.LoadDelegated(ctx, db, "alpha", "alice", 1, 1, identity.KBCallerID, []string{"embed-default"}); err != sql.ErrNoRows {
+	if _, _, err := entitlement.LoadDelegated(ctx, db, "alpha", "alice", 1, 1, identity.KBCallerID, []string{"embed-default"}); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("LoadDelegated should immediately reject disabled consumer via PG, got err=%v", err)
 	}
 }

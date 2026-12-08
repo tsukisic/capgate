@@ -20,7 +20,7 @@ func TestFrames(t *testing.T) {
 	if err != nil || second.Event != "" || string(second.Data) != "tail" {
 		t.Fatalf("second: %+v %v", second, err)
 	}
-	if _, err = reader.Next(); err != io.EOF {
+	if _, err = reader.Next(); !errors.Is(err, io.EOF) {
 		t.Fatal(err)
 	}
 }

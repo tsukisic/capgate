@@ -5,16 +5,15 @@ listen: ":8080"
 database:
   url: postgres://capgate:capgate@127.0.0.1:5432/capgate?sslmode=disable
 auth:
-  mode: single_user
-  # api_key 模式下，填写保存管理员凭证的环境变量名。
-  # admin_token_env: CAPGATE_ADMIN_TOKEN
-  # api_key 模式下，配置单跳 EdDSA 委托密钥（私钥 env、当前 kid 与可选轮换期旧公钥 JSON 映射 env）。
-  # delegation:
-  #   private_key_env: CAPGATE_DELEGATION_PRIVATE_KEY
-  #   key_id: k1
-  #   old_public_keys_env: CAPGATE_DELEGATION_OLD_PUBLIC_KEYS
-  static_token: ""
+  # 管理员凭证环境变量名（用于 /admin 多租户管理接口）。
+  admin_token_env: CAPGATE_ADMIN_TOKEN
+  # 网关与知识库服务之间的内部服务令牌环境变量名。
   kb_service_token_env: CAPGATE_KB_SERVICE_TOKEN
+  # 单跳 EdDSA 委托密钥（私钥 env、当前 kid 与可选轮换期旧公钥 JSON 映射 env）。
+  delegation:
+    private_key_env: CAPGATE_DELEGATION_PRIVATE_KEY
+    key_id: k1
+    # old_public_keys_env: CAPGATE_DELEGATION_OLD_PUBLIC_KEYS
 kb:
   # Compose 通过 CAPGATE_KB_ADDRESS 覆盖地址。
   address: "127.0.0.1:50051"
@@ -42,6 +41,16 @@ upstreams:
 capabilities:
   - name: chat-default
     kind: chat
+    # 可选动态路由策略：ordered（默认主备）| weighted（Nginx 平滑加权轮询 SWRR）
+    # affinity：auto（默认跨轮软亲和）| within_turn（仅 Agent 工具循环内锁上游）| session | off
+    # cooldown：429（解析 Retry-After）立即冷却，连续 5xx 达阈值指数退避降权
+    # routing:
+    #   strategy: weighted
+    #   affinity: within_turn
+    #   cooldown:
+    #     base_duration: 15s
+    #     max_duration: 5m
+    #     failure_threshold: 2
     # 可选微单位计费（1 货币主单位 = 1,000,000 微单位）；未配置时不计费。
     # price:
     #   currency: CNY
@@ -51,8 +60,10 @@ capabilities:
     candidates:
       - upstream: commandcode
         model: deepseek/deepseek-v4-flash
+        weight: 3
       - upstream: commandcode-responses
         model: deepseek/deepseek-v4-flash
+        weight: 1
 
   - name: responses-default
     kind: chat

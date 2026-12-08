@@ -26,7 +26,6 @@ from .embeddings import EmbeddingError, Embeddings, QueryTooLarge
 from .parsers import ParseError, source_type
 from .rerank import DEGRADE_DISABLED, DEGRADE_UNCONFIGURED, Rerank, RerankError
 from .retrieval import (
-    OverlapUnavailable,
     grep,
     load,
     recall,
@@ -98,10 +97,6 @@ async def retrieval_deadline(context):
     except (TimeoutError, psycopg.errors.QueryCanceled):
         await context.abort(
             grpc.StatusCode.DEADLINE_EXCEEDED, "knowledge retrieval deadline exceeded"
-        )
-    except OverlapUnavailable:
-        await context.abort(
-            grpc.StatusCode.UNAVAILABLE, "knowledge chunk offsets need recovery"
         )
     except psycopg.errors.InvalidRegularExpression:
         await context.abort(
@@ -298,14 +293,7 @@ class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
         tags = await validate_tags(metadata.tags, context)
         parent_id = metadata.parent_request_id
         await validate_parent_id(parent_id, context)
-        if auth.is_delegated:
-            consumer_id = auth.consumer_id
-        else:
-            consumer_id = (
-                metadata.consumer_id
-                if metadata.HasField("consumer_id")
-                else auth.consumer_id
-            )
+        consumer_id = auth.consumer_id
         if not consumer_id.strip() or "\0" in consumer_id:
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "invalid consumer ID")
         if not can_write_path(auth.acl.write, metadata.path):

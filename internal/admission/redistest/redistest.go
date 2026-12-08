@@ -24,6 +24,9 @@ func Start(t *testing.T) (*redis.Client, string) {
 // stop function so fault-injection tests can terminate Redis mid-test.
 func StartControllable(t *testing.T) (*redis.Client, string, func()) {
 	t.Helper()
+	if testing.Short() {
+		t.Skip("skipping Redis container integration test in -short mode")
+	}
 	ctx := context.Background()
 	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
 		Image:        "redis:7.4-alpine",

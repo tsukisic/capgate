@@ -24,6 +24,7 @@ type Metrics struct {
 	leaseRenewTotal           *prometheus.CounterVec
 	walletColdLoadTotal       *prometheus.CounterVec
 	upstreamAttemptsTotal     *prometheus.CounterVec
+	upstreamCooldownTotal     *prometheus.CounterVec
 	firstOutputDuration       *prometheus.HistogramVec
 	kbSearchTotal             *prometheus.CounterVec
 }
@@ -33,49 +34,53 @@ func New() *Metrics {
 	m := &Metrics{
 		registry: reg,
 		requestsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "gateway_requests_total",
+			Name: "capgate_requests_total",
 			Help: "Total HTTP requests served by the gateway.",
 		}, []string{"method", "route", "status"}),
 		requestDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
-			Name:    "gateway_request_duration_seconds",
+			Name:    "capgate_request_duration_seconds",
 			Help:    "HTTP request duration in seconds.",
 			Buckets: prometheus.DefBuckets,
 		}, []string{"method", "route"}),
 		admissionTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "gateway_admission_total",
+			Name: "capgate_admission_total",
 			Help: "Admission outcomes across consumer, delegated, and upstream checks.",
 		}, []string{"result"}),
 		entitlementCacheTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "gateway_entitlement_cache_total",
+			Name: "capgate_entitlement_cache_total",
 			Help: "Entitlement lookup results by cache tier.",
 		}, []string{"tier", "result"}),
 		entitlementWatermarkTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "gateway_entitlement_watermark_total",
+			Name: "capgate_entitlement_watermark_total",
 			Help: "Entitlement monotonic watermark advancement and stale-writeback rejection outcomes.",
 		}, []string{"result"}),
 		apiKeyCacheTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "gateway_apikey_cache_total",
+			Name: "capgate_apikey_cache_total",
 			Help: "API key cache lookup results.",
 		}, []string{"result"}),
 		leaseRenewTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "gateway_lease_renew_total",
+			Name: "capgate_lease_renew_total",
 			Help: "Redis lease renewal outcomes by lease scope.",
 		}, []string{"scope", "result"}),
 		walletColdLoadTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "gateway_wallet_cold_load_total",
+			Name: "capgate_wallet_cold_load_total",
 			Help: "Redis wallet cold-load outcomes.",
 		}, []string{"result"}),
 		upstreamAttemptsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "gateway_upstream_attempts_total",
+			Name: "capgate_upstream_attempts_total",
 			Help: "Upstream candidate attempts by upstream ID and terminal outcome.",
 		}, []string{"upstream", "outcome"}),
+		upstreamCooldownTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "capgate_upstream_cooldown_total",
+			Help: "Upstream cooldown activations by upstream ID and bounded reason.",
+		}, []string{"upstream", "reason"}),
 		firstOutputDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
-			Name:    "gateway_first_output_seconds",
+			Name:    "capgate_first_output_seconds",
 			Help:    "Time from request start to first effective output by capability.",
 			Buckets: []float64{0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30},
 		}, []string{"capability"}),
 		kbSearchTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "gateway_kb_search_total",
+			Name: "capgate_kb_search_total",
 			Help: "Knowledge search calls by rerank status and degrade reason.",
 		}, []string{"reranked", "degrade_reason"}),
 	}
@@ -89,6 +94,7 @@ func New() *Metrics {
 		m.leaseRenewTotal,
 		m.walletColdLoadTotal,
 		m.upstreamAttemptsTotal,
+		m.upstreamCooldownTotal,
 		m.firstOutputDuration,
 		m.kbSearchTotal,
 	)
@@ -158,6 +164,18 @@ func (m *Metrics) IncUpstreamAttempt(upstream, outcome string) {
 		return
 	}
 	m.upstreamAttemptsTotal.WithLabelValues(upstream, outcome).Inc()
+}
+
+func (m *Metrics) IncUpstreamCooldown(upstream, reason string) {
+	if m == nil {
+		return
+	}
+	switch reason {
+	case "rate_limit", "server_error", "timeout", "transport":
+	default:
+		reason = "other"
+	}
+	m.upstreamCooldownTotal.WithLabelValues(upstream, reason).Inc()
 }
 
 func (m *Metrics) ObserveFirstOutput(capability string, d time.Duration) {

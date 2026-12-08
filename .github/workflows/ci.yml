@@ -5,13 +5,16 @@ on:
     branches: [main]
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   scope:
     name: Change scope
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     outputs:
       go: ${{ steps.scope.outputs.go }}
-      web: ${{ steps.scope.outputs.web }}
       kb: ${{ steps.scope.outputs.kb }}
       proto: ${{ steps.scope.outputs.proto }}
       migrations: ${{ steps.scope.outputs.migrations }}
@@ -36,6 +39,9 @@ jobs:
     needs: scope
     if: needs.scope.outputs.go == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      GOFLAGS: -mod=readonly
     steps:
       - uses: actions/checkout@v4.2.2
       - uses: jdx/mise-action@v2.4.0
@@ -45,6 +51,7 @@ jobs:
     needs: scope
     if: needs.scope.outputs.kb == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4.2.2
       - uses: jdx/mise-action@v2.4.0
@@ -54,33 +61,17 @@ jobs:
     needs: scope
     if: needs.scope.outputs.proto == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4.2.2
       - uses: jdx/mise-action@v2.4.0
       - run: mise run proto:check
-  web:
-    name: Frontend checks
-    needs: scope
-    if: needs.scope.outputs.web == 'true'
-    runs-on: ubuntu-24.04
-    defaults:
-      run:
-        working-directory: web
-    steps:
-      - uses: actions/checkout@v4.2.2
-      - uses: actions/setup-node@v4.4.0
-        with:
-          node-version: '24.21.0'
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-      - run: npm ci
-      - run: npm run typecheck
-      - run: npm run build
   migrations:
     name: Migration append-only
     needs: scope
     if: needs.scope.outputs.migrations == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4.2.2
         with:
@@ -98,6 +89,7 @@ jobs:
     needs: scope
     if: needs.scope.outputs.secrets == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4.2.2
         with:
@@ -116,8 +108,9 @@ jobs:
   acceptance:
     name: CI acceptance
     if: always()
-    needs: [scope, go, web, kb, proto, migrations, secrets]
+    needs: [scope, go, kb, proto, migrations, secrets]
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4.2.2
       - uses: actions/setup-node@v4.4.0

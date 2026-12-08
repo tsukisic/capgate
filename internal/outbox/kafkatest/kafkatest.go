@@ -100,6 +100,9 @@ func StartControllable(t *testing.T) ([]string, func()) {
 // StopBroker / StartBroker controls for outage recovery tests.
 func StartRestartable(t *testing.T) *Restartable {
 	t.Helper()
+	if testing.Short() {
+		t.Skip("skipping Kafka container integration test in -short mode")
+	}
 	ctx := context.Background()
 
 	supervisor := strings.Join([]string{
@@ -129,19 +132,19 @@ func StartRestartable(t *testing.T) *Restartable {
 		Entrypoint:   []string{"sh"},
 		Cmd:          []string{"-c", supervisor},
 		Env: map[string]string{
-			"KAFKA_NODE_ID":                                "1",
-			"KAFKA_PROCESS_ROLES":                          "broker,controller",
-			"KAFKA_CONTROLLER_QUORUM_VOTERS":               "1@localhost:9093",
-			"KAFKA_CONTROLLER_LISTENER_NAMES":              "CONTROLLER",
-			"KAFKA_LISTENERS":                              "PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093",
-			"KAFKA_LISTENER_SECURITY_PROTOCOL_MAP":         "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT",
-			"KAFKA_INTER_BROKER_LISTENER_NAME":             "PLAINTEXT",
-			"KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR":       "1",
+			"KAFKA_NODE_ID":                                  "1",
+			"KAFKA_PROCESS_ROLES":                            "broker,controller",
+			"KAFKA_CONTROLLER_QUORUM_VOTERS":                 "1@localhost:9093",
+			"KAFKA_CONTROLLER_LISTENER_NAMES":                "CONTROLLER",
+			"KAFKA_LISTENERS":                                "PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093",
+			"KAFKA_LISTENER_SECURITY_PROTOCOL_MAP":           "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT",
+			"KAFKA_INTER_BROKER_LISTENER_NAME":               "PLAINTEXT",
+			"KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR":         "1",
 			"KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR": "1",
-			"KAFKA_TRANSACTION_STATE_LOG_MIN_ISR":          "1",
-			"KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS":       "0",
-			"KAFKA_AUTO_CREATE_TOPICS_ENABLE":              "false",
-			"CLUSTER_ID":                                   "MkU3OEVBNTcwNTJENDM2Qk",
+			"KAFKA_TRANSACTION_STATE_LOG_MIN_ISR":            "1",
+			"KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS":         "0",
+			"KAFKA_AUTO_CREATE_TOPICS_ENABLE":                "false",
+			"CLUSTER_ID":                                     "MkU3OEVBNTcwNTJENDM2Qk",
 		},
 		LifecycleHooks: []testcontainers.ContainerLifecycleHooks{{
 			PostStarts: []testcontainers.ContainerHook{

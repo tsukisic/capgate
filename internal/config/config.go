@@ -24,10 +24,16 @@ import (
 const DevelopmentKBServiceToken = "local-kb-development"
 
 const (
-	AuthSingleUser  = "single_user"
-	AuthAPIKey      = "api_key"
 	SettlementSync  = "sync"
 	SettlementAsync = "async"
+
+	RouteOrdered  = "ordered"
+	RouteWeighted = "weighted"
+
+	AffinityAuto       = "auto"
+	AffinitySession    = "session"
+	AffinityWithinTurn = "within_turn"
+	AffinityOff        = "off"
 )
 
 type SettlementConfig struct {
@@ -186,10 +192,8 @@ type Config struct {
 		URL string `mapstructure:"url"`
 	} `mapstructure:"database"`
 	Auth struct {
-		Mode              string `mapstructure:"mode"`
 		AdminTokenEnv     string `mapstructure:"admin_token_env"`
 		AdminToken        string `mapstructure:"-"`
-		StaticToken       string `mapstructure:"static_token"`
 		KBServiceTokenEnv string `mapstructure:"kb_service_token_env"`
 		KBServiceToken    string `mapstructure:"-"`
 		Delegation        struct {
@@ -213,7 +217,6 @@ func Load(path string) (Config, error) {
 	kafkaDefaults := KafkaConfig{}.WithDefaults()
 	workerDefaults := WorkerConfig{}.WithDefaults()
 	for key, val := range map[string]any{
-		"auth.mode":                      AuthSingleUser,
 		"lifecycle.max_request_duration": "30m",
 		"lifecycle.sweep_interval":       "1m",
 		"lifecycle.sweep_grace":          "2m",
@@ -254,7 +257,7 @@ func Load(path string) (Config, error) {
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
 	v.AllowEmptyEnv(true)
 	for _, key := range []string{
-		"listen", "instance_id", "database.url", "auth.static_token", "auth.mode", "auth.admin_token_env",
+		"listen", "instance_id", "database.url", "auth.admin_token_env",
 		"auth.delegation.private_key_env", "auth.delegation.key_id", "auth.delegation.old_public_keys_env",
 		"kb.address",
 		"redis.url", "redis.dial_timeout", "redis.read_timeout", "redis.write_timeout",
@@ -284,37 +287,24 @@ func Load(path string) (Config, error) {
 	if err := cfg.validate(); err != nil {
 		return cfg, err
 	}
-	if cfg.Auth.Mode != AuthSingleUser && cfg.Auth.Mode != AuthAPIKey {
-		return cfg, fmt.Errorf("auth.mode: must be single_user or api_key")
-	}
 	if env := cfg.Auth.KBServiceTokenEnv; env != "" {
 		cfg.Auth.KBServiceToken = os.Getenv(env)
 		if cfg.Auth.KBServiceToken == "" {
 			return cfg, fmt.Errorf("auth.kb_service_token_env: %q must name a non-empty environment variable", env)
 		}
-		if cfg.Auth.Mode == AuthSingleUser {
-			if cfg.Auth.StaticToken != "" && cfg.Auth.KBServiceToken == DevelopmentKBServiceToken {
-				return cfg, fmt.Errorf("auth.kb_service_token_env: set KB_SERVICE_TOKEN in the Compose environment when auth.static_token is enabled (or set %s when running directly)", env)
-			}
-			if cfg.Auth.KBServiceToken == cfg.Auth.StaticToken {
-				return cfg, fmt.Errorf("auth.kb_service_token_env: token must differ from auth.static_token")
-			}
+		if cfg.Auth.KBServiceToken == DevelopmentKBServiceToken {
+			return cfg, fmt.Errorf("auth.kb_service_token_env: set KB_SERVICE_TOKEN in the Compose environment (or set %s when running directly)", env)
 		}
 	}
-	if cfg.Auth.Mode == AuthAPIKey {
-		cfg.Auth.AdminToken = os.Getenv(cfg.Auth.AdminTokenEnv)
-		if strings.TrimSpace(cfg.Auth.AdminToken) == "" {
-			return cfg, fmt.Errorf("auth.admin_token_env: must name a non-empty environment variable in api_key mode")
-		}
-		if cfg.Auth.KBServiceToken == DevelopmentKBServiceToken {
-			return cfg, fmt.Errorf("auth.kb_service_token_env: set KB_SERVICE_TOKEN in the Compose environment in api_key mode (or set %s when running directly)", cfg.Auth.KBServiceTokenEnv)
-		}
-		if cfg.Auth.AdminToken == cfg.Auth.KBServiceToken {
-			return cfg, fmt.Errorf("auth.admin_token_env: token must differ from the KB service token")
-		}
-		if err := loadDelegationKeys(&cfg); err != nil {
-			return cfg, err
-		}
+	cfg.Auth.AdminToken = os.Getenv(cfg.Auth.AdminTokenEnv)
+	if strings.TrimSpace(cfg.Auth.AdminToken) == "" {
+		return cfg, fmt.Errorf("auth.admin_token_env: must name a non-empty environment variable")
+	}
+	if cfg.Auth.AdminToken == cfg.Auth.KBServiceToken {
+		return cfg, fmt.Errorf("auth.admin_token_env: token must differ from the KB service token")
+	}
+	if err := loadDelegationKeys(&cfg); err != nil {
+		return cfg, err
 	}
 	return cfg, nil
 }
@@ -322,10 +312,10 @@ func Load(path string) (Config, error) {
 func loadDelegationKeys(cfg *Config) error {
 	d := &cfg.Auth.Delegation
 	if d.KeyID == "" || strings.TrimSpace(d.KeyID) != d.KeyID {
-		return fmt.Errorf("auth.delegation.key_id: must be non-empty without surrounding whitespace in api_key mode")
+		return fmt.Errorf("auth.delegation.key_id: must be non-empty without surrounding whitespace")
 	}
 	if d.PrivateKeyEnv == "" {
-		return fmt.Errorf("auth.delegation.private_key_env: must name a non-empty environment variable in api_key mode")
+		return fmt.Errorf("auth.delegation.private_key_env: must name a non-empty environment variable")
 	}
 	rawPrivate := os.Getenv(d.PrivateKeyEnv)
 	if strings.TrimSpace(rawPrivate) == "" {
@@ -589,11 +579,71 @@ type Upstream struct {
 type Candidate struct {
 	Upstream string `mapstructure:"upstream"`
 	Model    string `mapstructure:"model"`
+	Weight   int    `mapstructure:"weight"`
 }
+
+// EffectiveWeight returns the positive scheduling weight of the candidate, defaulting to 1.
+func (c Candidate) EffectiveWeight() int {
+	if c.Weight <= 0 {
+		return 1
+	}
+	return c.Weight
+}
+
+type CooldownConfig struct {
+	Enabled          *bool         `mapstructure:"enabled"`
+	BaseDuration     time.Duration `mapstructure:"base_duration"`
+	MaxDuration      time.Duration `mapstructure:"max_duration"`
+	FailureThreshold int           `mapstructure:"failure_threshold"`
+}
+
+// EffectiveEnabled reports whether upstream cooldown is active (defaults to true).
+func (c CooldownConfig) EffectiveEnabled() bool {
+	if c.Enabled == nil {
+		return true
+	}
+	return *c.Enabled
+}
+
+// WithDefaults fills unset zero-valued CooldownConfig fields with production defaults.
+func (c CooldownConfig) WithDefaults() CooldownConfig {
+	if c.BaseDuration == 0 {
+		c.BaseDuration = 15 * time.Second
+	}
+	if c.MaxDuration == 0 {
+		c.MaxDuration = 5 * time.Minute
+	}
+	if c.FailureThreshold == 0 {
+		c.FailureThreshold = 2
+	}
+	return c
+}
+
+type RoutingConfig struct {
+	Strategy string         `mapstructure:"strategy"`
+	Affinity string         `mapstructure:"affinity"`
+	Cooldown CooldownConfig `mapstructure:"cooldown"`
+}
+
+func (r RoutingConfig) EffectiveStrategy() string {
+	if r.Strategy == "" {
+		return RouteOrdered
+	}
+	return r.Strategy
+}
+
+func (r RoutingConfig) EffectiveAffinity() string {
+	if r.Affinity == "" {
+		return AffinityAuto
+	}
+	return r.Affinity
+}
+
 type Capability struct {
 	Name       string         `mapstructure:"name"`
 	Kind       CapabilityKind `mapstructure:"kind"`
 	Candidates []Candidate    `mapstructure:"candidates"`
+	Routing    RoutingConfig  `mapstructure:"routing"`
 	Price      *PriceConfig   `mapstructure:"price"`
 }
 
@@ -640,6 +690,9 @@ func (c Config) validateRoutes() error {
 				return fmt.Errorf("%s.price: %w", field, err)
 			}
 		}
+		if err := validateCapabilityRouting(field, cap.Routing); err != nil {
+			return err
+		}
 		names[cap.Name] = true
 		for j, candidate := range cap.Candidates {
 			kind, exists := upstreams[candidate.Upstream]
@@ -652,7 +705,38 @@ func (c Config) validateRoutes() error {
 			if candidate.Model == "" {
 				return fmt.Errorf("%s.candidates[%d].model: required", field, j)
 			}
+			if candidate.Weight < 0 || candidate.Weight > 1000 {
+				return fmt.Errorf("%s.candidates[%d].weight: must be 0..1000", field, j)
+			}
 		}
+	}
+	return nil
+}
+
+func validateCapabilityRouting(field string, r RoutingConfig) error {
+	switch r.Strategy {
+	case "", RouteOrdered, RouteWeighted:
+	default:
+		return fmt.Errorf("%s.routing.strategy: must be ordered or weighted", field)
+	}
+	switch r.Affinity {
+	case "", AffinityAuto, AffinitySession, AffinityWithinTurn, AffinityOff:
+	default:
+		return fmt.Errorf("%s.routing.affinity: must be auto, session, within_turn or off", field)
+	}
+	cd := r.Cooldown
+	if cd.BaseDuration < 0 || cd.BaseDuration > time.Hour {
+		return fmt.Errorf("%s.routing.cooldown.base_duration: must be 0..1h", field)
+	}
+	if cd.MaxDuration < 0 || cd.MaxDuration > time.Hour {
+		return fmt.Errorf("%s.routing.cooldown.max_duration: must be 0..1h", field)
+	}
+	eff := cd.WithDefaults()
+	if eff.BaseDuration > eff.MaxDuration {
+		return fmt.Errorf("%s.routing.cooldown.base_duration: must be <= max_duration", field)
+	}
+	if cd.FailureThreshold < 0 || cd.FailureThreshold > 100 {
+		return fmt.Errorf("%s.routing.cooldown.failure_threshold: must be 0..100", field)
 	}
 	return nil
 }

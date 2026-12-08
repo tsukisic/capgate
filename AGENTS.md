@@ -37,7 +37,7 @@
 
 ## Git 与 PR
 
-- 提交用 Conventional Commits，描述用中文；scope 用 `gateway`、`web`、`kb`、`deploy`、`ci`、`docs`、`repo`。
+- 提交用 Conventional Commits，描述用中文；scope 用 `gateway`、`kb`、`deploy`、`ci`、`docs`、`repo`。
 - PR 标题即 squash 后的提交标题，同样按 Conventional Commits 写；正文按模板，首行每个完成的 Issue 一行 `Closes #N`，相关但未完成的写 `Refs #N`。一个 PR 默认只关闭一个 Issue。
 - Issue 带一个 `type:*` 与至少一个 `area:*` 标签，并归入 Milestone。
 - 每个 PR 从最新 main 建短分支。迭代期保持 Draft，准备合并时转 ready。
@@ -46,7 +46,8 @@
 ## 命令
 
 - `mise install`：安装 `mise.toml` 固定的工具。
-- `mise run check`：vet、golangci-lint、真实 PG 集成测试（race）与 CI 规则测试；需要 Docker。
+- `mise run check:fast`（或 `mise run go:check:fast`）：无需 Docker 的秒级快环，运行格式检查、vet、golangci-lint、`-short -race -shuffle=on -count=1` 单测与 CI 规则测试。
+- `mise run check`：全量门禁，含格式、vet、golangci-lint、真实容器集成测试（`-race -shuffle=on -count=1`）、`go mod tidy -diff`、`go mod verify`、`govulncheck` 与 CI 规则测试；需要 Docker。
 - `mise run db:migrate`：用 `CAPGATE_DATABASE_URL` 执行 `migrations/`，版本表为 `public.goose_version_capgate`。
 - `docker compose -f deploy/docker-compose.yml up --build`：启动数据库、一次性迁移与网关。
 

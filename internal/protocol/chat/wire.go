@@ -2,6 +2,7 @@ package chat
 
 import (
 	"encoding/json"
+
 	"github.com/tsukisic/capgate/internal/protocol/ir"
 )
 

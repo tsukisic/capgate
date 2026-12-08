@@ -42,7 +42,6 @@ export function scope(paths) {
   const infrastructure = matches(INFRA_PATHS);
   return {
     go: infrastructure || matches(GO_PATHS),
-    web: infrastructure || paths.some(path => path.startsWith("web/")),
     kb: infrastructure || matches(KB_PATHS),
     proto: infrastructure || matches(PROTO_PATHS),
     migrations: infrastructure || matches(MIGRATION_PATHS),

@@ -89,9 +89,8 @@ func TestRoutesGolden(t *testing.T) {
 		return out
 	}
 
-	singleUserWant := combine(baseInfra, baseAppRoutes)
 	apiKeyWant := combine(baseInfra, baseAppRoutes, adminAccessRoutes)
-	noMetricsWant := combine([]string{"GET /healthz", "GET /readyz"}, baseAppRoutes)
+	noMetricsWant := combine([]string{"GET /healthz", "GET /readyz"}, baseAppRoutes, adminAccessRoutes)
 
 	dummyRedis := redis.NewClient(&redis.Options{Addr: "127.0.0.1:0"})
 	t.Cleanup(func() { _ = dummyRedis.Close() })
@@ -104,52 +103,29 @@ func TestRoutesGolden(t *testing.T) {
 		want        []string
 	}{
 		{
-			name: "single_user_no_redis",
+			name: "no_redis_sync",
 			cfg: func() config.Config {
 				var c config.Config
-				c.Auth.Mode = config.AuthSingleUser
+				c.Settlement.Mode = config.SettlementSync
 				return c
 			}(),
 			withMetrics: true,
-			want:        singleUserWant,
+			want:        apiKeyWant,
 		},
 		{
-			name: "single_user_with_redis",
+			name: "no_redis_without_metrics",
 			cfg: func() config.Config {
 				var c config.Config
-				c.Auth.Mode = config.AuthSingleUser
-				return c
-			}(),
-			opts:        Options{Redis: dummyRedis, Metrics: metrics.New()},
-			withMetrics: true,
-			want:        singleUserWant,
-		},
-		{
-			name: "single_user_without_metrics",
-			cfg: func() config.Config {
-				var c config.Config
-				c.Auth.Mode = config.AuthSingleUser
+				c.Settlement.Mode = config.SettlementSync
 				return c
 			}(),
 			withMetrics: false,
 			want:        noMetricsWant,
 		},
 		{
-			name: "api_key_no_redis_sync",
+			name: "with_redis_sync",
 			cfg: func() config.Config {
 				var c config.Config
-				c.Auth.Mode = config.AuthAPIKey
-				c.Settlement.Mode = config.SettlementSync
-				return c
-			}(),
-			withMetrics: true,
-			want:        apiKeyWant,
-		},
-		{
-			name: "api_key_with_redis_sync",
-			cfg: func() config.Config {
-				var c config.Config
-				c.Auth.Mode = config.AuthAPIKey
 				c.Settlement.Mode = config.SettlementSync
 				return c
 			}(),
@@ -158,10 +134,9 @@ func TestRoutesGolden(t *testing.T) {
 			want:        apiKeyWant,
 		},
 		{
-			name: "api_key_with_redis_async",
+			name: "with_redis_async",
 			cfg: func() config.Config {
 				var c config.Config
-				c.Auth.Mode = config.AuthAPIKey
 				c.Settlement.Mode = config.SettlementAsync
 				return c
 			}(),

@@ -26,6 +26,9 @@ func Open(t *testing.T) *gorm.DB {
 // Start opens a fresh database with a migration provider for staged upgrades.
 func Start(t *testing.T) (*gorm.DB, *goose.Provider) {
 	t.Helper()
+	if testing.Short() {
+		t.Skip("skipping PostgreSQL container integration test in -short mode")
+	}
 	ctx := context.Background()
 	container, err := postgres.Run(ctx, "paradedb/paradedb:v0.26.0-pg17", postgres.WithDatabase("capgate"), postgres.WithUsername("capgate"), postgres.WithPassword("capgate"), postgres.BasicWaitStrategies())
 	if err != nil {

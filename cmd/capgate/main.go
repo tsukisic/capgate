@@ -23,7 +23,6 @@ import (
 	"github.com/tsukisic/capgate/internal/pg"
 	"github.com/tsukisic/capgate/internal/server"
 	"github.com/tsukisic/capgate/internal/tools/kb"
-	"github.com/tsukisic/capgate/internal/ui"
 )
 
 func run(log *slog.Logger) error {
@@ -60,7 +59,6 @@ func run(log *slog.Logger) error {
 	router := server.NewWithMetrics(log, lifecycle.Readiness(server.CompositePing(readinessChecks...)), m)
 	router.Use(lifecycle.Middleware())
 	accounting := ledger.New(db)
-	ui.Mount(router)
 	var knowledge *kb.Client
 	if cfg.KB.Address != "" {
 		knowledge, err = kb.New(cfg.KB.Address, cfg.Auth.KBServiceToken, kb.DefaultTimeout)
@@ -73,7 +71,7 @@ func run(log *slog.Logger) error {
 		keyCache *identity.APIKeyCache
 		entCache *entitlement.Cache
 	)
-	if cfg.Auth.Mode == config.AuthAPIKey && rdb != nil {
+	if rdb != nil {
 		redisCfg := cfg.Redis.WithDefaults()
 		wmTTL := entitlement.WatermarkTTL(redisCfg.EntitlementL2TTL, redisCfg.NegativeKeyTTL, redisCfg.PGFallbackTimeout)
 		keyCache = identity.NewAPIKeyCache(db, rdb, identity.KeyCacheConfig{
@@ -142,6 +140,7 @@ func run(log *slog.Logger) error {
 		BaseContext:       lifecycle.BaseContext,
 		Handler:           router,
 		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()

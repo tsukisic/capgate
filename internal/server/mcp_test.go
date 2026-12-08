@@ -18,7 +18,6 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/tsukisic/capgate/internal/call"
 	pb "github.com/tsukisic/capgate/internal/gen/knowledge/v1"
-	"github.com/tsukisic/capgate/internal/identity"
 	"github.com/tsukisic/capgate/internal/ledger"
 	"github.com/tsukisic/capgate/internal/metrics"
 	"github.com/tsukisic/capgate/internal/observe"
@@ -220,7 +219,7 @@ func TestMCPKnowledge(t *testing.T) {
 	m := metrics.New()
 	router := NewWithMetrics(log, nil, m)
 	recorder := observe.NewRecorder(accounting.DB(), log)
-	registerMCP(router.Group("/mcp", Authenticate(identity.DefaultResolver{StaticToken: "door"})), client, accounting, log, nil, nil, recorder, m)
+	registerMCP(router.Group("/mcp", Authenticate(testStaticResolver{StaticToken: "door"})), client, accounting, log, nil, nil, recorder, m)
 	ctx := t.Context()
 	const listBody = `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`
 	post := func(body, auth string, want int) *httptest.ResponseRecorder {
@@ -394,9 +393,9 @@ func TestMCPKnowledge(t *testing.T) {
 	metricsRec := httptest.NewRecorder()
 	router.ServeHTTP(metricsRec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	metricsBody := metricsRec.Body.String()
-	if !strings.Contains(metricsBody, `gateway_kb_search_total{degrade_reason="unconfigured",reranked="false"} 1`) ||
-		!strings.Contains(metricsBody, `gateway_kb_search_total{degrade_reason="none",reranked="true"} 1`) {
-		t.Fatalf("missing expected gateway_kb_search_total metrics:\n%s", metricsBody)
+	if !strings.Contains(metricsBody, `capgate_kb_search_total{degrade_reason="unconfigured",reranked="false"} 1`) ||
+		!strings.Contains(metricsBody, `capgate_kb_search_total{degrade_reason="none",reranked="true"} 1`) {
+		t.Fatalf("missing expected capgate_kb_search_total metrics:\n%s", metricsBody)
 	}
 	assertCall("search_knowledge", `{"query":"slow"}`, call.RequestUpstreamFailed, "timed out")
 	assertCall("get_job_status", `{"job_id":"failed-job"}`, call.RequestOK, "is failed. Error: parse failed")
@@ -417,7 +416,7 @@ func TestMCPKnowledge(t *testing.T) {
 		if err == nil {
 			body, readErr := io.ReadAll(resp.Body)
 			_ = resp.Body.Close()
-			err = fmt.Errorf("HTTP %d: %s (%v)", resp.StatusCode, body, readErr)
+			err = fmt.Errorf("HTTP %d: %s (%w)", resp.StatusCode, body, readErr)
 		}
 		httpResult <- err
 	}()

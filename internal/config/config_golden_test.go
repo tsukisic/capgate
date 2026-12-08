@@ -1,6 +1,7 @@
 package config
 
 import (
+	"crypto/ed25519"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -13,28 +14,27 @@ import (
 
 func unsetGWEnv(t *testing.T) {
 	t.Helper()
-	saved := map[string]string{}
 	for _, kv := range os.Environ() {
-		k, v, ok := strings.Cut(kv, "=")
+		k, _, ok := strings.Cut(kv, "=")
 		if ok && strings.HasPrefix(k, "CAPGATE_") {
-			saved[k] = v
+			// Register automatic restoration with testing.T before unsetting.
+			t.Setenv(k, "")
 			if err := os.Unsetenv(k); err != nil {
 				t.Fatal(err)
 			}
 		}
 	}
-	t.Cleanup(func() {
-		for k, v := range saved {
-			_ = os.Setenv(k, v)
-		}
-	})
 }
 
-func defaultExpectedConfig(listen, dbURL string) Config {
+func defaultExpectedConfig(listen, dbURL string, priv ed25519.PrivateKey) Config {
 	var want Config
 	want.Listen = listen
 	want.Database.URL = dbURL
-	want.Auth.Mode = AuthSingleUser
+	want.Auth.AdminTokenEnv = "TEST_ADMIN_TOKEN"
+	want.Auth.AdminToken = "management-only"
+	want.Auth.Delegation.KeyID = "k1"
+	want.Auth.Delegation.PrivateKeyEnv = "TEST_DELEGATION_PRIV"
+	want.Auth.Delegation.PrivateKey = priv
 	want.Lifecycle.MaxRequestDuration = 30 * time.Minute
 	want.Lifecycle.SweepInterval = time.Minute
 	want.Lifecycle.SweepGrace = 2 * time.Minute
@@ -50,6 +50,7 @@ func defaultExpectedConfig(listen, dbURL string) Config {
 
 func TestLoadGoldenMatrix(t *testing.T) {
 	unsetGWEnv(t)
+	priv, _ := seedTestAuthEnv(t)
 
 	writeYAML := func(t *testing.T, body string) string {
 		t.Helper()
@@ -61,12 +62,12 @@ func TestLoadGoldenMatrix(t *testing.T) {
 	}
 
 	t.Run("minimal_yaml_defaults", func(t *testing.T) {
-		file := writeYAML(t, "listen: ':8080'\ndatabase:\n  url: postgres://localhost:5432/gw\n")
+		file := writeYAML(t, "listen: ':8080'\ndatabase:\n  url: postgres://localhost:5432/gw\n"+testAuthYAML)
 		got, err := Load(file)
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := defaultExpectedConfig(":8080", "postgres://localhost:5432/gw")
+		want := defaultExpectedConfig(":8080", "postgres://localhost:5432/gw", priv)
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("Load() mismatch:\n got: %#v\nwant: %#v", got, want)
 		}
@@ -77,7 +78,7 @@ func TestLoadGoldenMatrix(t *testing.T) {
 listen: ":8080"
 database:
   url: postgres://localhost:5432/gw
-lifecycle:
+` + testAuthYAML + `lifecycle:
   sweep_grace: 0s
   readiness_wait: 0s
 worker:
@@ -105,7 +106,7 @@ capabilities:
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := defaultExpectedConfig(":8080", "postgres://localhost:5432/gw")
+		want := defaultExpectedConfig(":8080", "postgres://localhost:5432/gw", priv)
 		want.Lifecycle.SweepGrace = 0
 		want.Lifecycle.ReadinessWait = 0
 		want.Worker.OutboxRetention = 0
@@ -140,9 +141,7 @@ listen: ":8080"
 instance_id: file-inst
 database:
   url: postgres://localhost:5432/gw
-auth:
-  static_token: file-secret
-  kb_service_token_env: GOLDEN_KB_TOKEN
+` + testAuthYAML + `  kb_service_token_env: GOLDEN_KB_TOKEN
 kb:
   address: kb.internal:50051
 redis:
@@ -156,7 +155,6 @@ worker:
 		file := writeYAML(t, yaml)
 		t.Setenv("GOLDEN_KB_TOKEN", "kb-secret-token")
 		t.Setenv("CAPGATE_INSTANCE_ID", "")
-		t.Setenv("CAPGATE_AUTH_STATIC_TOKEN", "")
 		t.Setenv("CAPGATE_KB_ADDRESS", "")
 		t.Setenv("CAPGATE_REDIS_URL", "")
 		t.Setenv("CAPGATE_KAFKA_BROKERS", "")
@@ -166,7 +164,7 @@ worker:
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := defaultExpectedConfig(":8080", "postgres://localhost:5432/gw")
+		want := defaultExpectedConfig(":8080", "postgres://localhost:5432/gw", priv)
 		want.Auth.KBServiceTokenEnv = "GOLDEN_KB_TOKEN"
 		want.Auth.KBServiceToken = "kb-secret-token"
 		want.Worker.HealthListen = ""
@@ -180,9 +178,7 @@ worker:
 listen: ":8080"
 database:
   url: postgres://file:5432/gw
-auth:
-  static_token: file-token
-  kb_service_token_env: GOLDEN_KB_TOKEN
+` + testAuthYAML + `  kb_service_token_env: GOLDEN_KB_TOKEN
 lifecycle:
   max_request_duration: 15m
   sweep_interval: 30s
@@ -196,7 +192,6 @@ lifecycle:
 		t.Setenv("CAPGATE_LISTEN", "127.0.0.1:18080")
 		t.Setenv("CAPGATE_INSTANCE_ID", "gw-node-1")
 		t.Setenv("CAPGATE_DATABASE_URL", "postgresql://env-db:5433/capgate")
-		t.Setenv("CAPGATE_AUTH_STATIC_TOKEN", "env-door-token")
 		t.Setenv("CAPGATE_KB_ADDRESS", "kb.svc:50051")
 		// Unbound lifecycle env vars must NOT override YAML values.
 		t.Setenv("CAPGATE_LIFECYCLE_MAX_REQUEST_DURATION", "1s")
@@ -241,8 +236,11 @@ lifecycle:
 		want.Listen = "127.0.0.1:18080"
 		want.InstanceID = "gw-node-1"
 		want.Database.URL = "postgresql://env-db:5433/capgate"
-		want.Auth.Mode = AuthSingleUser
-		want.Auth.StaticToken = "env-door-token"
+		want.Auth.AdminTokenEnv = "TEST_ADMIN_TOKEN"
+		want.Auth.AdminToken = "management-only"
+		want.Auth.Delegation.KeyID = "k1"
+		want.Auth.Delegation.PrivateKeyEnv = "TEST_DELEGATION_PRIV"
+		want.Auth.Delegation.PrivateKey = priv
 		want.Auth.KBServiceTokenEnv = "GOLDEN_KB_TOKEN"
 		want.Auth.KBServiceToken = "kb-secret-token"
 		want.KB.Address = "kb.svc:50051"

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -33,7 +34,7 @@ func TestDispatchCanceledBeforeFirstAttempt(t *testing.T) {
 			t.Run(string(entry)+"/"+tc.name, func(t *testing.T) {
 				started := time.Now()
 				var ctx context.Context
-				if tc.cause == context.DeadlineExceeded {
+				if errors.Is(tc.cause, context.DeadlineExceeded) {
 					deadlineCtx, stop := context.WithDeadline(t.Context(), started.Add(-time.Second))
 					defer stop()
 					ctx = deadlineCtx

@@ -14,6 +14,7 @@ from knowledge.v1 import knowledge_pb2_grpc
 from test_ingest import DONE, FAILED, terminal, upload
 
 from kb_service import retrieval
+from kb_service.auth import DELEGATION_METADATA_KEY
 from kb_service.embeddings import Embeddings
 from kb_service.rerank import Rerank, RerankError, decode_ranking
 from kb_service.server import create_server
@@ -194,7 +195,7 @@ async def test_search_mixed_chinese_english_question_recalls_english_chunk(
 
 
 async def test_rerank_reorders_fused_candidates_and_reports_diagnostics(
-    client, settings, gateway
+    client, settings, gateway, authorization
 ):
     async with await psycopg.AsyncConnection.connect(settings.database_url) as db:
         first = await seed_document(db, "a.md")
@@ -213,7 +214,7 @@ async def test_rerank_reorders_fused_candidates_and_reports_diagnostics(
     assert path == "/v1/rerank"
     assert headers["Authorization"] == f"Bearer {settings.service_token}"
     assert headers["X-Parent-Request-Id"] == "parent-search"
-    assert "X-On-Behalf-Of" not in headers
+    assert headers["X-On-Behalf-Of"] == dict(authorization)[DELEGATION_METADATA_KEY]
     assert body == {
         "model": "rerank-default",
         "query": "redis recovery",
@@ -316,7 +317,9 @@ async def test_rerank_failures_degrade_to_the_fused_order(
     assert result.diagnostics.fused_hits == 2
 
 
-async def test_rerank_disabled_skips_the_gateway_callback(settings, gateway):
+async def test_rerank_disabled_skips_the_gateway_callback(
+    settings, gateway, authorization
+):
     async with await psycopg.AsyncConnection.connect(settings.database_url) as db:
         document = await seed_document(db, "redis.md")
         await seed_version(db, document, [block("redis recovery")], model="old")
@@ -328,12 +331,12 @@ async def test_rerank_disabled_skips_the_gateway_callback(settings, gateway):
             stub = knowledge_pb2_grpc.KnowledgeStub(channel)
             result = await stub.Search(
                 search_request(),
-                metadata=(("authorization", f"Bearer {settings.service_token}"),),
+                metadata=authorization,
                 timeout=5,
             )
             empty = await stub.Search(
                 search_request("：！？"),
-                metadata=(("authorization", f"Bearer {settings.service_token}"),),
+                metadata=authorization,
                 timeout=5,
             )
     finally:

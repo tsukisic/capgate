@@ -82,16 +82,32 @@ func TestSoftAffinityReordersCandidatesAndObservesMetrics(t *testing.T) {
 			},
 		},
 	}
-	cfg.Auth.Mode = config.AuthSingleUser
+	cfg.Auth.AdminToken = "aff-admin"
+	_, priv := mustTestEd25519(t)
+	cfg.Auth.Delegation.KeyID = "k1"
+	cfg.Auth.Delegation.PrivateKey = priv
 
 	m := metrics.New()
 	router := NewWithMetrics(log, nil, m)
 	RegisterRoutesWithOptions(router, cfg, db, nil, accounting, log, Options{Metrics: m})
 
+	manage := func(method, path, body string, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, "/admin"+path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer aff-admin")
+		req.Header.Set("Content-Type", "application/json")
+		return serveKB(t, router, req, want)
+	}
+	manage("POST", "/projects", `{"id":"alpha","name":"Alpha"}`, 201)
+	manage("POST", "/plans", `{"id":"p-aff","project_id":"alpha","name":"Aff","capabilities":{"chat-default":{}},"max_concurrency":4,"enforce_balance":false}`, 201)
+	manage("POST", "/consumers", `{"id":"alice","name":"Alice","project_id":"alpha","plan_id":"p-aff","kind":"end_user"}`, 201)
+	aliceKey := decodeTenantResponse[struct{ Key string }](t, manage("POST", "/consumers/alice/keys", "", 201)).Key
+
 	postChat := func(traceID, body string) *httptest.ResponseRecorder {
 		t.Helper()
 		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+aliceKey)
 		if traceID != "" {
 			req.Header.Set("X-Trace-Id", traceID)
 		}
@@ -143,7 +159,7 @@ func TestSoftAffinityReordersCandidatesAndObservesMetrics(t *testing.T) {
 		t.Fatalf("turn 5 expected fallback to u1, got %s", rec5.Body.String())
 	}
 
-	detail, err := observe.BuildTrace(t.Context(), db, "aff-trace", "default")
+	detail, err := observe.BuildTrace(t.Context(), db, "aff-trace", "alpha")
 	if err != nil {
 		t.Fatalf("BuildTrace: %v", err)
 	}
@@ -165,9 +181,9 @@ func TestSoftAffinityReordersCandidatesAndObservesMetrics(t *testing.T) {
 	router.ServeHTTP(metricsRec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	metricsBody := metricsRec.Body.String()
 	for _, want := range []string{
-		`gateway_upstream_attempts_total{outcome="ok",upstream="u2"}`,
-		`gateway_upstream_attempts_total{outcome="retryable_error",upstream="u1"}`,
-		`gateway_first_output_seconds_count{capability="chat-default"}`,
+		`capgate_upstream_attempts_total{outcome="ok",upstream="u2"}`,
+		`capgate_upstream_attempts_total{outcome="retryable_error",upstream="u1"}`,
+		`capgate_first_output_seconds_count{capability="chat-default"}`,
 	} {
 		if !strings.Contains(metricsBody, want) {
 			t.Fatalf("missing metric %q in:\n%s", want, metricsBody)
@@ -246,7 +262,6 @@ func TestSoftAffinitySharedAcrossInstancesViaRedisAndImageTokenEstimate(t *testi
 			},
 		},
 	}
-	cfg.Auth.Mode = config.AuthAPIKey
 	cfg.Auth.AdminToken = "adm-token"
 
 	gwA := New(log, nil)

@@ -42,8 +42,10 @@ type Attempt struct {
 	// FirstOutputAt observes the first decoded text, reasoning or tool-call start.
 	FirstOutputAt *time.Time
 	HTTPStatus    int
-	Status        Status
-	Usage         *Usage
+	// RetryAfter carries an upstream Retry-After hint (e.g. on 429) for routing cooldown.
+	RetryAfter time.Duration
+	Status     Status
+	Usage      *Usage
 }
 
 // Citation is a structured kb:// reference extracted from delivered answer text.

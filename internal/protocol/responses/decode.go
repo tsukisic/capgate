@@ -2,6 +2,7 @@ package responses
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 
@@ -179,7 +180,7 @@ func (EventReader) Read(lines *sse.LineReader, consume func(ir.Event) error) err
 	var d Decoder
 	for {
 		f, err := frames.Next()
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			return fmt.Errorf("responses stream: missing terminal response: %w", io.ErrUnexpectedEOF)
 		}
 		if err != nil {

@@ -49,6 +49,9 @@ type V1 struct {
 }
 
 func NewV1(log *slog.Logger, routes *route.Router, forwarder *proxy.Proxy, accounting *ledger.Ledger) *V1 {
+	if forwarder != nil && routes != nil {
+		forwarder.WithAttemptObserver(routes.ObserveAttempt)
+	}
 	return &V1{log: log, routes: routes, forwarder: forwarder, accounting: accounting}
 }
 
@@ -359,28 +362,36 @@ func (v *V1) observeTurn(ctx context.Context, invocation call.Call, outcome call
 
 func (v *V1) resolveAffinity(ctx context.Context, principal identity.Principal, request proxy.Request, capability route.Capability, traceID string) affinityLookup {
 	res := affinityLookup{candidates: capability.Candidates}
-	if v.affinity == nil || len(capability.Candidates) <= 1 {
+	if len(capability.Candidates) <= 1 {
 		return res
 	}
-	if request.Protocol != protocol.ProtocolChat && request.Protocol != protocol.ProtocolResponses {
-		return res
+	isChat := request.Protocol == protocol.ProtocolChat || request.Protocol == protocol.ProtocolResponses
+	mode := capability.Routing.EffectiveAffinity()
+
+	var preferred route.Target
+	var hasPreferred bool
+	if isChat && v.affinity != nil && mode != config.AffinityOff {
+		key := affinity.KeyFunc(request.IR.PromptCacheKey, traceID, request.IR.AffinityFingerprint)
+		if key != "" {
+			res.key = key
+			useLookup := mode != config.AffinityWithinTurn || request.IR.InToolLoop()
+			if useLookup {
+				if target, ok := v.affinity.Lookup(ctx, principal.ConsumerID, request.IR.Model, key); ok {
+					preferred = route.Target{Upstream: target.Upstream, Model: target.Model}
+					hasPreferred = true
+				}
+			}
+		}
 	}
-	key := affinity.KeyFunc(request.IR.PromptCacheKey, traceID, request.IR.AffinityFingerprint)
-	if key == "" {
-		return res
+
+	planned, matched := v.routes.Plan(ctx, request.IR.Model, preferred, hasPreferred)
+	if len(planned) > 0 {
+		res.candidates = planned
 	}
-	res.key = key
-	target, ok := v.affinity.Lookup(ctx, principal.ConsumerID, request.IR.Model, key)
-	if !ok {
-		return res
+	if matched {
+		res.preferred = affinity.Target{Upstream: preferred.Upstream, Model: preferred.Model}
+		res.hasPreferred = true
 	}
-	reordered, matched := affinity.Reorder(capability.Candidates, target)
-	if !matched {
-		return res
-	}
-	res.candidates = reordered
-	res.preferred = target
-	res.hasPreferred = true
 	return res
 }
 

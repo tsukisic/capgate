@@ -130,14 +130,34 @@ func chatUpstreamConfig(url, upstreamProtocol string, candidates ...config.Candi
 
 func chatCandidates() config.Candidate { return config.Candidate{Upstream: "up", Model: "real-model"} }
 
-func getTrace(t *testing.T, router http.Handler, traceID, projectID string) observe.TraceDetail {
+func getTrace(t *testing.T, router http.Handler, adminToken, traceID, projectID string) observe.TraceDetail {
 	t.Helper()
 	path := "/admin/traces/" + url.PathEscape(traceID)
 	if projectID != "" {
 		path += "?project_id=" + url.QueryEscape(projectID)
 	}
-	w := serveKB(t, router, httptest.NewRequest("GET", path, nil), http.StatusOK)
+	req := httptest.NewRequest("GET", path, nil)
+	req.Header.Set("Authorization", "Bearer "+adminToken)
+	w := serveKB(t, router, req, http.StatusOK)
 	return decodeTenantResponse[observe.TraceDetail](t, w)
+}
+
+func seedTraceTenantKey(t *testing.T, router http.Handler, adminToken, capabilitiesJSON string, grants ...string) string {
+	t.Helper()
+	manage := func(method, path, body string, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, "/admin"+path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+adminToken)
+		req.Header.Set("Content-Type", "application/json")
+		return serveKB(t, router, req, want)
+	}
+	manage("POST", "/projects", `{"id":"alpha","name":"Alpha"}`, http.StatusCreated)
+	manage("POST", "/plans", `{"id":"plan-trace","project_id":"alpha","name":"Trace","capabilities":{`+capabilitiesJSON+`},"max_concurrency":4,"enforce_balance":false}`, http.StatusCreated)
+	manage("POST", "/consumers", `{"id":"alice","name":"Alice","project_id":"alpha","plan_id":"plan-trace","kind":"end_user"}`, http.StatusCreated)
+	for _, grant := range grants {
+		manage("POST", "/consumers/alice/grants", grant, http.StatusCreated)
+	}
+	return decodeTenantResponse[struct{ Key string }](t, manage("POST", "/consumers/alice/keys", "", http.StatusCreated)).Key
 }
 
 // TestTraceCitationsAcrossProtocols checks that every entry protocol/upstream
@@ -157,6 +177,13 @@ func TestTraceCitationsAcrossProtocols(t *testing.T) {
 		Stop:  ir.StopReasonStop,
 		Usage: &ir.Usage{InputTokens: 1000, OutputTokens: 20, TotalTokens: 1020, CachedTokens: &cachedTokens},
 	}
+	const adminToken = "trace-admin"
+	setupCfg := config.Config{}
+	setupCfg.Auth.AdminToken = adminToken
+	setupRouter := New(log, nil)
+	RegisterRoutes(setupRouter, setupCfg, db, nil, accounting, log)
+	aliceKey := seedTraceTenantKey(t, setupRouter, adminToken, `"chat-default":{}`)
+
 	for _, upstream := range []protocol.Protocol{protocol.ProtocolChat, protocol.ProtocolResponses} {
 		for _, entry := range []protocol.Protocol{protocol.ProtocolChat, protocol.ProtocolResponses} {
 			for _, stream := range []bool{false, true} {
@@ -164,6 +191,7 @@ func TestTraceCitationsAcrossProtocols(t *testing.T) {
 				t.Run(name, func(t *testing.T) {
 					upstreamServer := newResultUpstream(t, upstream, result)
 					cfg := chatUpstreamConfig(upstreamServer.URL, string(upstream), chatCandidates())
+					cfg.Auth.AdminToken = adminToken
 					router := New(log, nil)
 					RegisterRoutes(router, cfg, db, nil, accounting, log)
 					traceID := "trace-citations-" + strings.ReplaceAll(name, "/", "-")
@@ -174,10 +202,11 @@ func TestTraceCitationsAcrossProtocols(t *testing.T) {
 							`{"model":"chat-default","input":"q","stream":`+map[bool]string{true: "true", false: "false"}[stream]+`}`
 					}
 					request := httptest.NewRequest("POST", endpoint, strings.NewReader(body))
+					request.Header.Set("Authorization", "Bearer "+aliceKey)
 					request.Header.Set("X-Trace-Id", traceID)
 					serveKB(t, router, request, http.StatusOK)
 
-					detail := getTrace(t, router, traceID, "")
+					detail := getTrace(t, router, adminToken, traceID, "")
 					if len(detail.Requests) != 1 {
 						t.Fatalf("requests = %+v", detail.Requests)
 					}
@@ -240,6 +269,7 @@ func TestTraceFallbackDropsFailedCitations(t *testing.T) {
 		Parts: []ir.Part{{Kind: ir.PartText, Text: "好的 kb://notes/good.md#chunk-2"}},
 		Stop:  ir.StopReasonStop,
 	})
+	const adminToken = "trace-admin"
 	cfg := config.Config{
 		Upstreams: []config.Upstream{
 			{ID: "up", BaseURL: broken.URL, Protocol: protocol.ProtocolChat, MaxConcurrency: 4, APIKeyEnv: "REPLAY_KEY"},
@@ -250,15 +280,18 @@ func TestTraceFallbackDropsFailedCitations(t *testing.T) {
 			config.Candidate{Upstream: "up-good", Model: "real-model"},
 		)},
 	}
+	cfg.Auth.AdminToken = adminToken
 	router := New(log, nil)
 	RegisterRoutes(router, cfg, db, nil, accounting, log)
+	aliceKey := seedTraceTenantKey(t, router, adminToken, `"chat-default":{}`)
 	// A non-streaming cross-protocol request buffers the whole answer, so a
 	// candidate that breaks mid-stream is retried and its output discarded.
 	request := httptest.NewRequest("POST", "/v1/responses", strings.NewReader(`{"model":"chat-default","input":"q"}`))
+	request.Header.Set("Authorization", "Bearer "+aliceKey)
 	request.Header.Set("X-Trace-Id", "trace-fallback")
 	serveKB(t, router, request, http.StatusOK)
 
-	detail := getTrace(t, router, "trace-fallback", "")
+	detail := getTrace(t, router, adminToken, "trace-fallback", "")
 	if len(detail.Requests) != 1 {
 		t.Fatalf("requests = %+v", detail.Requests)
 	}
@@ -294,9 +327,19 @@ func TestTraceJointMCPAndV1Aggregation(t *testing.T) {
 		Stop:  ir.StopReasonStop,
 		Usage: &ir.Usage{InputTokens: 100, OutputTokens: 10, TotalTokens: 110},
 	})
+	const adminToken = "trace-admin"
+	_, priv := mustTestEd25519(t)
 	cfg := chatUpstreamConfig(upstream.URL, string(protocol.ProtocolChat), chatCandidates())
+	cfg.Auth.AdminToken = adminToken
+	cfg.Auth.KBServiceToken = "kb-service-secret"
+	cfg.Auth.Delegation.KeyID = "k1"
+	cfg.Auth.Delegation.PrivateKey = priv
 	router := New(log, nil)
 	RegisterRoutes(router, cfg, db, knowledge, accounting, log)
+	aliceKey := seedTraceTenantKey(t, router, adminToken,
+		`"chat-default":{},"search_knowledge":{},"grep_knowledge":{}`,
+		`{"mode":"read","prefix":"notes/"}`,
+	)
 	const traceID = "trace-joint"
 
 	// One POST carrying three tools/call messages: a search, its duplicate and a grep.
@@ -306,6 +349,7 @@ func TestTraceJointMCPAndV1Aggregation(t *testing.T) {
 		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"grep_knowledge","arguments":{"pattern":"ERR"}}}` +
 		`]`
 	request := mcpPost(t.Context(), "/mcp", "2025-03-26", batch)
+	request.Header.Set("Authorization", "Bearer "+aliceKey)
 	request.Header.Set("X-Trace-Id", traceID)
 	w := serveKB(t, router, request, http.StatusOK)
 	if !strings.Contains(w.Body.String(), `"id":1`) || !strings.Contains(w.Body.String(), `"id":3`) {
@@ -314,10 +358,11 @@ func TestTraceJointMCPAndV1Aggregation(t *testing.T) {
 
 	chatRequest := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(
 		`{"model":"chat-default","messages":[{"role":"user","content":"q"}]}`))
+	chatRequest.Header.Set("Authorization", "Bearer "+aliceKey)
 	chatRequest.Header.Set("X-Trace-Id", traceID)
 	serveKB(t, router, chatRequest, http.StatusOK)
 
-	detail := getTrace(t, router, traceID, "")
+	detail := getTrace(t, router, adminToken, traceID, "")
 	if len(detail.Requests) != 4 {
 		t.Fatalf("requests = %+v", detail.Requests)
 	}
@@ -389,13 +434,19 @@ func TestTraceJointMCPAndV1Aggregation(t *testing.T) {
 	}
 
 	// Project isolation and invalid requests.
-	crossProject := serveKB(t, router, httptest.NewRequest("GET", "/admin/traces/trace-missing", nil), http.StatusNotFound)
+	adminGet := func(path string, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest("GET", path, nil)
+		req.Header.Set("Authorization", "Bearer "+adminToken)
+		return serveKB(t, router, req, want)
+	}
+	crossProject := adminGet("/admin/traces/trace-missing", http.StatusNotFound)
 	if !strings.Contains(crossProject.Body.String(), "trace not found") {
 		t.Fatalf("missing trace: %s", crossProject.Body)
 	}
-	serveKB(t, router, httptest.NewRequest("GET", "/admin/traces/x?project=", nil), http.StatusBadRequest)
-	serveKB(t, router, httptest.NewRequest("GET", "/admin/traces/x?project_id=", nil), http.StatusBadRequest)
-	serveKB(t, router, httptest.NewRequest("GET", "/admin/traces/x?project_id=a&project_id=b", nil), http.StatusBadRequest)
+	adminGet("/admin/traces/x?project=", http.StatusBadRequest)
+	adminGet("/admin/traces/x?project_id=", http.StatusBadRequest)
+	adminGet("/admin/traces/x?project_id=a&project_id=b", http.StatusBadRequest)
 }
 
 // jointKnowledge answers searches, greps and reads for the trace tests.
@@ -449,7 +500,6 @@ func TestMCPJobStatusACL(t *testing.T) {
 	log := slog.New(slog.DiscardHandler)
 	knowledge, _ := mountKnowledgeServer(t, jointKnowledge{})
 	cfg := config.Config{}
-	cfg.Auth.Mode = config.AuthAPIKey
 	cfg.Auth.AdminToken = adminToken
 	cfg.Auth.KBServiceToken = serviceToken
 	cfg.Auth.Delegation.KeyID = "k1"
@@ -568,78 +618,4 @@ func TestMCPJobStatusACL(t *testing.T) {
 		t.Fatalf("beta trace: %s", body)
 	}
 	trace("/admin/traces/shared-trace?project_id=alpha&project_id=beta", http.StatusBadRequest)
-}
-
-func TestSingleUserServiceCallbackInheritsParentTraceID(t *testing.T) {
-	db := pgtest.Open(t)
-	accounting := ledger.New(db)
-	log := slog.New(slog.DiscardHandler)
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/embeddings":
-			_, _ = w.Write([]byte(`{"object":"list","model":"BAAI/bge-m3","data":[{"index":0,"embedding":[1,0]}],"usage":{"prompt_tokens":10,"total_tokens":10}}`))
-		case "/rerank":
-			_, _ = w.Write([]byte(`{"model":"BAAI/bge-reranker-v2-m3","results":[{"index":0,"relevance_score":0.9}]}`))
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	t.Cleanup(upstream.Close)
-
-	cfg := config.Config{
-		Upstreams: []config.Upstream{
-			{ID: "bge", BaseURL: upstream.URL, Protocol: protocol.ProtocolEmbedding, MaxConcurrency: 2},
-			{ID: "bge-rerank", BaseURL: upstream.URL, Protocol: protocol.ProtocolRerank, MaxConcurrency: 2},
-		},
-		Capabilities: []config.Capability{
-			{
-				Name: "embed-default", Kind: config.CapabilityEmbedding,
-				Price:      &config.PriceConfig{Currency: "CNY", InputPerMTok: new(int64(1_000_000))},
-				Candidates: []config.Candidate{{Upstream: "bge", Model: "BAAI/bge-m3"}},
-			},
-			{
-				Name: "rerank-default", Kind: config.CapabilityRerank,
-				Price:      &config.PriceConfig{Currency: "CNY", PerCall: new(int64(250))},
-				Candidates: []config.Candidate{{Upstream: "bge-rerank", Model: "BAAI/bge-reranker-v2-m3"}},
-			},
-		},
-	}
-	cfg.Auth.Mode = config.AuthSingleUser
-	cfg.Auth.KBServiceToken = "kb-svc-secret"
-	router := New(log, nil)
-	RegisterRoutes(router, cfg, db, nil, accounting, log)
-
-	parent := call.Call{ID: "parent-tool-req", Capability: "search_knowledge", StartedAt: time.Now()}
-	if err := accounting.StartTool(t.Context(), parent, identity.Principal{
-		ProjectID: "default", ConsumerID: "me", CallerID: "me", Kind: identity.KindClient,
-	}, "test-client", "trace-single-subcall"); err != nil {
-		t.Fatal(err)
-	}
-	if err := accounting.FinishWithoutAttempts(parent, call.RequestOK, time.Now()); err != nil {
-		t.Fatal(err)
-	}
-
-	callSub := func(path, body string) {
-		t.Helper()
-		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
-		req.Header.Set("Authorization", "Bearer kb-svc-secret")
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Parent-Request-Id", parent.ID)
-		serveKB(t, router, req, http.StatusOK)
-	}
-	callSub("/v1/embeddings", `{"model":"embed-default","input":["hello"]}`)
-	callSub("/v1/rerank", `{"model":"rerank-default","query":"hello","documents":["doc"]}`)
-
-	w := serveKB(t, router, httptest.NewRequest(http.MethodGet, "/admin/traces/trace-single-subcall", nil), http.StatusOK)
-	var detail observe.TraceDetail
-	if err := json.Unmarshal(w.Body.Bytes(), &detail); err != nil {
-		t.Fatal(err)
-	}
-	if len(detail.Requests) != 3 {
-		t.Fatalf("requests = %d, want 3 (parent + embedding + rerank): %s", len(detail.Requests), w.Body)
-	}
-	if detail.Cost.RetrievalSubcallCost != 260 || detail.Cost.TotalCost != 260 {
-		t.Fatalf("cost = %+v, want retrieval_subcall_cost=260", detail.Cost)
-	}
 }

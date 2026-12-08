@@ -5,6 +5,8 @@ reference
 **/.env.*
 config.yaml
 bin
+kb/.venv
+.ruff_cache
+docs
+testdata
 
-**/node_modules
-internal/ui/dist

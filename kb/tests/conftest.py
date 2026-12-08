@@ -9,11 +9,14 @@ from pathlib import Path
 from threading import Thread
 
 import grpc
+import jwt
 import psycopg
 import pymupdf
 import pytest
+from cryptography.hazmat.primitives.asymmetric import ed25519
 from knowledge.v1 import knowledge_pb2_grpc
 
+from kb_service.auth import ACL_UNRESTRICTED, DELEGATION_METADATA_KEY
 from kb_service.config import Settings
 from kb_service.server import create_server
 from kb_service.worker import run_workers
@@ -205,13 +208,27 @@ def gateway():
             thread.join()
 
 
+@pytest.fixture(scope="session")
+def delegation_keypair():
+    priv = ed25519.Ed25519PrivateKey.generate()
+    return priv, priv.public_key()
+
+
 @pytest.fixture
-async def settings(database_url, tmp_path, gateway):
+async def settings(database_url, tmp_path, gateway, delegation_keypair):
+    _, pub = delegation_keypair
     async with await psycopg.AsyncConnection.connect(database_url) as db:
         await db.execute(
             "TRUNCATE kb.chunks, kb.ingest_jobs, kb.document_versions, kb.documents"
         )
-    return Settings(database_url, TOKEN, tmp_path, gateway.url, "127.0.0.1:0")
+    return Settings(
+        database_url,
+        TOKEN,
+        tmp_path,
+        gateway.url,
+        "127.0.0.1:0",
+        delegation_public_keys={"k1": pub},
+    )
 
 
 @pytest.fixture
@@ -248,8 +265,32 @@ def knowledge(channel):
 
 
 @pytest.fixture
-def authorization():
-    return (("authorization", f"Bearer {TOKEN}"),)
+def authorization(delegation_keypair):
+    priv, _ = delegation_keypair
+    token = jwt.encode(
+        {
+            "iss": "capgate",
+            "aud": "svc:kb",
+            "sub": "me",
+            "pid": "default",
+            "rid": "req-test",
+            "tid": "trace-test",
+            "acl": {
+                "read": {"mode": ACL_UNRESTRICTED},
+                "write": {"mode": ACL_UNRESTRICTED},
+            },
+            "caps": ["embed-default", "rerank-default"],
+            "perm_ver": {"consumer": 1, "plan": 1},
+            "exp": int(time.time()) + 3600,
+        },
+        priv,
+        algorithm="EdDSA",
+        headers={"typ": "JWT", "kid": "k1"},
+    )
+    return (
+        ("authorization", f"Bearer {TOKEN}"),
+        (DELEGATION_METADATA_KEY, token),
+    )
 
 
 @pytest.fixture
