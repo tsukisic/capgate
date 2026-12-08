@@ -295,29 +295,13 @@ func (l *Ledger) FinishWithoutAttemptsWithResult(c call.Call, status call.Reques
 	return l.finish(c, call.Outcome{EndedAt: endedAt}, status, nil)
 }
 
-func validUsage(u *call.Usage) bool {
-	if u == nil {
-		return false
-	}
-	if u.PromptTokens < 0 || u.CompletionTokens < 0 || u.TotalTokens < 0 {
-		return false
-	}
-	if u.CachedTokens != nil && *u.CachedTokens < 0 {
-		return false
-	}
-	if u.ReasoningTokens != nil && *u.ReasoningTokens < 0 {
-		return false
-	}
-	return true
-}
-
 func (l *Ledger) finish(c call.Call, out call.Outcome, status call.RequestStatus, cost *int64) (FinishResult, error) {
 	ctx, cancel := pg.DetachedTimeout(context.Background(), WriteTimeout)
 	defer cancel()
 
 	var inputTokens, outputTokens, cachedTokens, reasoningTokens *int64
 	usageStatus := "unknown"
-	usageValid := validUsage(out.Usage)
+	usageValid := out.Usage.Valid()
 	if usageValid {
 		inputTokens = &out.Usage.PromptTokens
 		outputTokens = &out.Usage.CompletionTokens

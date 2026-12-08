@@ -381,12 +381,22 @@ func TestAsyncSettlementEndToEndWithReleaseIntentsAndRollup(t *testing.T) {
 		t.Fatalf("delayed Admit leaked reservation: %+v", walAfterLate)
 	}
 
-	// 5. Durable top-up refresh: simulate failed immediate Redis refresh on top-up; Outbox wallet_sync
-	//    must heal Redis wal:{alice} balance monotonically without incrementing usage_daily.
+	// 5. Durable top-up refresh: invoke AccessHandler.TopUpConsumer WITHOUT any onTopUp fast-path hook
+	//    (simulating failed immediate Redis refresh / crash right after PG commit) while Redis holds stale
+	//    balance=100, v=1; Outbox -> Relay -> Settler wallet_sync must monotonically heal Redis to 20585
+	//    without incrementing usage_daily.
 	if err := rdb.HSet(ctx, admission.WalletKey("alice"), "balance", "100", "version", "1").Err(); err != nil {
 		t.Fatal(err)
 	}
-	doReq("POST", "/admin/consumers/alice/topup", adminToken, map[string]string{"Idempotency-Key": "durable-topup-heal"}, `{"amount":1000}`, 201)
+	noFastRefreshAccess := admin.NewAccess(db, log).WithUsageTopic(cfg.Kafka.UsageTopic)
+	topReq := httptest.NewRequest("POST", "/admin/consumers/alice/topup", strings.NewReader(`{"amount":1000}`))
+	topReq.Header.Set("Content-Type", "application/json")
+	topReq.Header.Set("Idempotency-Key", "durable-topup-heal")
+	topRec := httptest.NewRecorder()
+	noFastRefreshAccess.TopUpConsumer(topRec, topReq, "alice")
+	if topRec.Code != 201 {
+		t.Fatalf("no-fast-refresh TopUpConsumer status=%d body=%s", topRec.Code, topRec.Body.String())
+	}
 	healDeadline := time.Now().Add(15 * time.Second)
 	for {
 		balStr, _ := rdb.HGet(ctx, admission.WalletKey("alice"), "balance").Result()

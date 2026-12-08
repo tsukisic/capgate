@@ -259,13 +259,18 @@ func (v *V1) handleAdmittedCall(c *gin.Context, body []byte, request proxy.Reque
 	if promoteErr != nil || !won {
 		lease.Release()
 		cleanCtx, cleanCancel := pg.DetachedTimeout(ctx, ledger.WriteTimeout)
+		canCancelRedis := promoteErr == nil
 		if promoteErr != nil {
 			if _, abortErr := v.accounting.AbortBeforeDispatchWithRelease(cleanCtx, invocation.ID, "promote_failed"); abortErr != nil {
 				v.log.Warn("ledger abort before dispatch after promote failure", "request_id", invocation.ID, "error", abortErr)
+			} else {
+				canCancelRedis = true
 			}
 		}
-		if cancelErr := v.admission.CancelReservation(cleanCtx, principal.ConsumerID, invocation.ID, reserveAmount, tpm, estTokens); cancelErr != nil {
-			v.log.Warn("cancel redis reservation after promote failure", "request_id", invocation.ID, "error", cancelErr)
+		if canCancelRedis {
+			if cancelErr := v.admission.CancelReservation(cleanCtx, principal.ConsumerID, invocation.ID, reserveAmount, tpm, estTokens); cancelErr != nil {
+				v.log.Warn("cancel redis reservation after promote failure", "request_id", invocation.ID, "error", cancelErr)
+			}
 		}
 		cleanCancel()
 		if promoteErr != nil {
@@ -287,7 +292,7 @@ func (v *V1) handleAdmittedCall(c *gin.Context, body []byte, request proxy.Reque
 			actualCost = *finishRes.Cost
 		}
 		actualTokens := int64(-1)
-		if outcome.Usage != nil && outcome.Usage.PromptTokens >= 0 && outcome.Usage.CompletionTokens >= 0 && outcome.Usage.TotalTokens >= 0 {
+		if outcome.Usage.Valid() {
 			actualTokens = max(outcome.Usage.PromptTokens+outcome.Usage.CompletionTokens, outcome.Usage.TotalTokens)
 		}
 		completeCtx, completeCancel := pg.DetachedTimeout(ctx, ledger.WriteTimeout)

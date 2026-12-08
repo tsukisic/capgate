@@ -49,6 +49,24 @@ func TestRollupProcessPartitionSkipsReleaseEventsWithoutWarning(t *testing.T) {
 	if logs.Len() != 0 {
 		t.Fatalf("release event should be skipped silently without warning logs, got: %s", logs.String())
 	}
+
+	// Normal usage events missing cost or with null cost must be skipped as malformed
+	// (matching settler poison classification) instead of incrementing usage_daily.
+	badMissingCost := &kgo.Record{
+		Topic: "usage.v1", Partition: 0, Offset: 7, Key: []byte("alice"),
+		Value: []byte(`{"event_id":"ev-miss-cost","request_id":"req-1","consumer_id":"alice","capability":"chat-default","finished_at":"2026-11-25T10:00:00Z"}`),
+	}
+	badNullCost := &kgo.Record{
+		Topic: "usage.v1", Partition: 0, Offset: 8, Key: []byte("alice"),
+		Value: []byte(`{"event_id":"ev-null-cost","request_id":"req-2","consumer_id":"alice","capability":"chat-default","cost":null,"finished_at":"2026-11-25T10:00:00Z"}`),
+	}
+	prefix, pending, err = proc.ProcessPartition(t.Context(), []*kgo.Record{badMissingCost, badNullCost})
+	if err != nil || prefix != badNullCost || len(pending) != 0 {
+		t.Fatalf("ProcessPartition missing/null cost: prefix=%v pending=%d err=%v", prefix, len(pending), err)
+	}
+	if !bytes.Contains(logs.Bytes(), []byte("missing_required_field")) {
+		t.Fatalf("expected malformed warning log for missing/null cost, got: %s", logs.String())
+	}
 }
 
 func TestRollupApplyBatchDeduplicationReleaseSkipAndQuery(t *testing.T) {

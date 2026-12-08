@@ -304,10 +304,43 @@ func (r *Rollup) Run(ctx context.Context) {
 	r.consumer.Run(ctx)
 }
 
+type rawRollupEvent struct {
+	EventID         string    `json:"event_id"`
+	EventType       string    `json:"event_type,omitempty"`
+	RequestID       string    `json:"request_id"`
+	ConsumerID      string    `json:"consumer_id"`
+	Capability      string    `json:"capability"`
+	Kind            string    `json:"kind"`
+	InputTokens     int64     `json:"input_tokens"`
+	CachedTokens    int64     `json:"cached_tokens"`
+	ReasoningTokens int64     `json:"reasoning_tokens"`
+	OutputTokens    int64     `json:"output_tokens"`
+	UsageStatus     string    `json:"usage_status"`
+	Cost            *int64    `json:"cost"`
+	FinishedAt      time.Time `json:"finished_at"`
+}
+
 func parseRollupEvent(raw []byte) (outbox.UsageEvent, bool, string) {
-	var ev outbox.UsageEvent
-	if err := json.Unmarshal(raw, &ev); err != nil {
+	var rev rawRollupEvent
+	if err := json.Unmarshal(raw, &rev); err != nil {
 		return outbox.UsageEvent{}, false, fmt.Sprintf("invalid_json: %v", err)
+	}
+	ev := outbox.UsageEvent{
+		EventID:         rev.EventID,
+		EventType:       rev.EventType,
+		RequestID:       rev.RequestID,
+		ConsumerID:      rev.ConsumerID,
+		Capability:      rev.Capability,
+		Kind:            rev.Kind,
+		InputTokens:     rev.InputTokens,
+		CachedTokens:    rev.CachedTokens,
+		ReasoningTokens: rev.ReasoningTokens,
+		OutputTokens:    rev.OutputTokens,
+		UsageStatus:     rev.UsageStatus,
+		FinishedAt:      rev.FinishedAt,
+	}
+	if rev.Cost != nil {
+		ev.Cost = *rev.Cost
 	}
 	if ev.IsNonUsage() {
 		return ev, true, ""
@@ -315,7 +348,7 @@ func parseRollupEvent(raw []byte) (outbox.UsageEvent, bool, string) {
 	if ev.EventType != "" && ev.EventType != outbox.UsageEventTypeUsage {
 		return outbox.UsageEvent{}, false, fmt.Sprintf("invalid_event_type: %s", ev.EventType)
 	}
-	if ev.EventID == "" || ev.ConsumerID == "" || ev.Capability == "" || ev.FinishedAt.IsZero() {
+	if ev.EventID == "" || ev.ConsumerID == "" || ev.Capability == "" || ev.FinishedAt.IsZero() || rev.Cost == nil {
 		return outbox.UsageEvent{}, false, "missing_required_field"
 	}
 	if ev.Cost < 0 || ev.Cost > pricing.MaxSafeAmount || ev.InputTokens < 0 || ev.OutputTokens < 0 {

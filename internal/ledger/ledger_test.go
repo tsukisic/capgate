@@ -401,6 +401,30 @@ func TestFinishSanitizesNegativeUsageWithoutRollingBack(t *testing.T) {
 		t.Fatalf("request row after negative token finish: status=%q usage_status=%q cost=%v", st1, usageSt1, cost1)
 	}
 
+	// 1b. Only total_tokens is negative (prompt/completion non-negative): pricing must STILL reject
+	//     with NULL cost so usage_status="unknown" never coexists with a positive token charge.
+	c1b := call.Call{ID: "neg-total-only", Protocol: protocol.ProtocolChat, Capability: "chat", ReservedAmount: 300, StartedAt: now}
+	if err := l.Start(ctx, c1b, p, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	out1b := call.Outcome{
+		Status:  call.StatusSucceeded,
+		EndedAt: now.Add(10 * time.Millisecond),
+		Usage:   &call.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: -1},
+		Attempts: []call.Attempt{{
+			Upstream: "u1", Model: "m1", Protocol: protocol.ProtocolChat,
+			Status: call.StatusSucceeded, StartedAt: now, EndedAt: now.Add(10 * time.Millisecond),
+			Usage: &call.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: -1},
+		}},
+	}
+	res1b, err1b := l.FinishWithResult(c1b, out1b, pricing.NewSnapshot(pricing.Rates{Currency: "CNY", InputPerMTok: 1000, OutputPerMTok: 2000}))
+	if err1b == nil {
+		t.Fatal("expected pricing error when only total_tokens is negative")
+	}
+	if !res1b.Won || res1b.Cost != nil {
+		t.Fatalf("expected terminal commit with NULL cost when total_tokens<0, got res=%+v", res1b)
+	}
+
 	// 2. Per-call priced capability with negative usage still charges fixed per_call and commits cleanly.
 	c2 := call.Call{ID: "neg-percall-1", Protocol: protocol.ProtocolChat, Capability: "fixed", ReservedAmount: 500, StartedAt: now}
 	if err := l.Start(ctx, c2, p, "", ""); err != nil {
@@ -416,7 +440,7 @@ func TestFinishSanitizesNegativeUsageWithoutRollingBack(t *testing.T) {
 	if err2 != nil || !res2.Won || res2.Cost == nil || *res2.Cost != 500 {
 		t.Fatalf("per-call finish with negative usage: res=%+v err=%v", res2, err2)
 	}
-	if len(events) != 2 || events[0].Cost != 0 || events[1].Cost != 500 {
+	if len(events) != 3 || events[0].Cost != 0 || events[1].Cost != 0 || events[2].Cost != 500 {
 		t.Fatalf("unexpected settlement events: %+v", events)
 	}
 }

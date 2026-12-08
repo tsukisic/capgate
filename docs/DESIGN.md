@@ -500,8 +500,8 @@ cool:{upstream}      STRING 上游冷却截止时间戳（ms），429/连续 5xx
 | [`upstream_acquire.lua`](../internal/admission/lua/upstream_acquire.lua) | 每次 candidate attempt 前（及委托服务槽、`/mcp`、`/api/kb`） | 清理过期成员，未满则 `ZADD`，满了返回 `upstream_capacity`，调用方换下一个候选；Redis 故障 fail-closed 返回 503 |
 | [`renew.lua`](../internal/admission/lua/renew.lua) | 长流式与慢速非流式（embedding/rerank）每 `renew_interval`（默认 10s） | **专用 Lua 脚本**：先校验 `ZSCORE` 存在且 `> redis_now`，满足才 `ZADD XX` 刷新并返回成功；已过期或已缺失返回失租状态（避免裸 `ZADD XX` 复活已过期成员） |
 | [`release.lua`](../internal/admission/lua/release.lua) | 尝试结束 / 请求结束（`context.WithoutCancel`） | `ZREM` 自己的 `lease_id`，不删他人槽位 |
-| [`finalize.lua`](../internal/admission/lua/finalize.lua) | 请求结束事务提交后 | **单向状态机**：仅当 `p:<rid>` 仍存在且处于 `reserved` 时更新为 `finalized:<实际金额>`、`pending` 加差值并执行唯一一次 TPM 补差；若已被结算删除或已 `finalized` 则直接 noop，杜绝复活已结算预留 |
-| [`settle.lua`](../internal/admission/lua/settle.lua) | `TopUp` 提交后；零费用终态/准入取消热路径；settler 消费 `usage`/`release` 事件后 | **共用结算脚本**：对批次每个 `rid`，存在则 `HDEL` 并扣减 `pending`；仅当 `incoming.version > existing.version` 且 `wal:{cid}` 已加载 `balance` 时刷新 `balance`/`version`，保留其他并发请求的 `p:*` |
+| [`finalize.lua`](../internal/admission/lua/finalize.lua) | 请求结束事务提交后 | **单向预留流转 + 独立 TPM 去重**：仅当 `p:<rid>` 仍存在且处于 `reserved` 时更新为 `finalized:<实际金额>` 并按差值调整 `pending`，若已被结算删除或已 `finalized` 则绝不复活预留；TPM 补差由独立短 TTL 键 `tpmadj:{cid}:<rid>`（120s 窗口）守卫在窗口内至多执行一次，即使零费用结算先于热路径清理 `p:<rid>` 也能完成补差 |
+| [`settle.lua`](../internal/admission/lua/settle.lua) | `TopUp` 提交后；零费用终态/准入取消热路径；settler 消费 `usage`/`release`/`wallet_sync` 事件后 | **共用结算脚本**：对批次每个 `rid`，存在则 `HDEL` 并扣减 `pending`，同时在 `settled:{cid}` 记录有界墓碑（24h TTL）阻断迟到 `admit.lua` / 冷加载复活；`new_version > 0` 时单调更新水位 `walver:{cid}`（防冷加载写回旧余额），且在 `wal:{cid}` 已加载 `balance` 时单调刷新 `balance`/`version`，保留其他并发请求的 `p:*` |
 
 **失租处理**：续期返回失租或发生 Redis 故障时，[租约续期器](../internal/admission/lease.go) 以 [`call.ErrLeaseLost`](../internal/call/call.go) 主动 `cancel()` 取消本地上游调用并进入同一套终态竞争（输出前记 `upstream_failed`，已输出按 §4.1 断流与错误帧规则记 `broken_after_output`，不误记为 `client_canceled`），保持并发上限语义一致。极端进程暂停或网络分区下上游实际停止窗口超出网关控制。
 
@@ -554,7 +554,7 @@ cool:{upstream}      STRING 上游冷却截止时间戳（ms），429/连续 5xx
 实现见 [批量 CTE 结算与毒丸过滤](../internal/settle/settle.go)与 [SQL 定义](../internal/settle/queries.go)。
 
 1. 每次 poll 按分区串行批处理：对 `cost > 0` 的合法事件在单个 PG 事务内执行批量 CTE（`ON CONFLICT (request_id) DO NOTHING` 去重插流水 → 按 `consumer_id` `GROUP BY` 汇总 → 合并更新 `capgate.wallets`），断言 `updated_wallets == expected_wallets` 且 `applied_total == expected_total`；缺失钱包或外键违例时整笔回滚并按可恢复的数据完整性异常保留未提交前缀原位重试。
-2. PG 提交后对**输入批次涉及的每个有效计费 `(consumer_id, rid)`**（包括本批全部重复导致 `RETURNING` 为空的情形），读取最新 `balance`/`version` 并执行 `settle.lua`（第 8.3 节）；对合法的零费用或 `event_type="release"` 事件，即使不做 PG 钱包扣款，也幂等执行 `settle.lua(bal=0, ver=0)` 清理 Redis `p:<rid>` 与 `pending` 并在 `settled:{cid}` 写入有界墓碑（24h TTL）以阻断迟到的 `admit.lua` 或冷加载 `load_wallet.lua` 复活已结算预留；对 `event_type="wallet_sync"` 事件读取当前 PG 钱包快照并单调刷新 Redis 余额与版本水位（`walver:{cid}` 同步防冷加载写回旧余额）。`finalize.lua` 使用独立短 TTL 键 `tpmadj:{cid}:<rid>` 守卫 TPM 补差至多执行一次，即使零费用结算先于热路径清理了 `p:<rid>` 也不会漏做 TPM 补差。`cmd/worker` 与 `cmd/capgate` 同样要求非空 `redis.url` 与 `kafka.brokers` 启动即 fail-fast，且 worker `/readyz` 始终探活 PG 与 Redis。
+2. PG 提交后对**输入批次涉及的每个有效计费 `(consumer_id, rid)`**（包括本批全部重复导致 `RETURNING` 为空的情形），读取最新 `balance`/`version` 并执行 `settle.lua`（第 8.3 节）；对合法的零费用或 `event_type="release"` 事件，即使不做 PG 钱包扣款，也幂等执行 `settle.lua(bal=0, ver=0)` 清理 Redis `p:<rid>` 与 `pending` 并在 `settled:{cid}` 写入有界墓碑（24h TTL）以阻断迟到的 `admit.lua` 或冷加载 `load_wallet.lua` 复活已结算预留；对 `event_type="wallet_sync"` 事件读取当前 PG 钱包快照并单调刷新 Redis 余额与版本水位（`walver:{cid}` 同步防冷加载写回旧余额）。`finalize.lua` 使用独立短 TTL 键 `tpmadj:{cid}:<rid>` 守卫 TPM 补差在 120s 窗口内至多执行一次，即使零费用结算先于热路径清理了 `p:<rid>` 也不会漏做 TPM 补差。`cmd/worker` 与 `cmd/capgate` 同样要求非空 `redis.url` 与 `kafka.brokers` 启动即 fail-fast，且 worker `/readyz` 始终探活 PG 与 Redis。
 3. **按每分区连续处理完的前缀提交 Kafka offset**（rebalance 时释放已撤回分区的待重试队列并仅提交仍持有分区的已完成前缀；绝不在某条记录失败时把同分区后续 offset 一并提交导致丢消息）。
 
 **错误分级**：
@@ -563,18 +563,23 @@ cool:{upstream}      STRING 上游冷却截止时间戳（ms），429/连续 5xx
 
 ### 9.5 Rollup
 
-实现见 [日汇总消费与查询](../internal/rollup/rollup.go)与 [SQL 定义](../internal/rollup/queries.go)，管理查询接口见 [只读管理接口](../internal/admin/admin.go)（`GET /admin/usage?consumer_id=&day=`）。独立消费组使用 `capgate.processed_events(consumer_group, event_id)` 去重后按 UTC 日期累加 `capgate.usage_daily`，直接跳过 `event_type="release"` 与 `event_type="wallet_sync"` 非用量事件（不计入 `calls` 或任何用量汇总），跳过确定性畸形消息防队头阻塞，并独立维护按分区连续完成前缀提交。
+实现见 [日汇总消费与查询](../internal/rollup/rollup.go)与 [SQL 定义](../internal/rollup/queries.go)，管理查询接口见 [只读管理接口](../internal/admin/admin.go)（`GET /admin/usage?consumer_id=&day=`）。独立消费组使用 `capgate.processed_events(consumer_group, event_id)` 去重后按 UTC 日期累加 `capgate.usage_daily`，直接跳过 `event_type="release"` 与 `event_type="wallet_sync"` 非用量事件（不计入 `calls` 或任何用量汇总），与 settler 一致跳过缺失/`null` `cost` 等确定性畸形消息防队头阻塞，并独立维护按分区连续完成前缀提交。
 
 ### 9.6 为什么用 Kafka 与单节点边界
 
 选 Kafka 是为了日志按保留期落盘支持新 consumer group 重放、多 group 独立维护 offset，以及按分区键实现单消费者串行。Go 客户端使用 `github.com/twmb/franz-go`（默认开启幂等 producer）。部署采用单节点 KRaft Kafka，实验与验收证明进程重启与重放不丢不重，**不宣称 broker 主机级高可用**。
 
-### 9.7 Kafka 不可用与配置升级注意
+### 9.7 Kafka 不可用与升级注意
 
 网关热路径不直连 Kafka：停机期间请求照常完成并写入 `capgate.outbox`，Redis `pending` 随挂起消耗累计，准入按 `balance − pending` 持续防透支；冷加载时同样把“已终态但尚无扣费流水”的应扣额纳入快照。恢复排空后按两层核对归零：
 - **PG 侧（可经 `GET /admin/reconcile` 只读核验 `clean=true`）**：`outbox_backlog == 0`、`unsettled_terminal_requests == 0`、`wallet_mismatches == []`（钱包余额等于充值减扣费、流水无重复）；
 - **Redis 侧（独立检查 `wal:{cid}`）**：各消费者 `pending == 0` 且无残留 `p:<rid>`（`GET /admin/reconcile` 只查 PG 快照，不包含 Redis 检查）。
-权益变更在停 Kafka 期间按从禁用提交起算的 L1/L2 真实剩余 TTL 生效。由于配置加载采用 `yaml.UnmarshalExact`，从旧版本升级时须移除已删除的 `settlement`、`kafka.usage_dlq_topic` 与 `worker.reconcile_interval` 字段，否则进程会在启动校验阶段拒绝未知字段。
+权益变更在停 Kafka 期间按从禁用提交起算的 L1/L2 真实剩余 TTL 生效。
+
+**运维与升级约束**：
+- **晋升边界**：若 `PromoteToRunning` 已提交但响应丢失，网关通过 `AbortBeforeDispatchWithRelease` 回收 `admitting`/`running` 行并写释放意图；仅在 PG 持续不可达直至补偿超时的极端故障下，Redis 保留 `p:<rid>` 待 PG 恢复后由 `Sweep` 按状态兜底收敛（`admitting` 释放、`running` 按预留额保守计费）。
+- **迁移 `00009` 升级顺序**：从含 `capgate.dlq_messages` 的旧版本升级时，须先停旧 worker、重放或导出表内所有未处理行（确认 `SELECT count(*) FROM capgate.dlq_messages` 为 0）再执行 `mise run db:migrate`（`00009_drop_dlq_messages.sql`）并启动新 worker。
+- **配置严格校验**：由于配置加载采用 `yaml.UnmarshalExact`，升级时须移除已删除的 `settlement`、`kafka.usage_dlq_topic` 与 `worker.reconcile_interval` 字段，否则进程会在启动校验阶段拒绝未知字段。
 
 ## 10. 对外接口
 
