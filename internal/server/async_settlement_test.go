@@ -638,9 +638,9 @@ func TestAsyncSettlementSurvivesKafkaContainerRecreate(t *testing.T) {
 	// - settler has NOT debited alice (0 debit entries, balance still 10000, Redis pending == 15)
 	// - rollup has NOT written usage_daily
 	// - /admin/reconcile reports UnsettledTerminalRequests == 1, OutboxBacklog == 0
-	var debitCountBefore int64
-	if err := db.Raw(`SELECT count(*) FROM capgate.wallet_entries WHERE request_id = ? AND kind = 'debit'`, pricedRID).Scan(&debitCountBefore).Error; err != nil || debitCountBefore != 0 {
-		t.Fatalf("expected 0 debits before kafka recreate, got %d err=%v", debitCountBefore, err)
+	var chargeCountBefore int64
+	if err := db.Raw(`SELECT count(*) FROM capgate.wallet_entries WHERE request_id = ? AND kind = 'charge'`, pricedRID).Scan(&chargeCountBefore).Error; err != nil || chargeCountBefore != 0 {
+		t.Fatalf("expected 0 charge entries before kafka recreate, got %d err=%v", chargeCountBefore, err)
 	}
 	snapBefore, err := wallet.Balance(ctx, db, "alice")
 	if err != nil || snapBefore.Balance != 10000 {
@@ -733,9 +733,9 @@ func TestAsyncSettlementSurvivesKafkaContainerRecreate(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 
-	var debitCountAfter int64
-	if err := db.Raw(`SELECT count(*) FROM capgate.wallet_entries WHERE request_id = ? AND kind = 'debit'`, pricedRID).Scan(&debitCountAfter).Error; err != nil || debitCountAfter != 1 {
-		t.Fatalf("expected exactly 1 debit entry after kafka recreate, got %d err=%v", debitCountAfter, err)
+	var chargeCountAfter int64
+	if err := db.Raw(`SELECT count(*) FROM capgate.wallet_entries WHERE request_id = ? AND kind = 'charge' AND amount = -15`, pricedRID).Scan(&chargeCountAfter).Error; err != nil || chargeCountAfter != 1 {
+		t.Fatalf("expected exactly 1 charge entry (-15) after kafka recreate, got %d err=%v", chargeCountAfter, err)
 	}
 	if bal, sum, ok, err := wallet.VerifyInvariant(ctx, db, "alice"); err != nil || !ok || bal != 9985 || sum != 9985 {
 		t.Fatalf("alice invariant failed after kafka recreate: bal=%d sum=%d ok=%t err=%v", bal, sum, ok, err)
