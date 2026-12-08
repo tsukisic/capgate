@@ -49,6 +49,9 @@ type V1 struct {
 }
 
 func NewV1(log *slog.Logger, routes *route.Router, forwarder *proxy.Proxy, accounting *ledger.Ledger) *V1 {
+	if forwarder != nil && routes != nil {
+		forwarder.WithAttemptObserver(routes.ObserveAttempt)
+	}
 	return &V1{log: log, routes: routes, forwarder: forwarder, accounting: accounting}
 }
 
@@ -315,9 +318,6 @@ type affinityLookup struct {
 }
 
 func (v *V1) completeCall(ctx context.Context, principal identity.Principal, invocation call.Call, outcome call.Outcome, price pricing.Snapshot, aff affinityLookup, inToolLoop bool) ledger.FinishResult {
-	for _, attempt := range outcome.Attempts {
-		v.routes.ObserveAttempt(ctx, invocation.Capability, attempt)
-	}
 	affinityHit := v.finishAffinity(ctx, principal, invocation, outcome, aff)
 	v.recordCallMetrics(invocation, outcome)
 	finishRes, err := v.accounting.FinishWithResult(invocation, outcome, price)

@@ -43,8 +43,10 @@ curl -i -H "Authorization: Bearer $CAPGATE_ADMIN_TOKEN" http://127.0.0.1:8080/ad
 ```bash
 mise install
 cp config.example.yaml config.yaml
+set -a
 eval "$(sh scripts/dev-env.sh)"
 export CAPGATE_KB_SERVICE_TOKEN="$KB_SERVICE_TOKEN"
+set +a
 export CAPGATE_DATABASE_URL='postgres://capgate:capgate@127.0.0.1:5432/capgate?sslmode=disable'
 docker compose -f deploy/docker-compose.yml up -d postgres migrate
 mise exec -- go run ./cmd/capgate
@@ -54,9 +56,11 @@ mise exec -- go run ./cmd/capgate
 
 `/admin/*` 使用 `auth.admin_token_env` 管理员凭证；`/v1/*`、`/mcp` 与 `/api/kb/*` 使用消费者 API Key（`Authorization: Bearer <key>`），知识库回调 `/v1/embeddings` 与 `/v1/rerank` 强制使用服务令牌与 `X-On-Behalf-Of` 单跳 EdDSA 委托令牌。`X-Client` 与 `X-Trace-Id`（缺省兼容解析 W3C `traceparent`）写入请求记录。`/healthz` 检查进程存活，`/readyz` 在两秒内检查 PostgreSQL（配置 Redis 时同步检查 Redis），`/metrics` 暴露 `capgate_*` 前缀的 Prometheus 指标。响应头 `X-Request-Id` 与请求 context、JSON 请求日志共享新生成的 ID。
 
-在另一个终端启动本地知识库进程（复用同一组 `KB_SERVICE_TOKEN` 与 `KB_DELEGATION_PUBLIC_KEYS`）：
+在另一个终端启动本地知识库进程（导出同一组 `KB_SERVICE_TOKEN` 与 `KB_DELEGATION_PUBLIC_KEYS`，例如先 `sh scripts/dev-env.sh > deploy/.env` 再在两个终端分别 `set -a; . deploy/.env; set +a`）：
 
 ```bash
+export KB_SERVICE_TOKEN='<同网关的 KB_SERVICE_TOKEN>'
+export KB_DELEGATION_PUBLIC_KEYS='<同网关生成的 KB_DELEGATION_PUBLIC_KEYS>'
 export KB_DATABASE_URL='postgres://capgate:capgate@127.0.0.1:5432/capgate?sslmode=disable'
 export KB_STORAGE_DIR=./kbdata
 export KB_GATEWAY_URL=http://127.0.0.1:8080

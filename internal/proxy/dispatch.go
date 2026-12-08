@@ -81,6 +81,11 @@ func (p *Proxy) DispatchCandidates(w http.ResponseWriter, r *http.Request, c cal
 			return res
 		}()
 		attempts = append(attempts, result.Attempts...)
+		if p.attemptObserver != nil {
+			for _, attempt := range result.Attempts {
+				p.attemptObserver(r.Context(), c.Capability, attempt)
+			}
+		}
 		if leaseLost || !continueCandidates(result.Outcome, delivery.phase == deliveryCommitted) {
 			break
 		}

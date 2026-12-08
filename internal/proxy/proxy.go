@@ -41,10 +41,11 @@ type UpstreamLeaseSlots interface {
 }
 
 type Proxy struct {
-	slots       upstreamSlots
-	leaseSlots  UpstreamLeaseSlots
-	client      *http.Client
-	idleTimeout time.Duration
+	slots           upstreamSlots
+	leaseSlots      UpstreamLeaseSlots
+	attemptObserver func(ctx context.Context, capability string, attempt call.Attempt)
+	client          *http.Client
+	idleTimeout     time.Duration
 }
 
 // New configures the HTTP client and the upstream slots used for every attempt.
@@ -63,6 +64,13 @@ func New(slots upstreamSlots) *Proxy {
 // WithLeaseSlots configures a distributed lease-backed upstream slot limiter.
 func (p *Proxy) WithLeaseSlots(slots UpstreamLeaseSlots) *Proxy {
 	p.leaseSlots = slots
+	return p
+}
+
+// WithAttemptObserver registers a callback invoked as soon as each upstream
+// attempt finishes, before any fallback attempt begins.
+func (p *Proxy) WithAttemptObserver(fn func(ctx context.Context, capability string, attempt call.Attempt)) *Proxy {
+	p.attemptObserver = fn
 	return p
 }
 

@@ -1,9 +1,20 @@
 #!/usr/bin/env sh
 # Generate local multi-tenant development secrets for CapGate and KB.
-# Usage: eval "$(sh scripts/dev-env.sh)"  or  sh scripts/dev-env.sh > deploy/.env
+# Usage: set -a && eval "$(sh scripts/dev-env.sh)" && set +a   or   sh scripts/dev-env.sh > deploy/.env
 set -eu
 
-python3 - <<'PY'
+run_python() {
+	if python3 -c 'import cryptography' >/dev/null 2>&1; then
+		python3 -
+	elif command -v uv >/dev/null 2>&1; then
+		uv run --project kb --locked python -
+	else
+		echo "scripts/dev-env.sh requires python3 with cryptography or uv (kb project)" >&2
+		exit 1
+	fi
+}
+
+run_python <<'PY'
 import base64, json, secrets
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives import serialization
