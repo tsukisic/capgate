@@ -49,7 +49,8 @@ func (p *Proxy) DispatchCandidates(w http.ResponseWriter, r *http.Request, c cal
 	var result candidateResult
 	var delivery *bufferedResponse
 	var last route.Candidate
-	for _, candidate := range candidates {
+	lastIdx := -1
+	for i, candidate := range candidates {
 		if len(attempts) >= maxAttempts {
 			break
 		}
@@ -77,6 +78,7 @@ func (p *Proxy) DispatchCandidates(w http.ResponseWriter, r *http.Request, c cal
 		}
 		delivery = newBufferedResponse(w)
 		last = candidate
+		lastIdx = i
 		var leaseLost bool
 		result = func() candidateResult {
 			defer release()
@@ -135,6 +137,7 @@ func (p *Proxy) DispatchCandidates(w http.ResponseWriter, r *http.Request, c cal
 			result.Status = call.StatusClientCanceled
 		}
 	}
+	deliveredBeforeFinish := delivery != nil && delivery.phase == deliveryCommitted
 	if !clientGone(r.Context()) {
 		shutdown := errors.Is(context.Cause(r.Context()), call.ErrShutdown)
 		if err := finishDelivery(w, delivery, c, request, candidates, last, result, shutdown); err != nil {
@@ -145,6 +148,7 @@ func (p *Proxy) DispatchCandidates(w http.ResponseWriter, r *http.Request, c cal
 		}
 	}
 	result.Attempts = attempts
+	result.Rerouted = lastIdx > 0 && (result.Status == call.StatusSucceeded || deliveredBeforeFinish)
 	// Only the delivered candidate keeps its references; output of a discarded
 	// fallback candidate is dropped together with that candidate's extractor.
 	if delivery.phase != deliveryCommitted && result.Status != call.StatusSucceeded {

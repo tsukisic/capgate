@@ -327,10 +327,12 @@ func TestAsyncSettlementEndToEndWithReleaseIntentsAndRollup(t *testing.T) {
 			if _, hasFail := byCap["failing-chat"]; hasFail {
 				t.Fatalf("release-only failing-chat events must NOT appear in usage_daily: %+v", byCap)
 			}
-			if p := byCap["priced-chat"]; p.Calls != 2 || p.InputTokens != 10 || p.OutputTokens != 5 || p.Cost != 415 {
+			if p := byCap["priced-chat"]; p.Calls != 2 || p.InputTokens != 10 || p.OutputTokens != 5 || p.Cost != 415 ||
+				p.CachedTokens != 0 || p.ReasoningTokens != 0 || p.ReroutedCalls != 0 || p.FirstOutputSamples != 1 || p.FirstOutputMsSum < 0 {
 				t.Fatalf("unexpected priced-chat usage_daily: %+v", p)
 			}
-			if f := byCap["free-chat"]; f.Calls != 1 || f.InputTokens != 10 || f.OutputTokens != 5 || f.Cost != 0 {
+			if f := byCap["free-chat"]; f.Calls != 1 || f.InputTokens != 10 || f.OutputTokens != 5 || f.Cost != 0 ||
+				f.CachedTokens != 0 || f.ReasoningTokens != 0 || f.ReroutedCalls != 0 || f.FirstOutputSamples != 1 || f.FirstOutputMsSum < 0 {
 				t.Fatalf("unexpected free-chat usage_daily: %+v", f)
 			}
 			break

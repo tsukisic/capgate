@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	"github.com/tsukisic/capgate/internal/protocol/chat"
 	"github.com/tsukisic/capgate/internal/protocol/responses"
 	"github.com/tsukisic/capgate/internal/route"
+	"github.com/tsukisic/capgate/internal/upstreamslots"
 )
 
 func TestDispatchCanceledBeforeFirstAttempt(t *testing.T) {
@@ -126,4 +128,176 @@ func TestCandidateBodies(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDispatchReroutedSemantics(t *testing.T) {
+	t.Setenv("TEST_FALLBACK_KEY", "fixture")
+
+	chatOK := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}`)
+	}))
+	defer chatOK.Close()
+
+	chat500 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = io.WriteString(w, `{"error":{"message":"boom"}}`)
+	}))
+	defer chat500.Close()
+
+	chat400 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":{"message":"bad request"}}`)
+	}))
+	defer chat400.Close()
+
+	chatBrokenAfterOutput := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n")
+	}))
+	defer chatBrokenAfterOutput.Close()
+
+	embedOK := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":[{"embedding":[0.1]}],"usage":{"prompt_tokens":3}}`)
+	}))
+	defer embedOK.Close()
+
+	rerankOK := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"results":[{"index":0,"relevance_score":0.9}],"usage":{"prompt_tokens":4,"total_tokens":4}}`)
+	}))
+	defer rerankOK.Close()
+
+	cand := func(id, url string, proto protocol.Protocol) route.Candidate {
+		return route.Candidate{
+			Model: "m-" + id,
+			Upstream: config.Upstream{
+				ID:             id,
+				BaseURL:        url,
+				Protocol:       proto,
+				APIKeyEnv:      "TEST_FALLBACK_KEY",
+				MaxConcurrency: 1,
+			},
+		}
+	}
+
+	proxyFor := func(cands ...route.Candidate) *Proxy {
+		ups := make([]config.Upstream, len(cands))
+		for i, c := range cands {
+			ups[i] = c.Upstream
+		}
+		return New(upstreamslots.New(ups))
+	}
+
+	t.Run("planned index 0 delivered is not rerouted", func(t *testing.T) {
+		cands := []route.Candidate{cand("u1", chatOK.URL, protocol.ProtocolChat), cand("u2", chatOK.URL, protocol.ProtocolChat)}
+		out := proxyFor(cands...).DispatchCandidates(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/", nil), call.Call{Protocol: protocol.ProtocolChat}, cands, fallbackRequest(t, protocol.ProtocolChat, false))
+		if out.Status != call.StatusSucceeded || out.Rerouted {
+			t.Fatalf("planned index 0 delivered: status=%s rerouted=%t, want succeeded + false", out.Status, out.Rerouted)
+		}
+	})
+
+	t.Run("slot-full skip to candidate 1 is rerouted even with single attempt", func(t *testing.T) {
+		c0 := cand("u-busy", chatOK.URL, protocol.ProtocolChat)
+		c1 := cand("u-free", chatOK.URL, protocol.ProtocolChat)
+		slots := upstreamslots.New([]config.Upstream{c0.Upstream, c1.Upstream})
+		release, ok := slots.TryAcquire("u-busy")
+		if !ok {
+			t.Fatal("failed to pre-occupy u-busy slot")
+		}
+		defer release()
+
+		out := New(slots).DispatchCandidates(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/", nil), call.Call{Protocol: protocol.ProtocolChat}, []route.Candidate{c0, c1}, fallbackRequest(t, protocol.ProtocolChat, false))
+		if out.Status != call.StatusSucceeded || len(out.Attempts) != 1 || out.Attempts[0].Upstream != "u-free" || !out.Rerouted {
+			t.Fatalf("slot-full skip: status=%s attempts=%+v rerouted=%t, want succeeded + 1 attempt on u-free + rerouted=true", out.Status, out.Attempts, out.Rerouted)
+		}
+	})
+
+	t.Run("pre-commit failover to candidate 1 is rerouted across chat, embedding, and rerank", func(t *testing.T) {
+		// Chat failover.
+		chatCands := []route.Candidate{cand("u-bad", chat500.URL, protocol.ProtocolChat), cand("u-ok", chatOK.URL, protocol.ProtocolChat)}
+		outChat := proxyFor(chatCands...).DispatchCandidates(
+			httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/", nil),
+			call.Call{Protocol: protocol.ProtocolChat},
+			chatCands,
+			fallbackRequest(t, protocol.ProtocolChat, false),
+		)
+		if outChat.Status != call.StatusSucceeded || len(outChat.Attempts) != 2 || !outChat.Rerouted {
+			t.Fatalf("chat failover: %+v", outChat)
+		}
+
+		// Embedding failover.
+		embedCands := []route.Candidate{cand("e-bad", chat500.URL, protocol.ProtocolEmbedding), cand("e-ok", embedOK.URL, protocol.ProtocolEmbedding)}
+		outEmbed := proxyFor(embedCands...).DispatchCandidates(
+			httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/", nil),
+			call.Call{Protocol: protocol.ProtocolEmbedding},
+			embedCands,
+			Request{Protocol: protocol.ProtocolEmbedding, Raw: []byte(`{"model":"embed","input":"hi"}`)},
+		)
+		if outEmbed.Status != call.StatusSucceeded || len(outEmbed.Attempts) != 2 || !outEmbed.Rerouted {
+			t.Fatalf("embedding failover: %+v", outEmbed)
+		}
+
+		// Rerank failover.
+		rerankCands := []route.Candidate{cand("r-bad", chat500.URL, protocol.ProtocolRerank), cand("r-ok", rerankOK.URL, protocol.ProtocolRerank)}
+		outRerank := proxyFor(rerankCands...).DispatchCandidates(
+			httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/", nil),
+			call.Call{Protocol: protocol.ProtocolRerank},
+			rerankCands,
+			Request{
+				Protocol: protocol.ProtocolRerank,
+				Raw:      []byte(`{"model":"rerank","query":"q","documents":["d"]}`),
+				Rerank:   RerankLimits{Documents: 1, MaxResults: 1},
+			},
+		)
+		if outRerank.Status != call.StatusSucceeded || len(outRerank.Attempts) != 2 || !outRerank.Rerouted {
+			t.Fatalf("rerank failover: %+v", outRerank)
+		}
+	})
+
+	t.Run("all candidates failing including same-protocol error body commit is not rerouted", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		failCands := []route.Candidate{cand("u1", chat500.URL, protocol.ProtocolChat), cand("u2", chat500.URL, protocol.ProtocolChat)}
+		out := proxyFor(failCands...).DispatchCandidates(
+			w, httptest.NewRequest(http.MethodPost, "/", nil),
+			call.Call{Protocol: protocol.ProtocolChat},
+			failCands,
+			fallbackRequest(t, protocol.ProtocolChat, false),
+		)
+		if out.RequestStatus() != call.RequestUpstreamFailed || out.Rerouted {
+			t.Fatalf("both 500 should not be rerouted: status=%s rerouted=%t", out.RequestStatus(), out.Rerouted)
+		}
+
+		// Slot-full skip to candidate 1 that returns 400.
+		c0 := cand("u-busy", chatOK.URL, protocol.ProtocolChat)
+		c1 := cand("u-400", chat400.URL, protocol.ProtocolChat)
+		slots := upstreamslots.New([]config.Upstream{c0.Upstream, c1.Upstream})
+		release, _ := slots.TryAcquire("u-busy")
+		defer release()
+		out400 := New(slots).DispatchCandidates(
+			httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/", nil),
+			call.Call{Protocol: protocol.ProtocolChat},
+			[]route.Candidate{c0, c1},
+			fallbackRequest(t, protocol.ProtocolChat, false),
+		)
+		if out400.RequestStatus() != call.RequestUpstreamFailed || out400.Rerouted {
+			t.Fatalf("slot-full -> 400 should not be rerouted: status=%s rerouted=%t", out400.RequestStatus(), out400.Rerouted)
+		}
+	})
+
+	t.Run("candidate 1 delivering partial stream before breaking is rerouted", func(t *testing.T) {
+		streamCands := []route.Candidate{cand("u1", chat500.URL, protocol.ProtocolChat), cand("u2", chatBrokenAfterOutput.URL, protocol.ProtocolChat)}
+		out := proxyFor(streamCands...).DispatchCandidates(
+			httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/", nil),
+			call.Call{Protocol: protocol.ProtocolChat, Stream: true},
+			streamCands,
+			fallbackRequest(t, protocol.ProtocolChat, true),
+		)
+		if out.RequestStatus() != call.RequestBrokenAfterOutput || !out.Rerouted {
+			t.Fatalf("candidate 1 broken_after_output: status=%s rerouted=%t, want broken_after_output + true", out.RequestStatus(), out.Rerouted)
+		}
+	})
 }

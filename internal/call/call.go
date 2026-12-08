@@ -85,6 +85,10 @@ type Outcome struct {
 	FirstOutputAt *time.Time
 	EndedAt       time.Time
 	Attempts      []Attempt
+	// Rerouted reports that the winning/delivered candidate differed from index 0
+	// of this request's planned candidate list (covering slot-full skips and
+	// pre-commit failover switches; decoupled from affinity StoodIn).
+	Rerouted bool
 	// Citations holds the kb:// references of the delivered candidate only; a
 	// failing candidate's extractor is discarded with that candidate.
 	Citations []Citation

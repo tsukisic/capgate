@@ -43,11 +43,17 @@ type Upstream struct {
 type Candidate struct {
 	Upstream string `json:"upstream"`
 	Model    string `json:"model"`
+	Weight   int    `json:"weight"`
+}
+type CapabilityRouting struct {
+	Strategy string `json:"strategy"`
+	Affinity string `json:"affinity"`
 }
 type Capability struct {
-	Name       string      `json:"name"`
-	Kind       string      `json:"kind"`
-	Candidates []Candidate `json:"candidates"`
+	Name       string            `json:"name"`
+	Kind       string            `json:"kind"`
+	Routing    CapabilityRouting `json:"routing"`
+	Candidates []Candidate       `json:"candidates"`
 }
 type Capabilities struct {
 	Upstreams    []Upstream   `json:"upstreams"`
@@ -227,7 +233,11 @@ func (h *Handler) GetUsage(w http.ResponseWriter, r *http.Request) {
 	}) {
 		return
 	}
-	items, err := rollup.QueryDaily(r.Context(), h.ledger.DB(), consumerID, day)
+	db := h.db
+	if db == nil && h.ledger != nil {
+		db = h.ledger.DB()
+	}
+	items, err := rollup.QueryDaily(r.Context(), db, consumerID, day)
 	if err != nil {
 		h.queryFailed(w, r, err)
 		return
@@ -240,9 +250,21 @@ func capabilitiesFrom(cfg config.Config) Capabilities {
 		result.Upstreams = append(result.Upstreams, Upstream{ID: upstream.ID, BaseURL: upstream.BaseURL, Protocol: upstream.Protocol, APIKeyEnv: upstream.APIKeyEnv, MaxConcurrency: upstream.MaxConcurrency})
 	}
 	for _, configured := range cfg.Capabilities {
-		capability := Capability{Name: configured.Name, Kind: string(configured.Kind), Candidates: []Candidate{}}
+		capability := Capability{
+			Name: configured.Name,
+			Kind: string(configured.Kind),
+			Routing: CapabilityRouting{
+				Strategy: configured.Routing.EffectiveStrategy(),
+				Affinity: configured.Routing.EffectiveAffinity(),
+			},
+			Candidates: []Candidate{},
+		}
 		for _, candidate := range configured.Candidates {
-			capability.Candidates = append(capability.Candidates, Candidate{Upstream: candidate.Upstream, Model: candidate.Model})
+			capability.Candidates = append(capability.Candidates, Candidate{
+				Upstream: candidate.Upstream,
+				Model:    candidate.Model,
+				Weight:   candidate.EffectiveWeight(),
+			})
 		}
 		result.Capabilities = append(result.Capabilities, capability)
 	}

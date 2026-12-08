@@ -75,23 +75,48 @@ func TestRollupApplyBatchDeduplicationReleaseSkipAndQuery(t *testing.T) {
 
 	day1 := time.Date(2026, 11, 25, 10, 0, 0, 0, time.UTC)
 	day2 := time.Date(2026, 11, 26, 1, 0, 0, 0, time.UTC)
+	zeroMs := int64(0)
+	ttft120 := int64(120)
+	negMs := int64(-25)
 
 	batch := []outbox.UsageEvent{
-		{EventID: "ev-1", RequestID: "req-1", ConsumerID: "alice", Capability: "chat-default", InputTokens: 100, OutputTokens: 50, Cost: 300, FinishedAt: day1},
-		{EventID: "ev-1", RequestID: "req-1", ConsumerID: "alice", Capability: "chat-default", InputTokens: 100, OutputTokens: 50, Cost: 300, FinishedAt: day1},                                     // intra-batch dup
-		{EventID: "ev-2", EventType: outbox.UsageEventTypeUsage, RequestID: "req-2", ConsumerID: "alice", Capability: "chat-default", InputTokens: 40, OutputTokens: 10, Cost: 0, FinishedAt: day1}, // zero-cost call
-		{EventID: "ev-rel-1", EventType: outbox.UsageEventTypeRelease, RequestID: "req-rel-1", ConsumerID: "alice", Capability: "chat-default", Cost: 0, FinishedAt: day1},                          // pure release intent -> must be skipped!
-		{EventID: "ev-3", RequestID: "req-3", ConsumerID: "alice", Capability: "embed-default", InputTokens: 20, OutputTokens: 0, Cost: 10, FinishedAt: day2},
+		{
+			EventID: "ev-1", RequestID: "req-1", ConsumerID: "alice", Capability: "chat-default",
+			InputTokens: 100, OutputTokens: 50, CachedTokens: 40, ReasoningTokens: 15,
+			Cost: 300, Rerouted: true, FirstOutputMs: &ttft120, FinishedAt: day1,
+		},
+		{
+			EventID: "ev-1", RequestID: "req-1", ConsumerID: "alice", Capability: "chat-default",
+			InputTokens: 100, OutputTokens: 50, CachedTokens: 40, ReasoningTokens: 15,
+			Cost: 300, Rerouted: true, FirstOutputMs: &ttft120, FinishedAt: day1,
+		}, // intra-batch dup
+		{
+			EventID: "ev-2", EventType: outbox.UsageEventTypeUsage, RequestID: "req-2", ConsumerID: "alice", Capability: "chat-default",
+			InputTokens: 40, OutputTokens: 10, Cost: 0, FirstOutputMs: &zeroMs, FinishedAt: day1,
+		}, // zero-cost call with explicit 0ms TTFT -> counts as 1 sample
+		{
+			EventID: "ev-2b", RequestID: "req-2b", ConsumerID: "alice", Capability: "chat-default",
+			InputTokens: 20, OutputTokens: 5, CachedTokens: -7, ReasoningTokens: -3,
+			Cost: 50, FirstOutputMs: &negMs, FinishedAt: day1,
+		}, // invalid optional AI fields clamped/ignored without dropping billed event
+		{
+			EventID: "ev-rel-1", EventType: outbox.UsageEventTypeRelease, RequestID: "req-rel-1", ConsumerID: "alice", Capability: "chat-default",
+			CachedTokens: 99, ReasoningTokens: 99, Cost: 0, Rerouted: true, FirstOutputMs: &ttft120, FinishedAt: day1,
+		}, // pure release intent -> must be skipped completely!
+		{
+			EventID: "ev-3", RequestID: "req-3", ConsumerID: "alice", Capability: "embed-default",
+			InputTokens: 20, OutputTokens: 0, Cost: 10, FinishedAt: day2,
+		}, // nil first_output_ms -> 0 samples
 	}
 
 	applied, err := rollup.ApplyBatch(ctx, db, "capgate-rollup", batch)
-	if err != nil || applied != 3 {
-		t.Fatalf("first ApplyBatch: applied=%d (want 3, excluding release) err=%v", applied, err)
+	if err != nil || applied != 4 {
+		t.Fatalf("first ApplyBatch: applied=%d (want 4, excluding release & dup) err=%v", applied, err)
 	}
 
 	// Batch containing ONLY non-usage (release + wallet_sync) events must apply 0 rows and touch nothing.
 	appliedRel, err := rollup.ApplyBatch(ctx, db, "capgate-rollup", []outbox.UsageEvent{
-		{EventID: "ev-rel-2", EventType: outbox.UsageEventTypeRelease, RequestID: "req-rel-2", ConsumerID: "alice", Capability: "chat-default", Cost: 0, FinishedAt: day1},
+		{EventID: "ev-rel-2", EventType: outbox.UsageEventTypeRelease, RequestID: "req-rel-2", ConsumerID: "alice", Capability: "chat-default", Cost: 0, Rerouted: true, FirstOutputMs: &zeroMs, FinishedAt: day1},
 		{EventID: "ev-sync-1", EventType: outbox.UsageEventTypeWalletSync, RequestID: "topup:2", ConsumerID: "alice", Cost: 0, FinishedAt: day1},
 	})
 	if err != nil || appliedRel != 0 {
@@ -110,12 +135,85 @@ func TestRollupApplyBatchDeduplicationReleaseSkipAndQuery(t *testing.T) {
 	}
 	got := items[0]
 	if got.ConsumerID != "alice" || got.Day != "2026-11-25" || got.Capability != "chat-default" ||
-		got.Calls != 2 || got.InputTokens != 140 || got.OutputTokens != 60 || got.Cost != 300 {
+		got.Calls != 3 || got.InputTokens != 160 || got.OutputTokens != 65 || got.Cost != 350 ||
+		got.CachedTokens != 40 || got.ReasoningTokens != 15 || got.ReroutedCalls != 1 ||
+		got.FirstOutputMsSum != 120 || got.FirstOutputSamples != 2 {
 		t.Fatalf("unexpected day1 usage: %+v", got)
+	}
+
+	day2Items, err := rollup.QueryDaily(ctx, db, "alice", "2026-11-26")
+	if err != nil || len(day2Items) != 1 {
+		t.Fatalf("QueryDaily day2: items=%+v err=%v", day2Items, err)
+	}
+	if d2 := day2Items[0]; d2.Calls != 1 || d2.FirstOutputMsSum != 0 || d2.FirstOutputSamples != 0 || d2.ReroutedCalls != 0 {
+		t.Fatalf("unexpected day2 usage: %+v", d2)
 	}
 
 	allItems, err := rollup.QueryDaily(ctx, db, "alice", "")
 	if err != nil || len(allItems) != 2 {
 		t.Fatalf("QueryDaily all days: items=%+v err=%v", allItems, err)
+	}
+}
+
+func TestRollupProcessPartitionMixedOldNewAndDefensiveClamping(t *testing.T) {
+	db := pgtest.Open(t)
+	ctx := t.Context()
+
+	var logs bytes.Buffer
+	proc := rollup.NewProcessor(db, rollup.Config{Group: "capgate-rollup-mixed"}, slog.New(slog.NewJSONHandler(&logs, nil)))
+
+	records := []*kgo.Record{
+		// 1. Legacy JSON without cached_tokens/reasoning_tokens/rerouted/first_output_ms.
+		{
+			Topic: "usage.v1", Partition: 0, Offset: 1, Key: []byte("bob"),
+			Value: []byte(`{"event_id":"mix-old","request_id":"r1","consumer_id":"bob","capability":"chat-default","input_tokens":30,"output_tokens":10,"cost":100,"finished_at":"2026-12-01T10:00:00Z"}`),
+		},
+		// 2. New JSON with explicit 0ms first_output_ms and rerouted=true.
+		{
+			Topic: "usage.v1", Partition: 0, Offset: 2, Key: []byte("bob"),
+			Value: []byte(`{"event_id":"mix-zero","event_type":"usage","request_id":"r2","consumer_id":"bob","capability":"chat-default","input_tokens":40,"output_tokens":20,"cached_tokens":25,"reasoning_tokens":12,"cost":150,"rerouted":true,"first_output_ms":0,"finished_at":"2026-12-01T11:00:00Z"}`),
+		},
+		// 3. New JSON with negative optional AI metrics -> billed fields applied, invalid optional fields clamped/ignored with WARN.
+		{
+			Topic: "usage.v1", Partition: 0, Offset: 3, Key: []byte("bob"),
+			Value: []byte(`{"event_id":"mix-neg","request_id":"r3","consumer_id":"bob","capability":"chat-default","input_tokens":50,"output_tokens":15,"cached_tokens":-8,"reasoning_tokens":-4,"cost":200,"rerouted":false,"first_output_ms":-99,"finished_at":"2026-12-01T12:00:00Z"}`),
+		},
+		// 4. New JSON with positive TTFT.
+		{
+			Topic: "usage.v1", Partition: 0, Offset: 4, Key: []byte("bob"),
+			Value: []byte(`{"event_id":"mix-pos","request_id":"r4","consumer_id":"bob","capability":"chat-default","input_tokens":10,"output_tokens":5,"cached_tokens":5,"reasoning_tokens":3,"cost":25,"rerouted":true,"first_output_ms":85,"finished_at":"2026-12-01T13:00:00Z"}`),
+		},
+		// 5. Release event -> skipped silently without touching any column.
+		{
+			Topic: "usage.v1", Partition: 0, Offset: 5, Key: []byte("bob"),
+			Value: []byte(`{"event_id":"mix-rel","event_type":"release","request_id":"r5","consumer_id":"bob","capability":"chat-default","cost":0,"rerouted":true,"first_output_ms":10,"finished_at":"2026-12-01T14:00:00Z"}`),
+		},
+	}
+
+	prefix, pending, err := proc.ProcessPartition(ctx, records)
+	if err != nil || prefix != records[len(records)-1] || len(pending) != 0 {
+		t.Fatalf("first ProcessPartition: prefix=%v pending=%d err=%v", prefix, len(pending), err)
+	}
+	if !bytes.Contains(logs.Bytes(), []byte("cached_tokens")) ||
+		!bytes.Contains(logs.Bytes(), []byte("reasoning_tokens")) ||
+		!bytes.Contains(logs.Bytes(), []byte("first_output_ms")) {
+		t.Fatalf("expected structured warnings for negative optional AI metrics, got: %s", logs.String())
+	}
+
+	// Replay the exact same records -> idempotent, zero change.
+	prefix2, pending2, err := proc.ProcessPartition(ctx, records)
+	if err != nil || prefix2 != records[len(records)-1] || len(pending2) != 0 {
+		t.Fatalf("replay ProcessPartition: prefix=%v pending=%d err=%v", prefix2, len(pending2), err)
+	}
+
+	items, err := rollup.QueryDaily(ctx, db, "bob", "2026-12-01")
+	if err != nil || len(items) != 1 {
+		t.Fatalf("QueryDaily bob: items=%+v err=%v", items, err)
+	}
+	got := items[0]
+	if got.Calls != 4 || got.InputTokens != 130 || got.OutputTokens != 50 || got.Cost != 475 ||
+		got.CachedTokens != 30 || got.ReasoningTokens != 15 || got.ReroutedCalls != 2 ||
+		got.FirstOutputMsSum != 85 || got.FirstOutputSamples != 2 {
+		t.Fatalf("unexpected mixed rollup daily usage: %+v", got)
 	}
 }

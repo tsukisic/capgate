@@ -39,6 +39,8 @@ type SettlementEvent struct {
 	OutputTokens    int64
 	UsageStatus     string
 	Cost            int64
+	Rerouted        bool
+	FirstOutputMs   *int64
 	FinishedAt      time.Time
 	ReleaseOnly     bool
 }
@@ -373,8 +375,12 @@ func (l *Ledger) finish(c call.Call, out call.Outcome, status call.RequestStatus
 				Status:      status,
 				UsageStatus: usageStatus,
 				Cost:        costVal,
+				Rerouted:    !releaseOnly && out.Rerouted,
 				FinishedAt:  out.EndedAt.UTC(),
 				ReleaseOnly: releaseOnly,
+			}
+			if !releaseOnly && firstOutputMs != nil && *firstOutputMs >= 0 {
+				ev.FirstOutputMs = firstOutputMs
 			}
 			if inputTokens != nil {
 				ev.InputTokens = *inputTokens

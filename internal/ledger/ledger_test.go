@@ -489,3 +489,95 @@ func TestAbortBeforeDispatchWithReleaseCoversAdmittingAndRunning(t *testing.T) {
 		}
 	}
 }
+
+func TestFinishSettlementEventAIMetrics(t *testing.T) {
+	db := pgtest.Open(t)
+	ctx := t.Context()
+
+	var events []SettlementEvent
+	l := New(db).WithSettlementHook(func(_ *gorm.DB, ev SettlementEvent) error {
+		events = append(events, ev)
+		return nil
+	})
+	p := identity.Principal{ProjectID: "default", ConsumerID: "me"}
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	// 1. Positive TTFT + rerouted + cached/reasoning tokens.
+	c1 := call.Call{ID: "ai-pos", Protocol: protocol.ProtocolChat, Capability: "chat-default", StartedAt: base}
+	if err := l.Start(ctx, c1, p, "c", "t"); err != nil {
+		t.Fatal(err)
+	}
+	firstOut1 := base.Add(25 * time.Millisecond)
+	if _, err := l.FinishWithResult(c1, call.Outcome{
+		Status:        call.StatusSucceeded,
+		Rerouted:      true,
+		FirstOutputAt: &firstOut1,
+		EndedAt:       base.Add(100 * time.Millisecond),
+		Usage: &call.Usage{
+			PromptTokens:     100,
+			CompletionTokens: 30,
+			TotalTokens:      130,
+			CachedTokens:     new(int64(40)),
+			ReasoningTokens:  new(int64(15)),
+		},
+	}, pricing.Snapshot{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Explicit 0ms TTFT (FirstOutputAt == StartedAt) -> non-nil *0.
+	c2 := call.Call{ID: "ai-zero", Protocol: protocol.ProtocolChat, Capability: "chat-default", StartedAt: base}
+	if err := l.Start(ctx, c2, p, "c", "t"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.FinishWithResult(c2, call.Outcome{
+		Status:        call.StatusSucceeded,
+		FirstOutputAt: &base,
+		EndedAt:       base.Add(10 * time.Millisecond),
+	}, pricing.Snapshot{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Clock-skew negative FirstOutputAt -> omitted (nil) on SettlementEvent.
+	c3 := call.Call{ID: "ai-skew", Protocol: protocol.ProtocolChat, Capability: "chat-default", StartedAt: base}
+	if err := l.Start(ctx, c3, p, "c", "t"); err != nil {
+		t.Fatal(err)
+	}
+	skewOut := base.Add(-5 * time.Millisecond)
+	if _, err := l.FinishWithResult(c3, call.Outcome{
+		Status:        call.StatusSucceeded,
+		FirstOutputAt: &skewOut,
+		EndedAt:       base.Add(10 * time.Millisecond),
+	}, pricing.Snapshot{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. ReleaseOnly failed call -> ReleaseOnly=true, Rerouted=false, FirstOutputMs=nil.
+	c4 := call.Call{ID: "ai-rel", Protocol: protocol.ProtocolChat, Capability: "chat-default", ReservedAmount: 100, StartedAt: base}
+	if err := l.Start(ctx, c4, p, "c", "t"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.FinishWithResult(c4, call.Outcome{
+		Status:   call.StatusUpstreamError,
+		Rerouted: true, // even if set on a non-usage outcome, release-only clears it
+		EndedAt:  base.Add(10 * time.Millisecond),
+	}, pricing.Snapshot{}); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(events) != 4 {
+		t.Fatalf("events len = %d, want 4", len(events))
+	}
+	if !events[0].Rerouted || events[0].CachedTokens != 40 || events[0].ReasoningTokens != 15 ||
+		events[0].FirstOutputMs == nil || *events[0].FirstOutputMs != 25 {
+		t.Fatalf("event 0 mismatch: %+v", events[0])
+	}
+	if events[1].Rerouted || events[1].FirstOutputMs == nil || *events[1].FirstOutputMs != 0 {
+		t.Fatalf("event 1 (0ms) mismatch: %+v", events[1])
+	}
+	if events[2].FirstOutputMs != nil {
+		t.Fatalf("event 2 (negative clock skew) should have nil FirstOutputMs: %+v", events[2])
+	}
+	if !events[3].ReleaseOnly || events[3].Rerouted || events[3].FirstOutputMs != nil {
+		t.Fatalf("event 3 (release-only) mismatch: %+v", events[3])
+	}
+}

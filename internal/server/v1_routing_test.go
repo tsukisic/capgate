@@ -548,3 +548,143 @@ func TestGateway429RetryAfterHeaders(t *testing.T) {
 		t.Fatalf("/api/kb concurrency: code=%d ra=%q body=%s", recKB.Code, recKB.Header().Get("Retry-After"), recKB.Body.String())
 	}
 }
+
+func TestReroutedFollowsPlannedOrderAndDecouplesFromStoodIn(t *testing.T) {
+	ctx := context.Background()
+	principal := identity.Principal{ProjectID: "alpha", ConsumerID: "alice", Kind: identity.KindEndUser}
+
+	var u1Fail bool
+	u1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if u1Fail {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"message":"u1 down"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"from-u1"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}`))
+	}))
+	defer u1.Close()
+
+	u2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"from-u2"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}`))
+	}))
+	defer u2.Close()
+
+	cfg := config.Config{
+		Upstreams: []config.Upstream{
+			{ID: "u1", BaseURL: u1.URL, Protocol: protocol.ProtocolChat, MaxConcurrency: 1},
+			{ID: "u2", BaseURL: u2.URL, Protocol: protocol.ProtocolChat, MaxConcurrency: 1},
+		},
+		Capabilities: []config.Capability{
+			{
+				Name: "chat-weighted",
+				Kind: config.CapabilityChat,
+				Routing: config.RoutingConfig{
+					Strategy: config.RouteWeighted,
+					Affinity: config.AffinityOff,
+				},
+				Candidates: []config.Candidate{
+					{Upstream: "u1", Model: "m1", Weight: 1},
+					{Upstream: "u2", Model: "m2", Weight: 3},
+				},
+			},
+			{
+				Name: "chat-ordered",
+				Kind: config.CapabilityChat,
+				Routing: config.RoutingConfig{
+					Strategy: config.RouteOrdered,
+					Affinity: config.AffinityAuto,
+					Cooldown: config.CooldownConfig{
+						BaseDuration:     15 * time.Second,
+						MaxDuration:      time.Minute,
+						FailureThreshold: 2,
+					},
+				},
+				Candidates: []config.Candidate{
+					{Upstream: "u1", Model: "m1"},
+					{Upstream: "u2", Model: "m2"},
+				},
+			},
+		},
+	}
+
+	slots := upstreamslots.New(cfg.Upstreams)
+	routerEngine := route.New(cfg)
+	forwarder := proxy.New(slots)
+	affStore := affinity.New(nil, affinity.Config{}, slog.New(slog.DiscardHandler))
+	v1 := NewV1(slog.New(slog.DiscardHandler), routerEngine, forwarder, nil).WithAffinity(affStore)
+
+	makeReq := func(capName string) (proxy.Request, []byte) {
+		raw := []byte(`{"model":"` + capName + `","messages":[{"role":"user","content":"hello"}]}`)
+		return proxy.Request{
+			Protocol: protocol.ProtocolChat,
+			Raw:      raw,
+			IR: ir.Request{
+				Model:    capName,
+				Messages: []ir.Message{{Role: ir.RoleUser, Parts: []ir.Part{{Kind: ir.PartText, Text: "hello"}}}},
+			},
+		}, raw
+	}
+
+	dispatch := func(capName string, traceID string) (affinityLookup, call.Outcome) {
+		capInfo, _ := routerEngine.Lookup(capName)
+		req, raw := makeReq(capName)
+		aff := v1.resolveAffinity(ctx, principal, req, capInfo, traceID)
+		httpReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(string(raw)))
+		out := forwarder.DispatchCandidates(httptest.NewRecorder(), httpReq, call.Call{
+			ID: "req-" + traceID, Capability: capName, Protocol: protocol.ProtocolChat, StartedAt: time.Now(),
+		}, aff.candidates, req)
+		return aff, out
+	}
+
+	// 1. SWRR chooses non-first configured node u2 (weight 3 > weight 1) as candidates[0] -> NOT rerouted.
+	affW, outW := dispatch("chat-weighted", "t-swrr")
+	if affW.candidates[0].Upstream.ID != "u2" || outW.Status != call.StatusSucceeded || outW.Rerouted {
+		t.Fatalf("SWRR picking u2 first: plan0=%s status=%s rerouted=%t, want u2 + succeeded + false",
+			affW.candidates[0].Upstream.ID, outW.Status, outW.Rerouted)
+	}
+
+	// 2. Affinity hit on non-primary u2 WITH StoodIn=true (while u1 is cooling) -> u2 is candidates[0] -> NOT rerouted (decoupled from StoodIn!).
+	routerEngine.ObserveAttempt(ctx, "chat-ordered", call.Attempt{
+		Upstream: "u1", HTTPStatus: http.StatusTooManyRequests, RetryAfter: 30 * time.Second, Status: call.StatusUpstreamError,
+	})
+	affStore.Remember(ctx, principal.ConsumerID, "chat-ordered", "trace:t-aff", affinity.Target{
+		Upstream: "u2", Model: "m2", CrossTurnEligible: true, StoodIn: true,
+	})
+	affHit, outHit := dispatch("chat-ordered", "t-aff")
+	if !affHit.hasPreferred || affHit.candidates[0].Upstream.ID != "u2" || outHit.Status != call.StatusSucceeded || outHit.Rerouted {
+		t.Fatalf("affinity hit on StoodIn u2: hasPref=%t plan0=%s status=%s rerouted=%t, want true + u2 + succeeded + false",
+			affHit.hasPreferred, affHit.candidates[0].Upstream.ID, outHit.Status, outHit.Rerouted)
+	}
+
+	// 3. Cooldown demotes u1 during Plan() (no affinity) so u2 is candidates[0] -> NOT rerouted.
+	affCool, outCool := dispatch("chat-ordered", "t-cool-no-aff")
+	if affCool.hasPreferred || affCool.candidates[0].Upstream.ID != "u2" || outCool.Status != call.StatusSucceeded || outCool.Rerouted {
+		t.Fatalf("cooldown-demoted plan0 u2: hasPref=%t plan0=%s status=%s rerouted=%t, want false + u2 + succeeded + false",
+			affCool.hasPreferred, affCool.candidates[0].Upstream.ID, outCool.Status, outCool.Rerouted)
+	}
+
+	// Recover u1 so ordered plan puts u1 at index 0 again.
+	routerEngine.ObserveAttempt(ctx, "chat-ordered", call.Attempt{Upstream: "u1", Status: call.StatusSucceeded})
+
+	// 4. Slot-full skip on candidates[0] (u1 busy) -> u2 delivers -> rerouted == true!
+	releaseU1, ok := slots.TryAcquire("u1")
+	if !ok {
+		t.Fatal("failed to pre-occupy u1 slot")
+	}
+	affSlot, outSlot := dispatch("chat-ordered", "t-slot")
+	releaseU1()
+	if affSlot.candidates[0].Upstream.ID != "u1" || outSlot.Status != call.StatusSucceeded || len(outSlot.Attempts) != 1 || outSlot.Attempts[0].Upstream != "u2" || !outSlot.Rerouted {
+		t.Fatalf("slot-full skip: plan0=%s attempts=%+v rerouted=%t, want u1 + [u2] + true",
+			affSlot.candidates[0].Upstream.ID, outSlot.Attempts, outSlot.Rerouted)
+	}
+
+	// 5. Pre-commit failover on candidates[0] (u1 returns 503) -> u2 delivers -> rerouted == true!
+	u1Fail = true
+	affFail, outFail := dispatch("chat-ordered", "t-failover")
+	if affFail.candidates[0].Upstream.ID != "u1" || outFail.Status != call.StatusSucceeded || len(outFail.Attempts) != 2 || !outFail.Rerouted {
+		t.Fatalf("pre-commit failover: plan0=%s attempts=%+v rerouted=%t, want u1 + 2 attempts + true",
+			affFail.candidates[0].Upstream.ID, outFail.Attempts, outFail.Rerouted)
+	}
+}

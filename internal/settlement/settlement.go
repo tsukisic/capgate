@@ -36,6 +36,8 @@ func ConfigureLedger(accounting *ledger.Ledger, admitter *admission.Admission, c
 			OutputTokens:    event.OutputTokens,
 			UsageStatus:     event.UsageStatus,
 			Cost:            event.Cost,
+			Rerouted:        event.Rerouted,
+			FirstOutputMs:   event.FirstOutputMs,
 			FinishedAt:      event.FinishedAt.UTC(),
 		}
 		return outbox.InsertTx(tx, usageTopic, event.ConsumerID, payload)
