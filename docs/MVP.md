@@ -220,6 +220,10 @@ v1.1 额外锁定 **3 道正交接缝**，使 **v1.2（Track A 分布式管控�
   - 追加 `migrations/00010_usage_daily_ai_metrics.sql` 为 `capgate.usage_daily` 增加 5 个 `BIGINT NOT NULL DEFAULT 0` 列（`cached_tokens`、`reasoning_tokens`、`rerouted_calls`、`first_output_ms_sum`、`first_output_samples`，升级前存量行以 `0` 为基线；P95/P99 分位保留在 Prometheus）；
   - 打通 `call.Outcome.Rerouted`（按实际候选计划首位偏离判定，覆盖槽满跳过与提交前切备，排除未交付请求与同节点重试，与亲和 `StoodIn` 解耦）与 `first_output_ms`（仅 `!= nil` 计样本，显式 `0ms` 计 1 样本，负耗时统一省略）经 `ledger.SettlementEvent` → `outbox.UsageEvent` → `rollup` 到 `GET /admin/usage`（已交付但无 usage 的中断流发出零费用观测事件以保留改道与首字并释放预留）；`rollup` 对 `usage_daily` 累加溢出与新增可选观测字段异常做批内与 SQL 双层保护并告警，兼容旧版 JSON、跳过纯释放事件，`settle` 忽略 4 个可选 AI 观测字段并与 `rollup` 保持核心字段一致解码以防跨消费者分歧；
   - `GET /admin/capabilities` 在兼容既有字段的前提下补充候选静态生效权重 `candidate.weight` 与能力静态路由摘要 `capability.routing`（`strategy`、`affinity`），不暴露多实例动态冷却态。
+- **MCP 服务端指引、检索异常漏斗提示与轻量 Prompt**：
+  - 升级 `ServerOptions.Instructions` 与 `get_job_status` 描述：保留 `outline=true` 与 `kb://<path>#chunk-N` 引用契约，补齐同 Bearer API Key 经 `POST /api/kb/documents`（`multipart/form-data`）上传 ≤ 10 MiB PDF/HTML/MD/TXT 并轮询 `get_job_status`（或 `GET /api/kb/jobs/:id`）的指引，`get_job_status` 覆盖 `save_knowledge` 与 HTTP 上传两类任务；
+  - `search_knowledge` 在健康态保持文本原样零噪音，在异常态（`results==0 || bm25==0 || vec==0 || !reranked`）于文本末尾追加单行 `[search_diagnostics: bm25=%d vec=%d fused=%d reranked=%t degrade=%s]`（空 `degrade` 规范化为 `none`），同时保持 `structuredContent` 字节级不变；
+  - 新增唯一轻量通用 Prompt `kb_usage_guide`：按请求复用同一权限谓词（需 KB `read` 授权且套餐含至少一个授权 KB 读工具）动态注册并在接收中间件校验 `prompts/get` 防止越权直调，仅当具备 KB `write` 授权时附带单句写入/HTTP 上传提示，`prompts/list` 与 `prompts/get` 零账本写入、零消费者并发槽占用。
 
 ### 后续可选演进（吃透核心架构后按需选择）
 

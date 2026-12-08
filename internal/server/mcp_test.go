@@ -246,7 +246,10 @@ func TestMCPKnowledge(t *testing.T) {
 	if err := json.Unmarshal(initRec.Body.Bytes(), &initResp); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(initResp.Result.Instructions, "outline=true") || !strings.Contains(initResp.Result.Instructions, "kb://<path>#chunk-N") {
+	if !strings.Contains(initResp.Result.Instructions, "outline=true") ||
+		!strings.Contains(initResp.Result.Instructions, "kb://<path>#chunk-N") ||
+		!strings.Contains(initResp.Result.Instructions, "POST /api/kb/documents") ||
+		!strings.Contains(initResp.Result.Instructions, "get_job_status") {
 		t.Fatalf("unexpected initialize instructions: %q", initResp.Result.Instructions)
 	}
 	w := post(listBody, "Bearer door", http.StatusOK)
@@ -276,6 +279,20 @@ func TestMCPKnowledge(t *testing.T) {
 	}
 	if _, _, _, err := accounting.Request(ctx, w.Header().Get("X-Request-Id")); !errors.Is(err, ledger.ErrNotFound) {
 		t.Fatalf("tools/list ledger lookup: %v", err)
+	}
+	promptsListRec := post(`{"jsonrpc":"2.0","id":1,"method":"prompts/list","params":{}}`, "Bearer door", http.StatusOK)
+	if !strings.Contains(promptsListRec.Body.String(), `"name":"kb_usage_guide"`) {
+		t.Fatalf("unexpected prompts/list response: %s", promptsListRec.Body)
+	}
+	if _, _, _, err := accounting.Request(ctx, promptsListRec.Header().Get("X-Request-Id")); !errors.Is(err, ledger.ErrNotFound) {
+		t.Fatalf("prompts/list ledger lookup: %v", err)
+	}
+	promptsGetRec := post(`{"jsonrpc":"2.0","id":1,"method":"prompts/get","params":{"name":"kb_usage_guide"}}`, "Bearer door", http.StatusOK)
+	if !strings.Contains(promptsGetRec.Body.String(), "bm25=0") {
+		t.Fatalf("unexpected prompts/get response: %s", promptsGetRec.Body)
+	}
+	if _, _, _, err := accounting.Request(ctx, promptsGetRec.Header().Get("X-Request-Id")); !errors.Is(err, ledger.ErrNotFound) {
+		t.Fatalf("prompts/get ledger lookup: %v", err)
 	}
 
 	assertCall := func(name, args string, want call.RequestStatus, text string, structured ...string) (string, string) {
@@ -326,7 +343,7 @@ func TestMCPKnowledge(t *testing.T) {
 		structured                    []string
 	}{
 		{"search_knowledge", `{"query":"indexing","scope":"notes/","tags":["design"],"top_k":3}`, `{"query":3}`,
-			uri + "#chunk-3", []string{
+			"[search_diagnostics: bm25=4 vec=3 fused=5 reranked=false degrade=unconfigured]", []string{
 				`"page_start":2`, `"hit_chunk":3`, `"chunk_start":2`, `"chunk_end":4`, `"truncated":true`, `"version_seq":2`,
 				`{"diagnostics":{"bm25_hits":4,"vec_hits":3,"fused_hits":5,"reranked":false,"degrade_reason":"unconfigured"},"reranked":false,"results":[`,
 			}},
