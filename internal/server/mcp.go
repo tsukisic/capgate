@@ -4,12 +4,14 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/tsukisic/capgate/internal/call"
 	"github.com/tsukisic/capgate/internal/consumerslots"
@@ -29,7 +31,10 @@ const mcpServerInstructions = "Knowledge base over kb:// virtual paths. Follow p
 	"call list_knowledge (L0) to discover directories and documents, use search_knowledge or grep_knowledge to locate hits, " +
 	"call read_document with outline=true (L1) to inspect a long document's section-to-chunk map before reading chunks, " +
 	"and call read_document (L2) to read specific chunk ranges. " +
-	"When citing retrieved knowledge in your answer, include verbatim kb://<path>#chunk-N references so citations remain traceable."
+	"When citing retrieved knowledge in your answer, include verbatim kb://<path>#chunk-N references so citations remain traceable. " +
+	"To upload local PDF, HTML, Markdown (MD), or plain text (TXT) files up to 10 MiB, send multipart/form-data " +
+	"(fields: path, file, optional repeated tags) to POST /api/kb/documents using the same Bearer API key, " +
+	"then poll the returned job_id with get_job_status (or GET /api/kb/jobs/:id)."
 
 type knowledgeTools struct {
 	client     *kb.Client
@@ -118,6 +123,28 @@ func (tools knowledgeTools) record(r *http.Request) mcp.Middleware {
 	return func(next mcp.MethodHandler) mcp.MethodHandler {
 		var firstCall atomic.Bool
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			if method == "prompts/get" {
+				getReq, ok := req.(*mcp.GetPromptRequest)
+				if !ok || getReq.Params == nil {
+					return nil, &jsonrpc.Error{
+						Code:    jsonrpc.CodeInvalidParams,
+						Message: "invalid prompt request",
+					}
+				}
+				if !tools.allowsPrompt(getReq.Params.Name) {
+					if getReq.Params.Name == kbUsageGuidePrompt {
+						return nil, &jsonrpc.Error{
+							Code:    jsonrpc.CodeInvalidParams,
+							Message: "knowledge prompt is not allowed by the consumer plan and grants",
+						}
+					}
+					return nil, &jsonrpc.Error{
+						Code:    jsonrpc.CodeInvalidParams,
+						Message: fmt.Sprintf("unknown prompt %q", getReq.Params.Name),
+					}
+				}
+				return next(ctx, method, req)
+			}
 			if method != "tools/call" {
 				return next(ctx, method, req)
 			}

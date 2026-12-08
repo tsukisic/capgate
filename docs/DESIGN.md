@@ -314,10 +314,11 @@ v1.1 引入微单位计费（`int64`，1 主单位 = `1,000,000` 微单位，避
 
 ### 6.2 MCP [v1.0；按套餐过滤 v1.1；诊断与任务查询 v1.3]
 
-[网关入口](../internal/server/mcp.go) 用官方 SDK 提供无状态 Streamable HTTP。每个 POST 创建临时会话，工具响应使用 `application/json`。v1.0 附带五个知识库工具，见 §6.4；v1.1 起按 `Plan + kb_grants` 过滤 `tools/list` 并在 `tools/call` 再次验权；v1.3 补充 `get_job_status` 并在 `search_knowledge` 的 `structuredContent` 透出紧凑检索诊断。
+[网关入口](../internal/server/mcp.go) 用官方 SDK 提供无状态 Streamable HTTP。每个 POST 创建临时会话，工具响应使用 `application/json`。v1.0 附带五个知识库工具，见 §6.4；v1.1 起按 `Plan + kb_grants` 过滤 `tools/list` 并在 `tools/call` 再次验权；v1.3 补充 `get_job_status` 并在 `search_knowledge` 透出紧凑检索诊断；随后补齐 HTTP 多格式上传服务端指引、异常态单行检索漏斗提示与按权限动态注册的轻量通用 Prompt `kb_usage_guide`。
 
 - POST 需要 `Content-Type: application/json`，`Accept` 同时包含 `application/json` 与 `text/event-stream`。缺少前者返回 415，`Accept` 不完整返回 400。GET、DELETE 返回 405。SDK 保持默认的 DNS rebinding 防护，本机可通过 `127.0.0.1` 或 `localhost` 连接。
-- 接收中间件只为 `tools/call` 建账；单次 HTTP POST 批处理多个 `tools/call` 时，每次调用分配独立请求 ID 与 `tool_call_id` 关联（不共用同一 HTTP 头导致错绑）。SDK 协议错误和工具结果的 `isError` 均参与终态判定。参数与文档版本错误记为 `rejected`，服务故障或 RPC 超时记为 `upstream_failed`，客户端取消传播至工具时记为 `client_canceled`。`tools/list` 不创建账本记录。
+- 接收中间件只为 `tools/call` 申请消费者并发槽并建账；单次 HTTP POST 批处理多个 `tools/call` 时，每次调用分配独立请求 ID 与 `tool_call_id` 关联（不共用同一 HTTP 头导致错绑）。SDK 协议错误和工具结果的 `isError` 均参与终态判定。参数与文档版本错误记为 `rejected`，服务故障或 RPC 超时记为 `upstream_failed`，客户端取消传播至工具时记为 `client_canceled`。`tools/list`、`prompts/list` 与 `prompts/get`（含批处理内调用）均不创建账本记录、不占用消费者并发槽。
+- `kb_usage_guide` 在单请求会话构造与接收中间件 `prompts/get` 复用同一授权谓词（要求具备 KB `read` 授权且套餐包含至少一个授权 KB 读工具：`search_knowledge`、`grep_knowledge`、`read_document`、`list_knowledge`），未授权时不在 `prompts/list` 暴露且直接按名调用 `prompts/get` 返回 JSON-RPC `-32602` 错误，避免跨租户泄漏与越权绕过。
 - `PropagateRequestCancellation` 自 MCP 协议 `2026-07-28` 起传播 HTTP 断连。旧版本的取消通知和在途调用各处于独立的临时会话，知识库调用依靠 15 秒 gRPC deadline 结束。
 
 pi 1.5.2 和 Codex CLI 0.171.0 使用独立配置及 Bearer 认证连接 go-sdk v1.8.0。两端的 `initialize`、`tools/list`、`tools/call` 均返回 200，`notifications/initialized` 返回 202。pi 探测 GET 时收到 405，随后继续使用 POST。
@@ -350,7 +351,7 @@ Search 和 Grep 的 RPC `uri` 均为无片段的文档 URI。网关用零基 `hi
 
 ### 6.4 工具设计 [v1.0；任务查询与结构化诊断 v1.3]
 
-工具按 Agent 的使用方式设计：MCP 服务端通过 `ServerOptions.Instructions` 明确 L0（`list_knowledge`）→ 搜索/精确查（`search_knowledge`/`grep_knowledge`）→ L1（`read_document(outline=true)`）→ L2（`read_document` 分块读取）的渐进披露工作流与 `kb://<path>#chunk-N` 原样引用契约；只读工具显式声明 `ReadOnlyHint=true`、`DestructiveHint=false`、`IdempotentHint=true`、`OpenWorldHint=false`；文本通道保持紧凑，结构化数据经 `structuredContent` 提供给观测与评测；返回量有上限并提示续读方式；报错给出下一步可执行建议。具体响应格式以 [MCP 工具实现](../internal/server/mcp_tools.go) 为准。
+工具按 Agent 的使用方式设计：MCP 服务端通过 `ServerOptions.Instructions` 明确 L0（`list_knowledge`）→ 搜索/精确查（`search_knowledge`/`grep_knowledge`）→ L1（`read_document(outline=true)`）→ L2（`read_document` 分块读取）的渐进披露工作流、`kb://<path>#chunk-N` 原样引用契约，以及使用同一 Bearer API Key 通过 `POST /api/kb/documents`（`multipart/form-data`，字段 `path`、`file` 与可选重复 `tags`）上传 ≤ 10 MiB 本地 PDF/HTML/MD/TXT 并以 `get_job_status`（或 `GET /api/kb/jobs/:id`）轮询入库状态的指引；只读工具显式声明 `ReadOnlyHint=true`、`DestructiveHint=false`、`IdempotentHint=true`、`OpenWorldHint=false`；文本通道保持紧凑，结构化数据经 `structuredContent` 提供给观测与评测；返回量有上限并提示续读方式；报错给出下一步可执行建议。具体响应格式以 [MCP 工具实现](../internal/server/mcp_tools.go) 为准。
 
 | 工具 | 版本 | 参数 | 返回与适用场景 |
 | --- | --- | --- | --- |
@@ -359,11 +360,13 @@ Search 和 Grep 的 RPC `uri` 均为无片段的文档 URI。网关用零基 `hi
 | `read_document` | v1.0 | `uri`（可带 `#chunk-N`），可选 `from_chunk`、`max_chars`（默认 4000）、`version_seq`、`outline`（默认 `false`） | `outline=true` 返回章节大纲与块/页码区间（L1，不计入已交付正文证据）；默认返回连续整块及 `next_chunk`（L2） |
 | `list_knowledge` | v1.0 | 可选 `prefix`、`tags` | 直接子目录（由可见文档推导）与文档元数据；确定后续 `scope` |
 | `save_knowledge` | v1.0 | `path`、`content`（Markdown），可选 `tags` | `job_id`；异步入库，同路径写入生成新版本 |
-| `get_job_status` | v1.3 | `job_id` | 复用 `GetJob` RPC（经 version/document 校项目与权限），闭环 `save_knowledge` 入库确认 |
+| `get_job_status` | v1.3 | `job_id` | 复用 `GetJob` RPC（经 version/document 校项目与权限），同时覆盖 `save_knowledge` 与 HTTP `POST /api/kb/documents` 提交的入库任务状态查询 |
 
-v1.3 为 `search_knowledge` 引入**紧凑结构化诊断**：
-- **给模型的 `text` 通道**：保持紧凑零噪音，不向 Agent 暴露底层检索超参旋钮；仅在无命中或截断时沿用既有简短提示。
-- **给观测与评测的 `structuredContent` + 旁路表通道**：记录紧凑检索漏斗（`bm25_hits`、`vec_hits`、`fused_hits`、`reranked`、`degrade_reason`）与交付引用区间。
+`search_knowledge` 的**紧凑诊断与异常提示**契约：
+- **给模型的 `text` 通道**：健康态（`len(results) > 0 && bm25 > 0 && vec > 0 && reranked`）输出保持原样零噪音，不向 Agent 暴露底层检索超参旋钮；仅在异常态（`len(results) == 0 || bm25 == 0 || vec == 0 || !reranked`）于文本末尾追加单行 `[search_diagnostics: bm25=%d vec=%d fused=%d reranked=%t degrade=%s]`（空 `degrade` 规范化为 `none`，与指标标签约定一致）。
+- **给观测与评测的 `structuredContent` + 旁路表通道**：记录紧凑检索漏斗（`bm25_hits`、`vec_hits`、`fused_hits`、`reranked`、`degrade_reason`）与交付引用区间；健康态与异常态均保持 `structuredContent` 字节级不变。
+
+**轻量通用 Prompt `kb_usage_guide`**：仅注册 1 个面向通用知识库 RAG 的轻量 Prompt，涵盖各内置 KB 读工具分工（含 `read_document(outline=true)` 与 `version_seq` 续读、`get_job_status`）、`kb://<path>#chunk-N` 引用规范及 4 行异常回退清单（`bm25=0`、`results=0`、`reranked=false`、`truncated=true`）；仅当消费者同时具备 KB `write` 授权时附加 1 句写入/HTTP `POST /api/kb/documents` 上传提示（未授权 `save_knowledge` 能力时仅提示 HTTP 上传，不诱导调用未授权工具）。
 
 ### 6.5 入库 [0.4.0；MCP 写入 v1.0；写授权 v1.1]
 

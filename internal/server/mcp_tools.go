@@ -20,13 +20,80 @@ import (
 )
 
 const (
-	searchKnowledge = "search_knowledge"
-	grepKnowledge   = "grep_knowledge"
-	readDocument    = "read_document"
-	listKnowledge   = "list_knowledge"
-	saveKnowledge   = "save_knowledge"
-	getJobStatus    = "get_job_status"
+	searchKnowledge    = "search_knowledge"
+	grepKnowledge      = "grep_knowledge"
+	readDocument       = "read_document"
+	listKnowledge      = "list_knowledge"
+	saveKnowledge      = "save_knowledge"
+	getJobStatus       = "get_job_status"
+	kbUsageGuidePrompt = "kb_usage_guide"
 )
+
+var kbReadTools = []string{searchKnowledge, grepKnowledge, readDocument, listKnowledge}
+
+const kbUsageGuideBase = `Knowledge Base Usage Guide (kb:// virtual paths)
+
+Tools:
+- list_knowledge: list immediate directories and documents (L0) to discover paths and pick a scope or tags.
+- search_knowledge: hybrid semantic and keyword retrieval for natural-language queries.
+- grep_knowledge: exact literal or regex line match (up to 50 lines) for error codes, commands, identifiers, or config keys.
+- read_document: set outline=true (L1) to inspect a long document's section-to-chunk map first, then read specific chunks (L2) and pass next_chunk with version_seq to continue in the same version.
+- get_job_status: poll an ingestion job by job_id for pending, running, done, or failed status and resulting version_seq.
+Always cite retrieved passages with verbatim kb://<path>#chunk-N references.
+
+Search Anomaly Fallback Checklist:
+- bm25=0: narrow the query to concrete keywords or switch to grep_knowledge for exact strings.
+- results=0: widen or clear scope/tags, call list_knowledge to confirm paths, or retry with grep_knowledge.
+- reranked=false: ranking fell back to RRF order (check degrade); verify multiple top hits and expand key passages with read_document.
+- truncated=true: call read_document with the hit's kb://<path>#chunk-N URI (and version_seq when continuing) to read the complete chunk.`
+
+const (
+	kbUsageGuideWriteHintWithSave = "To write or update documents, use save_knowledge for Markdown notes or POST /api/kb/documents (multipart/form-data with path, file, optional tags; PDF/HTML/MD/TXT up to 10 MiB; same Bearer API key), then poll job_id with get_job_status or GET /api/kb/jobs/:id."
+	kbUsageGuideWriteHintHTTPOnly = "To upload documents, send multipart/form-data (fields: path, file, optional tags; PDF/HTML/MD/TXT up to 10 MiB) to POST /api/kb/documents using the same Bearer API key, then poll job_id with GET /api/kb/jobs/:id or get_job_status."
+)
+
+// canUseKBGuidePrompt is the single shared entitlement predicate for both
+// registering kb_usage_guide and authorizing direct prompts/get calls.
+func canUseKBGuidePrompt(access *entitlement.Snapshot) bool {
+	if access == nil {
+		return true
+	}
+	for _, name := range kbReadTools {
+		if access.AllowsTool(name, entitlement.Read) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasKBGrant(access *entitlement.Snapshot, mode string) bool {
+	if access == nil {
+		return true
+	}
+	for _, grant := range access.Grants {
+		if grant.Mode == mode {
+			return true
+		}
+	}
+	return false
+}
+
+func (tools knowledgeTools) allowsPrompt(name string) bool {
+	if name == kbUsageGuidePrompt {
+		return canUseKBGuidePrompt(tools.access)
+	}
+	return false
+}
+
+func kbUsageGuideText(access *entitlement.Snapshot) string {
+	if !hasKBGrant(access, entitlement.Write) {
+		return kbUsageGuideBase
+	}
+	if access == nil || access.AllowsTool(saveKnowledge, entitlement.Write) {
+		return kbUsageGuideBase + "\n\n" + kbUsageGuideWriteHintWithSave
+	}
+	return kbUsageGuideBase + "\n\n" + kbUsageGuideWriteHintHTTPOnly
+}
 
 func (tools knowledgeTools) allows(name string) bool {
 	if tools.access == nil {
@@ -80,9 +147,30 @@ func (tools knowledgeTools) register(server *mcp.Server) {
 		Annotations: closedWrite,
 	}, tools.save)
 	addKnowledgeTool(tools, server, &mcp.Tool{
-		Name: getJobStatus, Description: "Check an indexing job started by save_knowledge. Returns pending, running, done or failed, with the resulting version and any error.",
+		Name: getJobStatus, Description: "Check an indexing job started by save_knowledge or HTTP POST /api/kb/documents. Returns pending, running, done or failed, with the resulting version and any error.",
 		Annotations: readOnly,
 	}, tools.job)
+	tools.registerPrompts(server)
+}
+
+func (tools knowledgeTools) registerPrompts(server *mcp.Server) {
+	if !canUseKBGuidePrompt(tools.access) {
+		return
+	}
+	server.AddPrompt(&mcp.Prompt{
+		Name:        kbUsageGuidePrompt,
+		Description: "General-purpose knowledge base retrieval, progressive disclosure, and anomaly fallback guide.",
+	}, tools.kbUsageGuide)
+}
+
+func (tools knowledgeTools) kbUsageGuide(_ context.Context, _ *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+	return &mcp.GetPromptResult{
+		Description: "General-purpose knowledge base usage guide.",
+		Messages: []*mcp.PromptMessage{{
+			Role:    "user",
+			Content: &mcp.TextContent{Text: kbUsageGuideText(tools.access)},
+		}},
+	}, nil
 }
 
 type searchKnowledgeInput struct {
@@ -110,9 +198,9 @@ type knowledgeSearchDiagnostics struct {
 	DegradeReason string `json:"degrade_reason"`
 }
 
-// searchDiagnostics reports the compact retrieval funnel for observation
-// without widening the text channel handed to the model. The legacy top-level
-// reranked field and diagnostics.reranked always carry the same value.
+// searchDiagnostics reports the compact retrieval funnel for observation and
+// anomaly text diagnostics. The legacy top-level reranked field and
+// diagnostics.reranked always carry the same value.
 func searchDiagnostics(response *pb.SearchResponse) knowledgeSearchDiagnostics {
 	diagnostics := response.GetDiagnostics()
 	return knowledgeSearchDiagnostics{
@@ -121,6 +209,19 @@ func searchDiagnostics(response *pb.SearchResponse) knowledgeSearchDiagnostics {
 		Reranked:      response.GetReranked() || diagnostics.GetReranked(),
 		DegradeReason: diagnostics.GetDegradeReason(),
 	}
+}
+
+func isSearchDiagnosticsAnomaly(resultCount int, diagnostics knowledgeSearchDiagnostics) bool {
+	return resultCount == 0 || diagnostics.BM25Hits == 0 || diagnostics.VecHits == 0 || !diagnostics.Reranked
+}
+
+func formatSearchDiagnosticsLine(diagnostics knowledgeSearchDiagnostics) string {
+	degrade := strings.TrimSpace(diagnostics.DegradeReason)
+	if degrade == "" {
+		degrade = "none"
+	}
+	return fmt.Sprintf("[search_diagnostics: bm25=%d vec=%d fused=%d reranked=%t degrade=%s]",
+		diagnostics.BM25Hits, diagnostics.VecHits, diagnostics.FusedHits, diagnostics.Reranked, degrade)
 }
 
 func (tools knowledgeTools) delegateContext(ctx context.Context, caps []string, ingest bool) (context.Context, error) {
@@ -182,7 +283,14 @@ func (tools knowledgeTools) search(ctx context.Context, in searchKnowledgeInput)
 		},
 		Delivered: delivered,
 	})
-	return strings.TrimRight(text.String(), "\n"), map[string]any{
+	outputText := strings.TrimRight(text.String(), "\n")
+	if isSearchDiagnosticsAnomaly(len(results), diagnostics) {
+		if outputText != "" {
+			outputText += "\n"
+		}
+		outputText += formatSearchDiagnosticsLine(diagnostics)
+	}
+	return outputText, map[string]any{
 		"results": results, "reranked": diagnostics.Reranked, "diagnostics": diagnostics,
 	}, nil
 }
@@ -411,11 +519,12 @@ type saveKnowledgeInput struct {
 }
 
 type getJobStatusInput struct {
-	JobID string `json:"job_id" jsonschema:"Job ID returned by save_knowledge."`
+	JobID string `json:"job_id" jsonschema:"Job ID returned by save_knowledge or POST /api/kb/documents."`
 }
 
-// job reports the state of an indexing job submitted through save_knowledge. The
-// knowledge service applies the same project and grant checks as the upload.
+// job reports the state of an indexing job submitted through save_knowledge or
+// POST /api/kb/documents. The knowledge service applies the same project and
+// grant checks as the upload.
 func (tools knowledgeTools) job(ctx context.Context, in getJobStatusInput) (string, any, error) {
 	jobID := strings.TrimSpace(in.JobID)
 	if jobID == "" || invalidKBText(jobID) {

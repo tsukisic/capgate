@@ -171,7 +171,7 @@ func mcpGRPCError(ctx context.Context, rpc *status.Status) (call.RequestStatus, 
 	m := lookupGRPCError(rpc.Code())
 	if rpc.Code() == codes.NotFound {
 		if toolNameFromContext(ctx) == getJobStatus {
-			return m.mcpState, "Job not found. Check the job_id returned by save_knowledge."
+			return m.mcpState, "Job not found. Check the job_id returned by save_knowledge or POST /api/kb/documents."
 		}
 		return m.mcpState, "Document not found. Use list_knowledge to find an available path."
 	}
