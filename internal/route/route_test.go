@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tsukisic/capgate/internal/admission/redistest"
 	"github.com/tsukisic/capgate/internal/call"
 	"github.com/tsukisic/capgate/internal/config"
 	"github.com/tsukisic/capgate/internal/metrics"
@@ -318,5 +319,37 @@ func TestCooldownAuth408FirstOutputAndInStreamRateLimit(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Fatalf("missing metric %q in:\n%s", want, body)
 		}
+	}
+}
+
+func TestCooldownRedisMonotonicExtendPreservesAuthErrorTTL(t *testing.T) {
+	rdb, _ := redistest.Start(t)
+	ctx := t.Context()
+
+	cdCfg := config.CooldownConfig{
+		BaseDuration:     5 * time.Second,
+		MaxDuration:      60 * time.Second,
+		FailureThreshold: 2,
+	}
+	trA := newCooldownTracker(rdb, metrics.New(), nil)
+	trB := newCooldownTracker(rdb, metrics.New(), nil)
+
+	// Instance A records a 401 auth_error -> writes 60s TTL in Redis.
+	trA.RecordFailure(ctx, "u-auth", call.Attempt{
+		Upstream: "u-auth", HTTPStatus: http.StatusUnauthorized, Status: call.StatusUpstreamError,
+	}, cdCfg)
+
+	// Instance B (separate replica with cold local state) records a shorter 5s 429 cooldown.
+	trB.RecordFailure(ctx, "u-auth", call.Attempt{
+		Upstream: "u-auth", HTTPStatus: http.StatusTooManyRequests, Status: call.StatusUpstreamError,
+	}, cdCfg)
+
+	// Redis TTL must remain near 60s and never be shortened down to 5s.
+	ttl, err := rdb.PTTL(ctx, cooldownKeyPrefix+"u-auth").Result()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ttl < 50*time.Second {
+		t.Fatalf("shorter 429 cooldown overwrote 60s auth_error TTL in Redis: got %v", ttl)
 	}
 }

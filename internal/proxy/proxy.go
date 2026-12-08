@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"strconv"
@@ -169,11 +170,21 @@ func (p *Proxy) attemptUpstream(
 	}
 	defer func() { _ = resp.Body.Close() }()
 	a.HTTPStatus = resp.StatusCode
+	if isUpstreamAuthError(resp.StatusCode) {
+		// Upstream 401/403 bodies are always discarded and mapped to gateway 502;
+		// fail over and cool down immediately without waiting for EOF.
+		firstOut.stop()
+		a.Status = call.StatusUpstreamError
+		return
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		firstOut.stop()
 	}
-	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
-		a.RetryAfter = parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable ||
+		(resp.StatusCode >= 200 && resp.StatusCode < 300) {
+		if ra := resp.Header.Get("Retry-After"); ra != "" {
+			a.RetryAfter = parseRetryAfter(ra, time.Now())
+		}
 	}
 	reader := &firstByteReader{Reader: resp.Body, attempt: &a}
 	a.Status = deliver(resp, reader, attemptCancel, firstOut, &a)
@@ -204,13 +215,28 @@ func finishAttempt(parentCtx context.Context, firstOut *firstOutputTimer, a call
 	return call.Outcome{ErrorMessage: errMsg, Status: a.Status, Usage: a.Usage, FirstOutputAt: a.FirstOutputAt, EndedAt: a.EndedAt, Attempts: []call.Attempt{a}}
 }
 
+const maxRetryAfterSeconds = int64(math.MaxInt64 / int64(time.Second))
+
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func parseRetryAfter(raw string, now time.Time) time.Duration {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return 0
 	}
-	if secs, err := strconv.Atoi(raw); err == nil {
-		if secs <= 0 {
+	if isASCIIDigits(raw) {
+		secs, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || secs <= 0 || secs > maxRetryAfterSeconds {
 			return 0
 		}
 		return time.Duration(secs) * time.Second
@@ -253,7 +279,14 @@ func newUpstreamRequest(ctx context.Context, candidate route.Candidate, body []b
 
 func normalizedRetryAfterHeader(raw string, now time.Time) string {
 	raw = strings.TrimSpace(raw)
-	if parseRetryAfter(raw, now) > 0 {
+	if isASCIIDigits(raw) {
+		secs, err := strconv.ParseInt(raw, 10, 64)
+		if err == nil && secs > 0 && secs <= maxRetryAfterSeconds {
+			return strconv.FormatInt(secs, 10)
+		}
+		return "1"
+	}
+	if t, err := http.ParseTime(raw); err == nil && t.Sub(now) > 0 {
 		return raw
 	}
 	return "1"
@@ -319,6 +352,7 @@ func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelCa
 	decoder := newResponseObserver(a.Protocol)
 	var framer sse.Framer
 	var readErr error
+	var lastEndedLF bool
 	for {
 		rawLine, err := lines.Next()
 		if err != nil {
@@ -362,6 +396,7 @@ func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelCa
 		if _, err := w.Write(rawLine); err != nil {
 			return call.StatusClientWriteError, message, false
 		}
+		lastEndedLF = len(rawLine) > 0 && rawLine[len(rawLine)-1] == '\n'
 		if len(line) == 0 {
 			if err := http.NewResponseController(w).Flush(); err != nil {
 				return call.StatusClientWriteError, message, false
@@ -374,10 +409,46 @@ func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelCa
 			}
 		}
 	}
-	// A later error frame completes any unfinished frame for the client, so the frame tracker
-	// must count it before numbering that error frame.
-	if pending, ok := framer.Pending(); ok && observeFrame != nil {
-		observeFrame(pending)
+	// If the upstream closed immediately after an error data line without the trailing
+	// blank delimiter, observe the pending frame before appending any gateway error frame.
+	if pending, ok := framer.Pending(); ok {
+		if observeFrame != nil {
+			observeFrame(pending)
+		}
+		var firstOutputTimedOut bool
+		_ = decoder.Observe(pending, func(ev ir.Event) {
+			if firstOutputTimedOut {
+				return
+			}
+			if ev.StartsOutput() && !firstOut.markOutput() {
+				firstOutputTimedOut = true
+				return
+			}
+			observeEvent(a, ev)
+			extractor.Observe(ev)
+			if ev.Kind == ir.EventError {
+				message = ev.Text
+			}
+		})
+		if firstOutputTimedOut {
+			return call.StatusUpstreamFirstOutputTimeout, "", false
+		}
+		if decoder.Failed() {
+			if isCommitted(w) {
+				sep := "\n\n"
+				if lastEndedLF {
+					sep = "\n"
+				}
+				if _, err := io.WriteString(w, sep); err != nil {
+					return call.StatusClientWriteError, message, false
+				}
+				if err := http.NewResponseController(w).Flush(); err != nil {
+					return call.StatusClientWriteError, message, false
+				}
+				return call.StatusUpstreamError, message, true
+			}
+			return call.StatusUpstreamError, message, false
+		}
 	}
 	return classifyStreamReadFailure(readErr, idle, firstOut), message, false
 }

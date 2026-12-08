@@ -59,6 +59,9 @@ func (p *Proxy) DispatchCandidates(w http.ResponseWriter, r *http.Request, c cal
 		// Acquire a slot before preparing an upstream attempt.
 		leaseCtx, release, acquired, err := p.acquireUpstream(r.Context(), candidate.Upstream.ID)
 		if err != nil {
+			if r.Context().Err() != nil {
+				break
+			}
 			// Fail-closed when distributed admission backend is unavailable.
 			delivery = newBufferedResponse(w)
 			result = candidateResult{
@@ -112,6 +115,25 @@ func (p *Proxy) DispatchCandidates(w http.ResponseWriter, r *http.Request, c cal
 			return result.Outcome
 		}
 		delivery = newBufferedResponse(w)
+	} else if delivery.phase != deliveryCommitted && result.Status != call.StatusSucceeded && r.Context().Err() != nil {
+		// Re-attribute pre-commit failures if the request-level context terminated
+		// after an earlier attempt (e.g. while waiting on cooldown observer or slot acquisition),
+		// preserving recorded attempts while surfacing the authoritative request failure.
+		ctx := r.Context()
+		result.EndedAt = time.Now()
+		result.errorCode = ""
+		result.ErrorMessage = ""
+		switch {
+		case errors.Is(context.Cause(ctx), call.ErrShutdown):
+			result.Status = call.StatusBrokenStream
+		case errors.Is(context.Cause(ctx), call.ErrLeaseLost):
+			result.Status = call.StatusUpstreamError
+			result.ErrorMessage = call.ErrLeaseLost.Error()
+		case errors.Is(ctx.Err(), context.DeadlineExceeded):
+			result.Status = call.StatusRequestTimeout
+		default:
+			result.Status = call.StatusClientCanceled
+		}
 	}
 	if !clientGone(r.Context()) {
 		shutdown := errors.Is(context.Cause(r.Context()), call.ErrShutdown)
@@ -178,6 +200,10 @@ func finishDelivery(w http.ResponseWriter, delivery *bufferedResponse, c call.Ca
 		case out.Status == call.StatusRequestTimeout || attempt.Status == call.StatusRequestTimeout ||
 			out.Status == call.StatusUpstreamFirstOutputTimeout || attempt.Status == call.StatusUpstreamFirstOutputTimeout:
 			status, code = http.StatusGatewayTimeout, string(protocol.StreamErrorTimeout)
+		case shutdown || out.Status == call.StatusGatewayShutdown:
+			status, code = http.StatusServiceUnavailable, string(protocol.StreamErrorShutdown)
+		case out.ErrorMessage == call.ErrLeaseLost.Error():
+			status, code = http.StatusBadGateway, "upstream_error"
 		case isUpstreamAuthError(attempt.HTTPStatus):
 			// Never leak upstream credential errors (401/403) to gateway clients.
 			status, code = http.StatusBadGateway, "upstream_error"

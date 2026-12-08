@@ -392,6 +392,108 @@ func TestCacheAwareAutoAffinity(t *testing.T) {
 			t.Fatalf("weighted long cross-turn must stay pinned to u2: %+v", affW2)
 		}
 	})
+
+	t.Run("concurrent_short_request_preserves_newer_tool_binding", func(t *testing.T) {
+		orderedCfg := config.Config{
+			Upstreams: []config.Upstream{
+				{ID: "u1", BaseURL: "https://u1.test/v1", Protocol: protocol.ProtocolChat, MaxConcurrency: 4},
+				{ID: "u2", BaseURL: "https://u2.test/v1", Protocol: protocol.ProtocolChat, MaxConcurrency: 4},
+			},
+			Capabilities: []config.Capability{
+				{
+					Name: "chat-auto",
+					Kind: config.CapabilityChat,
+					Routing: config.RoutingConfig{
+						Strategy: config.RouteOrdered,
+						Affinity: config.AffinityAuto,
+					},
+					Candidates: []config.Candidate{
+						{Upstream: "u1", Model: "m1"},
+						{Upstream: "u2", Model: "m2"},
+					},
+				},
+			},
+		}
+		rtr := route.New(orderedCfg)
+		affStore := affinity.New(nil, affinity.Config{}, slog.New(slog.DiscardHandler))
+		v1 := NewV1(slog.New(slog.DiscardHandler), rtr, nil, nil).WithAffinity(affStore)
+		capInfo, _ := rtr.Lookup("chat-auto")
+
+		// Seed an older binding, start a short ordinary request that observes it,
+		// then a concurrent tool-call request overwrites it before the short request finishes.
+		affStore.Remember(ctx, principal.ConsumerID, "chat-auto", "trace:race", affinity.Target{
+			Upstream: "u1", Model: "m1", CrossTurnEligible: true,
+		})
+		affShort := v1.resolveAffinity(ctx, principal, userReq("chat-auto"), capInfo, "race")
+		affTool := v1.resolveAffinity(ctx, principal, userReq("chat-auto"), capInfo, "race")
+
+		v1.finishAffinity(ctx, principal, call.Call{Capability: "chat-auto"}, call.Outcome{
+			Status:   call.StatusSucceeded,
+			Usage:    &call.Usage{PromptTokens: 120, CompletionTokens: 20, TotalTokens: 140},
+			Attempts: []call.Attempt{{Upstream: "u2", Model: "m2", Status: call.StatusSucceeded, HasToolCall: true}},
+		}, affTool)
+
+		// Now the short ordinary request completes: its CAS ForgetIfMatch must NOT delete u2's tool binding.
+		v1.finishAffinity(ctx, principal, call.Call{Capability: "chat-auto"}, call.Outcome{
+			Status:   call.StatusSucceeded,
+			Usage:    &call.Usage{PromptTokens: 40, CompletionTokens: 10, TotalTokens: 50},
+			Attempts: []call.Attempt{{Upstream: "u1", Model: "m1", Status: call.StatusSucceeded}},
+		}, affShort)
+
+		stored, ok := affStore.Lookup(ctx, principal.ConsumerID, "chat-auto", "trace:race")
+		if !ok || stored.Upstream != "u2" || stored.Model != "m2" {
+			t.Fatalf("concurrent short turn deleted newer tool binding: got %+v ok=%v", stored, ok)
+		}
+	})
+
+	t.Run("broken_stream_after_tool_call_pins_within_turn_followup", func(t *testing.T) {
+		orderedCfg := config.Config{
+			Upstreams: []config.Upstream{
+				{ID: "u1", BaseURL: "https://u1.test/v1", Protocol: protocol.ProtocolChat, MaxConcurrency: 4},
+				{ID: "u2", BaseURL: "https://u2.test/v1", Protocol: protocol.ProtocolChat, MaxConcurrency: 4},
+			},
+			Capabilities: []config.Capability{
+				{
+					Name: "chat-auto",
+					Kind: config.CapabilityChat,
+					Routing: config.RoutingConfig{
+						Strategy: config.RouteOrdered,
+						Affinity: config.AffinityAuto,
+					},
+					Candidates: []config.Candidate{
+						{Upstream: "u1", Model: "m1"},
+						{Upstream: "u2", Model: "m2"},
+					},
+				},
+			},
+		}
+		rtr := route.New(orderedCfg)
+		affStore := affinity.New(nil, affinity.Config{}, slog.New(slog.DiscardHandler))
+		v1 := NewV1(slog.New(slog.DiscardHandler), rtr, nil, nil).WithAffinity(affStore)
+		capInfo, _ := rtr.Lookup("chat-auto")
+
+		aff1 := v1.resolveAffinity(ctx, principal, userReq("chat-auto"), capInfo, "t-broken-tool")
+		firstOut := time.Now()
+		v1.finishAffinity(ctx, principal, call.Call{Capability: "chat-auto"}, call.Outcome{
+			Status:        call.StatusBrokenStream,
+			FirstOutputAt: &firstOut,
+			Attempts: []call.Attempt{
+				{Upstream: "u1", Model: "m1", HTTPStatus: http.StatusServiceUnavailable, Status: call.StatusUpstreamError},
+				{Upstream: "u2", Model: "m2", Status: call.StatusBrokenStream, FirstOutputAt: &firstOut, HasToolCall: true},
+			},
+		}, aff1)
+
+		// Next tool-loop turn MUST pin to u2 (the actual delivering candidate).
+		affTool := v1.resolveAffinity(ctx, principal, toolLoopReq("chat-auto"), capInfo, "t-broken-tool")
+		if !affTool.hasPreferred || affTool.candidates[0].Upstream.ID != "u2" {
+			t.Fatalf("tool-loop follow-up after broken tool-call stream must pin to u2: %+v", affTool)
+		}
+		// Ordinary non-tool-loop turn must NOT treat the broken response as cross-turn eligible.
+		affOrd := v1.resolveAffinity(ctx, principal, userReq("chat-auto"), capInfo, "t-broken-tool")
+		if affOrd.hasPreferred || affOrd.candidates[0].Upstream.ID != "u1" {
+			t.Fatalf("ordinary turn must ignore non-cross-turn broken tool-call binding: %+v", affOrd)
+		}
+	})
 }
 
 func TestGateway429RetryAfterHeaders(t *testing.T) {

@@ -316,14 +316,15 @@ func (v *V1) handleAdmittedCall(c *gin.Context, body []byte, request proxy.Reque
 }
 
 type affinityLookup struct {
-	candidates   []route.Candidate
-	key          string
-	mode         string
-	strategy     string
-	primary      route.Target
-	inToolLoop   bool
-	preferred    affinity.Target
-	hasPreferred bool
+	candidates      []route.Candidate
+	key             string
+	mode            string
+	strategy        string
+	primary         route.Target
+	inToolLoop      bool
+	preferred       affinity.Target
+	hasPreferred    bool
+	observedVersion string
 }
 
 func (v *V1) completeCall(ctx context.Context, principal identity.Principal, invocation call.Call, outcome call.Outcome, price pricing.Snapshot, aff affinityLookup, inToolLoop bool) ledger.FinishResult {
@@ -401,7 +402,8 @@ func (v *V1) resolveAffinity(ctx context.Context, principal identity.Principal, 
 			res.key = key
 			useLookup := mode != config.AffinityWithinTurn || inToolLoop
 			if useLookup {
-				if target, ok := v.affinity.Lookup(ctx, principal.ConsumerID, request.IR.Model, key); ok {
+				if target, version, ok := v.affinity.LookupVersioned(ctx, principal.ConsumerID, request.IR.Model, key); ok {
+					res.observedVersion = version
 					eligible := true
 					if !inToolLoop {
 						if mode == config.AffinityAuto && !target.CrossTurnEligible {
@@ -451,10 +453,20 @@ func (v *V1) finishAffinity(ctx context.Context, principal identity.Principal, i
 	status := outcome.RequestStatus()
 	delivered := status == call.RequestOK || status == call.RequestBrokenAfterOutput
 	hit := aff.hasPreferred && delivered && last.Upstream == aff.preferred.Upstream && last.Model == aff.preferred.Model
+	stoodIn := aff.strategy == config.RouteOrdered && (last.Upstream != aff.primary.Upstream || last.Model != aff.primary.Model)
 	if status != call.RequestOK {
+		// Preserve within-turn tool-loop pinning when a committed stream delivered a
+		// tool call and broke before the terminal frame, without promoting cross-turn eligibility.
+		if status == call.RequestBrokenAfterOutput && last.HasToolCall && aff.mode != config.AffinityOff {
+			v.affinity.Remember(ctx, principal.ConsumerID, invocation.Capability, aff.key, affinity.Target{
+				Upstream:          last.Upstream,
+				Model:             last.Model,
+				CrossTurnEligible: false,
+				StoodIn:           stoodIn,
+			})
+		}
 		return hit
 	}
-	stoodIn := aff.strategy == config.RouteOrdered && (last.Upstream != aff.primary.Upstream || last.Model != aff.primary.Model)
 	switch aff.mode {
 	case config.AffinityOff:
 		return hit
@@ -488,8 +500,8 @@ func (v *V1) finishAffinity(ctx context.Context, principal identity.Principal, i
 				CrossTurnEligible: true,
 				StoodIn:           stoodIn,
 			})
-		} else {
-			v.affinity.Forget(ctx, principal.ConsumerID, invocation.Capability, aff.key)
+		} else if aff.observedVersion != "" {
+			v.affinity.ForgetIfMatch(ctx, principal.ConsumerID, invocation.Capability, aff.key, aff.observedVersion)
 		}
 	}
 	return hit

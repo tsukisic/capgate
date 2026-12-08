@@ -71,31 +71,67 @@ func TestForgetInMemory(t *testing.T) {
 	if _, ok := store.Lookup(t.Context(), "c1", "chat", "trace:1"); ok {
 		t.Fatal("expected forgotten in-memory entry to miss")
 	}
+
+	// ForgetIfMatch must not delete a newer concurrent write even for the same (upstream, model).
+	store.Remember(t.Context(), "c1", "chat", "trace:cas", Target{Upstream: "u1", Model: "m1", CrossTurnEligible: true})
+	_, v1, ok := store.LookupVersioned(t.Context(), "c1", "chat", "trace:cas")
+	if !ok || v1 == "" {
+		t.Fatalf("expected versioned lookup hit, got ok=%v v1=%q", ok, v1)
+	}
+	store.Remember(t.Context(), "c1", "chat", "trace:cas", Target{Upstream: "u1", Model: "m1", CrossTurnEligible: false})
+	store.ForgetIfMatch(t.Context(), "c1", "chat", "trace:cas", v1)
+	got, v2, ok := store.LookupVersioned(t.Context(), "c1", "chat", "trace:cas")
+	if !ok || v2 == v1 || got.CrossTurnEligible {
+		t.Fatalf("stale ForgetIfMatch deleted or corrupted newer binding: got=%+v v2=%q ok=%v", got, v2, ok)
+	}
+	store.ForgetIfMatch(t.Context(), "c1", "chat", "trace:cas", v2)
+	if _, ok := store.Lookup(t.Context(), "c1", "chat", "trace:cas"); ok {
+		t.Fatal("matching ForgetIfMatch should have deleted entry")
+	}
 }
 
 func TestRedisStoreForgetAndMixedVersion(t *testing.T) {
 	rdb, _ := redistest.Start(t)
 	rStore := New(rdb, Config{TTL: 2 * time.Minute}, nil)
 	rStore.Remember(t.Context(), "c1", "chat-default", "trace:f1", Target{Upstream: "u2", Model: "m2", CrossTurnEligible: true, StoodIn: true})
-	if got, ok := rStore.Lookup(t.Context(), "c1", "chat-default", "trace:f1"); !ok || !got.StoodIn || !got.CrossTurnEligible {
-		t.Fatalf("before forget got %+v %v", got, ok)
+	got, v1, ok := rStore.LookupVersioned(t.Context(), "c1", "chat-default", "trace:f1")
+	if !ok || !got.StoodIn || !got.CrossTurnEligible || v1 == "" {
+		t.Fatalf("before forget got %+v v1=%q %v", got, v1, ok)
 	}
-	rStore.Forget(t.Context(), "c1", "chat-default", "trace:f1")
+	// Concurrent newer write must survive a stale ForgetIfMatch with v1.
+	rStore.Remember(t.Context(), "c1", "chat-default", "trace:f1", Target{Upstream: "u2", Model: "m2", CrossTurnEligible: false})
+	rStore.ForgetIfMatch(t.Context(), "c1", "chat-default", "trace:f1", v1)
+	got2, v2, ok := rStore.LookupVersioned(t.Context(), "c1", "chat-default", "trace:f1")
+	if !ok || v2 == v1 || got2.CrossTurnEligible {
+		t.Fatalf("stale Redis ForgetIfMatch deleted newer binding: got=%+v v2=%q ok=%v", got2, v2, ok)
+	}
+	rStore.ForgetIfMatch(t.Context(), "c1", "chat-default", "trace:f1", v2)
 	if _, ok := rStore.Lookup(t.Context(), "c1", "chat-default", "trace:f1"); ok {
-		t.Fatal("expected forgotten Redis entry to miss")
+		t.Fatal("expected matching ForgetIfMatch Redis entry to miss")
 	}
 
-	// Verify mixed-version Redis key written by legacy format reads cleanly via Store.Lookup.
-	member := buildMember("c1", "chat-default", "trace:legacy")
-	nowMs := float64(time.Now().Add(time.Minute).UnixMilli())
-	if err := rdb.ZAdd(t.Context(), redisLRUKey, redis.Z{Score: nowMs, Member: member}).Err(); err != nil {
+	// Simulate rolling-upgrade alternating reads/writes on the same Redis member between new and legacy instances.
+	member := buildMember("c1", "chat-default", "trace:rolling")
+	// 1. New instance writes JSON -> legacy NUL parser cleanly misses (never corrupts Model).
+	rStore.Remember(t.Context(), "c1", "chat-default", "trace:rolling", Target{Upstream: "u-new", Model: "m-new", CrossTurnEligible: true, StoodIn: true})
+	rawNew, err := rdb.HGet(t.Context(), redisValKey, member).Result()
+	if err != nil {
 		t.Fatal(err)
 	}
+	if _, _, legacyOK := strings.Cut(rawNew, "\x00"); legacyOK {
+		t.Fatalf("legacy parser unexpectedly matched new JSON payload: %q", rawNew)
+	}
+	// 2. Legacy instance overwrites the same member with "<upstream>\x00<model>" -> new instance reads it cleanly with CrossTurnEligible=true.
 	if err := rdb.HSet(t.Context(), redisValKey, member, "u-legacy\x00m-legacy").Err(); err != nil {
 		t.Fatal(err)
 	}
-	if got, ok := rStore.Lookup(t.Context(), "c1", "chat-default", "trace:legacy"); !ok || got.Upstream != "u-legacy" || got.Model != "m-legacy" || !got.CrossTurnEligible {
-		t.Fatalf("mixed-version Redis lookup got %+v %v", got, ok)
+	if got, rawLegacy, ok := rStore.LookupVersioned(t.Context(), "c1", "chat-default", "trace:rolling"); !ok || got.Upstream != "u-legacy" || got.Model != "m-legacy" || !got.CrossTurnEligible || rawLegacy != "u-legacy\x00m-legacy" {
+		t.Fatalf("mixed-version Redis lookup got %+v raw=%q %v", got, rawLegacy, ok)
+	}
+	// 3. New instance overwrites again with JSON -> full metadata restored.
+	rStore.Remember(t.Context(), "c1", "chat-default", "trace:rolling", Target{Upstream: "u-new2", Model: "m-new2", CrossTurnEligible: false, StoodIn: true})
+	if got, ok := rStore.Lookup(t.Context(), "c1", "chat-default", "trace:rolling"); !ok || got.Upstream != "u-new2" || got.Model != "m-new2" || got.CrossTurnEligible || !got.StoodIn {
+		t.Fatalf("post-upgrade Redis lookup got %+v %v", got, ok)
 	}
 }
 

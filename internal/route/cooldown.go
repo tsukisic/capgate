@@ -19,6 +19,22 @@ const (
 	cooldownKeyPrefix    = "cool:"
 )
 
+// cooldownExtendScript atomically sets or extends cool:{upstream} without
+// allowing a shorter concurrent failure (e.g. a 5s 429) to shorten a longer
+// existing cooldown (e.g. a max_duration 401/403 auth_error cooldown).
+var cooldownExtendScript = redis.NewScript(`
+local ttl = tonumber(ARGV[1])
+if ttl == nil or ttl <= 0 then
+  return 0
+end
+local cur = redis.call('PTTL', KEYS[1])
+if cur > ttl then
+  return 0
+end
+redis.call('SET', KEYS[1], '1', 'PX', ttl)
+return 1
+`)
+
 type cooldownEntry struct {
 	until               time.Time
 	failures            int
@@ -178,11 +194,13 @@ func (t *CooldownTracker) RecordFailure(ctx context.Context, upstream string, at
 		}
 	}
 
+	var writeDur time.Duration
 	if dur > 0 {
 		until := now.Add(dur)
 		if until.After(entry.until) {
 			entry.until = until
 		}
+		writeDur = entry.until.Sub(now)
 		entry.checkedAt = now
 	}
 	t.mu.Unlock()
@@ -192,8 +210,9 @@ func (t *CooldownTracker) RecordFailure(ctx context.Context, upstream string, at
 	}
 	t.metrics.IncUpstreamCooldown(upstream, reason)
 	if t.rdb != nil {
+		ttlMs := max(writeDur.Milliseconds(), int64(1))
 		setCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cooldownRedisTimeout)
-		if err := t.rdb.Set(setCtx, cooldownKeyPrefix+upstream, "1", dur).Err(); err != nil {
+		if err := cooldownExtendScript.Run(setCtx, t.rdb, []string{cooldownKeyPrefix + upstream}, ttlMs).Err(); err != nil {
 			t.log.Warn("routing cooldown redis write failed (fail-open)", "upstream", upstream, "error", err)
 		}
 		cancel()
