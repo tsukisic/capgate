@@ -296,8 +296,14 @@ func retryAfterSeconds(d time.Duration) string {
 	if d <= 0 {
 		return "1"
 	}
-	secs := max(int((d+time.Second-1)/time.Second), 1)
-	return strconv.Itoa(secs)
+	secs := int64(d / time.Second)
+	if d%time.Second != 0 {
+		secs++
+	}
+	if secs < 1 {
+		secs = 1
+	}
+	return strconv.FormatInt(secs, 10)
 }
 
 func writeUpstreamHeaders(w http.ResponseWriter, resp *http.Response) {
@@ -410,30 +416,30 @@ func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelCa
 		}
 	}
 	// If the upstream closed immediately after an error data line without the trailing
-	// blank delimiter, observe the pending frame before appending any gateway error frame.
+	// blank delimiter, inspect only error events on the pending frame (never promoting
+	// uncommitted non-error frames to FirstOutputAt/HasToolCall) before appending any
+	// gateway error frame.
 	if pending, ok := framer.Pending(); ok {
 		if observeFrame != nil {
 			observeFrame(pending)
 		}
-		var firstOutputTimedOut bool
+		var errMsg string
+		var rateLimited bool
 		_ = decoder.Observe(pending, func(ev ir.Event) {
-			if firstOutputTimedOut {
-				return
-			}
-			if ev.StartsOutput() && !firstOut.markOutput() {
-				firstOutputTimedOut = true
-				return
-			}
-			observeEvent(a, ev)
-			extractor.Observe(ev)
 			if ev.Kind == ir.EventError {
-				message = ev.Text
+				errMsg = ev.Text
+				if ev.IsRateLimitError() {
+					rateLimited = true
+				}
 			}
 		})
-		if firstOutputTimedOut {
-			return call.StatusUpstreamFirstOutputTimeout, "", false
-		}
 		if decoder.Failed() {
+			if errMsg != "" {
+				message = errMsg
+			}
+			if rateLimited {
+				a.RateLimited = true
+			}
 			if isCommitted(w) {
 				sep := "\n\n"
 				if lastEndedLF {

@@ -674,11 +674,11 @@ func TestInStreamRateLimitErrorPreAndPostCommit(t *testing.T) {
 }
 
 type failingLeaseSlots struct {
-	err error
+	fn func(ctx context.Context, upstream string) (context.Context, func(), bool, error)
 }
 
-func (f failingLeaseSlots) AcquireUpstream(ctx context.Context, _ string) (context.Context, func(), bool, error) {
-	return ctx, func() {}, false, f.err
+func (f failingLeaseSlots) AcquireUpstream(ctx context.Context, upstream string) (context.Context, func(), bool, error) {
+	return f.fn(ctx, upstream)
 }
 
 func TestDispatchRequestDeadlineAfterPriorAttemptReturns504(t *testing.T) {
@@ -726,17 +726,27 @@ func TestDispatchRequestDeadlineAfterPriorAttemptReturns504(t *testing.T) {
 		}
 	})
 
-	// Subcase B: overall request deadline expires during lease slot acquisition (must map to 504, not 503).
+	// Subcase B: overall request deadline expires INSIDE lease slot acquisition (must map to 504, not 503).
 	t.Run("deadline_during_lease_acquire", func(t *testing.T) {
-		ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
 		defer cancel()
 
-		p := New(nil).WithLeaseSlots(failingLeaseSlots{err: context.DeadlineExceeded})
+		var entered atomic.Bool
+		p := New(nil).WithLeaseSlots(failingLeaseSlots{
+			fn: func(acqCtx context.Context, _ string) (context.Context, func(), bool, error) {
+				entered.Store(true)
+				<-acqCtx.Done()
+				return acqCtx, func() {}, false, acqCtx.Err()
+			},
+		})
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodPost, "/", nil).WithContext(ctx)
 		inv := call.Call{ID: "dl-lease", Protocol: protocol.ProtocolChat, Capability: "cap", StartedAt: time.Now()}
 		out := p.DispatchCandidates(rec, req, inv, cands, fallbackRequest(t, protocol.ProtocolChat, false))
 
+		if !entered.Load() {
+			t.Fatal("AcquireUpstream was never entered")
+		}
 		if rec.Code != http.StatusGatewayTimeout {
 			t.Fatalf("status = %d, want 504; body=%s", rec.Code, rec.Body.String())
 		}
@@ -744,6 +754,92 @@ func TestDispatchRequestDeadlineAfterPriorAttemptReturns504(t *testing.T) {
 			t.Fatalf("outcome.Status = %q, want StatusRequestTimeout", out.Status)
 		}
 	})
+
+	// Subcase C: request-level shutdown or lease loss after a prior candidate's FirstOutputTimeout
+	// must return 503 (shutdown) or 502 (lease loss), NOT 504 from the historical attempt.
+	for _, tc := range []struct {
+		name     string
+		cause    error
+		wantCode int
+	}{
+		{name: "shutdown_after_first_output_timeout", cause: call.ErrShutdown, wantCode: http.StatusServiceUnavailable},
+		{name: "lease_lost_after_first_output_timeout", cause: call.ErrLeaseLost, wantCode: http.StatusBadGateway},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stalled := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, ": keep-alive\n\n")
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				<-r.Context().Done()
+			}))
+			defer stalled.Close()
+
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+
+			stalledCands := []route.Candidate{
+				makeHardeningCandidate("u-stall", stalled.URL, protocol.ProtocolChat),
+				makeHardeningCandidate("u-never", neverCalled.URL, protocol.ProtocolChat),
+			}
+			p := New(upstreamslots.New([]config.Upstream{stalledCands[0].Upstream, stalledCands[1].Upstream})).
+				WithFirstOutputTimeout(40 * time.Millisecond).
+				WithAttemptObserver(func(_ context.Context, _ string, _ call.Attempt) {
+					cancel(tc.cause)
+				})
+
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/", nil).WithContext(ctx)
+			inv := call.Call{ID: "cause-" + tc.name, Protocol: protocol.ProtocolChat, Capability: "cap", Stream: true, StartedAt: time.Now()}
+			out := p.DispatchCandidates(rec, req, inv, stalledCands, fallbackRequest(t, protocol.ProtocolChat, true))
+
+			if rec.Code != tc.wantCode {
+				t.Fatalf("status = %d, want %d; body=%s out=%+v", rec.Code, tc.wantCode, rec.Body.String(), out)
+			}
+			if len(out.Attempts) != 1 || out.Attempts[0].Status != call.StatusUpstreamFirstOutputTimeout {
+				t.Fatalf("expected 1 preserved FirstOutputTimeout attempt, got %+v", out.Attempts)
+			}
+		})
+	}
+}
+
+func TestUncommittedPendingNonErrorFrameEOFFailsOverCleanly(t *testing.T) {
+	t.Setenv("TEST_HARDENING_KEY", "secret")
+
+	// Primary sends a tool-call chunk WITHOUT the trailing blank delimiter and closes TCP before commit.
+	// It must NOT mark FirstOutputAt or HasToolCall and must seamlessly fail over to backup.
+	brokenPrimary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"tc1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{}\"}}]}}]}\n")
+	}))
+	defer brokenPrimary.Close()
+
+	healthyBackup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, sseCompleteStream(protocol.ProtocolChat))
+	}))
+	defer healthyBackup.Close()
+
+	cands := []route.Candidate{
+		makeHardeningCandidate("u1", brokenPrimary.URL, protocol.ProtocolChat),
+		makeHardeningCandidate("u2", healthyBackup.URL, protocol.ProtocolChat),
+	}
+	p := New(upstreamslots.New([]config.Upstream{cands[0].Upstream, cands[1].Upstream}))
+
+	rec := httptest.NewRecorder()
+	inv := call.Call{ID: "pending-eof-failover", Protocol: protocol.ProtocolChat, Capability: "cap", Stream: true, StartedAt: time.Now()}
+	out := p.DispatchCandidates(rec, httptest.NewRequest(http.MethodPost, "/", nil), inv, cands, fallbackRequest(t, protocol.ProtocolChat, true))
+
+	if rec.Code != http.StatusOK || out.Status != call.StatusSucceeded || len(out.Attempts) != 2 {
+		t.Fatalf("expected failover to backup, got code=%d out=%+v", rec.Code, out)
+	}
+	if out.Attempts[0].FirstOutputAt != nil || out.Attempts[0].HasToolCall {
+		t.Fatalf("uncommitted pending EOF frame corrupted attempt[0]: %+v", out.Attempts[0])
+	}
 }
 
 func TestAuthError401ShortCircuitsHungBodyAndFailsOverImmediately(t *testing.T) {
@@ -869,6 +965,11 @@ func TestRetryAfterStrictValidationAnd200SSEPropagation(t *testing.T) {
 		if got := normalizedRetryAfterHeader(tc.raw, now); got != tc.wantHead {
 			t.Errorf("normalizedRetryAfterHeader(%q) = %q, want %q", tc.raw, got, tc.wantHead)
 		}
+	}
+	// Boundary value maxRetryAfterSeconds must round cleanly without int64 duration overflow.
+	maxDur := parseRetryAfter(fmt.Sprintf("%d", maxRetryAfterSeconds), now)
+	if got := retryAfterSeconds(maxDur); got != fmt.Sprintf("%d", maxRetryAfterSeconds) {
+		t.Fatalf("retryAfterSeconds(maxRetryAfterSeconds) = %q, want %d", got, maxRetryAfterSeconds)
 	}
 
 	// Verify HTTP 200 SSE with Retry-After: 17 propagates to attempt, cooldown, and exhausted 429 response.

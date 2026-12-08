@@ -197,13 +197,13 @@ func finishDelivery(w http.ResponseWriter, delivery *bufferedResponse, c call.Ca
 	if len(out.Attempts) > 0 {
 		attempt := out.Attempts[len(out.Attempts)-1]
 		switch {
-		case out.Status == call.StatusRequestTimeout || attempt.Status == call.StatusRequestTimeout ||
-			out.Status == call.StatusUpstreamFirstOutputTimeout || attempt.Status == call.StatusUpstreamFirstOutputTimeout:
-			status, code = http.StatusGatewayTimeout, string(protocol.StreamErrorTimeout)
 		case shutdown || out.Status == call.StatusGatewayShutdown:
 			status, code = http.StatusServiceUnavailable, string(protocol.StreamErrorShutdown)
 		case out.ErrorMessage == call.ErrLeaseLost.Error():
 			status, code = http.StatusBadGateway, "upstream_error"
+		case out.Status == call.StatusRequestTimeout || attempt.Status == call.StatusRequestTimeout ||
+			out.Status == call.StatusUpstreamFirstOutputTimeout || attempt.Status == call.StatusUpstreamFirstOutputTimeout:
+			status, code = http.StatusGatewayTimeout, string(protocol.StreamErrorTimeout)
 		case isUpstreamAuthError(attempt.HTTPStatus):
 			// Never leak upstream credential errors (401/403) to gateway clients.
 			status, code = http.StatusBadGateway, "upstream_error"

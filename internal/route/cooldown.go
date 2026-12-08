@@ -194,13 +194,11 @@ func (t *CooldownTracker) RecordFailure(ctx context.Context, upstream string, at
 		}
 	}
 
-	var writeDur time.Duration
 	if dur > 0 {
 		until := now.Add(dur)
 		if until.After(entry.until) {
 			entry.until = until
 		}
-		writeDur = entry.until.Sub(now)
 		entry.checkedAt = now
 	}
 	t.mu.Unlock()
@@ -210,7 +208,7 @@ func (t *CooldownTracker) RecordFailure(ctx context.Context, upstream string, at
 	}
 	t.metrics.IncUpstreamCooldown(upstream, reason)
 	if t.rdb != nil {
-		ttlMs := max(writeDur.Milliseconds(), int64(1))
+		ttlMs := max(dur.Milliseconds(), int64(1))
 		setCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cooldownRedisTimeout)
 		if err := cooldownExtendScript.Run(setCtx, t.rdb, []string{cooldownKeyPrefix + upstream}, ttlMs).Err(); err != nil {
 			t.log.Warn("routing cooldown redis write failed (fail-open)", "upstream", upstream, "error", err)
