@@ -226,11 +226,11 @@ v1.1 额外锁定 **3 道正交接缝**，使 **v1.2（Track A 分布式管控�
   - `search_knowledge` 在健康态保持文本原样零噪音，在异常态（`results==0 || bm25==0 || vec==0 || !reranked`）于文本末尾追加单行 `[search_diagnostics: bm25=%d vec=%d fused=%d reranked=%t degrade=%s]`（空 `degrade` 规范化为 `none`），同时保持 `structuredContent` 字节级不变；
   - 新增唯一轻量通用 Prompt `kb_usage_guide`：按请求复用同一权限谓词（需 KB `read` 授权且套餐含至少一个授权 KB 读工具）动态注册并在接收中间件校验 `prompts/get` 防止越权直调，仅当具备 KB `write` 授权时附带单句写入/HTTP 上传提示，`prompts/list` 与 `prompts/get` 零账本写入、零消费者并发槽占用。
 - **无状态远程 Streamable HTTP MCP 聚合、按需懒加载与按次计费**：
-  - 新增顶层 `mcp_upstreams` 与 `mcp.on_demand_threshold`（默认 `10`，`0` 关闭自动折叠）配置与严格校验，仅允许 `per_call` 微单位计费；
-  - 新增 `internal/mcproxy`：复用 `http.Client`（阻断跨源重定向与凭证外泄）与每上游可重建 `mcp.ClientSession`（`DisableStandaloneSSE: true`、`MaxRetries: -1`，禁止自动重放 `tools/call`），自定义 `RoundTripper` 仅注入配置凭证与 `X-Trace-Id`、拒绝 `Mcp-Session-Id` 有状态对端、按 `max_response_bytes + 1` 显式拦截超限响应，并通过全分页 `ListTools` + `singleflight` + `catalog_ttl` 缓存实现单上游局部降级；
-  - 统一多租户精确 `<upstream_id>__<tool>` 权限校验与按需懒加载（`X-MCP-Exposure: deferred|full` 或超出阈值时以 `find_tools` + `call_tool` 替代 N 个远程工具 schema，`find_tools` 零账本/零并发槽且严格租户隔离，`call_tool` 与直调共用准入、按次计费、Trace 与指标管线）；
-  - 付费远程工具接入 `StartAdmitting → admission.Admit → PromoteToRunning → 1 条真实 MCP attempt → Outbox/Settler/Rollup` 闭环，仅确认成功（`!IsError && !NeedsInput()`）按 `per_call` 计费，失败/`IsError`/超时/取消及超龄 `running` `kind='tool'` `Sweep` 一律走零费用释放；
-  - 扩展 `internal/observe`（`kind="mcp_tool"` 与 `TraceCost.tool_cost`）和 `internal/metrics`（`capgate_mcp_tool_calls_total`、`capgate_mcp_tool_duration_seconds`），零新增数据库迁移。
+  - 新增顶层 `mcp_upstreams`（`id` 仅 `[a-z0-9_-]`、不含 `__` 且不以 `_` 结尾）与 `mcp.on_demand_threshold`（默认 `10`，`0` 关闭自动折叠）配置与严格校验，仅允许 `per_call` 微单位计费；
+  - 新增 `internal/mcproxy`：复用 `http.Client`（拒绝全部 HTTP 重定向以防跨源凭证外泄与同源 `307`/`308` 静默重放）与每上游可重建 `mcp.ClientSession`（`DisableStandaloneSSE: true`、`MaxRetries: -1`，单次超时不拆共享会话、会话级故障异步摘除并在下次调用前重建，禁止自动重放 `tools/call`），自定义 `RoundTripper` 仅注入配置凭证与 `X-Trace-Id`、全握手与调用拒绝 `Mcp-Session-Id` 有状态对端、在交付 SDK 前按 `max_response_bytes + 1` 完成有界缓冲并显式拦截超限响应（覆盖分块 JSON 与 SSE），并通过按授权上游过滤的短生命周期发现会话全分页 `ListTools` + `singleflight` + `catalog_ttl` 缓存与失败短退避实现单上游局部降级；
+  - 统一多租户精确 `<upstream_id>__<tool>` 权限校验与按需懒加载（请求携带 `X-MCP-Exposure: deferred` 或未设头且授权远程工具数 `> on_demand_threshold` 时以 `find_tools` + `call_tool` 替代 N 个远程工具 schema，`X-MCP-Exposure: full` 强制全量直出；`find_tools` 零账本/零并发槽且严格租户隔离，`call_tool` 与直调共用准入、按次计费、Trace 与指标管线）；
+  - 付费远程工具接入 `StartAdmitting → admission.Admit → PromoteToRunning → 1 条真实 MCP attempt → Outbox/Settler/Rollup` 闭环，跨全协议版本桥接 HTTP 断连取消；仅确认成功（`!IsError && !NeedsInput()`）且 PG 终态 + Outbox 事务提交成功时按 `per_call` 计费并返回结果，落账失败或输掉终态竞争时返回明确未确认错误，失败/`IsError`/超时/取消及超龄 `running` `kind='tool'` `Sweep` 一律走零费用释放；
+  - 扩展 `internal/observe`（`kind="mcp_tool"` 与 `TraceCost.tool_cost`）和 `internal/metrics`（有限基数 `capgate_mcp_tool_calls_total{upstream,status}`、`capgate_mcp_tool_duration_seconds{upstream}`），零新增数据库迁移。
 
 ### 后续可选演进（吃透核心架构后按需选择）
 

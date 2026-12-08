@@ -32,9 +32,10 @@ func newStatelessMCPServer(t *testing.T, register func(*mcp.Server), wrap func(h
 		}
 		return srv
 	}, &mcp.StreamableHTTPOptions{
-		Stateless:    true,
-		JSONResponse: true,
-		Logger:       slog.New(slog.DiscardHandler),
+		Stateless:                    true,
+		JSONResponse:                 true,
+		PropagateRequestCancellation: true,
+		Logger:                       slog.New(slog.DiscardHandler),
 	})
 	var handler http.Handler = h
 	if wrap != nil {
@@ -201,12 +202,48 @@ func TestCredentialsTraceIsolationAndCrossOriginRedirectBlocked(t *testing.T) {
 		t.Fatal("foreign origin received Authorization header on cross-origin redirect")
 	}
 
+	// Same-origin 307/308 redirects must ALSO be blocked so POST tools/call is never replayed.
+	for _, code := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		var postHits atomic.Int32
+		sameOriginRedir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			var env struct {
+				ID     any    `json:"id"`
+				Method string `json:"method"`
+			}
+			_ = json.Unmarshal(raw, &env)
+			switch env.Method {
+			case "initialize":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"redir","version":"1"}}}`, mustJSON(t, env.ID))
+			case "notifications/initialized":
+				w.WriteHeader(http.StatusAccepted)
+			case "tools/call":
+				postHits.Add(1)
+				http.Redirect(w, r, "/moved", code)
+			default:
+				w.WriteHeader(http.StatusBadRequest)
+			}
+		}))
+		t.Cleanup(sameOriginRedir.Close)
+
+		rm := New([]config.MCPUpstream{{ID: "same", URL: sameOriginRedir.URL, Timeout: 2 * time.Second}}, slog.New(slog.DiscardHandler))
+		t.Cleanup(rm.Close)
+		res, err := rm.CallTool(t.Context(), "same", "mutate", nil, "")
+		if !errors.Is(err, ErrRedirectNotAllowed) {
+			t.Fatalf("status %d err = %v, want ErrRedirectNotAllowed", code, err)
+		}
+		if !res.Dispatched || postHits.Load() != 1 {
+			t.Fatalf("status %d dispatched=%t postHits=%d, want true and 1 (no replay)", code, res.Dispatched, postHits.Load())
+		}
+	}
+
 	// Healthy call sends configured Bearer token and X-Trace-Id.
 	res, err := mgr.CallTool(t.Context(), "ok", "ping", nil, "trace-123")
 	if err != nil {
 		t.Fatalf("CallTool ok failed: %v", err)
 	}
-	if res.HTTPStatus != http.StatusOK || res.Result == nil || res.Result.IsError {
+	if !res.Dispatched || res.HTTPStatus != http.StatusOK || res.Result == nil || res.Result.IsError {
 		t.Fatalf("unexpected CallResult: %+v", res)
 	}
 	if got := seenAuth.Load(); got != "Bearer upstream-secret-only" {
@@ -216,96 +253,239 @@ func TestCredentialsTraceIsolationAndCrossOriginRedirectBlocked(t *testing.T) {
 		t.Fatalf("X-Trace-Id = %v, want trace-123", got)
 	}
 
-	// Missing configured API key env fails explicitly.
-	if _, err := mgr.CallTool(t.Context(), "nokey", "ping", nil, "trace-nokey"); !errors.Is(err, ErrUpstreamKeyMissing) {
+	// Missing configured API key env fails explicitly without dispatching to upstream.
+	missRes, err := mgr.CallTool(t.Context(), "nokey", "ping", nil, "trace-nokey")
+	if !errors.Is(err, ErrUpstreamKeyMissing) {
 		t.Fatalf("missing key err = %v, want ErrUpstreamKeyMissing", err)
 	}
-}
-
-func TestBoundedReadCloserExactAndOverflow(t *testing.T) {
-	// Exact max bytes succeeds with io.EOF.
-	var overflowed atomic.Bool
-	exact := &boundedReadCloser{
-		rc:         io.NopCloser(bytes.NewReader([]byte("0123456789"))),
-		remaining:  10,
-		onOverflow: func() { overflowed.Store(true) },
-	}
-	data, err := io.ReadAll(exact)
-	if err != nil || string(data) != "0123456789" || overflowed.Load() {
-		t.Fatalf("exact read: data=%q err=%v overflow=%t", data, err, overflowed.Load())
-	}
-
-	// max+1 bytes returns explicit ErrResponseTooLarge across small and large read buffers.
-	for _, bufSize := range []int{1, 3, 10, 11, 64} {
-		var over atomic.Bool
-		rc := &boundedReadCloser{
-			rc:         io.NopCloser(bytes.NewReader([]byte("0123456789X"))),
-			remaining:  10,
-			onOverflow: func() { over.Store(true) },
-		}
-		buf := make([]byte, bufSize)
-		var readErr error
-		for {
-			_, readErr = rc.Read(buf)
-			if readErr != nil {
-				break
-			}
-		}
-		if !errors.Is(readErr, ErrResponseTooLarge) || !over.Load() {
-			t.Fatalf("bufSize=%d: err=%v overflow=%t, want ErrResponseTooLarge", bufSize, readErr, over.Load())
-		}
+	if missRes.Dispatched {
+		t.Fatalf("missing key must not mark Dispatched=true: %+v", missRes)
 	}
 }
 
-func TestOversizeResponseChunkedAndContentLength(t *testing.T) {
+func TestReadBoundedExactAndOverflow(t *testing.T) {
+	// Exact max bytes succeeds.
+	data, err := readBounded(io.NopCloser(bytes.NewReader([]byte("0123456789"))), 10)
+	if err != nil || string(data) != "0123456789" {
+		t.Fatalf("exact read: data=%q err=%v", data, err)
+	}
+	// max+1 bytes returns explicit ErrResponseTooLarge.
+	if _, err := readBounded(io.NopCloser(bytes.NewReader([]byte("0123456789X"))), 10); !errors.Is(err, ErrResponseTooLarge) {
+		t.Fatalf("overflow err=%v, want ErrResponseTooLarge", err)
+	}
+}
+
+func TestOversizeResponseChunkedSSEAndContentLength(t *testing.T) {
 	const limit = 256
-	srv := newStatelessMCPServer(t, func(s *mcp.Server) {
-		s.AddTool(&mcp.Tool{
-			Name:        "big",
-			Description: "Returns large text",
-			InputSchema: json.RawMessage(`{"type":"object"}`),
-		}, func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-			return &mcp.CallToolResult{
-				Content: []mcp.Content{&mcp.TextContent{Text: strings.Repeat("a", limit+64)}},
-			}, nil
-		})
-	}, func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// Force chunked transfer encoding by flushing after writing response so Content-Length is omitted.
-			next.ServeHTTP(w, r)
-		})
-	})
+	// 1. Real chunked JSON response (Content-Length omitted via Flush).
+	chunked := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var env struct {
+			ID     any    `json:"id"`
+			Method string `json:"method"`
+		}
+		_ = json.Unmarshal(raw, &env)
+		w.Header().Set("Content-Type", "application/json")
+		switch env.Method {
+		case "initialize":
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"chunked","version":"1"}}}`, mustJSON(t, env.ID))
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/call":
+			flusher, ok := w.(http.Flusher)
+			if !ok {
+				t.Error("ResponseWriter is not http.Flusher")
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"`, mustJSON(t, env.ID))
+			flusher.Flush()
+			_, _ = io.WriteString(w, strings.Repeat("a", limit+64)+`"}]}}`)
+			flusher.Flush()
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	t.Cleanup(chunked.Close)
+
+	// 2. SSE response that sends a valid small JSON-RPC result frame first, followed by trailing bytes exceeding limit.
+	sse := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var env struct {
+			ID     any    `json:"id"`
+			Method string `json:"method"`
+		}
+		_ = json.Unmarshal(raw, &env)
+		switch env.Method {
+		case "initialize":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"sse","version":"1"}}}`, mustJSON(t, env.ID))
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/call":
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			_, _ = fmt.Fprintf(w, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}\n\n", mustJSON(t, env.ID))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			_, _ = io.WriteString(w, ": "+strings.Repeat("x", limit+128)+"\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	t.Cleanup(sse.Close)
 
 	mgr := New([]config.MCPUpstream{
-		{ID: "big", URL: srv.URL, Timeout: 2 * time.Second, MaxResponseBytes: limit},
+		{ID: "chunked", URL: chunked.URL, Timeout: 2 * time.Second, MaxResponseBytes: limit},
+		{ID: "sse", URL: sse.URL, Timeout: 2 * time.Second, MaxResponseBytes: limit},
 	}, slog.New(slog.DiscardHandler))
 	t.Cleanup(mgr.Close)
 
-	_, err := mgr.CallTool(t.Context(), "big", "big", nil, "")
-	if !errors.Is(err, ErrResponseTooLarge) {
-		t.Fatalf("oversize CallTool err = %v, want ErrResponseTooLarge", err)
+	if _, err := mgr.CallTool(t.Context(), "chunked", "big", nil, ""); !errors.Is(err, ErrResponseTooLarge) {
+		t.Fatalf("chunked oversize err = %v, want ErrResponseTooLarge", err)
+	}
+	if _, err := mgr.CallTool(t.Context(), "sse", "big", nil, ""); !errors.Is(err, ErrResponseTooLarge) {
+		t.Fatalf("SSE trailing oversize err = %v, want ErrResponseTooLarge", err)
 	}
 }
 
-func TestTimeoutZeroAutoReplayAndSessionRebuild(t *testing.T) {
-	var callCount atomic.Int32
+func TestStatefulDiscoverFallbackRejected(t *testing.T) {
+	// server/discover emits Mcp-Session-Id; fallback initialize omits it.
+	// Gateway MUST still reject the upstream as stateful and not cache the session.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var env struct {
+			ID     any    `json:"id"`
+			Method string `json:"method"`
+		}
+		_ = json.Unmarshal(raw, &env)
+		w.Header().Set("Content-Type", "application/json")
+		switch env.Method {
+		case "server/discover":
+			w.Header().Set("Mcp-Session-Id", "discover-sess-1")
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2026-07-28","capabilities":{},"serverInfo":{"name":"s","version":"1"}}}`, mustJSON(t, env.ID))
+		case "initialize":
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"s","version":"1"}}}`, mustJSON(t, env.ID))
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	mgr := New([]config.MCPUpstream{{ID: "s", URL: srv.URL, Timeout: 2 * time.Second}}, slog.New(slog.DiscardHandler))
+	t.Cleanup(mgr.Close)
+
+	if _, err := mgr.CallTool(t.Context(), "s", "ping", nil, ""); !errors.Is(err, ErrStatefulUpstream) {
+		t.Fatalf("discover-fallback stateful err = %v, want ErrStatefulUpstream", err)
+	}
+}
+
+func TestModernProtocolCatalogTTLAndFailureBackoff(t *testing.T) {
+	var round atomic.Int32
+	var listHits atomic.Int32
+	modern := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var env struct {
+			ID     any             `json:"id"`
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
+		}
+		_ = json.Unmarshal(raw, &env)
+		w.Header().Set("Content-Type", "application/json")
+		switch env.Method {
+		case "server/discover":
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"supportedVersions":["2026-07-28"],"capabilities":{"tools":{}}}}`, mustJSON(t, env.ID))
+		case "tools/list":
+			listHits.Add(1)
+			var p struct {
+				Cursor string `json:"cursor"`
+			}
+			_ = json.Unmarshal(env.Params, &p)
+			rNum := round.Load()
+			if p.Cursor == "" {
+				// Return a huge server-side ttlMs (60s) and a per-round rotating cursor.
+				_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"ttlMs":60000,"tools":[{"name":"t_%d_a","description":"A","inputSchema":{"type":"object"}}],"nextCursor":"cur-%d"}}`, mustJSON(t, env.ID), rNum, rNum)
+			} else {
+				_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"ttlMs":60000,"tools":[{"name":"t_%d_b","description":"B","inputSchema":{"type":"object"}}]}}`, mustJSON(t, env.ID), rNum)
+			}
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	t.Cleanup(modern.Close)
+
+	var failHits atomic.Int32
+	failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		failHits.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(failing.Close)
+
+	mgr := New([]config.MCPUpstream{
+		{ID: "modern", URL: modern.URL, Timeout: 2 * time.Second, CatalogTTL: 120 * time.Millisecond},
+		{ID: "failing", URL: failing.URL, Timeout: 2 * time.Second, CatalogTTL: 120 * time.Millisecond},
+	}, slog.New(slog.DiscardHandler))
+	t.Cleanup(mgr.Close)
+
+	round.Store(1)
+	got1 := mgr.ListToolsForUpstreams(t.Context(), []string{"modern"})
+	if len(got1) != 2 || got1[0].QualifiedName != "modern__t_1_a" || got1[1].QualifiedName != "modern__t_1_b" {
+		t.Fatalf("round 1 tools = %+v", got1)
+	}
+	if failHits.Load() != 0 {
+		t.Fatalf("filtered discovery must not touch unauthorized failing upstream, hits=%d", failHits.Load())
+	}
+
+	// After gateway CatalogTTL (120ms), must refresh even though upstream returned ttlMs=60000.
+	round.Store(2)
+	time.Sleep(150 * time.Millisecond)
+	got2 := mgr.ListToolsForUpstreams(t.Context(), []string{"modern"})
+	if len(got2) != 2 || got2[0].QualifiedName != "modern__t_2_a" || got2[1].QualifiedName != "modern__t_2_b" {
+		t.Fatalf("round 2 tools should honor gateway CatalogTTL despite server ttlMs=60000: %+v", got2)
+	}
+	if listHits.Load() != 4 {
+		t.Fatalf("expected 4 tools/list page fetches across 2 refreshes, got %d", listHits.Load())
+	}
+
+	// Failing upstream backoff prevents immediate re-probing within backoff window.
+	_ = mgr.ListToolsForUpstreams(t.Context(), []string{"failing"})
+	hitsAfterFirst := failHits.Load()
+	if hitsAfterFirst == 0 {
+		t.Fatal("expected initial probe on failing upstream")
+	}
+	_ = mgr.ListToolsForUpstreams(t.Context(), []string{"failing"})
+	if failHits.Load() != hitsAfterFirst {
+		t.Fatalf("expected failure backoff to suppress immediate retry: before=%d after=%d", hitsAfterFirst, failHits.Load())
+	}
+}
+
+func TestTimeoutIsolationZeroAutoReplayAndSessionRebuildOnTransportError(t *testing.T) {
+	var slowCalls atomic.Int32
+	var fastDone atomic.Bool
 	var initCount atomic.Int32
+	var breakNextSession atomic.Bool
 
 	srv := newStatelessMCPServer(t, func(s *mcp.Server) {
 		s.AddTool(&mcp.Tool{
-			Name:        "flaky",
-			Description: "First call sleeps past timeout; second call succeeds.",
-			InputSchema: json.RawMessage(`{"type":"object"}`),
-		}, func(ctx context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-			n := callCount.Add(1)
-			if n == 1 {
-				select {
-				case <-time.After(2 * time.Second):
-				case <-ctx.Done():
-					return nil, ctx.Err()
-				}
+			Name:        "sleep",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"ms":{"type":"integer"}}}`),
+		}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			var p struct {
+				MS int `json:"ms"`
 			}
-			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: fmt.Sprintf("ok-%d", n)}}}, nil
+			_ = json.Unmarshal(req.Params.Arguments, &p)
+			slowCalls.Add(1)
+			select {
+			case <-time.After(time.Duration(p.MS) * time.Millisecond):
+				return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: fmt.Sprintf("slept-%d", p.MS)}}}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 		})
 	}, func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -317,38 +497,75 @@ func TestTimeoutZeroAutoReplayAndSessionRebuild(t *testing.T) {
 			if env.Method == "initialize" || env.Method == "server/discover" {
 				initCount.Add(1)
 			}
+			if env.Method == "tools/call" && breakNextSession.CompareAndSwap(true, false) {
+				// Return a malformed JSON-RPC body with HTTP 200 to permanently fail the SDK session.
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, "{not-valid-json")
+				return
+			}
 			r.Body = io.NopCloser(bytes.NewReader(raw))
 			next.ServeHTTP(w, r)
 		})
 	})
 
 	mgr := New([]config.MCPUpstream{
-		{ID: "flaky", URL: srv.URL, Timeout: 150 * time.Millisecond},
+		{ID: "svc", URL: srv.URL, Timeout: 2 * time.Second},
 	}, slog.New(slog.DiscardHandler))
 	t.Cleanup(mgr.Close)
 
-	// 1st call times out and MUST NOT auto-replay.
-	_, err := mgr.CallTool(t.Context(), "flaky", "flaky", nil, "")
-	if err == nil {
-		t.Fatal("expected first call to time out")
+	// Warm session once.
+	if _, err := mgr.CallTool(t.Context(), "svc", "sleep", map[string]any{"ms": 1}, ""); err != nil {
+		t.Fatalf("warm call failed: %v", err)
 	}
-	if got := callCount.Load(); got != 1 {
-		t.Fatalf("expected exactly 1 upstream invocation without replay, got %d", got)
+	baseInits := initCount.Load()
+
+	// Concurrent request B (400ms) and request A (100ms timeout):
+	// A MUST return promptly near 100ms without blocking on B or tearing down the shared session.
+	bDone := make(chan error, 1)
+	go func() {
+		res, err := mgr.CallTool(t.Context(), "svc", "sleep", map[string]any{"ms": 400}, "")
+		if err == nil && res.Result != nil && !res.Result.IsError {
+			fastDone.Store(true)
+		}
+		bDone <- err
+	}()
+	time.Sleep(30 * time.Millisecond)
+
+	aCtx, aCancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	aStart := time.Now()
+	_, aErr := mgr.CallTool(aCtx, "svc", "sleep", map[string]any{"ms": 2000}, "")
+	aElapsed := time.Since(aStart)
+	aCancel()
+
+	if !errors.Is(aErr, context.DeadlineExceeded) {
+		t.Fatalf("request A err = %v, want context.DeadlineExceeded", aErr)
+	}
+	if aElapsed >= 300*time.Millisecond {
+		t.Fatalf("request A blocked for %v waiting on concurrent request B", aElapsed)
+	}
+	if err := <-bDone; err != nil || !fastDone.Load() {
+		t.Fatalf("concurrent request B failed after A timed out: err=%v done=%t", err, fastDone.Load())
+	}
+	if initCount.Load() != baseInits {
+		t.Fatalf("single-request timeout should not rebuild healthy shared session: inits=%d want %d", initCount.Load(), baseInits)
+	}
+	// Total tool calls so far: warm(1) + B(1) + A(1) = 3 (zero auto-replay).
+	if got := slowCalls.Load(); got != 3 {
+		t.Fatalf("expected 3 upstream calls (zero replay), got %d", got)
 	}
 
-	// 2nd call rebuilds session (initCount == 2) and succeeds.
-	res, err := mgr.CallTool(t.Context(), "flaky", "flaky", nil, "")
-	if err != nil {
-		t.Fatalf("second call after session rebuild failed: %v", err)
+	// Now inject a session-breaking malformed response -> invalidates session asynchronously and rebuilds on NEXT call.
+	breakNextSession.Store(true)
+	if _, err := mgr.CallTool(t.Context(), "svc", "sleep", map[string]any{"ms": 1}, ""); err == nil {
+		t.Fatal("expected malformed response error")
 	}
-	if res.Result == nil || res.Result.IsError {
-		t.Fatalf("unexpected second call result: %+v", res)
+	res, err := mgr.CallTool(t.Context(), "svc", "sleep", map[string]any{"ms": 1}, "")
+	if err != nil || res.Result == nil || res.Result.IsError {
+		t.Fatalf("call after session rebuild failed: res=%+v err=%v", res, err)
 	}
-	if got := callCount.Load(); got != 2 {
-		t.Fatalf("expected 2 total upstream calls, got %d", got)
-	}
-	if got := initCount.Load(); got != 2 {
-		t.Fatalf("expected session rebuild (2 initialize calls), got %d", got)
+	if initCount.Load() <= baseInits {
+		t.Fatalf("expected session rebuild after session-breaking failure: inits=%d base=%d", initCount.Load(), baseInits)
 	}
 }
 

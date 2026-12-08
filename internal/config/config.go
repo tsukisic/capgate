@@ -504,8 +504,8 @@ func (c Config) validateMCP() error {
 		if u.ID == "" {
 			return fmt.Errorf("%s.id: required", field)
 		}
-		if !mcpUpstreamIDPattern.MatchString(u.ID) || strings.Contains(u.ID, "__") {
-			return fmt.Errorf("%s.id: must match ^[a-z0-9_-]+$ and must not contain \"__\"", field)
+		if !mcpUpstreamIDPattern.MatchString(u.ID) || strings.Contains(u.ID, "__") || strings.HasSuffix(u.ID, "_") {
+			return fmt.Errorf("%s.id: must match ^[a-z0-9_-]+$, must not contain \"__\", and must not end with \"_\"", field)
 		}
 		if _, dup := seen[u.ID]; dup {
 			return fmt.Errorf("%s.id: duplicate %q", field, u.ID)

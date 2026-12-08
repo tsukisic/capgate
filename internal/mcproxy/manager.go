@@ -27,6 +27,7 @@ const (
 	maxListPages               = 50
 	maxToolsPerUpstream        = 500
 	maxCatalogBytesPerUpstream = 4 * 1024 * 1024
+	maxCatalogFailureBackoff   = 5 * time.Second
 	maxIdleConnsPerUpstream    = 32
 	idleConnTimeout            = 90 * time.Second
 )
@@ -44,6 +45,7 @@ type ToolSpec struct {
 type CallResult struct {
 	Result     *mcp.CallToolResult
 	HTTPStatus int
+	Dispatched bool
 	StartedAt  time.Time
 	EndedAt    time.Time
 }
@@ -108,12 +110,42 @@ func (m *Manager) LookupUpstream(upstreamID string) (pricing.Snapshot, bool) {
 // all healthy configured upstreams. Failing upstreams are logged and omitted
 // without blocking healthy upstreams.
 func (m *Manager) ListTools(ctx context.Context) []ToolSpec {
+	return m.ListToolsForUpstreams(ctx, nil)
+}
+
+// ListToolsForUpstreams returns the merged, lexicographically sorted catalog of
+// tools for the named upstreams only (or all configured upstreams when
+// upstreamIDs is nil). Passing a non-nil empty slice queries nothing.
+func (m *Manager) ListToolsForUpstreams(ctx context.Context, upstreamIDs []string) []ToolSpec {
 	if m == nil || len(m.ordered) == 0 {
 		return nil
 	}
-	perUpstream := make([][]ToolSpec, len(m.ordered))
+	var targets []*upstreamClient
+	if upstreamIDs == nil {
+		targets = m.ordered
+	} else {
+		if len(upstreamIDs) == 0 {
+			return nil
+		}
+		seen := make(map[string]struct{}, len(upstreamIDs))
+		targets = make([]*upstreamClient, 0, len(upstreamIDs))
+		for _, id := range upstreamIDs {
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			if u, ok := m.byID[id]; ok {
+				seen[id] = struct{}{}
+				targets = append(targets, u)
+			}
+		}
+		if len(targets) == 0 {
+			return nil
+		}
+	}
+
+	perUpstream := make([][]ToolSpec, len(targets))
 	var wg sync.WaitGroup
-	for i, u := range m.ordered {
+	for i, u := range targets {
 		wg.Go(func() {
 			specs, err := u.listTools(ctx)
 			if err != nil {
@@ -179,13 +211,16 @@ type upstreamClient struct {
 	sessionMu    sync.Mutex
 	session      *mcp.ClientSession
 	closed       bool
+	closeWG      sync.WaitGroup
 	connectGroup singleflight.Group
 
-	catalogMu        sync.RWMutex
-	catalog          []ToolSpec
-	catalogExpiresAt time.Time
-	catalogLoaded    bool
-	catalogGroup     singleflight.Group
+	catalogMu          sync.RWMutex
+	catalog            []ToolSpec
+	catalogExpiresAt   time.Time
+	catalogLoaded      bool
+	catalogFailedUntil time.Time
+	catalogLastErr     error
+	catalogGroup       singleflight.Group
 }
 
 func newUpstreamClient(cfg config.MCPUpstream, baseCtx context.Context, log *slog.Logger) *upstreamClient {
@@ -209,17 +244,45 @@ func newUpstreamClient(cfg config.MCPUpstream, baseCtx context.Context, log *slo
 			apiKeyEnv:        cfg.APIKeyEnv,
 			maxResponseBytes: cfg.MaxResponseBytes,
 		},
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= maxRedirectHops {
-				return ErrRedirectLimit
-			}
+		// Refuse all redirects so credentials are never leaked cross-origin and
+		// same-origin 307/308 responses can never silently replay POST tools/call.
+		CheckRedirect: func(req *http.Request, _ []*http.Request) error {
 			if !sameOrigin(u.origin, req.URL) {
 				return ErrCrossOriginRedirect
 			}
-			return nil
+			return ErrRedirectNotAllowed
 		},
 	}
 	return u
+}
+
+func (u *upstreamClient) dialSession(ctx context.Context, tracker *callTracker) (*mcp.ClientSession, error) {
+	dialCtx := withCallTracker(ctx, tracker)
+	client := mcp.NewClient(&mcp.Implementation{Name: "capgate"}, &mcp.ClientOptions{
+		Capabilities:   &mcp.ClientCapabilities{},
+		MultiRoundTrip: &mcp.MultiRoundTripOptions{Disabled: true},
+		Logger:         u.log,
+	})
+	transport := &mcp.StreamableClientTransport{
+		Endpoint:             u.cfg.URL,
+		HTTPClient:           u.httpClient,
+		DisableStandaloneSSE: true,
+		MaxRetries:           -1,
+		MaxEventSize:         int(u.cfg.MaxResponseBytes),
+	}
+	sess, err := client.Connect(dialCtx, transport, nil)
+	// Reject peers that emitted Mcp-Session-Id on any handshake step (for example,
+	// server/discover before SDK fallback to legacy initialize).
+	if tracker.stateful.Load() {
+		if sess != nil {
+			_ = sess.Close()
+		}
+		return nil, ErrStatefulUpstream
+	}
+	if err != nil {
+		return nil, normalizeError(err, tracker)
+	}
+	return sess, nil
 }
 
 type connectOutcome struct {
@@ -256,23 +319,10 @@ func (u *upstreamClient) getSession(ctx context.Context) (*mcp.ClientSession, in
 		initCtx, cancel := context.WithTimeout(u.baseCtx, u.cfg.Timeout)
 		defer cancel()
 		tracker := &callTracker{}
-		initCtx = withCallTracker(initCtx, tracker)
 
-		client := mcp.NewClient(&mcp.Implementation{Name: "capgate"}, &mcp.ClientOptions{
-			Capabilities:   &mcp.ClientCapabilities{},
-			MultiRoundTrip: &mcp.MultiRoundTripOptions{Disabled: true},
-			Logger:         u.log,
-		})
-		transport := &mcp.StreamableClientTransport{
-			Endpoint:             u.cfg.URL,
-			HTTPClient:           u.httpClient,
-			DisableStandaloneSSE: true,
-			MaxRetries:           -1,
-			MaxEventSize:         int(u.cfg.MaxResponseBytes),
-		}
-		sess, err := client.Connect(initCtx, transport, nil)
+		sess, err := u.dialSession(initCtx, tracker)
 		if err != nil {
-			return connectOutcome{httpStatus: tracker.getHTTPStatus()}, normalizeError(err, tracker)
+			return connectOutcome{httpStatus: tracker.getHTTPStatus()}, err
 		}
 
 		u.sessionMu.Lock()
@@ -307,7 +357,11 @@ func (u *upstreamClient) invalidateSession(bad *mcp.ClientSession) {
 	}
 	u.sessionMu.Unlock()
 	if toClose != nil {
-		_ = toClose.Close()
+		// Close detached sessions off the caller's return path so one failing
+		// request never blocks on another in-flight request draining the old session.
+		u.closeWG.Go(func() {
+			_ = toClose.Close()
+		})
 	}
 }
 
@@ -317,27 +371,40 @@ func (u *upstreamClient) close() {
 	sess := u.session
 	u.session = nil
 	u.sessionMu.Unlock()
+	u.transport.CloseIdleConnections()
 	if sess != nil {
 		_ = sess.Close()
 	}
-	u.transport.CloseIdleConnections()
+	u.closeWG.Wait()
 }
 
 func (u *upstreamClient) listTools(ctx context.Context) ([]ToolSpec, error) {
+	now := time.Now()
 	u.catalogMu.RLock()
-	if u.catalogLoaded && time.Now().Before(u.catalogExpiresAt) {
+	if u.catalogLoaded && now.Before(u.catalogExpiresAt) {
 		cached := u.catalog
 		u.catalogMu.RUnlock()
 		return cached, nil
 	}
+	if now.Before(u.catalogFailedUntil) {
+		err := u.catalogLastErr
+		u.catalogMu.RUnlock()
+		return nil, err
+	}
 	u.catalogMu.RUnlock()
 
 	ch := u.catalogGroup.DoChan("list", func() (any, error) {
+		now := time.Now()
 		u.catalogMu.RLock()
-		if u.catalogLoaded && time.Now().Before(u.catalogExpiresAt) {
+		if u.catalogLoaded && now.Before(u.catalogExpiresAt) {
 			cached := u.catalog
 			u.catalogMu.RUnlock()
 			return cached, nil
+		}
+		if now.Before(u.catalogFailedUntil) {
+			err := u.catalogLastErr
+			u.catalogMu.RUnlock()
+			return nil, err
 		}
 		u.catalogMu.RUnlock()
 
@@ -346,16 +413,19 @@ func (u *upstreamClient) listTools(ctx context.Context) ([]ToolSpec, error) {
 		tracker := &callTracker{}
 		fetchCtx = withCallTracker(fetchCtx, tracker)
 
-		sess, _, err := u.getSession(fetchCtx)
+		// Use an ephemeral discovery session over the shared HTTP pool so SDK
+		// per-session toolsCache entries (modern ttlMs and rotating pagination
+		// cursors) never outlive one refresh or override catalog_ttl.
+		sess, err := u.dialSession(fetchCtx, tracker)
 		if err != nil {
+			u.recordCatalogFailure(err)
 			return nil, err
 		}
+		defer func() { _ = sess.Close() }()
 
 		specs, err := u.fetchAllPages(fetchCtx, sess, tracker)
 		if err != nil {
-			if shouldInvalidateSession(err, tracker) {
-				u.invalidateSession(sess)
-			}
+			u.recordCatalogFailure(err)
 			return nil, err
 		}
 
@@ -363,6 +433,8 @@ func (u *upstreamClient) listTools(ctx context.Context) ([]ToolSpec, error) {
 		u.catalog = specs
 		u.catalogExpiresAt = time.Now().Add(u.cfg.CatalogTTL)
 		u.catalogLoaded = true
+		u.catalogFailedUntil = time.Time{}
+		u.catalogLastErr = nil
 		u.catalogMu.Unlock()
 		return specs, nil
 	})
@@ -377,6 +449,17 @@ func (u *upstreamClient) listTools(ctx context.Context) ([]ToolSpec, error) {
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+func (u *upstreamClient) recordCatalogFailure(err error) {
+	backoff := min(u.cfg.CatalogTTL, maxCatalogFailureBackoff)
+	if backoff <= 0 {
+		return
+	}
+	u.catalogMu.Lock()
+	u.catalogFailedUntil = time.Now().Add(backoff)
+	u.catalogLastErr = err
+	u.catalogMu.Unlock()
 }
 
 func (u *upstreamClient) fetchAllPages(ctx context.Context, sess *mcp.ClientSession, tracker *callTracker) ([]ToolSpec, error) {
@@ -453,22 +536,19 @@ func (u *upstreamClient) callTool(ctx context.Context, remoteTool string, args a
 	callCtx, cancel := context.WithTimeout(ctx, u.cfg.Timeout)
 	defer cancel()
 
+	sess, initStatus, err := u.getSession(callCtx)
+	if err != nil {
+		return CallResult{
+			HTTPStatus: initStatus,
+			Dispatched: false,
+			StartedAt:  startedAt,
+			EndedAt:    time.Now(),
+		}, normalizeError(err, nil)
+	}
+
 	tracker := &callTracker{}
 	callCtx = withTraceID(callCtx, traceID)
 	callCtx = withCallTracker(callCtx, tracker)
-
-	sess, initStatus, err := u.getSession(callCtx)
-	if err != nil {
-		status := tracker.getHTTPStatus()
-		if status == 0 {
-			status = initStatus
-		}
-		return CallResult{
-			HTTPStatus: status,
-			StartedAt:  startedAt,
-			EndedAt:    time.Now(),
-		}, normalizeError(err, tracker)
-	}
 
 	normalizedArgs := normalizeArguments(args)
 	res, err := sess.CallTool(callCtx, &mcp.CallToolParams{
@@ -483,13 +563,33 @@ func (u *upstreamClient) callTool(ctx context.Context, remoteTool string, args a
 		}
 		return CallResult{
 			HTTPStatus: tracker.getHTTPStatus(),
+			Dispatched: tracker.wasDispatched(),
 			StartedAt:  startedAt,
 			EndedAt:    endedAt,
 		}, normErr
 	}
+	if tracker.stateful.Load() {
+		u.invalidateSession(sess)
+		return CallResult{
+			HTTPStatus: tracker.getHTTPStatus(),
+			Dispatched: tracker.wasDispatched(),
+			StartedAt:  startedAt,
+			EndedAt:    endedAt,
+		}, ErrStatefulUpstream
+	}
+	if tracker.tooLarge.Load() {
+		u.invalidateSession(sess)
+		return CallResult{
+			HTTPStatus: tracker.getHTTPStatus(),
+			Dispatched: tracker.wasDispatched(),
+			StartedAt:  startedAt,
+			EndedAt:    endedAt,
+		}, ErrResponseTooLarge
+	}
 	return CallResult{
 		Result:     res,
 		HTTPStatus: tracker.getHTTPStatus(),
+		Dispatched: tracker.wasDispatched(),
 		StartedAt:  startedAt,
 		EndedAt:    endedAt,
 	}, nil
@@ -534,8 +634,8 @@ func normalizeError(err error, tracker *callTracker) error {
 		return ErrUpstreamKeyMissing
 	case errors.Is(err, ErrCrossOriginRedirect):
 		return ErrCrossOriginRedirect
-	case errors.Is(err, ErrRedirectLimit):
-		return ErrRedirectLimit
+	case errors.Is(err, ErrRedirectNotAllowed):
+		return ErrRedirectNotAllowed
 	default:
 		return err
 	}
@@ -547,6 +647,9 @@ func shouldInvalidateSession(err error, tracker *callTracker) bool {
 	}
 	if tracker != nil && (tracker.tooLarge.Load() || tracker.stateful.Load()) {
 		return true
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || errors.Is(err, ErrUpstreamKeyMissing) {
+		return false
 	}
 	if _, ok := errors.AsType[*jsonrpc.Error](err); ok {
 		return false

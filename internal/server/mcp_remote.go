@@ -40,30 +40,76 @@ func (tools knowledgeTools) allowsRemote(qualifiedName string) bool {
 	return tools.access.AllowsCapability(qualifiedName)
 }
 
-func (tools knowledgeTools) consumerMayUseRemoteTools() bool {
+// mergeRequestContext bridges both the MCP SDK call context and the underlying
+// HTTP request context (disconnect, deadline, gateway shutdown) so older MCP
+// protocol versions (e.g. 2025-03-26, 2025-11-25) also cancel in-flight calls
+// promptly when the client disconnects.
+func mergeRequestContext(sdkCtx, reqCtx context.Context) (context.Context, context.CancelFunc) {
+	if reqCtx == nil || reqCtx == sdkCtx {
+		return sdkCtx, func() {}
+	}
+	base := sdkCtx
+	var cancelDeadline context.CancelFunc
+	if deadline, ok := reqCtx.Deadline(); ok {
+		if sdkDeadline, sdkOK := sdkCtx.Deadline(); !sdkOK || deadline.Before(sdkDeadline) {
+			base, cancelDeadline = context.WithDeadline(sdkCtx, deadline)
+		}
+	}
+	merged, cancel := context.WithCancelCause(base)
+	stop := context.AfterFunc(reqCtx, func() {
+		cancel(context.Cause(reqCtx))
+	})
+	return merged, func() {
+		stop()
+		cancel(nil)
+		if cancelDeadline != nil {
+			cancelDeadline()
+		}
+	}
+}
+
+func (tools knowledgeTools) authorizedUpstreamIDs() []string {
 	if tools.mcpManager == nil || !tools.mcpManager.HasUpstreams() {
-		return false
+		return []string{}
 	}
 	if tools.access == nil {
-		return true
+		return nil
 	}
+	seen := make(map[string]struct{})
+	ids := make([]string, 0)
 	for capName := range tools.access.Plan.Capabilities {
 		upstreamID, _, ok := mcproxy.SplitQualifiedName(capName)
 		if !ok {
 			continue
 		}
+		if _, dup := seen[upstreamID]; dup {
+			continue
+		}
 		if _, configured := tools.mcpManager.LookupUpstream(upstreamID); configured && tools.access.AllowsCapability(capName) {
-			return true
+			seen[upstreamID] = struct{}{}
+			ids = append(ids, upstreamID)
 		}
 	}
-	return false
+	return ids
+}
+
+func (tools knowledgeTools) consumerMayUseRemoteTools() bool {
+	if tools.mcpManager == nil || !tools.mcpManager.HasUpstreams() {
+		return false
+	}
+	ids := tools.authorizedUpstreamIDs()
+	return ids == nil || len(ids) > 0
 }
 
 func (tools knowledgeTools) authorizedRemoteTools(ctx context.Context) []mcproxy.ToolSpec {
-	if !tools.consumerMayUseRemoteTools() {
+	if tools.mcpManager == nil || !tools.mcpManager.HasUpstreams() {
 		return nil
 	}
-	all := tools.mcpManager.ListTools(ctx)
+	ids := tools.authorizedUpstreamIDs()
+	if ids != nil && len(ids) == 0 {
+		return nil
+	}
+	all := tools.mcpManager.ListToolsForUpstreams(ctx, ids)
 	if len(all) == 0 {
 		return nil
 	}
@@ -160,13 +206,18 @@ func (tools knowledgeTools) executeRemoteTool(
 
 	attemptStatus, toolResult := classifyRemoteToolCall(ctx, upstreamID, remoteTool, callRes, callErr)
 	outcome := buildRemoteToolOutcome(startedAt, upstreamID, remoteTool, callRes, attemptStatus)
+	telemetryStatus := string(outcome.RequestStatus())
 
 	if tools.accounting != nil {
-		if _, finishErr := tools.accounting.FinishWithResult(invocation, outcome, price); finishErr != nil {
+		finishRes, finishErr := tools.accounting.FinishWithResult(invocation, outcome, price)
+		if finishErr != nil {
 			tools.log.Error("ledger finish remote tool", "request_id", id, "capability", qualifiedName, "error", finishErr)
 		}
+		if attemptStatus == call.StatusSucceeded && (finishErr != nil || !finishRes.Won) {
+			toolResult, telemetryStatus = unconfirmedSettlementResult(finishErr)
+		}
 	}
-	tools.recordRemoteToolTelemetry(ctx, id, toolCallID, upstreamID, remoteTool, startedAt, outcome)
+	tools.recordRemoteToolTelemetry(ctx, id, toolCallID, upstreamID, remoteTool, startedAt, outcome, telemetryStatus)
 	return toolResult
 }
 
@@ -261,6 +312,7 @@ func (tools knowledgeTools) executeAdmittedRemoteTool(
 
 	attemptStatus, toolResult := classifyRemoteToolCall(ctx, upstreamID, remoteTool, callRes, callErr)
 	outcome := buildRemoteToolOutcome(startedAt, upstreamID, remoteTool, callRes, attemptStatus)
+	telemetryStatus := string(outcome.RequestStatus())
 
 	finishRes, finishErr := tools.accounting.FinishWithResult(invocation, outcome, price)
 	if finishErr != nil {
@@ -285,9 +337,21 @@ func (tools knowledgeTools) executeAdmittedRemoteTool(
 		}
 		completeCancel()
 	}
+	// Require terminal PG state and transactional Outbox commit before delivering
+	// a successful result to the client. Never replay the upstream tool call.
+	if attemptStatus == call.StatusSucceeded && (finishErr != nil || !finishRes.Won) {
+		toolResult, telemetryStatus = unconfirmedSettlementResult(finishErr)
+	}
 
-	tools.recordRemoteToolTelemetry(ctx, id, toolCallID, upstreamID, remoteTool, startedAt, outcome)
+	tools.recordRemoteToolTelemetry(ctx, id, toolCallID, upstreamID, remoteTool, startedAt, outcome, telemetryStatus)
 	return toolResult
+}
+
+func unconfirmedSettlementResult(finishErr error) (*mcp.CallToolResult, string) {
+	if finishErr != nil {
+		return toolRejection("tool execution result could not be confirmed for settlement; the upstream tool may have already executed, do not automatically retry"), string(call.RequestUpstreamFailed)
+	}
+	return toolRejection("tool execution lost terminal settlement ownership; the upstream tool may have already executed, do not automatically retry"), string(call.RequestAbandoned)
 }
 
 func classifyRemoteToolCall(
@@ -314,6 +378,12 @@ func classifyRemoteToolCall(
 		}
 		return status, toolRejection(formatRemoteToolError(upstreamID, remoteTool, callErr))
 	}
+	if parentCtx.Err() != nil {
+		if errors.Is(parentCtx.Err(), context.DeadlineExceeded) {
+			return call.StatusRequestTimeout, toolRejection(formatRemoteToolError(upstreamID, remoteTool, context.DeadlineExceeded))
+		}
+		return call.StatusClientCanceled, toolRejection(formatRemoteToolError(upstreamID, remoteTool, context.Canceled))
+	}
 	if res.Result == nil {
 		return call.StatusUpstreamError, toolRejection(fmt.Sprintf("remote MCP tool %s__%s returned an empty result", upstreamID, remoteTool))
 	}
@@ -337,6 +407,8 @@ func formatRemoteToolError(upstreamID, remoteTool string, err error) string {
 		return fmt.Sprintf("remote MCP upstream %q credentials are not configured", upstreamID)
 	case errors.Is(err, mcproxy.ErrCrossOriginRedirect):
 		return fmt.Sprintf("remote MCP upstream %q attempted a cross-origin redirect", upstreamID)
+	case errors.Is(err, mcproxy.ErrRedirectNotAllowed):
+		return fmt.Sprintf("remote MCP upstream %q attempted a redirect, which is not allowed", upstreamID)
 	case errors.Is(err, context.DeadlineExceeded):
 		return fmt.Sprintf("remote MCP tool %q timed out", qualified)
 	case errors.Is(err, context.Canceled):
@@ -360,10 +432,12 @@ func buildRemoteToolOutcome(
 	if endedAt.IsZero() {
 		endedAt = time.Now()
 	}
-	return call.Outcome{
+	outcome := call.Outcome{
 		Status:  status,
 		EndedAt: endedAt,
-		Attempts: []call.Attempt{{
+	}
+	if res.Dispatched {
+		outcome.Attempts = []call.Attempt{{
 			Upstream:   upstreamID,
 			Model:      remoteTool,
 			Protocol:   protocol.ProtocolMCP,
@@ -371,8 +445,9 @@ func buildRemoteToolOutcome(
 			EndedAt:    endedAt,
 			HTTPStatus: res.HTTPStatus,
 			Status:     status,
-		}},
+		}}
 	}
+	return outcome
 }
 
 func (tools knowledgeTools) recordRemoteToolTelemetry(
@@ -380,8 +455,8 @@ func (tools knowledgeTools) recordRemoteToolTelemetry(
 	requestID, toolCallID, upstreamID, remoteTool string,
 	startedAt time.Time,
 	outcome call.Outcome,
+	reqStatus string,
 ) {
-	reqStatus := string(outcome.RequestStatus())
 	duration := max(outcome.EndedAt.Sub(startedAt), 0)
 	tools.observer.Record(ctx, requestID, observe.KindMCPTool, &observe.MCPToolPayload{
 		ToolCallID: toolCallID,
@@ -390,7 +465,7 @@ func (tools knowledgeTools) recordRemoteToolTelemetry(
 		Status:     reqStatus,
 		DurationMs: duration.Milliseconds(),
 	})
-	tools.metrics.ObserveMCPToolCall(upstreamID, remoteTool, reqStatus, duration)
+	tools.metrics.ObserveMCPToolCall(upstreamID, reqStatus, duration)
 }
 
 func (tools knowledgeTools) rejectAdmittingBestEffort(ctx context.Context, id, reason string) {

@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -35,9 +36,10 @@ func newTestRemoteMCPServer(t *testing.T, register func(*mcp.Server), wrap func(
 		}
 		return srv
 	}, &mcp.StreamableHTTPOptions{
-		Stateless:    true,
-		JSONResponse: true,
-		Logger:       slog.New(slog.DiscardHandler),
+		Stateless:                    true,
+		JSONResponse:                 true,
+		PropagateRequestCancellation: true,
+		Logger:                       slog.New(slog.DiscardHandler),
 	})
 	var handler http.Handler = h
 	if wrap != nil {
@@ -213,13 +215,14 @@ func TestMCPRemoteAggregationTenantIsolationAndDegradation(t *testing.T) {
 		t.Fatalf("cross-tenant probing mismatch: beta=(%t,%q) ghost=(%t,%q)", isErrBeta, textBeta, isErrGhost, textGhost)
 	}
 
-	// Prometheus metrics recorded ONLY for authorized configured remote tools (never beta or ghost).
+	// Prometheus metrics recorded ONLY for authorized configured remote tools (never beta or ghost),
+	// with bounded cardinality (upstream + status only).
 	prom := scrapeMetrics(t, m)
-	if !strings.Contains(prom, `capgate_mcp_tool_calls_total{status="ok",tool="echo",upstream="alpha"} 1`) {
-		t.Fatalf("missing alpha__echo counter in metrics:\n%s", prom)
+	if !strings.Contains(prom, `capgate_mcp_tool_calls_total{status="ok",upstream="alpha"} 1`) {
+		t.Fatalf("missing alpha counter in metrics:\n%s", prom)
 	}
-	if !strings.Contains(prom, `capgate_mcp_tool_duration_seconds_count{tool="echo",upstream="alpha"} 1`) {
-		t.Fatalf("missing alpha__echo duration histogram in metrics:\n%s", prom)
+	if !strings.Contains(prom, `capgate_mcp_tool_duration_seconds_count{upstream="alpha"} 1`) {
+		t.Fatalf("missing alpha duration histogram in metrics:\n%s", prom)
 	}
 	if strings.Contains(prom, `upstream="beta"`) || strings.Contains(prom, `upstream="ghost"`) {
 		t.Fatalf("unauthorized tools must never emit Prometheus metrics:\n%s", prom)
@@ -617,5 +620,152 @@ func TestMCPOnDemandLazyLoadingAndFindCallTools(t *testing.T) {
 	}
 	if len(listResp.Result.Tools) != 27 {
 		t.Fatalf("threshold=0 should list all 27 tools directly, got %d", len(listResp.Result.Tools))
+	}
+}
+
+func TestMCPRemoteDiscoverySkipsUnauthorizedHungUpstreamAndPropagatesLegacyCancel(t *testing.T) {
+	// 1. Verify discovery for a tenant authorized ONLY on alpha never queries or waits on hung beta,
+	//    and leading-underscore remote tools (_lookup) split unambiguously on alpha___lookup.
+	var betaHits atomic.Int32
+	hungBeta := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		betaHits.Add(1)
+		select {
+		case <-time.After(5 * time.Second):
+			w.WriteHeader(http.StatusGatewayTimeout)
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(hungBeta.Close)
+
+	started := make(chan struct{}, 1)
+	canceled := make(chan struct{}, 1)
+	alpha := newTestRemoteMCPServer(t, func(s *mcp.Server) {
+		s.AddTool(&mcp.Tool{
+			Name:        "_lookup",
+			Description: "Leading underscore remote tool.",
+			InputSchema: json.RawMessage(`{"type":"object"}`),
+		}, func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "leading-underscore-ok"}}}, nil
+		})
+		s.AddTool(&mcp.Tool{
+			Name:        "block",
+			Description: "Blocks until context cancellation.",
+			InputSchema: json.RawMessage(`{"type":"object"}`),
+		}, func(ctx context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			select {
+			case <-ctx.Done():
+				select {
+				case canceled <- struct{}{}:
+				default:
+				}
+				return nil, ctx.Err()
+			case <-time.After(5 * time.Second):
+				return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "late"}}}, nil
+			}
+		})
+	}, nil)
+
+	log := slog.New(slog.DiscardHandler)
+	mgr := mcproxy.New([]config.MCPUpstream{
+		{ID: "alpha", URL: alpha.URL, Timeout: 4 * time.Second},
+		{ID: "beta", URL: hungBeta.URL, Timeout: 4 * time.Second},
+	}, log)
+	t.Cleanup(mgr.Close)
+
+	resolver := staticEntitlementResolver{
+		consumers: map[string]struct {
+			principal identity.Principal
+			snapshot  *entitlement.Snapshot
+		}{
+			"alpha-only": {
+				principal: identity.Principal{ProjectID: "p1", ConsumerID: "c1", CallerID: "c1"},
+				snapshot:  testEntitlementSnapshot("c1", 4, []string{"alpha___lookup", "alpha__block"}),
+			},
+		},
+	}
+
+	m := metrics.New()
+	router := New(log, nil)
+	mcpGroup := router.Group("/mcp", Authenticate(resolver), resolver.Middleware())
+	registerMCPWithOptions(mcpGroup, nil, nil, log, mcpOptions{
+		metrics:           m,
+		mcpManager:        mgr,
+		onDemandThreshold: 10,
+	})
+
+	start := time.Now()
+	listReq := mcpPost(t.Context(), "/mcp", "2025-11-25", `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
+	listReq.Header.Set("Authorization", "Bearer alpha-only")
+	rec := serveKB(t, router, listReq, http.StatusOK)
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("tools/list waited %v for unauthorized hung beta upstream", elapsed)
+	}
+	if betaHits.Load() != 0 {
+		t.Fatalf("unauthorized beta upstream received %d requests, want 0", betaHits.Load())
+	}
+	var listResp struct {
+		Result mcp.ListToolsResult `json:"result"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &listResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(listResp.Result.Tools) != 2 || listResp.Result.Tools[0].Name != "alpha___lookup" {
+		t.Fatalf("unexpected tools: %+v", listResp.Result.Tools)
+	}
+
+	// Leading-underscore tool invokes cleanly via direct call and call_tool.
+	for _, body := range []string{
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"alpha___lookup","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"call_tool","arguments":{"name":"alpha___lookup","arguments":{}}}}`,
+	} {
+		req := mcpPost(t.Context(), "/mcp", "2025-11-25", body)
+		req.Header.Set("Authorization", "Bearer alpha-only")
+		r := serveKB(t, router, req, http.StatusOK)
+		if isErr, text := decodeMCPCallResult(t, r.Body.Bytes()); isErr || text != "leading-underscore-ok" {
+			t.Fatalf("leading underscore call failed: isErr=%t text=%q", isErr, text)
+		}
+	}
+
+	// 2. Real HTTP disconnect on legacy protocol 2025-11-25 must cancel the in-flight upstream call promptly.
+	gw := httptest.NewServer(router)
+	t.Cleanup(gw.Close)
+
+	reqCtx, cancelReq := context.WithCancel(t.Context())
+	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, gw.URL+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"alpha__block","arguments":{}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpReq.Header.Set("Authorization", "Bearer alpha-only")
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", "application/json, text/event-stream")
+	httpReq.Header.Set("MCP-Protocol-Version", "2025-11-25")
+
+	errCh := make(chan error, 1)
+	go func() {
+		resp, reqErr := gw.Client().Do(httpReq)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		errCh <- reqErr
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream alpha__block did not start")
+	}
+	cancelReq()
+
+	select {
+	case <-canceled:
+	case <-time.After(time.Second):
+		t.Fatal("legacy 2025-11-25 HTTP disconnect did not propagate cancellation to remote MCP upstream")
+	}
+	if reqErr := <-errCh; !errors.Is(reqErr, context.Canceled) {
+		t.Fatalf("client err = %v, want context.Canceled", reqErr)
 	}
 }

@@ -1,6 +1,6 @@
 # CapGate
 
-用 Go 写的多租户分布式 AI 能力网关。Agent 循环留在客户端，循环要调用的、有成本的能力挂在网关后面：模型经 OpenAI Chat Completions 与 Responses 两种协议入口调用，可同协议透传或经统一 IR 跨协议转换；向量与重排模型经 `/v1/embeddings` 与 `/v1/rerank` 接入；知识库能力与无状态远程 Streamable HTTP MCP 上游工具经 `/mcp`（支持按需懒加载与按次计费）及 `/api/kb/*`（文档管理接口）暴露。
+用 Go 写的多租户分布式 AI 能力网关。Agent 循环留在客户端，循环要调用的、有成本的能力挂在网关后面：模型经 OpenAI Chat Completions 与 Responses 两种协议入口调用，可同协议透传或经统一 IR 跨协议转换；向量与重排模型经 `/v1/embeddings` 与 `/v1/rerank` 接入；知识库工具与无状态远程 Streamable HTTP MCP 上游工具统一经 `/mcp`（支持按需懒加载与按次计费）暴露，知识库文档管理经 `/api/kb/*` 暴露。
 
 系统统一运行在多租户与异步结算架构下：外部请求经 API Key 鉴权与套餐能力校验，管理面通过独立 `admin_token_env` 访问 `/admin/*` JSON API；网关与 Python 知识库之间采用单跳 EdDSA 委托令牌与全 RPC 显式文档 ACL 隔离。生产入口统一启用 Redis 原子准入与两级水位缓存、Outbox + Kafka 异步批量结算、只读 SQL 核账（`GET /admin/reconcile`）与统一的基础/双实例 Compose 拓扑。
 

@@ -108,7 +108,7 @@ proxy:
 # mcp:
 #   on_demand_threshold: 10
 # mcp_upstreams:
-#   - id: ext-tools               # 仅允许 ^[a-z0-9_-]+$ 且不含 "__"，工具名自动命名空间化为 ext-tools__<tool>
+#   - id: ext-tools               # 仅允许 ^[a-z0-9_-]+$、不含 "__" 且不以 "_" 结尾，工具名自动命名空间化为 ext-tools__<tool>
 #     url: https://mcp.example.com/mcp
 #     api_key_env: EXT_MCP_API_KEY # 可选；不设时不发送 Authorization
 #     timeout: 30s                 # 默认 30s，上限 5m

@@ -737,6 +737,7 @@ mcp_upstreams:
 		{"missing id", "mcp_upstreams:\n  - url: https://mcp.example/v1\n", "mcp_upstreams[0].id: required"},
 		{"uppercase id", "mcp_upstreams:\n  - id: BadID\n    url: https://mcp.example/v1\n", "mcp_upstreams[0].id"},
 		{"double underscore id", "mcp_upstreams:\n  - id: bad__id\n    url: https://mcp.example/v1\n", "mcp_upstreams[0].id"},
+		{"trailing underscore id", "mcp_upstreams:\n  - id: team_\n    url: https://mcp.example/v1\n", "mcp_upstreams[0].id"},
 		{"duplicate id", "mcp_upstreams:\n  - id: dup\n    url: https://a.example/mcp\n  - id: dup\n    url: https://b.example/mcp\n", "mcp_upstreams[1].id: duplicate"},
 		{"non http url", "mcp_upstreams:\n  - id: s1\n    url: ftp://mcp.example/v1\n", "mcp_upstreams[0].url"},
 		{"url with userinfo", "mcp_upstreams:\n  - id: s1\n    url: https://user:pass@mcp.example/v1\n", "mcp_upstreams[0].url"},

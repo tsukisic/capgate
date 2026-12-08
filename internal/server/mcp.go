@@ -190,7 +190,9 @@ func (tools knowledgeTools) record(r *http.Request) mcp.Middleware {
 				if err != nil {
 					return res, err
 				}
-				authorized := tools.authorizedRemoteTools(ctx)
+				reqCtx, cancelReq := mergeRequestContext(ctx, r.Context())
+				authorized := tools.authorizedRemoteTools(reqCtx)
+				cancelReq()
 				if len(authorized) > 0 {
 					deferred := useDeferredExposure(tools.exposureMode, tools.onDemandThreshold, len(authorized))
 					instructions := buildMCPInstructions(len(authorized), deferred)
@@ -224,7 +226,9 @@ func (tools knowledgeTools) record(r *http.Request) mcp.Middleware {
 				if !ok || listRes == nil {
 					return res, nil
 				}
-				authorized := tools.authorizedRemoteTools(ctx)
+				reqCtx, cancelReq := mergeRequestContext(ctx, r.Context())
+				authorized := tools.authorizedRemoteTools(reqCtx)
+				cancelReq()
 				if len(authorized) == 0 {
 					return listRes, nil
 				}
@@ -246,7 +250,9 @@ func (tools knowledgeTools) record(r *http.Request) mcp.Middleware {
 				if !tools.consumerMayUseRemoteTools() {
 					return toolRejection("remote tool discovery is not allowed by the consumer plan"), nil
 				}
-				authorized := tools.authorizedRemoteTools(ctx)
+				reqCtx, cancelReq := mergeRequestContext(ctx, r.Context())
+				authorized := tools.authorizedRemoteTools(reqCtx)
+				cancelReq()
 				return handleFindTools(authorized, callReq.Params.Arguments), nil
 			}
 			if name == callToolName {
@@ -254,10 +260,14 @@ func (tools knowledgeTools) record(r *http.Request) mcp.Middleware {
 				if err != nil {
 					return toolRejection(err.Error()), nil
 				}
-				return tools.executeRemoteTool(ctx, r, &firstCall, targetName, innerArgs), nil
+				reqCtx, cancelReq := mergeRequestContext(ctx, r.Context())
+				defer cancelReq()
+				return tools.executeRemoteTool(reqCtx, r, &firstCall, targetName, innerArgs), nil
 			}
 			if _, _, isRemote := mcproxy.SplitQualifiedName(name); isRemote {
-				return tools.executeRemoteTool(ctx, r, &firstCall, name, callReq.Params.Arguments), nil
+				reqCtx, cancelReq := mergeRequestContext(ctx, r.Context())
+				defer cancelReq()
+				return tools.executeRemoteTool(reqCtx, r, &firstCall, name, callReq.Params.Arguments), nil
 			}
 			if !tools.allows(name) {
 				return toolRejection("knowledge tool is not allowed by the consumer plan and grants"), nil

@@ -1,6 +1,7 @@
 package mcproxy
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -12,7 +13,6 @@ import (
 )
 
 const (
-	maxRedirectHops  = 5
 	sessionIDHeader  = "Mcp-Session-Id"
 	traceIDHeader    = "X-Trace-Id"
 	authHeader       = "Authorization"
@@ -26,7 +26,7 @@ var (
 	ErrResponseTooLarge    = errors.New("mcproxy: upstream response exceeded max_response_bytes")
 	ErrUpstreamKeyMissing  = errors.New("mcproxy: upstream api key env is empty")
 	ErrCrossOriginRedirect = errors.New("mcproxy: cross-origin redirect blocked")
-	ErrRedirectLimit       = errors.New("mcproxy: redirect limit exceeded")
+	ErrRedirectNotAllowed  = errors.New("mcproxy: upstream redirect blocked")
 	ErrManagerClosed       = errors.New("mcproxy: manager is closed")
 )
 
@@ -47,6 +47,7 @@ func traceIDFromContext(ctx context.Context) string {
 
 type callTracker struct {
 	httpStatus atomic.Int32
+	dispatched atomic.Bool
 	tooLarge   atomic.Bool
 	stateful   atomic.Bool
 	keyMissing atomic.Bool
@@ -72,6 +73,16 @@ func (t *callTracker) getHTTPStatus() int {
 		return 0
 	}
 	return int(t.httpStatus.Load())
+}
+
+func (t *callTracker) markDispatched() {
+	if t != nil {
+		t.dispatched.Store(true)
+	}
+}
+
+func (t *callTracker) wasDispatched() bool {
+	return t != nil && t.dispatched.Load()
 }
 
 func (t *callTracker) markTooLarge() {
@@ -115,6 +126,7 @@ func (rt *upstreamRoundTripper) RoundTrip(req *http.Request) (*http.Response, er
 		cloned.Header.Set(traceIDHeader, traceID)
 	}
 
+	tracker.markDispatched()
 	resp, err := rt.base.RoundTrip(cloned)
 	if err != nil {
 		return nil, err
@@ -131,64 +143,36 @@ func (rt *upstreamRoundTripper) RoundTrip(req *http.Request) (*http.Response, er
 		tracker.markTooLarge()
 		return nil, ErrResponseTooLarge
 	}
+	// Fully buffer the stateless response up to max_response_bytes+1 BEFORE handing
+	// it to the SDK so chunked JSON and SSE responses cannot deliver a result while
+	// trailing payload exceeds the configured cap.
 	if rt.maxResponseBytes > 0 && resp.Body != nil {
-		resp.Body = &boundedReadCloser{
-			rc:         resp.Body,
-			remaining:  rt.maxResponseBytes,
-			onOverflow: tracker.markTooLarge,
+		data, readErr := readBounded(resp.Body, rt.maxResponseBytes)
+		if readErr != nil {
+			if errors.Is(readErr, ErrResponseTooLarge) {
+				tracker.markTooLarge()
+			}
+			return nil, readErr
 		}
+		resp.Body = io.NopCloser(bytes.NewReader(data))
+		resp.ContentLength = int64(len(data))
 	}
 	return resp, nil
 }
 
-// boundedReadCloser permits up to remaining bytes and returns ErrResponseTooLarge
-// upon observing byte remaining+1, avoiding silent truncation to io.EOF.
-type boundedReadCloser struct {
-	rc         io.ReadCloser
-	remaining  int64
-	overflowed bool
-	onOverflow func()
-}
-
-func (b *boundedReadCloser) Read(p []byte) (int, error) {
-	if b.overflowed {
-		return 0, ErrResponseTooLarge
+// readBounded reads up to maxBytes+1 bytes from rc, always closing rc.
+// If the stream yields more than maxBytes bytes, it returns ErrResponseTooLarge
+// instead of silently truncating to io.EOF.
+func readBounded(rc io.ReadCloser, maxBytes int64) ([]byte, error) {
+	defer func() { _ = rc.Close() }()
+	data, err := io.ReadAll(io.LimitReader(rc, maxBytes+1))
+	if err != nil {
+		return nil, err
 	}
-	if b.remaining == 0 {
-		var probe [1]byte
-		n, err := b.rc.Read(probe[:])
-		if n > 0 {
-			b.triggerOverflow()
-			return 0, ErrResponseTooLarge
-		}
-		return 0, err
+	if int64(len(data)) > maxBytes {
+		return nil, ErrResponseTooLarge
 	}
-	if len(p) == 0 {
-		return b.rc.Read(p)
-	}
-	buf := p
-	if int64(len(buf)) > b.remaining+1 {
-		buf = buf[:b.remaining+1]
-	}
-	n, err := b.rc.Read(buf)
-	if int64(n) > b.remaining {
-		b.remaining = 0
-		b.triggerOverflow()
-		return 0, ErrResponseTooLarge
-	}
-	b.remaining -= int64(n)
-	return n, err
-}
-
-func (b *boundedReadCloser) triggerOverflow() {
-	b.overflowed = true
-	if b.onOverflow != nil {
-		b.onOverflow()
-	}
-}
-
-func (b *boundedReadCloser) Close() error {
-	return b.rc.Close()
+	return data, nil
 }
 
 func sameOrigin(a, b *url.URL) bool {
