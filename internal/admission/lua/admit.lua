@@ -5,6 +5,7 @@
 -- KEYS[1]: lease:c:{cid}   (ZSET member=lease_id, score=expires_at_ms)
 -- KEYS[2]: rl:{cid}        (HASH tokens, ts)
 -- KEYS[3]: wal:{cid}       (HASH balance, version, pending, p:<rid>="<state>:<amount>")
+-- KEYS[4]: settled:{cid}   (ZSET member=request_id, score=expires_at_ms)
 --
 -- ARGV[1]: lease_id
 -- ARGV[2]: check_concurrency (0 or 1)
@@ -21,6 +22,7 @@ local MAX_SAFE = 9007199254740991
 local lease_key = KEYS[1]
 local rl_key = KEYS[2]
 local wal_key = KEYS[3]
+local settled_key = KEYS[4]
 
 local lease_id = ARGV[1]
 local check_conc = tonumber(ARGV[2])
@@ -44,6 +46,15 @@ end
 
 local t = redis.call('TIME')
 local now_ms = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+
+-- Reject delayed admission for a request_id already settled or released by worker/cleanup,
+-- preventing orphaned p:<rid> entries in wal:{cid}.
+if rid ~= '' then
+  local settled_until = redis.call('ZSCORE', settled_key, rid)
+  if settled_until ~= false and tonumber(settled_until) > now_ms then
+    return {'reject', 'already_settled', 0}
+  end
+end
 
 local p_field = 'p:' .. rid
 local existing_p = redis.call('HGET', wal_key, p_field)

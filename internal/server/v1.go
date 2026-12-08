@@ -246,6 +246,8 @@ func (v *V1) handleAdmittedCall(c *gin.Context, body []byte, request proxy.Reque
 			protocol.WriteError(c.Writer, http.StatusTooManyRequests, "tpm_exceeded", "tokens per minute limit exceeded")
 		case admission.ReasonInsufficientBalance:
 			protocol.WriteError(c.Writer, http.StatusPaymentRequired, "insufficient_balance", "insufficient wallet balance")
+		case admission.ReasonAlreadySettled:
+			protocol.WriteError(c.Writer, http.StatusServiceUnavailable, "admission_unavailable", "request admission expired before dispatch")
 		default:
 			protocol.WriteError(c.Writer, http.StatusTooManyRequests, "consumer_concurrency", "consumer concurrency limit exceeded")
 		}
@@ -258,8 +260,8 @@ func (v *V1) handleAdmittedCall(c *gin.Context, body []byte, request proxy.Reque
 		lease.Release()
 		cleanCtx, cleanCancel := pg.DetachedTimeout(ctx, ledger.WriteTimeout)
 		if promoteErr != nil {
-			if _, rejErr := v.accounting.RejectAdmittingWithRelease(cleanCtx, invocation.ID, "promote_failed"); rejErr != nil {
-				v.log.Warn("ledger reject admitting with release after promote failure", "request_id", invocation.ID, "error", rejErr)
+			if _, abortErr := v.accounting.AbortBeforeDispatchWithRelease(cleanCtx, invocation.ID, "promote_failed"); abortErr != nil {
+				v.log.Warn("ledger abort before dispatch after promote failure", "request_id", invocation.ID, "error", abortErr)
 			}
 		}
 		if cancelErr := v.admission.CancelReservation(cleanCtx, principal.ConsumerID, invocation.ID, reserveAmount, tpm, estTokens); cancelErr != nil {
@@ -285,8 +287,8 @@ func (v *V1) handleAdmittedCall(c *gin.Context, body []byte, request proxy.Reque
 			actualCost = *finishRes.Cost
 		}
 		actualTokens := int64(-1)
-		if outcome.Usage != nil {
-			actualTokens = max(outcome.Usage.PromptTokens+outcome.Usage.CompletionTokens, outcome.Usage.TotalTokens, 0)
+		if outcome.Usage != nil && outcome.Usage.PromptTokens >= 0 && outcome.Usage.CompletionTokens >= 0 && outcome.Usage.TotalTokens >= 0 {
+			actualTokens = max(outcome.Usage.PromptTokens+outcome.Usage.CompletionTokens, outcome.Usage.TotalTokens)
 		}
 		completeCtx, completeCancel := pg.DetachedTimeout(ctx, ledger.WriteTimeout)
 		if compErr := v.admission.Complete(completeCtx, admission.CompleteParams{

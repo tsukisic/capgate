@@ -186,12 +186,25 @@ func (l *Ledger) RejectAdmitting(ctx context.Context, id, reason string) (bool, 
 // RejectAdmittingWithRelease conditionally transitions an admitting request to
 // rejected with zero charge and, when reserved_amount > 0, writes a release-only
 // settlement event in the same PG transaction so Redis p:<rid> is guaranteed to
-// be cleaned up even if Redis admission timed out or PromoteToRunning failed.
+// be cleaned up even if Redis admission timed out.
 func (l *Ledger) RejectAdmittingWithRelease(ctx context.Context, id, reason string) (bool, error) {
-	return l.rejectAdmitting(ctx, id, reason, true)
+	return l.rejectRequest(ctx, id, reason, true, false)
+}
+
+// AbortBeforeDispatchWithRelease conditionally transitions an admitting or
+// already-promoted running request (when PromoteToRunning had an uncertain outcome
+// and the caller has confirmed nothing was dispatched upstream) to rejected with
+// zero charge and writes a release-only settlement event in the same PG transaction
+// when reserved_amount > 0.
+func (l *Ledger) AbortBeforeDispatchWithRelease(ctx context.Context, id, reason string) (bool, error) {
+	return l.rejectRequest(ctx, id, reason, true, true)
 }
 
 func (l *Ledger) rejectAdmitting(ctx context.Context, id, reason string, emitRelease bool) (bool, error) {
+	return l.rejectRequest(ctx, id, reason, emitRelease, false)
+}
+
+func (l *Ledger) rejectRequest(ctx context.Context, id, reason string, emitRelease, includeRunning bool) (bool, error) {
 	var rejectReason *string
 	if reason != "" {
 		rejectReason = &reason
@@ -202,9 +215,16 @@ func (l *Ledger) rejectAdmitting(ctx context.Context, id, reason string, emitRel
 		var consumerID, capability, kind string
 		var reservedAmount int64
 		var finishedAt time.Time
-		err := tx.Raw(rejectAdmittingSQL,
-			call.RequestRejected, rejectReason, id, call.RequestAdmitting,
-		).Row().Scan(&consumerID, &reservedAmount, &capability, &kind, &finishedAt)
+		var err error
+		if includeRunning {
+			err = tx.Raw(abortBeforeDispatchSQL,
+				call.RequestRejected, rejectReason, id, call.RequestAdmitting, call.RequestRunning,
+			).Row().Scan(&consumerID, &reservedAmount, &capability, &kind, &finishedAt)
+		} else {
+			err = tx.Raw(rejectAdmittingSQL,
+				call.RequestRejected, rejectReason, id, call.RequestAdmitting,
+			).Row().Scan(&consumerID, &reservedAmount, &capability, &kind, &finishedAt)
+		}
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -275,13 +295,30 @@ func (l *Ledger) FinishWithoutAttemptsWithResult(c call.Call, status call.Reques
 	return l.finish(c, call.Outcome{EndedAt: endedAt}, status, nil)
 }
 
+func validUsage(u *call.Usage) bool {
+	if u == nil {
+		return false
+	}
+	if u.PromptTokens < 0 || u.CompletionTokens < 0 || u.TotalTokens < 0 {
+		return false
+	}
+	if u.CachedTokens != nil && *u.CachedTokens < 0 {
+		return false
+	}
+	if u.ReasoningTokens != nil && *u.ReasoningTokens < 0 {
+		return false
+	}
+	return true
+}
+
 func (l *Ledger) finish(c call.Call, out call.Outcome, status call.RequestStatus, cost *int64) (FinishResult, error) {
 	ctx, cancel := pg.DetachedTimeout(context.Background(), WriteTimeout)
 	defer cancel()
 
 	var inputTokens, outputTokens, cachedTokens, reasoningTokens *int64
 	usageStatus := "unknown"
-	if out.Usage != nil {
+	usageValid := validUsage(out.Usage)
+	if usageValid {
 		inputTokens = &out.Usage.PromptTokens
 		outputTokens = &out.Usage.CompletionTokens
 		cachedTokens = out.Usage.CachedTokens
@@ -341,7 +378,7 @@ func (l *Ledger) finish(c call.Call, out call.Outcome, status call.RequestStatus
 		if cost != nil && *cost > 0 {
 			costVal = *cost
 		}
-		hasUsage := costVal > 0 || status == call.RequestOK || out.Usage != nil
+		hasUsage := costVal > 0 || status == call.RequestOK || usageValid
 		releaseOnly := !hasUsage && reservedAmount > 0
 		if (hasUsage || releaseOnly) && hook != nil {
 			ev := SettlementEvent{

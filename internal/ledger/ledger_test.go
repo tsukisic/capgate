@@ -353,3 +353,115 @@ func TestSweepWithAdvisoryLockPreservesPartialResultOnError(t *testing.T) {
 		t.Fatalf("expected partial result with AdmittingAbandoned=1 preserved on error, got %+v", res)
 	}
 }
+
+func TestFinishSanitizesNegativeUsageWithoutRollingBack(t *testing.T) {
+	db := pgtest.Open(t)
+	ctx := t.Context()
+
+	var events []SettlementEvent
+	l := New(db).WithSettlementHook(func(_ *gorm.DB, ev SettlementEvent) error {
+		if ev.InputTokens < 0 || ev.OutputTokens < 0 || ev.CachedTokens < 0 || ev.ReasoningTokens < 0 {
+			return errors.New("negative tokens rejected by outbox")
+		}
+		events = append(events, ev)
+		return nil
+	})
+	p := identity.Principal{ProjectID: "default", ConsumerID: "me"}
+	now := time.Now()
+
+	// 1. Token-priced capability with negative prompt_tokens: pricing returns error (NULL cost),
+	//    yet terminal status commits and emits valid non-negative zero-cost event (never left running for Sweep).
+	c1 := call.Call{ID: "neg-token-1", Protocol: protocol.ProtocolEmbedding, Capability: "embed", ReservedAmount: 300, StartedAt: now}
+	if err := l.Start(ctx, c1, p, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	out1 := call.Outcome{
+		Status:  call.StatusSucceeded,
+		EndedAt: now.Add(10 * time.Millisecond),
+		Usage:   &call.Usage{PromptTokens: -5, TotalTokens: -5},
+		Attempts: []call.Attempt{{
+			Upstream: "u1", Model: "m1", Protocol: protocol.ProtocolEmbedding,
+			Status: call.StatusSucceeded, StartedAt: now, EndedAt: now.Add(10 * time.Millisecond),
+			Usage: &call.Usage{PromptTokens: -5, TotalTokens: -5},
+		}},
+	}
+	res1, err1 := l.FinishWithResult(c1, out1, pricing.NewSnapshot(pricing.Rates{Currency: "CNY", InputPerMTok: 1000}))
+	if err1 == nil {
+		t.Fatal("expected pricing error for negative token count")
+	}
+	if !res1.Won || res1.Cost != nil {
+		t.Fatalf("expected terminal commit with NULL cost, got res=%+v", res1)
+	}
+	var st1, usageSt1 string
+	var cost1 *int64
+	if err := db.Raw(`SELECT status, usage_status, cost FROM capgate.requests WHERE id = ?`, c1.ID).Row().Scan(&st1, &usageSt1, &cost1); err != nil {
+		t.Fatal(err)
+	}
+	if st1 != string(call.RequestOK) || usageSt1 != "unknown" || cost1 != nil {
+		t.Fatalf("request row after negative token finish: status=%q usage_status=%q cost=%v", st1, usageSt1, cost1)
+	}
+
+	// 2. Per-call priced capability with negative usage still charges fixed per_call and commits cleanly.
+	c2 := call.Call{ID: "neg-percall-1", Protocol: protocol.ProtocolChat, Capability: "fixed", ReservedAmount: 500, StartedAt: now}
+	if err := l.Start(ctx, c2, p, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	out2 := out1
+	out2.Attempts = []call.Attempt{{
+		Upstream: "u1", Model: "m1", Protocol: protocol.ProtocolChat,
+		Status: call.StatusSucceeded, StartedAt: now, EndedAt: now.Add(10 * time.Millisecond),
+		Usage: &call.Usage{PromptTokens: -2},
+	}}
+	res2, err2 := l.FinishWithResult(c2, out2, pricing.NewSnapshot(pricing.Rates{Currency: "CNY", PerCall: 500}))
+	if err2 != nil || !res2.Won || res2.Cost == nil || *res2.Cost != 500 {
+		t.Fatalf("per-call finish with negative usage: res=%+v err=%v", res2, err2)
+	}
+	if len(events) != 2 || events[0].Cost != 0 || events[1].Cost != 500 {
+		t.Fatalf("unexpected settlement events: %+v", events)
+	}
+}
+
+func TestAbortBeforeDispatchWithReleaseCoversAdmittingAndRunning(t *testing.T) {
+	db := pgtest.Open(t)
+	ctx := t.Context()
+
+	var events []SettlementEvent
+	l := New(db).WithSettlementHook(func(_ *gorm.DB, ev SettlementEvent) error {
+		events = append(events, ev)
+		return nil
+	})
+	p := identity.Principal{ProjectID: "default", ConsumerID: "me"}
+	now := time.Now()
+
+	// Case 1: still admitting.
+	if err := l.StartAdmitting(ctx, call.Call{ID: "abort-adm", Protocol: protocol.ProtocolChat, Capability: "chat", ReservedAmount: 200, StartedAt: now}, p, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if won, err := l.AbortBeforeDispatchWithRelease(ctx, "abort-adm", "promote_failed"); err != nil || !won {
+		t.Fatalf("AbortBeforeDispatchWithRelease(admitting): won=%t err=%v", won, err)
+	}
+
+	// Case 2: PromoteToRunning already committed running before connection dropped.
+	if err := l.StartAdmitting(ctx, call.Call{ID: "abort-run", Protocol: protocol.ProtocolChat, Capability: "chat", ReservedAmount: 300, StartedAt: now}, p, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if won, err := l.PromoteToRunning(ctx, "abort-run"); err != nil || !won {
+		t.Fatalf("PromoteToRunning: won=%t err=%v", won, err)
+	}
+	if won, err := l.AbortBeforeDispatchWithRelease(ctx, "abort-run", "promote_failed"); err != nil || !won {
+		t.Fatalf("AbortBeforeDispatchWithRelease(running): won=%t err=%v", won, err)
+	}
+	if len(events) != 2 || !events[0].ReleaseOnly || !events[1].ReleaseOnly || events[0].Cost != 0 || events[1].Cost != 0 {
+		t.Fatalf("expected 2 zero-cost release events, got %+v", events)
+	}
+	for _, id := range []string{"abort-adm", "abort-run"} {
+		var status string
+		var cost int64
+		if err := db.Raw(`SELECT status, cost FROM capgate.requests WHERE id = ?`, id).Row().Scan(&status, &cost); err != nil {
+			t.Fatal(err)
+		}
+		if status != string(call.RequestRejected) || cost != 0 {
+			t.Fatalf("row %s: status=%q cost=%d, want rejected/0", id, status, cost)
+		}
+	}
+}

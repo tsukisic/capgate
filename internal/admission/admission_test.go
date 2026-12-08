@@ -632,3 +632,110 @@ func TestCompleteAttemptsSettleAfterFinalizeFailure(t *testing.T) {
 		t.Fatalf("expected wallet settled to pending=0 balance=1000 version=1, got %+v", fields)
 	}
 }
+
+func TestSettledTombstoneAndIndependentTPMAdjustment(t *testing.T) {
+	rdb, _ := redistest.Start(t)
+	db := pgtest.Open(t)
+	ctx := t.Context()
+
+	cfg := config.RedisConfig{LeaseTTL: 5 * time.Second, RenewInterval: time.Second, WriteTimeout: 2 * time.Second, PGFallbackTimeout: 5 * time.Second}
+	adm := admission.New(rdb, db, cfg, metrics.New(), slog.New(slog.DiscardHandler))
+
+	// 1. Release-before-Admit: once settle.lua records a tombstone for rid, a delayed Admit
+	//    must be rejected with ReasonAlreadySettled and leave no p:<rid> or pending.
+	cid := "c-tomb"
+	if err := rdb.HSet(ctx, admission.WalletKey(cid), "balance", "5000", "version", "1", "pending", "0").Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := adm.Settle(ctx, cid, []string{"req-early-rel"}, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	res, lease, err := adm.Admit(ctx, admission.Request{
+		RequestID:      "req-early-rel",
+		ConsumerID:     cid,
+		SlotKey:        cid,
+		SlotLimit:      4,
+		ReserveAmount:  500,
+		EnforceBalance: true,
+	})
+	if err != nil || res.Allowed || res.Reason != admission.ReasonAlreadySettled || lease != nil {
+		t.Fatalf("expected ReasonAlreadySettled, got res=%+v lease=%v err=%v", res, lease, err)
+	}
+	if exists, _ := rdb.HExists(ctx, admission.WalletKey(cid), "p:req-early-rel").Result(); exists {
+		t.Fatal("delayed Admit wrote p:req-early-rel despite settled tombstone")
+	}
+	if pend, _ := rdb.HGet(ctx, admission.WalletKey(cid), "pending").Result(); pend != "0" {
+		t.Fatalf("pending mutated after already_settled reject: %q", pend)
+	}
+
+	// 2. Cold-load race: PG still holds stale running request r-cold-stale and older (1000, v1),
+	//    while settle.lua already settled r-cold-stale to (700, v2) before wal:{cid} existed.
+	//    LoadWallet must skip p:r-cold-stale and install the newer (700, v2) watermark.
+	coldCID := "c-cold-race"
+	for _, q := range []string{
+		`INSERT INTO capgate.projects (id, name) VALUES ('p-tomb', 'P') ON CONFLICT DO NOTHING`,
+		`INSERT INTO capgate.plans (id, project_id, name, capabilities, max_concurrency, enforce_balance) VALUES ('plan-tomb', 'p-tomb', 'Plan', '{}'::jsonb, 4, true) ON CONFLICT DO NOTHING`,
+		`INSERT INTO capgate.consumers (id, project_id, plan_id, kind, name) VALUES ('c-cold-race', 'p-tomb', 'plan-tomb', 'end_user', 'Cold')`,
+		`INSERT INTO capgate.wallets (consumer_id, balance, version) VALUES ('c-cold-race', 1000, 1)`,
+		`INSERT INTO capgate.requests (id, project_id, consumer_id, caller_id, kind, capability, status, reserved_amount, started_at) VALUES ('r-cold-stale', 'p-tomb', 'c-cold-race', 'c-cold-race', 'chat', 'chat-default', 'running', 300, now())`,
+	} {
+		if err := db.Exec(q).Error; err != nil {
+			t.Fatalf("seed cold race %q: %v", q, err)
+		}
+	}
+	if err := adm.Settle(ctx, coldCID, []string{"r-cold-stale"}, 700, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := adm.LoadWallet(ctx, coldCID); err != nil {
+		t.Fatal(err)
+	}
+	coldFields, err := rdb.HGetAll(ctx, admission.WalletKey(coldCID)).Result()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, resurrected := coldFields["p:r-cold-stale"]; resurrected {
+		t.Fatalf("LoadWallet resurrected already-settled p:r-cold-stale: %+v", coldFields)
+	}
+	if coldFields["balance"] != "700" || coldFields["version"] != "2" || coldFields["pending"] != "0" {
+		t.Fatalf("LoadWallet installed stale snapshot instead of newer watermark: %+v", coldFields)
+	}
+
+	// 3. Zero-cost settle racing ahead of first Finalize still allows at-most-once TPM adjustment
+	//    without resurrecting p:<rid>.
+	tpmCID := "c-tpm-race"
+	walKey := admission.WalletKey(tpmCID)
+	rlKey := admission.RateLimitKey(tpmCID)
+	if err := rdb.HSet(ctx, walKey, "balance", "5000", "version", "1", "pending", "200", "p:r-tpm", "reserved:200").Err(); err != nil {
+		t.Fatal(err)
+	}
+	nowMs := time.Now().UnixMilli()
+	if err := rdb.HSet(ctx, rlKey, "tokens", "400", "ts", strconv.FormatInt(nowMs, 10)).Err(); err != nil {
+		t.Fatal(err)
+	}
+	// Settler clears p:r-tpm first.
+	if err := adm.Settle(ctx, tpmCID, []string{"r-tpm"}, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	// Hot-path Finalize runs afterwards -> does not resurrect p:r-tpm, refunds TPM once.
+	st, err := adm.Finalize(ctx, tpmCID, "r-tpm", 0, 1000, 600, 100, true)
+	if err != nil || st != "tpm_adjusted" {
+		t.Fatalf("post-settle Finalize: st=%q err=%v", st, err)
+	}
+	if exists, _ := rdb.HExists(ctx, walKey, "p:r-tpm").Result(); exists {
+		t.Fatal("Finalize resurrected settled p:r-tpm")
+	}
+	tokAfter1Str, _ := rdb.HGet(ctx, rlKey, "tokens").Result()
+	tokAfter1, _ := strconv.ParseFloat(tokAfter1Str, 64)
+	if tokAfter1 < 895 || tokAfter1 > 920 {
+		t.Fatalf("TPM not adjusted after zero-cost settle race: got %f, want ~900", tokAfter1)
+	}
+	// Second Finalize must be noop without adjusting TPM a second time.
+	st, err = adm.Finalize(ctx, tpmCID, "r-tpm", 0, 1000, 600, 100, true)
+	if err != nil || st != "noop" {
+		t.Fatalf("second Finalize after tpm_adjusted: st=%q err=%v", st, err)
+	}
+	tokAfter2Str, _ := rdb.HGet(ctx, rlKey, "tokens").Result()
+	if tokAfter2Str != tokAfter1Str {
+		t.Fatalf("TPM adjusted twice: %s -> %s", tokAfter1Str, tokAfter2Str)
+	}
+}

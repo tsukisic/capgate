@@ -38,8 +38,16 @@ func TestUsageEventValidationAndLegacyCompatibility(t *testing.T) {
 		EventID: "e3", EventType: outbox.UsageEventTypeRelease,
 		RequestID: "r3", ConsumerID: "alice", Capability: "chat", Cost: 0, FinishedAt: now,
 	}
-	if !relEv.IsRelease() || relEv.Validate() != nil {
+	if !relEv.IsRelease() || !relEv.IsNonUsage() || relEv.Validate() != nil {
 		t.Fatalf("release event validation failed: %+v", relEv)
+	}
+
+	syncEv := outbox.UsageEvent{
+		EventID: "e4", EventType: outbox.UsageEventTypeWalletSync,
+		RequestID: "topup:1", ConsumerID: "alice", Cost: 0, FinishedAt: now,
+	}
+	if !syncEv.IsWalletSync() || !syncEv.IsNonUsage() || syncEv.Validate() != nil {
+		t.Fatalf("wallet_sync event validation failed: %+v", syncEv)
 	}
 
 	// Invalid events must be rejected before outbox insertion.
@@ -54,6 +62,7 @@ func TestUsageEventValidationAndLegacyCompatibility(t *testing.T) {
 		{"negative cost", outbox.UsageEvent{EventID: "e", RequestID: "r", ConsumerID: "c", Cost: -1}},
 		{"cost exceeds safe max", outbox.UsageEvent{EventID: "e", RequestID: "r", ConsumerID: "c", Cost: pricing.MaxSafeAmount + 1}},
 		{"release with positive cost", outbox.UsageEvent{EventID: "e", RequestID: "r", ConsumerID: "c", EventType: outbox.UsageEventTypeRelease, Cost: 10}},
+		{"wallet_sync with positive cost", outbox.UsageEvent{EventID: "e", ConsumerID: "c", EventType: outbox.UsageEventTypeWalletSync, Cost: 10}},
 		{"negative tokens", outbox.UsageEvent{EventID: "e", RequestID: "r", ConsumerID: "c", InputTokens: -1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

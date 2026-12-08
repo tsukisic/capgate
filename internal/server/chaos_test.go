@@ -64,7 +64,7 @@ func TestAdminReconcileEndpoint(t *testing.T) {
 		return serveKB(t, router, req, want)
 	}
 
-	// Provision consumer with initial balance.
+	// Provision consumer with initial balance (top-up writes 1 durable wallet_sync outbox row).
 	doReq("POST", "/admin/projects", `{"id":"acme","name":"Acme"}`, nil, 201)
 	doReq("POST", "/admin/plans", `{"id":"p1","project_id":"acme","name":"P1","capabilities":{},"max_concurrency":4,"enforce_balance":true}`, nil, 201)
 	doReq("POST", "/admin/consumers", `{"id":"alice","name":"Alice","project_id":"acme","plan_id":"p1","kind":"end_user"}`, nil, 201)
@@ -75,7 +75,14 @@ func TestAdminReconcileEndpoint(t *testing.T) {
 	doReq("GET", "/admin/reconcile?repair=false", "", nil, 400)
 	doReq("GET", "/admin/reconcile?unknown=1", "", nil, 400)
 
-	// Clean baseline.
+	// Top-up created 1 unpublished wallet_sync outbox row; marking it published yields clean baseline.
+	preRep := decodeTenantResponse[admin.ReconcileReport](t, doReq("GET", "/admin/reconcile", "", nil, 200))
+	if preRep.Clean || preRep.OutboxBacklog != 1 || preRep.UnsettledTerminalRequests != 0 || len(preRep.WalletMismatches) != 0 {
+		t.Fatalf("expected 1 wallet_sync outbox backlog right after topup, got %+v", preRep)
+	}
+	if err := db.Exec(`UPDATE capgate.outbox SET published_at = now() WHERE published_at IS NULL`).Error; err != nil {
+		t.Fatal(err)
+	}
 	rep := decodeTenantResponse[admin.ReconcileReport](t, doReq("GET", "/admin/reconcile", "", nil, 200))
 	if !rep.Clean || len(rep.WalletMismatches) != 0 || rep.UnsettledTerminalRequests != 0 || rep.OutboxBacklog != 0 {
 		t.Fatalf("unexpected clean reconcile report: %+v", rep)

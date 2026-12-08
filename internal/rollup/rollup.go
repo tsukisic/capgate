@@ -170,7 +170,7 @@ func ApplyBatch(ctx context.Context, db *gorm.DB, group string, events []outbox.
 	byEventID := make(map[string]outbox.UsageEvent, len(events))
 	eventIDs := make([]string, 0, len(events))
 	for _, ev := range events {
-		if ev.IsRelease() {
+		if ev.IsNonUsage() {
 			continue
 		}
 		if _, dup := byEventID[ev.EventID]; dup {
@@ -309,7 +309,7 @@ func parseRollupEvent(raw []byte) (outbox.UsageEvent, bool, string) {
 	if err := json.Unmarshal(raw, &ev); err != nil {
 		return outbox.UsageEvent{}, false, fmt.Sprintf("invalid_json: %v", err)
 	}
-	if ev.IsRelease() {
+	if ev.IsNonUsage() {
 		return ev, true, ""
 	}
 	if ev.EventType != "" && ev.EventType != outbox.UsageEventTypeUsage {

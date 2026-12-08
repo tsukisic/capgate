@@ -28,7 +28,10 @@ const (
 	ReasonConsumerConcurrency RejectReason = "consumer_concurrency"
 	ReasonTPMExceeded         RejectReason = "tpm_exceeded"
 	ReasonInsufficientBalance RejectReason = "insufficient_balance"
+	ReasonAlreadySettled      RejectReason = "already_settled"
 )
+
+const settledTombstoneTTL = 24 * time.Hour
 
 type Request struct {
 	RequestID      string
@@ -250,6 +253,7 @@ func (a *Admission) evalAdmit(ctx context.Context, consumerID, leaseID string, c
 		ConsumerLeaseKey(consumerID),
 		RateLimitKey(consumerID),
 		WalletKey(consumerID),
+		SettledKey(consumerID),
 	}
 	raw, err := scriptAdmit.Run(ctx, a.redis, keys,
 		leaseID,
@@ -361,7 +365,11 @@ func (a *Admission) LoadWallet(ctx context.Context, consumerID string) error {
 			args = append(args, it.id, it.state)
 		}
 
-		raw, err := scriptLoadWallet.Run(loadCtx, a.redis, []string{WalletKey(consumerID)}, args...).Slice()
+		raw, err := scriptLoadWallet.Run(loadCtx, a.redis, []string{
+			WalletKey(consumerID),
+			SettledKey(consumerID),
+			WalletVersionKey(consumerID),
+		}, args...).Slice()
 		if err != nil {
 			a.metrics.IncWalletColdLoad("error")
 			return nil, err
@@ -427,7 +435,7 @@ func (a *Admission) Finalize(ctx context.Context, consumerID, requestID string, 
 		hadReserveFlag = 1
 	}
 	raw, err := scriptFinalize.Run(ctx, a.redis,
-		[]string{WalletKey(consumerID), RateLimitKey(consumerID)},
+		[]string{WalletKey(consumerID), RateLimitKey(consumerID), TPMAdjustKey(consumerID, requestID)},
 		requestID, actualCost, tpm, estTokens, actualTokens, hadReserveFlag,
 	).Slice()
 	if err != nil {
@@ -447,14 +455,19 @@ func (a *Admission) Finalize(ctx context.Context, consumerID, requestID string, 
 	return status, nil
 }
 
-// Settle runs settle.lua to remove p:<rid> entries and monotonically refresh balance/version.
+// Settle runs settle.lua to remove p:<rid> entries, record bounded settled tombstones,
+// and monotonically refresh balance/version.
 func (a *Admission) Settle(ctx context.Context, consumerID string, requestIDs []string, newBalance, newVersion int64) error {
-	args := make([]any, 0, 2+len(requestIDs))
-	args = append(args, newBalance, newVersion)
+	args := make([]any, 0, 3+len(requestIDs))
+	args = append(args, newBalance, newVersion, settledTombstoneTTL.Milliseconds())
 	for _, rid := range requestIDs {
 		args = append(args, rid)
 	}
-	raw, err := scriptSettle.Run(ctx, a.redis, []string{WalletKey(consumerID)}, args...).Slice()
+	raw, err := scriptSettle.Run(ctx, a.redis, []string{
+		WalletKey(consumerID),
+		SettledKey(consumerID),
+		WalletVersionKey(consumerID),
+	}, args...).Slice()
 	if err != nil {
 		return err
 	}

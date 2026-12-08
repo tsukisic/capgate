@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -29,6 +30,7 @@ type AccessHandler struct {
 	log              *slog.Logger
 	onTopUp          func(ctx context.Context, res wallet.TopUpResult)
 	entitlementTopic string
+	usageTopic       string
 }
 
 func NewAccess(db *gorm.DB, log *slog.Logger) *AccessHandler {
@@ -53,6 +55,20 @@ func (h *AccessHandler) effectiveEntitlementTopic() string {
 		return h.entitlementTopic
 	}
 	return "entitlement.v1"
+}
+
+// WithUsageTopic overrides the Kafka topic name written to capgate.outbox for
+// durable wallet_sync intents emitted alongside wallet top-ups (defaults to "usage.v1").
+func (h *AccessHandler) WithUsageTopic(topic string) *AccessHandler {
+	h.usageTopic = topic
+	return h
+}
+
+func (h *AccessHandler) effectiveUsageTopic() string {
+	if h.usageTopic != "" {
+		return h.usageTopic
+	}
+	return "usage.v1"
 }
 
 type projectInput struct {
@@ -288,7 +304,16 @@ func (h *AccessHandler) TopUpConsumer(w http.ResponseWriter, r *http.Request, co
 		accessError(w, http.StatusBadRequest, "positive integer amount is required")
 		return
 	}
-	result, err := wallet.TopUp(r.Context(), h.db, consumerID, keys[0], *input.Amount)
+	result, err := wallet.TopUpWithHook(r.Context(), h.db, consumerID, keys[0], *input.Amount, func(tx *gorm.DB, res wallet.TopUpResult) error {
+		return outbox.InsertTx(tx, h.effectiveUsageTopic(), res.ConsumerID, outbox.UsageEvent{
+			EventID:    outbox.NewEventID(),
+			EventType:  outbox.UsageEventTypeWalletSync,
+			RequestID:  fmt.Sprintf("topup:%d", res.EntryID),
+			ConsumerID: res.ConsumerID,
+			Cost:       0,
+			FinishedAt: res.CreatedAt,
+		})
+	})
 	if err != nil {
 		switch {
 		case errors.Is(err, wallet.ErrInvalidAmount), errors.Is(err, wallet.ErrInvalidIdempotencyKey), errors.Is(err, wallet.ErrBalanceOverflow):

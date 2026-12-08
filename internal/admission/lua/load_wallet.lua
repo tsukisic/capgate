@@ -1,8 +1,12 @@
 -- load_wallet.lua atomically installs a PostgreSQL wallet snapshot into wal:{cid}
 -- only if balance is still absent. Existing concurrent p:<rid> entries are preserved
--- and never overwritten, and pending is recomputed across all p:* entries.
+-- and never overwritten, already-settled requests in settled:{cid} are skipped so
+-- stale PG snapshots never resurrect settled reservations, and walver:{cid} ensures
+-- a newer settled/refreshed balance watermark is never downgraded.
 --
 -- KEYS[1]: wal:{cid}
+-- KEYS[2]: settled:{cid}
+-- KEYS[3]: walver:{cid}
 -- ARGV[1]: balance (int64)
 -- ARGV[2]: version (int64)
 -- ARGV[3..N]: pairs of (request_id, "<state>:<amount>")
@@ -10,6 +14,8 @@
 local MAX_SAFE = 9007199254740991
 
 local wal_key = KEYS[1]
+local settled_key = KEYS[2]
+local walver_key = KEYS[3]
 local balance = tonumber(ARGV[1])
 local version = tonumber(ARGV[2])
 
@@ -24,13 +30,19 @@ if redis.call('HEXISTS', wal_key, 'balance') == 1 then
   return {'already_loaded', '0'}
 end
 
+local t = redis.call('TIME')
+local now_ms = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+
 for i = 3, #ARGV, 2 do
   local rid = ARGV[i]
   local state_val = ARGV[i + 1]
   if rid ~= nil and state_val ~= nil then
-    local field = 'p:' .. rid
-    if redis.call('HEXISTS', wal_key, field) == 0 then
-      redis.call('HSET', wal_key, field, state_val)
+    local settled_until = redis.call('ZSCORE', settled_key, rid)
+    if settled_until == false or tonumber(settled_until) <= now_ms then
+      local field = 'p:' .. rid
+      if redis.call('HEXISTS', wal_key, field) == 0 then
+        redis.call('HSET', wal_key, field, state_val)
+      end
     end
   end
 end
@@ -51,6 +63,17 @@ for i = 1, #all, 2 do
         total_pending = total_pending + amt
       end
     end
+  end
+end
+
+local raw_wv = redis.call('HGET', walver_key, 'version')
+local raw_wb = redis.call('HGET', walver_key, 'balance')
+if raw_wv ~= false and raw_wb ~= false then
+  local wv = tonumber(raw_wv)
+  local wb = tonumber(raw_wb)
+  if wv ~= nil and wb ~= nil and wv > version then
+    version = wv
+    balance = wb
   end
 end
 

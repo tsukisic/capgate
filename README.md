@@ -36,7 +36,7 @@ curl -i http://127.0.0.1:8080/readyz
 curl -i -H "Authorization: Bearer $CAPGATE_ADMIN_TOKEN" http://127.0.0.1:8080/admin/reconcile
 ```
 
-可选环境变量：`CAPGATE_CONFIG_PATH` 覆盖挂载到 `/app/config.yaml` 的配置文件路径，`CAPGATE_KAFKA_BROKERS`（默认 `kafka:9092`）、`CAPGATE_PORT` / `CAPGATE_DISTRIBUTED_PORT`（默认 `8080`）、`CAPGATE_PG_PORT`（默认 `5432`）、`CAPGATE_BENCHSTUB_PORT`（默认 `19090`）调整运行参数与宿主机监听端口。附加 `--profile bench` 可同步拉起本地可控压测桩 `benchstub`（`cmd/benchstub`）以在压测中剥离外网抖动。
+可选环境变量：`CAPGATE_CONFIG_PATH` 覆盖挂载到 `/app/config.yaml` 的配置文件路径，`CAPGATE_KAFKA_BROKERS`（默认 `kafka:9092`）、`CAPGATE_PORT` / `CAPGATE_DISTRIBUTED_PORT`（默认 `8080`）、`CAPGATE_PG_PORT`（默认 `5432`）、`CAPGATE_REDIS_PORT`（默认 `6379`）、`CAPGATE_KAFKA_PORT`（默认 `9092`，映射至 Kafka 宿主机外部监听器）、`CAPGATE_BENCHSTUB_PORT`（默认 `19090`）调整运行参数与宿主机监听端口。附加 `--profile bench` 可同步拉起本地可控压测桩 `benchstub`（`cmd/benchstub`）以在压测中剥离外网抖动。
 
 ### 本地开发
 

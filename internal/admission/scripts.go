@@ -44,6 +44,18 @@ func RateLimitKey(cid string) string { return "rl:{" + cid + "}" }
 // WalletKey returns the Redis key for a consumer's wallet snapshot hash.
 func WalletKey(cid string) string { return "wal:{" + cid + "}" }
 
+// SettledKey returns the Redis ZSET key recording recently settled/released request IDs
+// for a consumer (member=request_id, score=expires_at_ms) to block late admit or cold-load resurrection.
+func SettledKey(cid string) string { return "settled:{" + cid + "}" }
+
+// WalletVersionKey returns the Redis hash key tracking the highest settled/refreshed
+// (balance, version) watermark for a consumer so cold loads never install stale balances.
+func WalletVersionKey(cid string) string { return "walver:{" + cid + "}" }
+
+// TPMAdjustKey returns the short-lived per-request Redis key guarding at-most-once TPM
+// adjustment independently of whether p:<rid> was already settled.
+func TPMAdjustKey(cid, rid string) string { return "tpmadj:{" + cid + "}:" + rid }
+
 // UpstreamLeaseKey returns the Redis key for an upstream account concurrency ZSET.
 func UpstreamLeaseKey(uid string) string { return "lease:up:{" + uid + "}" }
 

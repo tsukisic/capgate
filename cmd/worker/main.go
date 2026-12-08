@@ -10,11 +10,11 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 
-	"github.com/redis/go-redis/v9"
 	"github.com/tsukisic/capgate/internal/admission"
 	"github.com/tsukisic/capgate/internal/config"
 	"github.com/tsukisic/capgate/internal/healthprobe"
@@ -109,16 +109,27 @@ func startHealthServer(addr string, checks []func(context.Context) error, m *met
 	return srv, errCh
 }
 
+func validateWorkerDeps(cfg config.Config) error {
+	kafkaCfg := cfg.Kafka.WithDefaults()
+	if len(kafkaCfg.Brokers) == 0 {
+		return errors.New("kafka.brokers: at least one broker is required for worker")
+	}
+	if strings.TrimSpace(cfg.Redis.URL) == "" {
+		return errors.New("redis.url: redis is required for worker")
+	}
+	return nil
+}
+
 func run(configPath string, log *slog.Logger) error {
 	cfg, err := config.Load(configPath)
 	if err != nil {
 		return err
 	}
+	if err := validateWorkerDeps(cfg); err != nil {
+		return err
+	}
 	kafkaCfg := cfg.Kafka.WithDefaults()
 	workerCfg := cfg.Worker.WithDefaults()
-	if len(kafkaCfg.Brokers) == 0 {
-		return errors.New("kafka.brokers: at least one broker is required for worker")
-	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
@@ -134,20 +145,18 @@ func run(configPath string, log *slog.Logger) error {
 	defer func() { _ = pool.Close() }()
 
 	m := metrics.New()
-	readinessChecks := []func(context.Context) error{pool.PingContext}
-	var rdb *redis.Client
-	var admitter *admission.Admission
-	if cfg.Redis.URL != "" {
-		rdb, err = admission.NewRedisClient(cfg.Redis)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = rdb.Close() }()
-		readinessChecks = append(readinessChecks, func(c context.Context) error {
-			return rdb.Ping(c).Err()
-		})
-		admitter = admission.New(rdb, db, cfg.Redis, m, log)
+	rdb, err := admission.NewRedisClient(cfg.Redis)
+	if err != nil {
+		return err
 	}
+	defer func() { _ = rdb.Close() }()
+	readinessChecks := []func(context.Context) error{
+		pool.PingContext,
+		func(c context.Context) error {
+			return rdb.Ping(c).Err()
+		},
+	}
+	admitter := admission.New(rdb, db, cfg.Redis, m, log)
 
 	if err := ensureTopicsWithRetry(ctx, kafkaCfg, workerCfg.TopicPartitions, log); err != nil {
 		return err

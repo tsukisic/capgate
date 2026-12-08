@@ -25,6 +25,10 @@ const (
 	// UsageEventTypeRelease marks a zero-cost reservation-release intent that settles Redis
 	// pending state without debiting PG wallets or incrementing rollup usage counters.
 	UsageEventTypeRelease = "release"
+	// UsageEventTypeWalletSync marks a durable monotonic Redis wallet balance refresh intent
+	// written in the same PG transaction as a top-up so Redis catches up even if immediate
+	// refresh fails or the gateway crashes after commit.
+	UsageEventTypeWalletSync = "wallet_sync"
 )
 
 // UsageEvent is the usage.v1 Kafka payload contract (DESIGN.md §9.1).
@@ -49,27 +53,37 @@ func (e UsageEvent) IsRelease() bool {
 	return e.EventType == UsageEventTypeRelease
 }
 
+// IsWalletSync reports whether this usage.v1 event is a durable wallet balance refresh intent.
+func (e UsageEvent) IsWalletSync() bool {
+	return e.EventType == UsageEventTypeWalletSync
+}
+
+// IsNonUsage reports whether this usage.v1 event carries no request usage/billing rollup.
+func (e UsageEvent) IsNonUsage() bool {
+	return e.IsRelease() || e.IsWalletSync()
+}
+
 // Validate checks producer-side invariants before writing a UsageEvent into capgate.outbox.
 func (e UsageEvent) Validate() error {
 	if e.EventID == "" {
 		return errors.New("outbox: usage event_id is required")
 	}
-	if e.RequestID == "" {
-		return errors.New("outbox: usage request_id is required")
-	}
 	if e.ConsumerID == "" {
 		return errors.New("outbox: usage consumer_id is required")
 	}
 	switch e.EventType {
-	case "", UsageEventTypeUsage, UsageEventTypeRelease:
+	case "", UsageEventTypeUsage, UsageEventTypeRelease, UsageEventTypeWalletSync:
 	default:
 		return fmt.Errorf("outbox: invalid usage event_type %q", e.EventType)
+	}
+	if !e.IsWalletSync() && e.RequestID == "" {
+		return errors.New("outbox: usage request_id is required")
 	}
 	if e.Cost < 0 || e.Cost > pricing.MaxSafeAmount {
 		return fmt.Errorf("outbox: usage cost out of safe range: %d", e.Cost)
 	}
-	if e.IsRelease() && e.Cost != 0 {
-		return fmt.Errorf("outbox: release event must have zero cost, got %d", e.Cost)
+	if e.IsNonUsage() && e.Cost != 0 {
+		return fmt.Errorf("outbox: non-usage event must have zero cost, got %d", e.Cost)
 	}
 	if e.InputTokens < 0 || e.CachedTokens < 0 || e.ReasoningTokens < 0 || e.OutputTokens < 0 {
 		return errors.New("outbox: usage token counts must be non-negative")

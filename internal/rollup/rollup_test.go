@@ -29,10 +29,22 @@ func TestRollupProcessPartitionSkipsReleaseEventsWithoutWarning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	rawSync, err := json.Marshal(outbox.UsageEvent{
+		EventID:    "ev-sync",
+		EventType:  outbox.UsageEventTypeWalletSync,
+		RequestID:  "topup:1",
+		ConsumerID: "alice",
+		Cost:       0,
+		FinishedAt: time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	rec := &kgo.Record{Topic: "usage.v1", Partition: 0, Offset: 5, Key: []byte("alice"), Value: rawRel}
-	prefix, pending, err := proc.ProcessPartition(t.Context(), []*kgo.Record{rec})
-	if err != nil || prefix != rec || len(pending) != 0 {
-		t.Fatalf("ProcessPartition release: prefix=%v pending=%d err=%v", prefix, len(pending), err)
+	recSync := &kgo.Record{Topic: "usage.v1", Partition: 0, Offset: 6, Key: []byte("alice"), Value: rawSync}
+	prefix, pending, err := proc.ProcessPartition(t.Context(), []*kgo.Record{rec, recSync})
+	if err != nil || prefix != recSync || len(pending) != 0 {
+		t.Fatalf("ProcessPartition release+wallet_sync: prefix=%v pending=%d err=%v", prefix, len(pending), err)
 	}
 	if logs.Len() != 0 {
 		t.Fatalf("release event should be skipped silently without warning logs, got: %s", logs.String())
@@ -59,9 +71,10 @@ func TestRollupApplyBatchDeduplicationReleaseSkipAndQuery(t *testing.T) {
 		t.Fatalf("first ApplyBatch: applied=%d (want 3, excluding release) err=%v", applied, err)
 	}
 
-	// Batch containing ONLY release events must apply 0 rows and touch nothing.
+	// Batch containing ONLY non-usage (release + wallet_sync) events must apply 0 rows and touch nothing.
 	appliedRel, err := rollup.ApplyBatch(ctx, db, "capgate-rollup", []outbox.UsageEvent{
 		{EventID: "ev-rel-2", EventType: outbox.UsageEventTypeRelease, RequestID: "req-rel-2", ConsumerID: "alice", Capability: "chat-default", Cost: 0, FinishedAt: day1},
+		{EventID: "ev-sync-1", EventType: outbox.UsageEventTypeWalletSync, RequestID: "topup:2", ConsumerID: "alice", Cost: 0, FinishedAt: day1},
 	})
 	if err != nil || appliedRel != 0 {
 		t.Fatalf("release-only ApplyBatch: applied=%d (want 0) err=%v", appliedRel, err)

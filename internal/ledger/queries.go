@@ -11,6 +11,17 @@ WHERE id = ? AND status = ?
 RETURNING consumer_id, reserved_amount, capability, kind, finished_at
 `
 
+const abortBeforeDispatchSQL = `
+UPDATE capgate.requests
+SET status = ?,
+    reject_reason = ?,
+    cost = 0,
+    finished_at = now(),
+    duration_ms = GREATEST(0, ROUND(EXTRACT(EPOCH FROM (now() - started_at)) * 1000))::int
+WHERE id = ? AND status IN (?, ?)
+RETURNING consumer_id, reserved_amount, capability, kind, finished_at
+`
+
 const promoteToRunningSQL = `
 UPDATE capgate.requests
 SET status = ?

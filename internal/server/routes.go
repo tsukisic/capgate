@@ -106,7 +106,9 @@ func RegisterRoutesWithOptions(router *gin.Engine, cfg config.Config, db *gorm.D
 	v1Routes := router.Group("/v1", Authenticate(modelCaller))
 
 	settlement.ConfigureLedger(accounting, admitter, cfg, log)
-	accessHandler := admin.NewAccess(db, log).WithEntitlementTopic(cfg.Kafka.WithDefaults().EntitlementTopic)
+	accessHandler := admin.NewAccess(db, log).
+		WithEntitlementTopic(cfg.Kafka.WithDefaults().EntitlementTopic).
+		WithUsageTopic(cfg.Kafka.WithDefaults().UsageTopic)
 	if admitter != nil {
 		accessHandler.WithTopUpHook(func(ctx context.Context, res wallet.TopUpResult) {
 			refreshCtx, cancel := pg.DetachedTimeout(ctx, ledger.WriteTimeout)

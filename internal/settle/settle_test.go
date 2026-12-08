@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -69,12 +70,17 @@ func TestProcessPartitionPoisonLoggingAndMetrics(t *testing.T) {
 		{Topic: "usage.v1", Partition: 0, Offset: 0, Key: []byte("k0"), Value: []byte("{malformed")},
 		{Topic: "usage.v1", Partition: 0, Offset: 1, Key: []byte("k1"), Value: []byte(`{"event_id":"e-type","request_id":"r-type","consumer_id":"c1","cost":"not-a-num"}`)},
 		{Topic: "usage.v1", Partition: 0, Offset: 2, Key: []byte("k2"), Value: []byte(`{"event_id":"e-miss-req","consumer_id":"c1","cost":10}`)},
-		{Topic: "usage.v1", Partition: 0, Offset: 3, Key: []byte("k3"), Value: []byte(`{"event_id":"e-neg","request_id":"r-neg","consumer_id":"c1","cost":-5}`)},
-		{Topic: "usage.v1", Partition: 0, Offset: 4, Key: []byte("k4"), Value: []byte(`{"event_id":"e-rel-cost","event_type":"release","request_id":"r-rel-cost","consumer_id":"c1","cost":5}`)},
-		{Topic: "usage.v1", Partition: 0, Offset: 5, Key: []byte("k5"), Value: []byte(`{"event_id":"e-big","request_id":"r-big","consumer_id":"c1","cost":` + "9007199254740992" + `}`)},
-		// Valid release event (cost=0) must NOT be treated as poison.
-		makeUsageRecord("usage.v1", 0, 6, outbox.UsageEvent{
+		{Topic: "usage.v1", Partition: 0, Offset: 3, Key: []byte("k3"), Value: []byte(`{"event_id":"e-miss-cost","request_id":"r-miss-cost","consumer_id":"c1"}`)},
+		{Topic: "usage.v1", Partition: 0, Offset: 4, Key: []byte("k4"), Value: []byte(`{"event_id":"e-null-cost","request_id":"r-null-cost","consumer_id":"c1","cost":null}`)},
+		{Topic: "usage.v1", Partition: 0, Offset: 5, Key: []byte("k5"), Value: []byte(`{"event_id":"e-neg","request_id":"r-neg","consumer_id":"c1","cost":-5}`)},
+		{Topic: "usage.v1", Partition: 0, Offset: 6, Key: []byte("k6"), Value: []byte(`{"event_id":"e-rel-cost","event_type":"release","request_id":"r-rel-cost","consumer_id":"c1","cost":5}`)},
+		{Topic: "usage.v1", Partition: 0, Offset: 7, Key: []byte("k7"), Value: []byte(`{"event_id":"e-big","request_id":"r-big","consumer_id":"c1","cost":` + "9007199254740992" + `}`)},
+		// Valid release and wallet_sync events (cost=0) must NOT be treated as poison.
+		makeUsageRecord("usage.v1", 0, 8, outbox.UsageEvent{
 			EventID: "e-rel-ok", EventType: outbox.UsageEventTypeRelease, RequestID: "r-rel-ok", ConsumerID: "c1", Cost: 0,
+		}),
+		makeUsageRecord("usage.v1", 0, 9, outbox.UsageEvent{
+			EventID: "e-sync-ok", EventType: outbox.UsageEventTypeWalletSync, RequestID: "topup:1", ConsumerID: "c1", Cost: 0,
 		}),
 	}
 	_ = pricing.MaxSafeAmount
@@ -87,7 +93,7 @@ func TestProcessPartitionPoisonLoggingAndMetrics(t *testing.T) {
 	body := scrapeMetrics(t, m)
 	for _, want := range []string{
 		`capgate_settle_poison_messages_total{reason="invalid_json"} 2`,
-		`capgate_settle_poison_messages_total{reason="missing_required_field"} 1`,
+		`capgate_settle_poison_messages_total{reason="missing_required_field"} 3`,
 		`capgate_settle_poison_messages_total{reason="invalid_cost"} 3`,
 	} {
 		if !strings.Contains(body, want) {
@@ -102,6 +108,8 @@ func TestProcessPartitionPoisonLoggingAndMetrics(t *testing.T) {
 		`"event_id":"e-type"`,
 		`"request_id":"r-type"`,
 		`"event_id":"e-miss-req"`,
+		`"event_id":"e-miss-cost"`,
+		`"event_id":"e-null-cost"`,
 		`"event_id":"e-neg"`,
 		`"request_id":"r-neg"`,
 		`"event_id":"e-rel-cost"`,
@@ -110,8 +118,8 @@ func TestProcessPartitionPoisonLoggingAndMetrics(t *testing.T) {
 			t.Fatalf("poison logs missing %q:\n%s", wantSub, logText)
 		}
 	}
-	if strings.Contains(logText, `"e-rel-ok"`) {
-		t.Fatalf("valid release event should not be logged as poison:\n%s", logText)
+	if strings.Contains(logText, `"e-rel-ok"`) || strings.Contains(logText, `"e-sync-ok"`) {
+		t.Fatalf("valid release/wallet_sync events should not be logged as poison:\n%s", logText)
 	}
 }
 
@@ -560,6 +568,45 @@ func TestPartitionContiguousPrefixPoisonAndMissingWallet(t *testing.T) {
 	mwSnap, err := wallet.Balance(ctx, db, "missing-w")
 	if err != nil || mwSnap.Balance != 125 {
 		t.Fatalf("missing-w balance after recovery=%+v (want 125), err=%v", mwSnap, err)
+	}
+
+	// 4. PG transient failure (canceled context during ApplyBatchCTE) retains uncommitted prefix
+	//    and recovers cleanly on retry without double-debiting; wallet_sync monotonically refreshes stale Redis balance.
+	pgRec := makeUsageRecord("usage.v1", 0, 10, outbox.UsageEvent{
+		EventID: "e-pg-transient", RequestID: "r-pg-transient", ConsumerID: "c1", Capability: "chat", Cost: 30, FinishedAt: now,
+	})
+	procPG := settle.NewProcessor(db, adm, settle.Config{}, slog.New(slog.DiscardHandler))
+	canceledCtx, cancelNow := context.WithCancel(ctx)
+	cancelNow()
+	pgPrefix, pgPending, pgErr := procPG.ProcessPartition(canceledCtx, []*kgo.Record{pgRec})
+	if pgErr == nil || pgPrefix != nil || len(pgPending) != 1 {
+		t.Fatalf("expected transient PG error to retain pending record: prefix=%v pending=%d err=%v", pgPrefix, len(pgPending), pgErr)
+	}
+	pgPrefix, pgPending, pgErr = procPG.ProcessPartition(ctx, pgPending)
+	if pgErr != nil || pgPrefix != pgRec || len(pgPending) != 0 {
+		t.Fatalf("PG transient retry failed: prefix=%v pending=%d err=%v", pgPrefix, len(pgPending), pgErr)
+	}
+
+	// Seed stale Redis balance for c1, top up PG directly without immediate RefreshBalance,
+	// then process wallet_sync event and confirm Redis catches up monotonically.
+	if err := rdb.HSet(ctx, admission.WalletKey("c1"), "balance", "100", "version", "1", "pending", "0").Err(); err != nil {
+		t.Fatal(err)
+	}
+	topRes, err := wallet.TopUp(ctx, db, "c1", "topup-sync-test", 500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	syncRec := makeUsageRecord("usage.v1", 0, 11, outbox.UsageEvent{
+		EventID: "e-wallet-sync", EventType: outbox.UsageEventTypeWalletSync, RequestID: "topup:sync", ConsumerID: "c1", Cost: 0, FinishedAt: now,
+	})
+	syncPrefix, syncPending, syncErr := procPG.ProcessPartition(ctx, []*kgo.Record{syncRec})
+	if syncErr != nil || syncPrefix != syncRec || len(syncPending) != 0 {
+		t.Fatalf("wallet_sync ProcessPartition failed: prefix=%v pending=%d err=%v", syncPrefix, len(syncPending), syncErr)
+	}
+	walBal, _ := rdb.HGet(ctx, admission.WalletKey("c1"), "balance").Result()
+	walVer, _ := rdb.HGet(ctx, admission.WalletKey("c1"), "version").Result()
+	if walBal != fmt.Sprintf("%d", topRes.Balance) || walVer != fmt.Sprintf("%d", topRes.Version) {
+		t.Fatalf("wallet_sync did not refresh Redis wallet: got bal=%s ver=%s, want bal=%d ver=%d", walBal, walVer, topRes.Balance, topRes.Version)
 	}
 }
 

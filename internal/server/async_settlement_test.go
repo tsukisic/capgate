@@ -144,15 +144,15 @@ func TestAsyncSettlementEndToEndWithReleaseIntentsAndRollup(t *testing.T) {
 
 	// Before worker runs:
 	// - PG wallet must NOT be debited yet (still 20000, version 1).
-	// - capgate.outbox has 3 unpublished rows (priced-chat + free-chat + failing-chat release intent).
+	// - capgate.outbox has 4 unpublished rows (topup wallet_sync + priced-chat + free-chat + failing-chat release intent).
 	// - Redis wal:{alice} holds p:<pricedRID>="finalized:15", pending="15", and p:<failRID> is already cleared by hot-path Complete.
 	snap, err := wallet.Balance(ctx, db, "alice")
 	if err != nil || snap.Balance != 20000 || snap.Version != 1 {
 		t.Fatalf("wallet before async worker: %+v, err=%v", snap, err)
 	}
 	var outboxCount int64
-	if err := db.Raw(`SELECT count(*) FROM capgate.outbox WHERE published_at IS NULL`).Scan(&outboxCount).Error; err != nil || outboxCount != 3 {
-		t.Fatalf("unpublished outbox before worker=%d (want 3), err=%v", outboxCount, err)
+	if err := db.Raw(`SELECT count(*) FROM capgate.outbox WHERE published_at IS NULL`).Scan(&outboxCount).Error; err != nil || outboxCount != 4 {
+		t.Fatalf("unpublished outbox before worker=%d (want 4), err=%v", outboxCount, err)
 	}
 	walMap, err := rdb.HGetAll(ctx, admission.WalletKey("alice")).Result()
 	if err != nil {
@@ -198,7 +198,7 @@ func TestAsyncSettlementEndToEndWithReleaseIntentsAndRollup(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// (b) Promote failure via RejectAdmittingWithRelease skipping CancelReservation.
+	// (b) Promote uncertain-outcome failure via AbortBeforeDispatchWithRelease (on already-promoted running row) skipping CancelReservation.
 	if err := noPostSweepLedger.StartAdmitting(ctx, call.Call{ID: "rel-promote-fail", Protocol: protocol.ProtocolChat, Capability: "failing-chat", ReservedAmount: 200, StartedAt: time.Now()}, pAlice, "c", "t"); err != nil {
 		t.Fatal(err)
 	}
@@ -207,8 +207,11 @@ func TestAsyncSettlementEndToEndWithReleaseIntentsAndRollup(t *testing.T) {
 	} else {
 		lease.Release()
 	}
-	if won, err := noPostSweepLedger.RejectAdmittingWithRelease(ctx, "rel-promote-fail", "promote_failed"); err != nil || !won {
-		t.Fatalf("RejectAdmittingWithRelease: won=%t err=%v", won, err)
+	if won, err := noPostSweepLedger.PromoteToRunning(ctx, "rel-promote-fail"); err != nil || !won {
+		t.Fatalf("PromoteToRunning rel-promote-fail: won=%t err=%v", won, err)
+	}
+	if won, err := noPostSweepLedger.AbortBeforeDispatchWithRelease(ctx, "rel-promote-fail", "promote_failed"); err != nil || !won {
+		t.Fatalf("AbortBeforeDispatchWithRelease: won=%t err=%v", won, err)
 	}
 
 	// (c) Overdue admitting sweep without postSweep + overdue running sweep.
@@ -345,6 +348,57 @@ func TestAsyncSettlementEndToEndWithReleaseIntentsAndRollup(t *testing.T) {
 	rep := decodeTenantResponse[admin.ReconcileReport](t, doReq("GET", "/admin/reconcile", adminToken, nil, "", 200))
 	if !rep.Clean || len(rep.WalletMismatches) != 0 || rep.UnsettledTerminalRequests != 0 || rep.OutboxBacklog != 0 {
 		t.Fatalf("reconcile report not clean after E2E: %+v", rep)
+	}
+
+	// 4. Release-before-Admit race: StartAdmitting -> sweepAdmitting emits release -> wait until
+	//    settler writes tombstone & commits -> delayed Admit must be rejected with ReasonAlreadySettled
+	//    and leave zero p:<rid> / pending.
+	if err := noPostSweepLedger.StartAdmitting(ctx, call.Call{ID: "rel-before-admit", Protocol: protocol.ProtocolChat, Capability: "priced-chat", ReservedAmount: 250, StartedAt: oldStart}, pAlice, "c", "t"); err != nil {
+		t.Fatal(err)
+	}
+	earlySweep, err := noPostSweepLedger.SweepWithCutoffs(ctx, time.Now().Add(-time.Minute), time.Time{})
+	if err != nil || earlySweep.AdmittingAbandoned != 1 {
+		t.Fatalf("early admitting sweep: res=%+v err=%v", earlySweep, err)
+	}
+	tombDeadline := time.Now().Add(15 * time.Second)
+	for {
+		if _, zErr := rdb.ZScore(ctx, admission.SettledKey("alice"), "rel-before-admit").Result(); zErr == nil {
+			break
+		}
+		if time.Now().After(tombDeadline) {
+			t.Fatal("timed out waiting for settler to record settled tombstone for rel-before-admit")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	lateRes, lateLease, lateErr := admitter.Admit(ctx, admission.Request{
+		RequestID: "rel-before-admit", ConsumerID: "alice", SlotKey: "alice", SlotLimit: 4, ReserveAmount: 250, EnforceBalance: true,
+	})
+	if lateErr != nil || lateRes.Allowed || lateRes.Reason != admission.ReasonAlreadySettled || lateLease != nil {
+		t.Fatalf("expected ReasonAlreadySettled on delayed Admit, got res=%+v lease=%v err=%v", lateRes, lateLease, lateErr)
+	}
+	walAfterLate, _ := rdb.HGetAll(ctx, admission.WalletKey("alice")).Result()
+	if _, leaked := walAfterLate["p:rel-before-admit"]; leaked || walAfterLate["pending"] != "0" {
+		t.Fatalf("delayed Admit leaked reservation: %+v", walAfterLate)
+	}
+
+	// 5. Durable top-up refresh: simulate failed immediate Redis refresh on top-up; Outbox wallet_sync
+	//    must heal Redis wal:{alice} balance monotonically without incrementing usage_daily.
+	if err := rdb.HSet(ctx, admission.WalletKey("alice"), "balance", "100", "version", "1").Err(); err != nil {
+		t.Fatal(err)
+	}
+	doReq("POST", "/admin/consumers/alice/topup", adminToken, map[string]string{"Idempotency-Key": "durable-topup-heal"}, `{"amount":1000}`, 201)
+	healDeadline := time.Now().Add(15 * time.Second)
+	for {
+		balStr, _ := rdb.HGet(ctx, admission.WalletKey("alice"), "balance").Result()
+		var unpub int64
+		_ = db.Raw(`SELECT count(*) FROM capgate.outbox WHERE published_at IS NULL`).Scan(&unpub).Error
+		if balStr == "20585" && unpub == 0 {
+			break
+		}
+		if time.Now().After(healDeadline) {
+			t.Fatalf("timed out waiting for durable topup wallet_sync heal: redis balance=%q unpublished=%d", balStr, unpub)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 
 	// Verify /admin/usage validation.

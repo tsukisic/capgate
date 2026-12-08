@@ -225,6 +225,7 @@ func (s *Settler) ProcessPartition(ctx context.Context, records []*kgo.Record) (
 	completed := make([]bool, len(records))
 	var chargeCandidates []parsedCandidate
 	var zeroCandidates []parsedCandidate
+	var walletSyncCandidates []parsedCandidate
 
 	for i, rec := range records {
 		ev, poisonReason, detail := parseAndValidateUsage(rec.Value)
@@ -242,6 +243,10 @@ func (s *Settler) ProcessPartition(ctx context.Context, records []*kgo.Record) (
 			)
 			s.metrics.IncSettlePoisonMessage(poisonReason)
 			completed[i] = true
+			continue
+		}
+		if ev.IsWalletSync() {
+			walletSyncCandidates = append(walletSyncCandidates, parsedCandidate{idx: i, rec: rec, event: ev})
 			continue
 		}
 		if ev.IsRelease() || ev.Cost == 0 {
@@ -274,6 +279,12 @@ func (s *Settler) ProcessPartition(ctx context.Context, records []*kgo.Record) (
 
 	if len(zeroCandidates) > 0 {
 		if err := s.repairRedisZeroCost(ctx, zeroCandidates, completed); err != nil {
+			retryErrs = append(retryErrs, err)
+		}
+	}
+
+	if len(walletSyncCandidates) > 0 {
+		if err := s.repairRedisWalletSync(ctx, walletSyncCandidates, completed); err != nil {
 			retryErrs = append(retryErrs, err)
 		}
 	}
@@ -413,6 +424,67 @@ func (s *Settler) repairRedisZeroCost(ctx context.Context, candidates []parsedCa
 	return errors.Join(errs...)
 }
 
+func (s *Settler) repairRedisWalletSync(ctx context.Context, candidates []parsedCandidate, completed []bool) error {
+	if s.admitter == nil {
+		for _, c := range candidates {
+			completed[c.idx] = true
+		}
+		return nil
+	}
+
+	byConsumer, consumerOrder := groupCandidatesByConsumer(candidates)
+
+	type snap struct {
+		balance int64
+		version int64
+	}
+	snaps := make(map[string]snap, len(consumerOrder))
+	rows, err := s.db.WithContext(ctx).Raw(selectWalletSnapshotsSQL, pg.NewTextArray(consumerOrder)).Rows()
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var cid string
+		var bal, ver int64
+		if err := rows.Scan(&cid, &bal, &ver); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		snaps[cid] = snap{balance: bal, version: ver}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+
+	var errs []error
+	for _, cid := range consumerOrder {
+		cb := byConsumer[cid]
+		ws, ok := snaps[cid]
+		if !ok {
+			errs = append(errs, fmt.Errorf("settle: wallet snapshot missing for wallet_sync %s", cid))
+			continue
+		}
+		if s.cfg.Hooks.BeforeRedisSettleConsumer != nil {
+			if err := s.cfg.Hooks.BeforeRedisSettleConsumer(ctx, cid, nil); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+		}
+		if err := s.admitter.RefreshBalance(ctx, cid, ws.balance, ws.version); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		for _, idx := range cb.indices {
+			completed[idx] = true
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // PollOnce retries any pending partitions and polls one batch of records from Kafka,
 // committing only the contiguous completed prefix for each partition.
 func (s *Settler) PollOnce(ctx context.Context) (processed int, err error) {
@@ -424,30 +496,76 @@ func (s *Settler) Run(ctx context.Context) {
 	s.consumer.Run(ctx)
 }
 
+type rawUsageEvent struct {
+	EventID         string    `json:"event_id"`
+	EventType       string    `json:"event_type,omitempty"`
+	RequestID       string    `json:"request_id"`
+	ConsumerID      string    `json:"consumer_id"`
+	Capability      string    `json:"capability"`
+	Kind            string    `json:"kind"`
+	InputTokens     int64     `json:"input_tokens"`
+	CachedTokens    int64     `json:"cached_tokens"`
+	ReasoningTokens int64     `json:"reasoning_tokens"`
+	OutputTokens    int64     `json:"output_tokens"`
+	UsageStatus     string    `json:"usage_status"`
+	Cost            *int64    `json:"cost"`
+	FinishedAt      time.Time `json:"finished_at"`
+}
+
 func parseAndValidateUsage(raw []byte) (outbox.UsageEvent, string, string) {
-	var ev outbox.UsageEvent
-	if err := json.Unmarshal(raw, &ev); err != nil {
-		return ev, PoisonInvalidJSON, err.Error()
+	var rev rawUsageEvent
+	if err := json.Unmarshal(raw, &rev); err != nil {
+		var partial struct {
+			EventID    string `json:"event_id"`
+			RequestID  string `json:"request_id"`
+			ConsumerID string `json:"consumer_id"`
+		}
+		_ = json.Unmarshal(raw, &partial)
+		return outbox.UsageEvent{
+			EventID:    partial.EventID,
+			RequestID:  partial.RequestID,
+			ConsumerID: partial.ConsumerID,
+		}, PoisonInvalidJSON, err.Error()
+	}
+	ev := outbox.UsageEvent{
+		EventID:         rev.EventID,
+		EventType:       rev.EventType,
+		RequestID:       rev.RequestID,
+		ConsumerID:      rev.ConsumerID,
+		Capability:      rev.Capability,
+		Kind:            rev.Kind,
+		InputTokens:     rev.InputTokens,
+		CachedTokens:    rev.CachedTokens,
+		ReasoningTokens: rev.ReasoningTokens,
+		OutputTokens:    rev.OutputTokens,
+		UsageStatus:     rev.UsageStatus,
+		FinishedAt:      rev.FinishedAt,
+	}
+	if rev.Cost != nil {
+		ev.Cost = *rev.Cost
 	}
 	switch ev.EventType {
-	case "", outbox.UsageEventTypeUsage, outbox.UsageEventTypeRelease:
+	case "", outbox.UsageEventTypeUsage, outbox.UsageEventTypeRelease, outbox.UsageEventTypeWalletSync:
 	default:
 		return ev, PoisonInvalidJSON, fmt.Sprintf("unknown event_type %q", ev.EventType)
 	}
 	if ev.EventID == "" {
 		return ev, PoisonMissingRequiredField, "event_id"
 	}
-	if ev.RequestID == "" {
-		return ev, PoisonMissingRequiredField, "request_id"
-	}
 	if ev.ConsumerID == "" {
 		return ev, PoisonMissingRequiredField, "consumer_id"
+	}
+	if !ev.IsWalletSync() && ev.RequestID == "" {
+		return ev, PoisonMissingRequiredField, "request_id"
+	}
+	if !ev.IsNonUsage() && rev.Cost == nil {
+		return ev, PoisonMissingRequiredField, "cost"
 	}
 	if ev.Cost < 0 || ev.Cost > pricing.MaxSafeAmount {
 		return ev, PoisonInvalidCost, fmt.Sprintf("cost=%d", ev.Cost)
 	}
-	if ev.IsRelease() && ev.Cost != 0 {
-		return ev, PoisonInvalidCost, fmt.Sprintf("release event cost=%d", ev.Cost)
+	if ev.IsNonUsage() && ev.Cost != 0 {
+		return ev, PoisonInvalidCost, fmt.Sprintf("non-usage event cost=%d", ev.Cost)
 	}
 	return ev, "", ""
 }
