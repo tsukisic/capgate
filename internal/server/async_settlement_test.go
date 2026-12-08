@@ -703,12 +703,16 @@ func TestAsyncSettlementSurvivesKafkaContainerRecreate(t *testing.T) {
 	// 4. Verify Kafka container #2 preserved the published record across container
 	//    recreation: exactly 1 debit entry, wallet == 9985, Redis pending == 0,
 	//    exactly 1 usage_daily call, and clean /admin/reconcile.
-	today := time.Now().UTC().Format("2006-01-02")
+	var finishedAt time.Time
+	if err := db.Raw(`SELECT finished_at FROM capgate.requests WHERE id = ?`, pricedRID).Scan(&finishedAt).Error; err != nil || finishedAt.IsZero() {
+		t.Fatalf("load finished_at for %s: finishedAt=%v err=%v", pricedRID, finishedAt, err)
+	}
+	usageDay := finishedAt.UTC().Format("2006-01-02")
 	deadline := time.Now().Add(20 * time.Second)
 	for {
 		snap, sErr := wallet.Balance(ctx, db, "alice")
 		walMap, _ := rdb.HGetAll(ctx, admission.WalletKey("alice")).Result()
-		usageResp := doReq("GET", "/admin/usage?consumer_id=alice&day="+today, adminToken, nil, "", 200)
+		usageResp := doReq("GET", "/admin/usage?consumer_id=alice&day="+usageDay, adminToken, nil, "", 200)
 		var usageList admin.UsageDailyList
 		if err := json.Unmarshal(usageResp.Body.Bytes(), &usageList); err != nil {
 			t.Fatal(err)

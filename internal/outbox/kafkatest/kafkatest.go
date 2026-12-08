@@ -3,6 +3,7 @@ package kafkatest
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -214,14 +215,15 @@ func NewVolume(t *testing.T) string {
 	t.Cleanup(func() {
 		provider, err := testcontainers.NewDockerProvider()
 		if err != nil {
-			t.Logf("open docker provider for volume cleanup %s: %v", name, err)
+			t.Errorf("open docker provider for volume cleanup %s: %v", name, err)
 			return
 		}
 		defer func() { _ = provider.Close() }()
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		if err := provider.Client().VolumeRemove(ctx, name, true); err != nil {
-			t.Logf("remove kafka test volume %s: %v", name, err)
+		if err := provider.Client().VolumeRemove(ctx, name, true); err != nil &&
+			!strings.Contains(strings.ToLower(err.Error()), "no such volume") {
+			t.Errorf("remove kafka test volume %s: %v", name, err)
 		}
 	})
 	return name
@@ -285,21 +287,35 @@ func StartWithVolume(t *testing.T, volumeName string) ([]string, func()) {
 		t.Fatal(err)
 	}
 
-	var stopOnce sync.Once
-	stopAndRemove := func() {
-		stopOnce.Do(func() {
-			stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			grace := 15 * time.Second
-			if err := container.Stop(stopCtx, &grace); err != nil {
-				t.Logf("stop kafka container: %v", err)
-			}
-			if err := container.Terminate(stopCtx); err != nil {
-				t.Logf("terminate kafka container: %v", err)
-			}
-		})
+	var mu sync.Mutex
+	removed := false
+	teardown := func() error {
+		mu.Lock()
+		defer mu.Unlock()
+		if removed {
+			return nil
+		}
+		stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		grace := 15 * time.Second
+		stopErr := container.Stop(stopCtx, &grace)
+		termErr := container.Terminate(stopCtx)
+		if termErr == nil {
+			removed = true
+		}
+		return errors.Join(stopErr, termErr)
 	}
-	t.Cleanup(stopAndRemove)
+	stopAndRemove := func() {
+		t.Helper()
+		if err := teardown(); err != nil {
+			t.Fatalf("stop and remove kafka container: %v", err)
+		}
+	}
+	t.Cleanup(func() {
+		if err := teardown(); err != nil {
+			t.Errorf("cleanup kafka container: %v", err)
+		}
+	})
 
 	host, err := container.Host(ctx)
 	if err != nil {
