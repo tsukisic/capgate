@@ -8,11 +8,11 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 
-	"github.com/redis/go-redis/v9"
 	"github.com/tsukisic/capgate/internal/admission"
 	"github.com/tsukisic/capgate/internal/config"
 	"github.com/tsukisic/capgate/internal/entitlement"
@@ -25,9 +25,22 @@ import (
 	"github.com/tsukisic/capgate/internal/tools/kb"
 )
 
-func run(log *slog.Logger) error {
-	cfg, err := config.Load("config.yaml")
+func validateRuntimeDeps(cfg config.Config) error {
+	if strings.TrimSpace(cfg.Redis.URL) == "" {
+		return errors.New("redis.url: required for capgate")
+	}
+	if len(cfg.Kafka.Brokers) == 0 {
+		return errors.New("kafka.brokers: at least one broker is required for capgate")
+	}
+	return nil
+}
+
+func run(configPath string, log *slog.Logger) error {
+	cfg, err := config.Load(configPath)
 	if err != nil {
+		return err
+	}
+	if err := validateRuntimeDeps(cfg); err != nil {
 		return err
 	}
 	db, err := pg.Open(cfg.Database.URL)
@@ -40,17 +53,15 @@ func run(log *slog.Logger) error {
 	}
 	defer func() { _ = pool.Close() }()
 
-	var rdb *redis.Client
-	readinessChecks := []func(context.Context) error{pool.PingContext}
-	if cfg.Redis.URL != "" {
-		rdb, err = admission.NewRedisClient(cfg.Redis)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = rdb.Close() }()
-		readinessChecks = append(readinessChecks, func(ctx context.Context) error {
-			return rdb.Ping(ctx).Err()
-		})
+	rdb, err := admission.NewRedisClient(cfg.Redis)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rdb.Close() }()
+
+	readinessChecks := []func(context.Context) error{
+		pool.PingContext,
+		func(ctx context.Context) error { return rdb.Ping(ctx).Err() },
 	}
 
 	lifecycle := server.NewLifecycle(cfg.Lifecycle.MaxRequestDuration)
@@ -67,60 +78,54 @@ func run(log *slog.Logger) error {
 		}
 		defer func() { _ = knowledge.Close() }()
 	}
-	var (
-		keyCache *identity.APIKeyCache
-		entCache *entitlement.Cache
-	)
-	if rdb != nil {
-		redisCfg := cfg.Redis.WithDefaults()
-		wmTTL := entitlement.WatermarkTTL(redisCfg.EntitlementL2TTL, redisCfg.NegativeKeyTTL, redisCfg.PGFallbackTimeout)
-		keyCache = identity.NewAPIKeyCache(db, rdb, identity.KeyCacheConfig{
-			L1TTL:                 redisCfg.EntitlementL1TTL,
-			NegativeKeyTTL:        redisCfg.NegativeKeyTTL,
-			NegativeKeyMaxEntries: redisCfg.NegativeKeyMaxEntries,
-			PGFallbackTimeout:     redisCfg.PGFallbackTimeout,
-			WatermarkTTL:          wmTTL,
-		}, m)
-		entCache = entitlement.NewCache(db, rdb, entitlement.CacheConfig{
-			L1TTL:             redisCfg.EntitlementL1TTL,
-			L1Size:            redisCfg.EntitlementL1Size,
-			L2TTL:             redisCfg.EntitlementL2TTL,
-			PGFallbackTimeout: redisCfg.PGFallbackTimeout,
-			WatermarkTTL:      wmTTL,
-		}, m)
-		if len(cfg.Kafka.Brokers) > 0 {
-			kafkaCfg := cfg.Kafka.WithDefaults()
-			sub, err := entitlement.NewSubscriber(rdb, entCache, keyCache, m, entitlement.SubscriberConfig{
-				Brokers:      kafkaCfg.Brokers,
-				Topic:        kafkaCfg.EntitlementTopic,
-				ClientID:     kafkaCfg.ClientID,
-				InstanceID:   cfg.EffectiveInstanceID(),
-				WatermarkTTL: wmTTL,
-				RedisTimeout: redisCfg.PGFallbackTimeout,
-			}, log)
-			if err != nil {
-				return err
-			}
-			subCtx, subCancel := context.WithCancel(context.Background())
-			subDone := make(chan struct{})
-			go func() {
-				defer close(subDone)
-				sub.Run(subCtx)
-			}()
-			var stopOnce sync.Once
-			defer func() {
-				stopOnce.Do(func() {
-					subCancel()
-					<-subDone
-					sub.Close()
-				})
-			}()
-			log.Info("entitlement subscriber started",
-				"group", sub.Group(),
-				"topic", kafkaCfg.EntitlementTopic,
-			)
-		}
+
+	redisCfg := cfg.Redis.WithDefaults()
+	wmTTL := entitlement.WatermarkTTL(redisCfg.EntitlementL2TTL, redisCfg.NegativeKeyTTL, redisCfg.PGFallbackTimeout)
+	keyCache := identity.NewAPIKeyCache(db, rdb, identity.KeyCacheConfig{
+		L1TTL:                 redisCfg.EntitlementL1TTL,
+		NegativeKeyTTL:        redisCfg.NegativeKeyTTL,
+		NegativeKeyMaxEntries: redisCfg.NegativeKeyMaxEntries,
+		PGFallbackTimeout:     redisCfg.PGFallbackTimeout,
+		WatermarkTTL:          wmTTL,
+	}, m)
+	entCache := entitlement.NewCache(db, rdb, entitlement.CacheConfig{
+		L1TTL:             redisCfg.EntitlementL1TTL,
+		L1Size:            redisCfg.EntitlementL1Size,
+		L2TTL:             redisCfg.EntitlementL2TTL,
+		PGFallbackTimeout: redisCfg.PGFallbackTimeout,
+		WatermarkTTL:      wmTTL,
+	}, m)
+
+	kafkaCfg := cfg.Kafka.WithDefaults()
+	sub, err := entitlement.NewSubscriber(rdb, entCache, keyCache, m, entitlement.SubscriberConfig{
+		Brokers:      kafkaCfg.Brokers,
+		Topic:        kafkaCfg.EntitlementTopic,
+		ClientID:     kafkaCfg.ClientID,
+		InstanceID:   cfg.EffectiveInstanceID(),
+		WatermarkTTL: wmTTL,
+		RedisTimeout: redisCfg.PGFallbackTimeout,
+	}, log)
+	if err != nil {
+		return err
 	}
+	subCtx, subCancel := context.WithCancel(context.Background())
+	subDone := make(chan struct{})
+	go func() {
+		defer close(subDone)
+		sub.Run(subCtx)
+	}()
+	var stopOnce sync.Once
+	defer func() {
+		stopOnce.Do(func() {
+			subCancel()
+			<-subDone
+			sub.Close()
+		})
+	}()
+	log.Info("entitlement subscriber started",
+		"group", sub.Group(),
+		"topic", kafkaCfg.EntitlementTopic,
+	)
 
 	server.RegisterRoutesWithOptions(router, cfg, db, knowledge, accounting, log, server.Options{
 		Redis:            rdb,
@@ -128,13 +133,7 @@ func run(log *slog.Logger) error {
 		APIKeyCache:      keyCache,
 		EntitlementCache: entCache,
 	})
-	stopSweep := func() {}
-	if cfg.Settlement.EffectiveMode() == config.SettlementAsync {
-		log.Info("in-process request sweeper disabled in async settlement mode; delegated to worker")
-	} else {
-		stopSweep = startSweeper(accounting, cfg, log)
-		defer stopSweep()
-	}
+
 	srv := &http.Server{
 		Addr:              cfg.Listen,
 		BaseContext:       lifecycle.BaseContext,
@@ -150,34 +149,17 @@ func run(log *slog.Logger) error {
 	case err := <-done:
 		return err
 	case <-ctx.Done():
-		shutdown(srv, lifecycle, cfg.Lifecycle.ReadinessWait, cfg.Lifecycle.DrainTimeout, stopSweep)
+		shutdown(srv, lifecycle, cfg.Lifecycle.ReadinessWait, cfg.Lifecycle.DrainTimeout)
 		return nil
 	}
 }
 
-func startSweeper(accounting *ledger.Ledger, cfg config.Config, log *slog.Logger) func() {
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		accounting.RunWithCutoffs(
-			ctx,
-			cfg.Lifecycle.SweepInterval,
-			cfg.Lifecycle.AdmittingTimeout,
-			cfg.Lifecycle.MaxRequestDuration+cfg.Lifecycle.SweepGrace,
-			log,
-		)
-	}()
-	return func() { cancel(); <-done }
-}
-
-func shutdown(srv *http.Server, lifecycle *server.Lifecycle, readinessWait, drainTimeout time.Duration, stopSweep func()) {
+func shutdown(srv *http.Server, lifecycle *server.Lifecycle, readinessWait, drainTimeout time.Duration) {
 	// DESIGN §3.1 step 1: withdraw readiness, stop advertising keep-alive so reverse
 	// proxies drain pooled connections cleanly before listener close, and wait for
 	// routing to converge.
 	lifecycle.StartDrain()
 	srv.SetKeepAlivesEnabled(false)
-	stopSweep()
 	time.Sleep(readinessWait)
 	// Step 2: stop accepting connections and drain in-flight responses.
 	ctx, cancel := context.WithTimeout(context.Background(), drainTimeout)
@@ -205,7 +187,7 @@ func main() {
 		return
 	}
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	if err := run(log); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	if err := run("config.yaml", log); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Error("startup or shutdown failed", "error", err)
 		os.Exit(1)
 	}

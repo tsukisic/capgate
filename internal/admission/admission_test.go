@@ -397,9 +397,9 @@ func TestConcurrentColdLoadSnapshotAndNonOverwrite(t *testing.T) {
 	}, p, "c", "t"); err != nil {
 		t.Fatal(err)
 	}
-	accounting.SetSettlementHook(func(tx *gorm.DB, ev ledger.SettlementEvent) (ledger.SettlementResult, error) {
-		res, err := wallet.ChargeTx(tx, ev.ConsumerID, ev.RequestID, ev.Cost)
-		return ledger.SettlementResult{Balance: res.Balance, Version: res.Version, Applied: res.Applied}, err
+	accounting.SetSettlementHook(func(tx *gorm.DB, ev ledger.SettlementEvent) error {
+		_, err := wallet.ChargeTx(tx, ev.ConsumerID, ev.RequestID, ev.Cost)
+		return err
 	})
 	if err := accounting.Finish(call.Call{ID: "req-settled", StartedAt: now}, call.Outcome{
 		Status:   call.StatusSucceeded,
@@ -536,53 +536,29 @@ func TestPlanCompletionTruthTable(t *testing.T) {
 		want   admission.CompletionPlan
 	}{
 		{
-			name: "sync_reserved_and_balance_applied",
+			name: "positive_cost_finalize_only",
 			params: admission.CompleteParams{
 				RequestID: "r1", ReservedAmount: 500, ActualCost: 200,
-				NewBalance: 800, NewVersion: 2, BalanceApplied: true,
-			},
-			want: admission.CompletionPlan{
-				RunFinalize: true, HadReserve: true, RunSettle: true,
-				SettleRIDs: []string{"r1"}, Balance: 800, Version: 2,
-			},
-		},
-		{
-			name: "async_positive_cost_finalize_only",
-			params: admission.CompleteParams{
-				RequestID: "r2", ReservedAmount: 500, ActualCost: 200,
-				AsyncSettlement: true,
 			},
 			want: admission.CompletionPlan{
 				RunFinalize: true, HadReserve: true, RunSettle: false,
 			},
 		},
 		{
-			name: "async_zero_cost_clears_reservation",
+			name: "zero_cost_clears_reservation",
 			params: admission.CompleteParams{
-				RequestID: "r3", ReservedAmount: 500, ActualCost: 0,
-				AsyncSettlement: true,
+				RequestID: "r2", ReservedAmount: 500, ActualCost: 0,
 			},
 			want: admission.CompletionPlan{
 				RunFinalize: true, HadReserve: true, RunSettle: true,
-				SettleRIDs: []string{"r3"},
-			},
-		},
-		{
-			name: "no_reserve_balance_applied_refreshes_wallet_only",
-			params: admission.CompleteParams{
-				RequestID: "r4", ReservedAmount: 0, ActualTokens: -1,
-				NewBalance: 900, NewVersion: 3, BalanceApplied: true,
-			},
-			want: admission.CompletionPlan{
-				RunFinalize: false, HadReserve: false, RunSettle: true,
-				Balance: 900, Version: 3,
+				SettleRIDs: []string{"r2"},
 			},
 		},
 		{
 			name: "no_reserve_with_tpm_and_known_tokens",
 			params: admission.CompleteParams{
-				RequestID: "r5", ReservedAmount: 0, TPM: 1000, ActualTokens: 50,
-				AsyncSettlement: true, ActualCost: 10,
+				RequestID: "r3", ReservedAmount: 0, TPM: 1000, ActualTokens: 50,
+				ActualCost: 10,
 			},
 			want: admission.CompletionPlan{
 				RunFinalize: true, HadReserve: false, RunSettle: false,
@@ -591,7 +567,7 @@ func TestPlanCompletionTruthTable(t *testing.T) {
 		{
 			name: "no_reserve_unknown_tokens_noop",
 			params: admission.CompleteParams{
-				RequestID: "r6", ReservedAmount: 0, TPM: 1000, ActualTokens: -1,
+				RequestID: "r4", ReservedAmount: 0, TPM: 1000, ActualTokens: -1,
 			},
 			want: admission.CompletionPlan{},
 		},
@@ -601,8 +577,6 @@ func TestPlanCompletionTruthTable(t *testing.T) {
 			if got.RunFinalize != tc.want.RunFinalize ||
 				got.HadReserve != tc.want.HadReserve ||
 				got.RunSettle != tc.want.RunSettle ||
-				got.Balance != tc.want.Balance ||
-				got.Version != tc.want.Version ||
 				len(got.SettleRIDs) != len(tc.want.SettleRIDs) ||
 				(len(got.SettleRIDs) == 1 && got.SettleRIDs[0] != tc.want.SettleRIDs[0]) {
 				t.Fatalf("PlanCompletion(%+v) = %+v, want %+v", tc.params, got, tc.want)
@@ -637,19 +611,16 @@ func TestCompleteAttemptsSettleAfterFinalizeFailure(t *testing.T) {
 		ConsumerID:      cid,
 		RequestID:       rid,
 		ReservedAmount:  500,
-		ActualCost:      200,
+		ActualCost:      0,
 		TPM:             1000,
 		EstimatedTokens: 100,
 		ActualTokens:    50,
-		NewBalance:      800,
-		NewVersion:      2,
-		BalanceApplied:  true,
 	})
 	if err == nil {
 		t.Fatal("expected Finalize error to be returned via errors.Join")
 	}
 
-	// Verify Settle still ran after Finalize failed: p:<rid> removed, pending=0, balance/version updated.
+	// Verify Settle still ran after Finalize failed: p:<rid> removed, pending=0, balance/version untouched.
 	fields, hErr := rdb.HGetAll(ctx, admission.WalletKey(cid)).Result()
 	if hErr != nil {
 		t.Fatal(hErr)
@@ -657,7 +628,7 @@ func TestCompleteAttemptsSettleAfterFinalizeFailure(t *testing.T) {
 	if _, exists := fields["p:"+rid]; exists {
 		t.Fatalf("expected settle.lua to remove reserved entry p:%s after finalize error, fields=%+v", rid, fields)
 	}
-	if fields["pending"] != "0" || fields["balance"] != "800" || fields["version"] != "2" {
-		t.Fatalf("expected wallet settled to pending=0 balance=800 version=2, got %+v", fields)
+	if fields["pending"] != "0" || fields["balance"] != "1000" || fields["version"] != "1" {
+		t.Fatalf("expected wallet settled to pending=0 balance=1000 version=1, got %+v", fields)
 	}
 }

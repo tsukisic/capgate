@@ -24,8 +24,9 @@ const (
 	sweepAdvisoryLockKey = int64(0x67775f7377656570) // "gw_sweep"
 )
 
-// SettlementEvent carries the finalized usage and charge written inside the
-// winning Finish or Sweep PostgreSQL transaction.
+// SettlementEvent carries the finalized usage, charge, or reservation-release
+// intent written inside the winning Finish, RejectAdmittingWithRelease, or Sweep
+// PostgreSQL transaction.
 type SettlementEvent struct {
 	RequestID       string
 	ConsumerID      string
@@ -39,30 +40,20 @@ type SettlementEvent struct {
 	UsageStatus     string
 	Cost            int64
 	FinishedAt      time.Time
+	ReleaseOnly     bool
 }
 
-// SettlementResult captures the wallet state produced by a synchronous
-// transactional settlement so post-commit hooks can refresh Redis monotonically.
-type SettlementResult struct {
-	Balance int64
-	Version int64
-	Applied bool
-}
-
-// SettlementHook executes inside the winning terminal transaction (synchronous
-// wallet debit in sync mode, transactional outbox insert in async mode) and
-// returns the committed wallet snapshot when a charge was applied. Returning an
-// error rolls back the terminal state transition and attempts.
-type SettlementHook func(tx *gorm.DB, event SettlementEvent) (SettlementResult, error)
+// SettlementHook executes inside the winning terminal transaction (transactional
+// outbox insert). Returning an error rolls back the terminal state transition and attempts.
+type SettlementHook func(tx *gorm.DB, event SettlementEvent) error
 
 // PostSweepHook executes after a Sweep PostgreSQL transaction commits.
-type PostSweepHook func(ctx context.Context, event SettlementEvent, res SettlementResult)
+type PostSweepHook func(ctx context.Context, event SettlementEvent)
 
 type FinishResult struct {
 	Won        bool
 	ConsumerID string
 	Cost       *int64
-	Settlement SettlementResult
 }
 
 type SweepResult struct {
@@ -185,23 +176,64 @@ func (l *Ledger) start(ctx context.Context, c call.Call, p identity.Principal, c
 }
 
 // RejectAdmitting conditionally transitions an admitting request to rejected
-// with zero charge. It returns won=true only when this call claimed the terminal state.
+// with zero charge without emitting an outbox release event (used when Redis
+// admission deterministically rejected and wrote no reservation).
+// It returns won=true only when this call claimed the terminal state.
 func (l *Ledger) RejectAdmitting(ctx context.Context, id, reason string) (bool, error) {
+	return l.rejectAdmitting(ctx, id, reason, false)
+}
+
+// RejectAdmittingWithRelease conditionally transitions an admitting request to
+// rejected with zero charge and, when reserved_amount > 0, writes a release-only
+// settlement event in the same PG transaction so Redis p:<rid> is guaranteed to
+// be cleaned up even if Redis admission timed out or PromoteToRunning failed.
+func (l *Ledger) RejectAdmittingWithRelease(ctx context.Context, id, reason string) (bool, error) {
+	return l.rejectAdmitting(ctx, id, reason, true)
+}
+
+func (l *Ledger) rejectAdmitting(ctx context.Context, id, reason string, emitRelease bool) (bool, error) {
 	var rejectReason *string
 	if reason != "" {
 		rejectReason = &reason
 	}
-	var claimedID string
-	err := l.db.WithContext(ctx).Raw(rejectAdmittingSQL,
-		call.RequestRejected, rejectReason, id, call.RequestAdmitting,
-	).Row().Scan(&claimedID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
+	hook, _ := l.settlementHooks()
+	won := false
+	err := l.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var consumerID, capability, kind string
+		var reservedAmount int64
+		var finishedAt time.Time
+		err := tx.Raw(rejectAdmittingSQL,
+			call.RequestRejected, rejectReason, id, call.RequestAdmitting,
+		).Row().Scan(&consumerID, &reservedAmount, &capability, &kind, &finishedAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if emitRelease && reservedAmount > 0 && hook != nil {
+			ev := SettlementEvent{
+				RequestID:   id,
+				ConsumerID:  consumerID,
+				Capability:  capability,
+				Kind:        kind,
+				Status:      call.RequestRejected,
+				UsageStatus: "unknown",
+				Cost:        0,
+				FinishedAt:  finishedAt.UTC(),
+				ReleaseOnly: true,
+			}
+			if err := hook(tx, ev); err != nil {
+				return err
+			}
+		}
+		won = true
+		return nil
+	})
 	if err != nil {
 		return false, err
 	}
-	return true, nil
+	return won, nil
 }
 
 // PromoteToRunning conditionally promotes an admitting request to running.
@@ -309,8 +341,9 @@ func (l *Ledger) finish(c call.Call, out call.Outcome, status call.RequestStatus
 		if cost != nil && *cost > 0 {
 			costVal = *cost
 		}
-		var settled SettlementResult
-		if costVal > 0 || status == call.RequestOK || out.Usage != nil {
+		hasUsage := costVal > 0 || status == call.RequestOK || out.Usage != nil
+		releaseOnly := !hasUsage && reservedAmount > 0
+		if (hasUsage || releaseOnly) && hook != nil {
 			ev := SettlementEvent{
 				RequestID:   c.ID,
 				ConsumerID:  consumerID,
@@ -320,6 +353,7 @@ func (l *Ledger) finish(c call.Call, out call.Outcome, status call.RequestStatus
 				UsageStatus: usageStatus,
 				Cost:        costVal,
 				FinishedAt:  out.EndedAt.UTC(),
+				ReleaseOnly: releaseOnly,
 			}
 			if inputTokens != nil {
 				ev.InputTokens = *inputTokens
@@ -333,11 +367,8 @@ func (l *Ledger) finish(c call.Call, out call.Outcome, status call.RequestStatus
 			if outputTokens != nil {
 				ev.OutputTokens = *outputTokens
 			}
-			if hook != nil {
-				settled, err = hook(tx, ev)
-				if err != nil {
-					return err
-				}
+			if err := hook(tx, ev); err != nil {
+				return err
 			}
 		}
 
@@ -345,7 +376,6 @@ func (l *Ledger) finish(c call.Call, out call.Outcome, status call.RequestStatus
 			Won:        true,
 			ConsumerID: consumerID,
 			Cost:       cost,
-			Settlement: settled,
 		}
 		return nil
 	})
@@ -413,7 +443,7 @@ func (l *Ledger) SweepWithCutoffs(ctx context.Context, admittingCutoff, runningC
 }
 
 func (l *Ledger) sweepAdmitting(ctx context.Context, cutoff time.Time) (int, error) {
-	_, postSweep := l.settlementHooks()
+	hook, postSweep := l.settlementHooks()
 	total := 0
 	for {
 		var ids []string
@@ -426,28 +456,64 @@ func (l *Ledger) sweepAdmitting(ctx context.Context, cutoff time.Time) (int, err
 		var batchErrs []error
 		progressed := false
 		for _, id := range ids {
-			var consumerID string
-			var reservedAmount int64
-			err := l.db.WithContext(ctx).Raw(sweepAdmittingOneSQL,
-				call.RequestAbandoned, id, call.RequestAdmitting,
-			).Row().Scan(&consumerID, &reservedAmount)
-			if errors.Is(err, sql.ErrNoRows) {
-				continue
-			}
+			won, err := l.sweepAdmittingOne(ctx, id, hook, postSweep)
 			if err != nil {
 				batchErrs = append(batchErrs, err)
 				continue
 			}
-			if postSweep != nil && reservedAmount > 0 {
-				postSweep(ctx, SettlementEvent{RequestID: id, ConsumerID: consumerID, Cost: 0}, SettlementResult{})
+			if won {
+				total++
+				progressed = true
 			}
-			total++
-			progressed = true
 		}
 		if len(batchErrs) > 0 || len(ids) < sweepBatchSize || !progressed {
 			return total, errors.Join(batchErrs...)
 		}
 	}
+}
+
+func (l *Ledger) sweepAdmittingOne(ctx context.Context, id string, hook SettlementHook, postSweep PostSweepHook) (bool, error) {
+	won := false
+	var reservedAmount int64
+	var ev SettlementEvent
+	err := l.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var consumerID, capability, kind string
+		var finishedAt time.Time
+		err := tx.Raw(sweepAdmittingOneSQL,
+			call.RequestAbandoned, id, call.RequestAdmitting,
+		).Row().Scan(&consumerID, &reservedAmount, &capability, &kind, &finishedAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		ev = SettlementEvent{
+			RequestID:   id,
+			ConsumerID:  consumerID,
+			Capability:  capability,
+			Kind:        kind,
+			Status:      call.RequestAbandoned,
+			UsageStatus: "unknown",
+			Cost:        0,
+			FinishedAt:  finishedAt.UTC(),
+			ReleaseOnly: true,
+		}
+		if reservedAmount > 0 && hook != nil {
+			if err := hook(tx, ev); err != nil {
+				return err
+			}
+		}
+		won = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	if won && postSweep != nil && reservedAmount > 0 {
+		postSweep(ctx, ev)
+	}
+	return won, nil
 }
 
 func (l *Ledger) sweepRunning(ctx context.Context, cutoff time.Time) (int, error) {
@@ -483,7 +549,6 @@ func (l *Ledger) sweepRunning(ctx context.Context, cutoff time.Time) (int, error
 func (l *Ledger) sweepRunningOne(ctx context.Context, id string, hook SettlementHook, postSweep PostSweepHook) (bool, error) {
 	won := false
 	var ev SettlementEvent
-	var settled SettlementResult
 	err := l.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var consumerID, capability, kind string
 		var reservedAmount int64
@@ -510,8 +575,7 @@ func (l *Ledger) sweepRunningOne(ctx context.Context, id string, hook Settlement
 			FinishedAt:  finishedAt.UTC(),
 		}
 		if reservedAmount > 0 && hook != nil {
-			settled, err = hook(tx, ev)
-			if err != nil {
+			if err := hook(tx, ev); err != nil {
 				return err
 			}
 		}
@@ -521,8 +585,8 @@ func (l *Ledger) sweepRunningOne(ctx context.Context, id string, hook Settlement
 	if err != nil {
 		return false, err
 	}
-	if won && postSweep != nil && (ev.Cost > 0 || settled.Applied) {
-		postSweep(ctx, ev, settled)
+	if won && postSweep != nil && ev.Cost > 0 {
+		postSweep(ctx, ev)
 	}
 	return won, nil
 }

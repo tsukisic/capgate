@@ -36,16 +36,15 @@ const (
 )
 
 type V1 struct {
-	log             *slog.Logger
-	routes          *route.Router
-	forwarder       *proxy.Proxy
-	accounting      *ledger.Ledger
-	observer        *observe.Recorder
-	affinity        *affinity.Store
-	metrics         *metrics.Metrics
-	slots           consumerslots.ConsumerSlots
-	admission       *admission.Admission
-	asyncSettlement bool
+	log        *slog.Logger
+	routes     *route.Router
+	forwarder  *proxy.Proxy
+	accounting *ledger.Ledger
+	observer   *observe.Recorder
+	affinity   *affinity.Store
+	metrics    *metrics.Metrics
+	slots      consumerslots.ConsumerSlots
+	admission  *admission.Admission
 }
 
 func NewV1(log *slog.Logger, routes *route.Router, forwarder *proxy.Proxy, accounting *ledger.Ledger) *V1 {
@@ -62,11 +61,6 @@ func (v *V1) WithConsumerSlots(slots consumerslots.ConsumerSlots) *V1 {
 
 func (v *V1) WithAdmission(admitter *admission.Admission) *V1 {
 	v.admission = admitter
-	return v
-}
-
-func (v *V1) WithAsyncSettlement(enabled bool) *V1 {
-	v.asyncSettlement = enabled
 	return v
 }
 
@@ -240,7 +234,7 @@ func (v *V1) handleAdmittedCall(c *gin.Context, body []byte, request proxy.Reque
 	})
 	if err != nil {
 		v.log.Error("redis admission failed", "request_id", invocation.ID, "error", err)
-		v.rejectAdmittingBestEffort(ctx, invocation.ID, "admission_unavailable")
+		v.rejectAdmittingWithReleaseBestEffort(ctx, invocation.ID, "admission_unavailable")
 		protocol.WriteError(c.Writer, http.StatusServiceUnavailable, "admission_unavailable", "admission service unavailable")
 		return
 	}
@@ -263,6 +257,11 @@ func (v *V1) handleAdmittedCall(c *gin.Context, body []byte, request proxy.Reque
 	if promoteErr != nil || !won {
 		lease.Release()
 		cleanCtx, cleanCancel := pg.DetachedTimeout(ctx, ledger.WriteTimeout)
+		if promoteErr != nil {
+			if _, rejErr := v.accounting.RejectAdmittingWithRelease(cleanCtx, invocation.ID, "promote_failed"); rejErr != nil {
+				v.log.Warn("ledger reject admitting with release after promote failure", "request_id", invocation.ID, "error", rejErr)
+			}
+		}
 		if cancelErr := v.admission.CancelReservation(cleanCtx, principal.ConsumerID, invocation.ID, reserveAmount, tpm, estTokens); cancelErr != nil {
 			v.log.Warn("cancel redis reservation after promote failure", "request_id", invocation.ID, "error", cancelErr)
 		}
@@ -298,12 +297,8 @@ func (v *V1) handleAdmittedCall(c *gin.Context, body []byte, request proxy.Reque
 			TPM:             tpm,
 			EstimatedTokens: estTokens,
 			ActualTokens:    actualTokens,
-			NewBalance:      finishRes.Settlement.Balance,
-			NewVersion:      finishRes.Settlement.Version,
-			BalanceApplied:  finishRes.Settlement.Applied,
-			AsyncSettlement: v.asyncSettlement,
 		}); compErr != nil {
-			v.log.Warn("redis post-finish complete failed", "request_id", invocation.ID, "async", v.asyncSettlement, "error", compErr)
+			v.log.Warn("redis post-finish complete failed", "request_id", invocation.ID, "error", compErr)
 		}
 		completeCancel()
 	}
@@ -430,6 +425,14 @@ func (v *V1) rejectAdmittingBestEffort(ctx context.Context, id, reason string) {
 	defer cancel()
 	if _, err := v.accounting.RejectAdmitting(rejCtx, id, reason); err != nil {
 		v.log.Warn("ledger reject admitting", "request_id", id, "reason", reason, "error", err)
+	}
+}
+
+func (v *V1) rejectAdmittingWithReleaseBestEffort(ctx context.Context, id, reason string) {
+	rejCtx, cancel := pg.DetachedTimeout(ctx, ledger.WriteTimeout)
+	defer cancel()
+	if _, err := v.accounting.RejectAdmittingWithRelease(rejCtx, id, reason); err != nil {
+		v.log.Warn("ledger reject admitting with release", "request_id", id, "reason", reason, "error", err)
 	}
 }
 

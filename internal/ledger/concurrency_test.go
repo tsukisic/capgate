@@ -18,9 +18,12 @@ import (
 )
 
 func attachWalletCharge(l *Ledger) *Ledger {
-	return l.WithSettlementHook(func(tx *gorm.DB, event SettlementEvent) (SettlementResult, error) {
-		res, err := wallet.ChargeTx(tx, event.ConsumerID, event.RequestID, event.Cost)
-		return SettlementResult{Balance: res.Balance, Version: res.Version, Applied: res.Applied}, err
+	return l.WithSettlementHook(func(tx *gorm.DB, event SettlementEvent) error {
+		if event.ReleaseOnly {
+			return nil
+		}
+		_, err := wallet.ChargeTx(tx, event.ConsumerID, event.RequestID, event.Cost)
+		return err
 	})
 }
 
@@ -509,8 +512,8 @@ func TestRejectAdmittingDuplicateFinishAndHookRollback(t *testing.T) {
 
 	t.Run("settlement hook error rolls back request status and attempts", func(t *testing.T) {
 		boom := errors.New("settlement failure")
-		l := New(db).WithSettlementHook(func(_ *gorm.DB, _ SettlementEvent) (SettlementResult, error) {
-			return SettlementResult{}, boom
+		l := New(db).WithSettlementHook(func(_ *gorm.DB, _ SettlementEvent) error {
+			return boom
 		})
 		price := pricing.NewSnapshot(pricing.Rates{Currency: "CNY", PerCall: 100})
 		c := call.Call{ID: "hook-rollback", Protocol: protocol.ProtocolChat, Capability: "chat-default", StartedAt: now}
@@ -537,6 +540,65 @@ func TestRejectAdmittingDuplicateFinishAndHookRollback(t *testing.T) {
 		var attempts int64
 		if err := db.Raw(`SELECT count(*) FROM capgate.attempts WHERE request_id = ?`, c.ID).Scan(&attempts).Error; err != nil || attempts != 0 {
 			t.Fatalf("attempts after rollback = %d, err=%v", attempts, err)
+		}
+	})
+
+	t.Run("zero-cost failure, admitting timeout, and promote abort emit release-only events in same tx", func(t *testing.T) {
+		var recorded []SettlementEvent
+		l := New(db).WithSettlementHook(func(_ *gorm.DB, ev SettlementEvent) error {
+			recorded = append(recorded, ev)
+			return nil
+		})
+
+		// 1. Zero-cost upstream failure with positive reserve emits ReleaseOnly.
+		cFail := call.Call{ID: "rel-fail", Protocol: protocol.ProtocolChat, Capability: "chat-default", ReservedAmount: 500, StartedAt: now}
+		if err := l.Start(ctx, cFail, principal, "test", "trace"); err != nil {
+			t.Fatal(err)
+		}
+		res, err := l.FinishWithResult(cFail, call.Outcome{
+			Status:  call.StatusUpstreamError,
+			EndedAt: now.Add(time.Second),
+		}, pricing.NewSnapshot(pricing.Rates{Currency: "CNY", PerCall: 500}))
+		if err != nil || !res.Won {
+			t.Fatalf("finish failed call: res=%+v err=%v", res, err)
+		}
+
+		// 2. Overdue admitting sweep with positive reserve emits ReleaseOnly.
+		cSweep := call.Call{ID: "rel-sweep-adm", Protocol: protocol.ProtocolChat, Capability: "chat-default", ReservedAmount: 300, StartedAt: now.Add(-time.Hour)}
+		if err := l.StartAdmitting(ctx, cSweep, principal, "test", "trace"); err != nil {
+			t.Fatal(err)
+		}
+		sweepRes, err := l.SweepWithCutoffs(ctx, now.Add(-time.Minute), time.Time{})
+		if err != nil || sweepRes.AdmittingAbandoned != 1 {
+			t.Fatalf("sweep admitting: res=%+v err=%v", sweepRes, err)
+		}
+
+		// 3. RejectAdmittingWithRelease with positive reserve emits ReleaseOnly; RejectAdmitting does not.
+		cAbort := call.Call{ID: "rel-promote-abort", Protocol: protocol.ProtocolChat, Capability: "chat-default", ReservedAmount: 400, StartedAt: now}
+		if err := l.StartAdmitting(ctx, cAbort, principal, "test", "trace"); err != nil {
+			t.Fatal(err)
+		}
+		if won, err := l.RejectAdmittingWithRelease(ctx, cAbort.ID, "promote_failed"); err != nil || !won {
+			t.Fatalf("RejectAdmittingWithRelease: won=%t err=%v", won, err)
+		}
+
+		cPlainRej := call.Call{ID: "rel-plain-reject", Protocol: protocol.ProtocolChat, Capability: "chat-default", ReservedAmount: 400, StartedAt: now}
+		if err := l.StartAdmitting(ctx, cPlainRej, principal, "test", "trace"); err != nil {
+			t.Fatal(err)
+		}
+		if won, err := l.RejectAdmitting(ctx, cPlainRej.ID, "insufficient_balance"); err != nil || !won {
+			t.Fatalf("RejectAdmitting: won=%t err=%v", won, err)
+		}
+
+		if len(recorded) != 3 {
+			t.Fatalf("expected 3 release events, got %d: %+v", len(recorded), recorded)
+		}
+		wantIDs := []string{"rel-fail", "rel-sweep-adm", "rel-promote-abort"}
+		for i, wantID := range wantIDs {
+			ev := recorded[i]
+			if ev.RequestID != wantID || !ev.ReleaseOnly || ev.Cost != 0 || ev.ConsumerID != "me" {
+				t.Fatalf("event[%d] = %+v, want request_id=%s ReleaseOnly=true Cost=0", i, ev, wantID)
+			}
 		}
 	})
 }

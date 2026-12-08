@@ -20,7 +20,6 @@ import (
 	"github.com/tsukisic/capgate/internal/observe"
 	"github.com/tsukisic/capgate/internal/pg"
 	"github.com/tsukisic/capgate/internal/proxy"
-	"github.com/tsukisic/capgate/internal/reconcile"
 	"github.com/tsukisic/capgate/internal/route"
 	"github.com/tsukisic/capgate/internal/settlement"
 	"github.com/tsukisic/capgate/internal/tools/kb"
@@ -101,12 +100,10 @@ func RegisterRoutesWithOptions(router *gin.Engine, cfg config.Config, db *gorm.D
 	}
 
 	management := router.Group("/admin", adminAuth)
-	reconciler := reconcile.New(db, opts.Redis, admitter, reconcile.Config{}, log)
-	RegisterAdmin(management, admin.New(accounting, cfg, log).WithReconciler(reconciler))
+	RegisterAdmin(management, admin.New(accounting, cfg, log).WithDB(db))
 	kbRoutes := router.Group("/api/kb", Authenticate(client))
 	mcpRoutes := router.Group("/mcp", Authenticate(client))
 	v1Routes := router.Group("/v1", Authenticate(modelCaller))
-	asyncSettlement := cfg.Settlement.EffectiveMode() == config.SettlementAsync
 
 	settlement.ConfigureLedger(accounting, admitter, cfg, log)
 	accessHandler := admin.NewAccess(db, log).WithEntitlementTopic(cfg.Kafka.WithDefaults().EntitlementTopic)
@@ -141,7 +138,7 @@ func RegisterRoutesWithOptions(router *gin.Engine, cfg config.Config, db *gorm.D
 		WithAffinity(affinityStore).
 		WithMetrics(opts.Metrics)
 	if admitter != nil {
-		v1.WithAdmission(admitter).WithAsyncSettlement(asyncSettlement)
+		v1.WithAdmission(admitter)
 	}
 	v1.Register(v1Routes)
 }

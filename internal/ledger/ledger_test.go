@@ -329,8 +329,8 @@ func TestSweepWithAdvisoryLockPreservesPartialResultOnError(t *testing.T) {
 	db := pgtest.Open(t)
 	ctx := t.Context()
 	boom := errors.New("settlement hook failed")
-	l := New(db).WithSettlementHook(func(_ *gorm.DB, _ SettlementEvent) (SettlementResult, error) {
-		return SettlementResult{}, boom
+	l := New(db).WithSettlementHook(func(_ *gorm.DB, _ SettlementEvent) error {
+		return boom
 	})
 
 	old := time.Now().Add(-time.Hour)

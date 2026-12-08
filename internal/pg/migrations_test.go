@@ -270,3 +270,50 @@ func TestUpgradeRenameSchemaCapgate(t *testing.T) {
 		t.Fatalf("renamed schema sequence val=%d, err=%v", seqVal, err)
 	}
 }
+
+func TestUpgradeDropDLQMessages(t *testing.T) {
+	t.Run("upgrade 00008 to 00009 drops dlq_messages and preserves accounting tables", func(t *testing.T) {
+		db, migration := pgtest.Start(t)
+		ctx := t.Context()
+		if _, err := migration.UpTo(ctx, 8); err != nil {
+			t.Fatalf("migrate to v8: %v", err)
+		}
+		if err := db.Exec(`
+			INSERT INTO capgate.dlq_messages (dlq_topic, source_topic, source_partition, source_offset, consumer_group, message_key, payload, reason)
+			VALUES ('usage.v1.dlq', 'usage.v1', 0, 1, 'capgate-settler', 'me', '{"bad":true}', 'legacy')
+		`).Error; err != nil {
+			t.Fatalf("seed dlq row at v8: %v", err)
+		}
+		if err := db.Exec(`INSERT INTO capgate.outbox (topic, key, payload) VALUES ('usage.v1', 'me', '{"event_id":"e-v8"}'::jsonb)`).Error; err != nil {
+			t.Fatalf("seed outbox row at v8: %v", err)
+		}
+
+		applied, err := migration.UpTo(ctx, 9)
+		if err != nil || len(applied) != 1 {
+			t.Fatalf("migrate drop dlq_messages: %v, %v", applied, err)
+		}
+
+		var dlqRegClass *string
+		if err := db.Raw(`SELECT to_regclass('capgate.dlq_messages')`).Row().Scan(&dlqRegClass); err != nil || dlqRegClass != nil {
+			t.Fatalf("expected capgate.dlq_messages dropped, got %v err=%v", dlqRegClass, err)
+		}
+		var outboxCount int64
+		if err := db.Raw(`SELECT count(*) FROM capgate.outbox`).Row().Scan(&outboxCount); err != nil || outboxCount != 1 {
+			t.Fatalf("expected outbox preserved after v9, count=%d err=%v", outboxCount, err)
+		}
+	})
+
+	t.Run("fresh install has no dlq_messages table", func(t *testing.T) {
+		db := pgtest.Open(t)
+		var dlqRegClass *string
+		if err := db.Raw(`SELECT to_regclass('capgate.dlq_messages')`).Row().Scan(&dlqRegClass); err != nil || dlqRegClass != nil {
+			t.Fatalf("expected fresh install without capgate.dlq_messages, got %v err=%v", dlqRegClass, err)
+		}
+		for _, table := range []string{"capgate.wallets", "capgate.wallet_entries", "capgate.outbox", "capgate.usage_daily", "capgate.processed_events"} {
+			var reg *string
+			if err := db.Raw(`SELECT to_regclass(?)`, table).Row().Scan(&reg); err != nil || reg == nil {
+				t.Fatalf("expected %s to exist on fresh install, got %v err=%v", table, reg, err)
+			}
+		}
+	})
+}

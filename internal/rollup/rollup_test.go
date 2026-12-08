@@ -1,15 +1,45 @@
 package rollup_test
 
 import (
+	"bytes"
+	"encoding/json"
+	"log/slog"
 	"testing"
 	"time"
 
 	"github.com/tsukisic/capgate/internal/outbox"
 	"github.com/tsukisic/capgate/internal/pg/pgtest"
 	"github.com/tsukisic/capgate/internal/rollup"
+	"github.com/twmb/franz-go/pkg/kgo"
 )
 
-func TestRollupApplyBatchDeduplicationAndQuery(t *testing.T) {
+func TestRollupProcessPartitionSkipsReleaseEventsWithoutWarning(t *testing.T) {
+	var logs bytes.Buffer
+	proc := rollup.NewProcessor(nil, rollup.Config{}, slog.New(slog.NewJSONHandler(&logs, nil)))
+
+	rawRel, err := json.Marshal(outbox.UsageEvent{
+		EventID:    "ev-rel",
+		EventType:  outbox.UsageEventTypeRelease,
+		RequestID:  "req-rel",
+		ConsumerID: "alice",
+		Capability: "chat-default",
+		Cost:       0,
+		FinishedAt: time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := &kgo.Record{Topic: "usage.v1", Partition: 0, Offset: 5, Key: []byte("alice"), Value: rawRel}
+	prefix, pending, err := proc.ProcessPartition(t.Context(), []*kgo.Record{rec})
+	if err != nil || prefix != rec || len(pending) != 0 {
+		t.Fatalf("ProcessPartition release: prefix=%v pending=%d err=%v", prefix, len(pending), err)
+	}
+	if logs.Len() != 0 {
+		t.Fatalf("release event should be skipped silently without warning logs, got: %s", logs.String())
+	}
+}
+
+func TestRollupApplyBatchDeduplicationReleaseSkipAndQuery(t *testing.T) {
 	db := pgtest.Open(t)
 	ctx := t.Context()
 
@@ -18,14 +48,23 @@ func TestRollupApplyBatchDeduplicationAndQuery(t *testing.T) {
 
 	batch := []outbox.UsageEvent{
 		{EventID: "ev-1", RequestID: "req-1", ConsumerID: "alice", Capability: "chat-default", InputTokens: 100, OutputTokens: 50, Cost: 300, FinishedAt: day1},
-		{EventID: "ev-1", RequestID: "req-1", ConsumerID: "alice", Capability: "chat-default", InputTokens: 100, OutputTokens: 50, Cost: 300, FinishedAt: day1}, // intra-batch dup
-		{EventID: "ev-2", RequestID: "req-2", ConsumerID: "alice", Capability: "chat-default", InputTokens: 40, OutputTokens: 10, Cost: 0, FinishedAt: day1},    // zero-cost call
+		{EventID: "ev-1", RequestID: "req-1", ConsumerID: "alice", Capability: "chat-default", InputTokens: 100, OutputTokens: 50, Cost: 300, FinishedAt: day1},                                     // intra-batch dup
+		{EventID: "ev-2", EventType: outbox.UsageEventTypeUsage, RequestID: "req-2", ConsumerID: "alice", Capability: "chat-default", InputTokens: 40, OutputTokens: 10, Cost: 0, FinishedAt: day1}, // zero-cost call
+		{EventID: "ev-rel-1", EventType: outbox.UsageEventTypeRelease, RequestID: "req-rel-1", ConsumerID: "alice", Capability: "chat-default", Cost: 0, FinishedAt: day1},                          // pure release intent -> must be skipped!
 		{EventID: "ev-3", RequestID: "req-3", ConsumerID: "alice", Capability: "embed-default", InputTokens: 20, OutputTokens: 0, Cost: 10, FinishedAt: day2},
 	}
 
 	applied, err := rollup.ApplyBatch(ctx, db, "capgate-rollup", batch)
 	if err != nil || applied != 3 {
-		t.Fatalf("first ApplyBatch: applied=%d (want 3) err=%v", applied, err)
+		t.Fatalf("first ApplyBatch: applied=%d (want 3, excluding release) err=%v", applied, err)
+	}
+
+	// Batch containing ONLY release events must apply 0 rows and touch nothing.
+	appliedRel, err := rollup.ApplyBatch(ctx, db, "capgate-rollup", []outbox.UsageEvent{
+		{EventID: "ev-rel-2", EventType: outbox.UsageEventTypeRelease, RequestID: "req-rel-2", ConsumerID: "alice", Capability: "chat-default", Cost: 0, FinishedAt: day1},
+	})
+	if err != nil || appliedRel != 0 {
+		t.Fatalf("release-only ApplyBatch: applied=%d (want 0) err=%v", appliedRel, err)
 	}
 
 	// Replaying the same batch must deduplicate via capgate.processed_events and apply 0 new rows.

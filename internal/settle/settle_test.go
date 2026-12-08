@@ -1,10 +1,14 @@
 package settle_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,6 +20,7 @@ import (
 	"github.com/tsukisic/capgate/internal/outbox"
 	"github.com/tsukisic/capgate/internal/outbox/kafkatest"
 	"github.com/tsukisic/capgate/internal/pg/pgtest"
+	"github.com/tsukisic/capgate/internal/pricing"
 	"github.com/tsukisic/capgate/internal/settle"
 	"github.com/tsukisic/capgate/internal/wallet"
 	"github.com/twmb/franz-go/pkg/kadm"
@@ -44,7 +49,73 @@ func seedConsumerWithWallet(t *testing.T, db *gorm.DB, projectID, planID, consum
 	}
 }
 
-func TestBatchCTEHotWalletAndMissingWalletRollback(t *testing.T) {
+func scrapeMetrics(t *testing.T, m *metrics.Metrics) string {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	m.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/metrics status=%d", rec.Code)
+	}
+	return rec.Body.String()
+}
+
+func TestProcessPartitionPoisonLoggingAndMetrics(t *testing.T) {
+	var logs bytes.Buffer
+	log := slog.New(slog.NewJSONHandler(&logs, nil))
+	m := metrics.New()
+	proc := settle.NewProcessor(nil, nil, settle.Config{Metrics: m}, log)
+
+	records := []*kgo.Record{
+		{Topic: "usage.v1", Partition: 0, Offset: 0, Key: []byte("k0"), Value: []byte("{malformed")},
+		{Topic: "usage.v1", Partition: 0, Offset: 1, Key: []byte("k1"), Value: []byte(`{"event_id":"e-type","request_id":"r-type","consumer_id":"c1","cost":"not-a-num"}`)},
+		{Topic: "usage.v1", Partition: 0, Offset: 2, Key: []byte("k2"), Value: []byte(`{"event_id":"e-miss-req","consumer_id":"c1","cost":10}`)},
+		{Topic: "usage.v1", Partition: 0, Offset: 3, Key: []byte("k3"), Value: []byte(`{"event_id":"e-neg","request_id":"r-neg","consumer_id":"c1","cost":-5}`)},
+		{Topic: "usage.v1", Partition: 0, Offset: 4, Key: []byte("k4"), Value: []byte(`{"event_id":"e-rel-cost","event_type":"release","request_id":"r-rel-cost","consumer_id":"c1","cost":5}`)},
+		{Topic: "usage.v1", Partition: 0, Offset: 5, Key: []byte("k5"), Value: []byte(`{"event_id":"e-big","request_id":"r-big","consumer_id":"c1","cost":` + "9007199254740992" + `}`)},
+		// Valid release event (cost=0) must NOT be treated as poison.
+		makeUsageRecord("usage.v1", 0, 6, outbox.UsageEvent{
+			EventID: "e-rel-ok", EventType: outbox.UsageEventTypeRelease, RequestID: "r-rel-ok", ConsumerID: "c1", Cost: 0,
+		}),
+	}
+	_ = pricing.MaxSafeAmount
+
+	prefix, pending, err := proc.ProcessPartition(t.Context(), records)
+	if err != nil || prefix != records[len(records)-1] || len(pending) != 0 {
+		t.Fatalf("ProcessPartition poison+release: prefix=%v pending=%d err=%v", prefix, len(pending), err)
+	}
+
+	body := scrapeMetrics(t, m)
+	for _, want := range []string{
+		`capgate_settle_poison_messages_total{reason="invalid_json"} 2`,
+		`capgate_settle_poison_messages_total{reason="missing_required_field"} 1`,
+		`capgate_settle_poison_messages_total{reason="invalid_cost"} 3`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("metrics missing %q:\n%s", want, body)
+		}
+	}
+
+	// Verify structured ERROR logs include parseable event_id/request_id.
+	logText := logs.String()
+	for _, wantSub := range []string{
+		`"level":"ERROR"`,
+		`"event_id":"e-type"`,
+		`"request_id":"r-type"`,
+		`"event_id":"e-miss-req"`,
+		`"event_id":"e-neg"`,
+		`"request_id":"r-neg"`,
+		`"event_id":"e-rel-cost"`,
+	} {
+		if !strings.Contains(logText, wantSub) {
+			t.Fatalf("poison logs missing %q:\n%s", wantSub, logText)
+		}
+	}
+	if strings.Contains(logText, `"e-rel-ok"`) {
+		t.Fatalf("valid release event should not be logged as poison:\n%s", logText)
+	}
+}
+
+func TestBatchCTEHotWalletAndMissingWalletBlocksWithoutSkipping(t *testing.T) {
 	db := pgtest.Open(t)
 	ctx := t.Context()
 
@@ -90,7 +161,6 @@ func TestBatchCTEHotWalletAndMissingWalletRollback(t *testing.T) {
 	if !errors.Is(err, settle.ErrWalletMismatch) {
 		t.Fatalf("expected ErrWalletMismatch on missing wallet, got %v", err)
 	}
-	// Verify complete rollback: r3 must not have been inserted and alice balance unchanged.
 	var r3Count int64
 	if err := db.Raw(`SELECT count(*) FROM capgate.wallet_entries WHERE request_id = 'r3'`).Scan(&r3Count).Error; err != nil || r3Count != 0 {
 		t.Fatalf("rollback failed: r3 entries=%d, err=%v", r3Count, err)
@@ -100,37 +170,52 @@ func TestBatchCTEHotWalletAndMissingWalletRollback(t *testing.T) {
 		t.Fatalf("alice balance changed after rollback: %+v, err=%v", snap, err)
 	}
 
-	// 3. Settler.ProcessPartition isolates the missing-wallet message into DLQ and completes valid messages.
-	var dlqSent []*kgo.Record
-	fakeDLQ := stubProducer(func(_ context.Context, rs ...*kgo.Record) kgo.ProduceResults {
-		dlqSent = append(dlqSent, rs...)
-		out := make(kgo.ProduceResults, len(rs))
-		for i, r := range rs {
-			out[i] = kgo.ProduceResult{Record: r}
-		}
-		return out
-	})
-	proc := settle.NewProcessor(db, nil, fakeDLQ, settle.Config{
-		Kafka: config.KafkaConfig{UsageTopic: "usage.v1", UsageDLQTopic: "usage.v1.dlq"},
-		Group: "capgate-settler-unit",
-	}, slog.New(slog.DiscardHandler))
+	// 3. RED LINE: Settler.ProcessPartition MUST NOT skip missing_wallet as poison!
+	//    It must return ErrWalletMismatch, commit NO offset prefix, retain pending records,
+	//    log ERROR, keep poison metric at 0, and succeed in-place once the wallet is restored.
+	var logs bytes.Buffer
+	m := metrics.New()
+	proc := settle.NewProcessor(db, nil, settle.Config{
+		Kafka:   config.KafkaConfig{UsageTopic: "usage.v1"},
+		Group:   "capgate-settler-unit",
+		Metrics: m,
+	}, slog.New(slog.NewJSONHandler(&logs, nil)))
 
 	recValid := makeUsageRecord("usage.v1", 0, 10, outbox.UsageEvent{EventID: "e3", RequestID: "r3", ConsumerID: "alice", Capability: "chat", Cost: 100, FinishedAt: now})
 	recOrphan := makeUsageRecord("usage.v1", 0, 11, outbox.UsageEvent{EventID: "e4", RequestID: "r4", ConsumerID: "orphan", Capability: "chat", Cost: 200, FinishedAt: now})
 	prefix, pending, err := proc.ProcessPartition(ctx, []*kgo.Record{recValid, recOrphan})
-	if err != nil || prefix != recOrphan || len(pending) != 0 {
-		t.Fatalf("ProcessPartition fallback: prefix=%v pending=%d err=%v", prefix, len(pending), err)
+	if !errors.Is(err, settle.ErrWalletMismatch) || prefix != nil || len(pending) != 2 {
+		t.Fatalf("missing_wallet must block without advancing prefix: prefix=%v pending=%d err=%v", prefix, len(pending), err)
 	}
-	if len(dlqSent) != 1 {
-		t.Fatalf("expected 1 DLQ message, got %d", len(dlqSent))
+	if strings.Contains(scrapeMetrics(t, m), "capgate_settle_poison_messages_total") {
+		t.Fatalf("missing_wallet must NOT increment poison counter:\n%s", scrapeMetrics(t, m))
+	}
+	if !strings.Contains(logs.String(), `"level":"ERROR"`) {
+		t.Fatalf("expected ERROR alarm log on missing_wallet, got: %s", logs.String())
+	}
+
+	// Restore orphan's wallet row and retry pending records in-place -> both settle cleanly!
+	if err := db.Exec(`INSERT INTO capgate.wallets (consumer_id, balance) VALUES ('orphan', 0)`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wallet.TopUp(ctx, db, "orphan", "seed-orphan", 500); err != nil {
+		t.Fatal(err)
+	}
+	prefix, pending, err = proc.ProcessPartition(ctx, pending)
+	if err != nil || prefix != recOrphan || len(pending) != 0 {
+		t.Fatalf("retry after wallet restore failed: prefix=%v pending=%d err=%v", prefix, len(pending), err)
 	}
 	snap, err = wallet.Balance(ctx, db, "alice")
 	if err != nil || snap.Balance != 9150 || snap.Version != 3 {
-		t.Fatalf("alice balance after fallback=%+v, err=%v", snap, err)
+		t.Fatalf("alice balance after recovery=%+v, err=%v", snap, err)
+	}
+	orphanSnap, err := wallet.Balance(ctx, db, "orphan")
+	if err != nil || orphanSnap.Balance != 300 || orphanSnap.Version != 2 {
+		t.Fatalf("orphan balance after recovery=%+v, err=%v", orphanSnap, err)
 	}
 }
 
-func TestUnidirectionalStateMachineAndDuplicateRepair(t *testing.T) {
+func TestUnidirectionalStateMachineReleaseAndDuplicateRepair(t *testing.T) {
 	db := pgtest.Open(t)
 	rdb, _ := redistest.Start(t)
 	ctx := t.Context()
@@ -149,7 +234,7 @@ func TestUnidirectionalStateMachineAndDuplicateRepair(t *testing.T) {
 	lease.Release()
 
 	now := time.Now().UTC()
-	proc := settle.NewProcessor(db, adm, noopProducer{}, settle.Config{}, slog.New(slog.DiscardHandler))
+	proc := settle.NewProcessor(db, adm, settle.Config{}, slog.New(slog.DiscardHandler))
 	recRace := makeUsageRecord("usage.v1", 0, 1, outbox.UsageEvent{
 		EventID: "e-race", RequestID: "req-race", ConsumerID: "alice", Capability: "chat", Cost: 320, FinishedAt: now,
 	})
@@ -157,7 +242,6 @@ func TestUnidirectionalStateMachineAndDuplicateRepair(t *testing.T) {
 		t.Fatalf("settler req-race: %v", err)
 	}
 
-	// Late finalize.lua must return noop and leave p:req-race absent with pending == 0.
 	status, err := adm.Finalize(ctx, "alice", "req-race", 320, 1000, 100, 80, true)
 	if err != nil || status != "noop" {
 		t.Fatalf("late finalize: status=%q (want noop) err=%v", status, err)
@@ -173,7 +257,32 @@ func TestUnidirectionalStateMachineAndDuplicateRepair(t *testing.T) {
 		t.Fatalf("p:req-race resurrected by late finalize: %+v", walMap)
 	}
 
-	// Case 2: Breakpoint #2 (PG commits, Redis repair fails) followed by duplicate delivery where CTE RETURNING is empty.
+	// Case 2: Release-only event clears Redis p:<rid> & pending even when Complete was skipped, without debiting PG wallet.
+	resRel, leaseRel, err := adm.Admit(ctx, admission.Request{
+		RequestID: "req-release-only", ConsumerID: "alice", SlotKey: "alice", SlotLimit: 4,
+		ReserveAmount: 700, EnforceBalance: true,
+	})
+	if err != nil || !resRel.Allowed {
+		t.Fatalf("admit req-release-only: res=%+v err=%v", resRel, err)
+	}
+	leaseRel.Release()
+	// Skip direct Complete/CancelReservation: wal:{alice} still holds p:req-release-only=reserved:700 and pending=700.
+	recRel := makeUsageRecord("usage.v1", 0, 2, outbox.UsageEvent{
+		EventID: "e-rel", EventType: outbox.UsageEventTypeRelease, RequestID: "req-release-only", ConsumerID: "alice", Capability: "chat", Cost: 0, FinishedAt: now,
+	})
+	if prefix, pending, err := proc.ProcessPartition(ctx, []*kgo.Record{recRel}); err != nil || prefix != recRel || len(pending) != 0 {
+		t.Fatalf("settler release event: prefix=%v pending=%d err=%v", prefix, len(pending), err)
+	}
+	walMap, _ = rdb.HGetAll(ctx, admission.WalletKey("alice")).Result()
+	if walMap["balance"] != "4680" || walMap["version"] != "2" || walMap["pending"] != "0" || walMap["p:req-release-only"] != "" {
+		t.Fatalf("release event did not cleanly clear redis pending: %+v", walMap)
+	}
+	snap, err := wallet.Balance(ctx, db, "alice")
+	if err != nil || snap.Balance != 4680 || snap.Version != 2 {
+		t.Fatalf("release event mutated PG wallet: %+v err=%v", snap, err)
+	}
+
+	// Case 3: Breakpoint #2 (PG commits, Redis repair fails) followed by duplicate delivery where CTE RETURNING is empty.
 	res, lease, err = adm.Admit(ctx, admission.Request{
 		RequestID: "req-bp2", ConsumerID: "alice", SlotKey: "alice", SlotLimit: 4,
 		ReserveAmount: 600, EnforceBalance: true,
@@ -190,7 +299,7 @@ func TestUnidirectionalStateMachineAndDuplicateRepair(t *testing.T) {
 	bp2Err := errors.New("crash after PG commit before Redis repair")
 	var failOnce atomic.Bool
 	failOnce.Store(true)
-	procBP2 := settle.NewProcessor(db, adm, noopProducer{}, settle.Config{
+	procBP2 := settle.NewProcessor(db, adm, settle.Config{
 		Hooks: settle.Hooks{
 			AfterPGCommitBeforeRedis: func(_ context.Context, _ []outbox.UsageEvent) error {
 				if failOnce.Swap(false) {
@@ -201,20 +310,18 @@ func TestUnidirectionalStateMachineAndDuplicateRepair(t *testing.T) {
 		},
 	}, slog.New(slog.DiscardHandler))
 
-	recBP2 := makeUsageRecord("usage.v1", 0, 2, outbox.UsageEvent{
+	recBP2 := makeUsageRecord("usage.v1", 0, 3, outbox.UsageEvent{
 		EventID: "e-bp2", RequestID: "req-bp2", ConsumerID: "alice", Capability: "chat", Cost: 280, FinishedAt: now,
 	})
 	prefix, pending, err := procBP2.ProcessPartition(ctx, []*kgo.Record{recBP2})
 	if !errors.Is(err, bp2Err) || prefix != nil || len(pending) != 1 {
 		t.Fatalf("first attempt at BP2: prefix=%v pending=%d err=%v", prefix, len(pending), err)
 	}
-	// PG has debited 4680 - 280 = 4400 (v3), while Redis still holds stale balance=4680 and p:req-bp2=finalized:280.
 	walMap, _ = rdb.HGetAll(ctx, admission.WalletKey("alice")).Result()
 	if walMap["balance"] != "4680" || walMap["p:req-bp2"] != "finalized:280" || walMap["pending"] != "280" {
 		t.Fatalf("expected stale redis before retry: %+v", walMap)
 	}
 
-	// Duplicate redelivery hits ON CONFLICT DO NOTHING (empty RETURNING), yet MUST repair Redis via settle.lua!
 	prefix, pending, err = procBP2.ProcessPartition(ctx, []*kgo.Record{recBP2})
 	if err != nil || prefix != recBP2 || len(pending) != 0 {
 		t.Fatalf("retry after BP2: prefix=%v pending=%d err=%v", prefix, len(pending), err)
@@ -228,13 +335,14 @@ func TestUnidirectionalStateMachineAndDuplicateRepair(t *testing.T) {
 	}
 }
 
-func TestPartitionContiguousPrefixAndDLQ(t *testing.T) {
+func TestPartitionContiguousPrefixPoisonAndMissingWallet(t *testing.T) {
 	db := pgtest.Open(t)
 	rdb, _ := redistest.Start(t)
 	brokers := kafkatest.Start(t)
 	kafkatest.EnsureTopics(t, brokers, map[string]int32{
-		"usage.v1":     1,
-		"usage.v1.dlq": 1,
+		"usage.v1":        1,
+		"usage.poison.v1": 1,
+		"usage.wallet.v1": 1,
 	})
 	ctx := t.Context()
 
@@ -255,6 +363,14 @@ func TestPartitionContiguousPrefixAndDLQ(t *testing.T) {
 	}
 	defer prod.Close()
 
+	admCl, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admCl.Close()
+	kadmCl := kadm.NewClient(admCl)
+
+	// 1. Middle transient Redis failure commits only contiguous prefix (offset 1), then recovers to 3.
 	now := time.Now().UTC()
 	msgs := []*kgo.Record{
 		makeUsageRecord("usage.v1", 0, 0, outbox.UsageEvent{EventID: "e-c1", RequestID: "r-c1", ConsumerID: "c1", Capability: "chat", Cost: 100, FinishedAt: now}),
@@ -265,14 +381,13 @@ func TestPartitionContiguousPrefixAndDLQ(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Fail transient Redis repair ONLY on c2 (record index 1 of 3 on the same partition).
 	var failC2 atomic.Bool
 	failC2.Store(true)
 	transientErr := errors.New("transient redis timeout on c2")
 
 	const group = "capgate-settler-prefix-test"
 	settler, err := settle.New(db, adm, settle.Config{
-		Kafka:        config.KafkaConfig{Brokers: brokers, UsageTopic: "usage.v1", UsageDLQTopic: "usage.v1.dlq", ProduceTimeout: 5 * time.Second},
+		Kafka:        config.KafkaConfig{Brokers: brokers, UsageTopic: "usage.v1", ProduceTimeout: 5 * time.Second},
 		Group:        group,
 		BatchSize:    10,
 		RetryBackoff: 20 * time.Millisecond,
@@ -290,7 +405,6 @@ func TestPartitionContiguousPrefixAndDLQ(t *testing.T) {
 	}
 	defer settler.Close()
 
-	// Poll until the 3-record batch is fetched and hits transientErr on c2.
 	pollCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	for {
 		_, err = settler.PollOnce(pollCtx)
@@ -304,24 +418,14 @@ func TestPartitionContiguousPrefixAndDLQ(t *testing.T) {
 	}
 	cancel()
 
-	// Verify committed offset on partition 0 is EXACTLY 1 (only c1's prefix committed, NOT c3's offset 3!).
-	admCl, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer admCl.Close()
-	kadmCl := kadm.NewClient(admCl)
-
 	fetchedOffsets, err := kadmCl.FetchOffsets(ctx, group)
 	if err != nil {
 		t.Fatal(err)
 	}
-	off0, ok := fetchedOffsets.Lookup("usage.v1", 0)
-	if !ok || off0.At != 1 {
+	if off0, ok := fetchedOffsets.Lookup("usage.v1", 0); !ok || off0.At != 1 {
 		t.Fatalf("committed offset after middle transient failure = %+v (want At=1)", off0)
 	}
 
-	// Clear transient error and retry -> pending [c2, c3] complete and offset advances to 3.
 	failC2.Store(false)
 	retryCtx, retryCancel := context.WithTimeout(ctx, 5*time.Second)
 	_, retryErr := settler.PollOnce(retryCtx)
@@ -329,125 +433,134 @@ func TestPartitionContiguousPrefixAndDLQ(t *testing.T) {
 	if retryErr != nil && !errors.Is(retryErr, context.DeadlineExceeded) {
 		t.Fatalf("retry PollOnce failed: %v", retryErr)
 	}
-
 	fetchedOffsets, err = kadmCl.FetchOffsets(ctx, group)
 	if err != nil {
 		t.Fatal(err)
 	}
-	off0, ok = fetchedOffsets.Lookup("usage.v1", 0)
-	if !ok || off0.At != 3 {
+	if off0, ok := fetchedOffsets.Lookup("usage.v1", 0); !ok || off0.At != 3 {
 		t.Fatalf("committed offset after recovery = %+v (want At=3)", off0)
 	}
 
-	// Now test deterministic bad JSON + Breakpoint #3 (DLQ persisted, before source offset commit).
-	var failBP3 atomic.Bool
-	failBP3.Store(true)
-	bp3Err := errors.New("crash after DLQ ack before source offset commit")
-
-	const dlqGroup = "capgate-settler-dlq-bp3-test"
-	kafkatest.EnsureTopics(t, brokers, map[string]int32{"usage.bp3.v1": 1, "usage.bp3.v1.dlq": 1})
-	badRec := &kgo.Record{Topic: "usage.bp3.v1", Key: []byte("bad-key"), Value: []byte("{malformed json")}
-	if err := prod.ProduceSync(ctx, badRec).FirstErr(); err != nil {
+	// 2. Poison payload skipped with ERROR log + counter, allowing subsequent valid record to settle idempotently.
+	var poisonLogs bytes.Buffer
+	poisonMetrics := metrics.New()
+	const poisonGroup = "capgate-settler-poison-test"
+	badRec := &kgo.Record{Topic: "usage.poison.v1", Key: []byte("bad-key"), Value: []byte("{malformed json")}
+	goodRec := makeUsageRecord("usage.poison.v1", 0, 0, outbox.UsageEvent{
+		EventID: "e-after-poison", RequestID: "r-after-poison", ConsumerID: "c1", Capability: "chat", Cost: 50, FinishedAt: now,
+	})
+	if err := prod.ProduceSync(ctx, badRec, goodRec).FirstErr(); err != nil {
 		t.Fatal(err)
 	}
-
-	bp3Settler, err := settle.New(db, adm, settle.Config{
-		Kafka:        config.KafkaConfig{Brokers: brokers, UsageTopic: "usage.bp3.v1", UsageDLQTopic: "usage.bp3.v1.dlq", ProduceTimeout: 5 * time.Second},
-		Group:        dlqGroup,
+	poisonSettler, err := settle.New(db, adm, settle.Config{
+		Kafka:        config.KafkaConfig{Brokers: brokers, UsageTopic: "usage.poison.v1", ProduceTimeout: 5 * time.Second},
+		Group:        poisonGroup,
 		BatchSize:    10,
 		RetryBackoff: 20 * time.Millisecond,
-		Hooks: settle.Hooks{
-			AfterDLQPersistedBeforeCommit: func(_ context.Context, _ settle.DLQEnvelope) error {
-				if failBP3.Swap(false) {
-					return bp3Err
-				}
-				return nil
-			},
-		},
+		Metrics:      poisonMetrics,
+	}, slog.New(slog.NewJSONHandler(&poisonLogs, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer poisonSettler.Close()
+
+	pDeadline := time.Now().Add(10 * time.Second)
+	for {
+		pCtx, pCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		_, _ = poisonSettler.PollOnce(pCtx)
+		pCancel()
+		offs, err := kadmCl.FetchOffsets(ctx, poisonGroup)
+		if err == nil {
+			if off, ok := offs.Lookup("usage.poison.v1", 0); ok && off.At == 2 {
+				break
+			}
+		}
+		if time.Now().After(pDeadline) {
+			t.Fatalf("timed out waiting for poison+good partition to commit offset 2")
+		}
+	}
+	if !strings.Contains(scrapeMetrics(t, poisonMetrics), `capgate_settle_poison_messages_total{reason="invalid_json"} 1`) {
+		t.Fatalf("expected invalid_json poison counter=1:\n%s", scrapeMetrics(t, poisonMetrics))
+	}
+	if !strings.Contains(poisonLogs.String(), `"level":"ERROR"`) {
+		t.Fatalf("expected ERROR log for poison record: %s", poisonLogs.String())
+	}
+	c1Snap, err := wallet.Balance(ctx, db, "c1")
+	if err != nil || c1Snap.Balance != 1850 {
+		t.Fatalf("c1 balance after poison skip + valid charge = %+v (want 1850), err=%v", c1Snap, err)
+	}
+
+	// 3. missing_wallet blocks partition without advancing offset, then recovers in-place after wallet creation.
+	seedConsumerWithWallet(t, db, "p1", "plan1", "missing-w", 0)
+	if err := db.Exec(`DELETE FROM capgate.wallets WHERE consumer_id = 'missing-w'`).Error; err != nil {
+		t.Fatal(err)
+	}
+	const missingGroup = "capgate-settler-missing-wallet-test"
+	missingRec := makeUsageRecord("usage.wallet.v1", 0, 0, outbox.UsageEvent{
+		EventID: "e-missing-w", RequestID: "r-missing-w", ConsumerID: "missing-w", Capability: "chat", Cost: 75, FinishedAt: now,
+	})
+	afterMissingRec := makeUsageRecord("usage.wallet.v1", 0, 0, outbox.UsageEvent{
+		EventID: "e-after-missing", RequestID: "r-after-missing", ConsumerID: "c1", Capability: "chat", Cost: 25, FinishedAt: now,
+	})
+	if err := prod.ProduceSync(ctx, missingRec, afterMissingRec).FirstErr(); err != nil {
+		t.Fatal(err)
+	}
+	mwSettler, err := settle.New(db, adm, settle.Config{
+		Kafka:        config.KafkaConfig{Brokers: brokers, UsageTopic: "usage.wallet.v1", ProduceTimeout: 5 * time.Second},
+		Group:        missingGroup,
+		BatchSize:    10,
+		RetryBackoff: 20 * time.Millisecond,
 	}, slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer bp3Settler.Close()
+	defer mwSettler.Close()
 
-	bp3Ctx, bp3Cancel := context.WithTimeout(ctx, 10*time.Second)
+	mwCtx, mwCancel := context.WithTimeout(ctx, 10*time.Second)
 	for {
-		_, err = bp3Settler.PollOnce(bp3Ctx)
-		if errors.Is(err, bp3Err) {
+		_, err = mwSettler.PollOnce(mwCtx)
+		if errors.Is(err, settle.ErrWalletMismatch) {
 			break
 		}
-		if bp3Ctx.Err() != nil {
-			bp3Cancel()
-			t.Fatalf("timed out waiting for bp3Err, last err=%v", err)
+		if mwCtx.Err() != nil {
+			mwCancel()
+			t.Fatalf("timed out waiting for ErrWalletMismatch, last err=%v", err)
 		}
 	}
-	bp3Cancel()
+	mwCancel()
 
-	// Source offset must NOT have committed yet, while capgate.dlq_messages already has 1 row.
-	bp3Offsets, err := kadmCl.FetchOffsets(ctx, dlqGroup)
+	mwOffsets, err := kadmCl.FetchOffsets(ctx, missingGroup)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if off, exists := bp3Offsets.Lookup("usage.bp3.v1", 0); exists && off.At > 0 {
-		t.Fatalf("source offset must not commit before BP3 recovery: %+v", off)
-	}
-	var dlqRows int64
-	if err := db.Raw(`SELECT count(*) FROM capgate.dlq_messages WHERE dlq_topic = 'usage.bp3.v1.dlq'`).Scan(&dlqRows).Error; err != nil || dlqRows != 1 {
-		t.Fatalf("dlq_messages count at BP3=%d (want 1), err=%v", dlqRows, err)
+	if off, exists := mwOffsets.Lookup("usage.wallet.v1", 0); exists && off.At > 0 {
+		t.Fatalf("missing_wallet must NOT advance offset: %+v", off)
 	}
 
-	// Retry after BP3: idempotent ON CONFLICT DO NOTHING keeps dlq_messages count == 1 and commits offset 1!
-	bp3RetryCtx, bp3RetryCancel := context.WithTimeout(ctx, 5*time.Second)
-	_, _ = bp3Settler.PollOnce(bp3RetryCtx)
-	bp3RetryCancel()
-
-	if err := db.Raw(`SELECT count(*) FROM capgate.dlq_messages WHERE dlq_topic = 'usage.bp3.v1.dlq'`).Scan(&dlqRows).Error; err != nil || dlqRows != 1 {
-		t.Fatalf("dlq_messages count after BP3 replay=%d (want 1), err=%v", dlqRows, err)
+	// Restore wallet and retry -> commits offset 2 and settles both records!
+	if err := db.Exec(`INSERT INTO capgate.wallets (consumer_id, balance) VALUES ('missing-w', 0)`).Error; err != nil {
+		t.Fatal(err)
 	}
-	bp3Offsets, err = kadmCl.FetchOffsets(ctx, dlqGroup)
+	if _, err := wallet.TopUp(ctx, db, "missing-w", "restore-mw", 200); err != nil {
+		t.Fatal(err)
+	}
+	mwRetryCtx, mwRetryCancel := context.WithTimeout(ctx, 5*time.Second)
+	_, mwRetryErr := mwSettler.PollOnce(mwRetryCtx)
+	mwRetryCancel()
+	if mwRetryErr != nil && !errors.Is(mwRetryErr, context.DeadlineExceeded) {
+		t.Fatalf("missing_wallet recovery PollOnce failed: %v", mwRetryErr)
+	}
+	mwOffsets, err = kadmCl.FetchOffsets(ctx, missingGroup)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if off, exists := bp3Offsets.Lookup("usage.bp3.v1", 0); !exists || off.At != 1 {
-		t.Fatalf("source offset after BP3 recovery=%+v (want At=1)", off)
+	if off, exists := mwOffsets.Lookup("usage.wallet.v1", 0); !exists || off.At != 2 {
+		t.Fatalf("offset after missing_wallet recovery=%+v (want At=2)", off)
 	}
-
-	// Verify DLQ topic actually contains the envelope with source metadata.
-	dlqReader, err := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.ConsumeTopics("usage.bp3.v1.dlq"))
-	if err != nil {
-		t.Fatal(err)
+	mwSnap, err := wallet.Balance(ctx, db, "missing-w")
+	if err != nil || mwSnap.Balance != 125 {
+		t.Fatalf("missing-w balance after recovery=%+v (want 125), err=%v", mwSnap, err)
 	}
-	defer dlqReader.Close()
-	readCtx, readCancel := context.WithTimeout(ctx, 5*time.Second)
-	defer readCancel()
-	fetches := dlqReader.PollRecords(readCtx, 1)
-	if len(fetches.Records()) == 0 {
-		t.Fatal("expected DLQ record on usage.bp3.v1.dlq")
-	}
-	var env settle.DLQEnvelope
-	if err := json.Unmarshal(fetches.Records()[0].Value, &env); err != nil {
-		t.Fatal(err)
-	}
-	if env.SourceTopic != "usage.bp3.v1" || env.SourcePartition != 0 || env.SourceOffset != 0 ||
-		env.ConsumerGroup != dlqGroup || env.MessageKey != "bad-key" || env.Payload != "{malformed json" {
-		t.Fatalf("unexpected DLQ envelope: %+v", env)
-	}
-}
-
-type stubProducer func(ctx context.Context, rs ...*kgo.Record) kgo.ProduceResults
-
-func (s stubProducer) ProduceSync(ctx context.Context, rs ...*kgo.Record) kgo.ProduceResults {
-	return s(ctx, rs...)
-}
-
-type noopProducer struct{}
-
-func (noopProducer) ProduceSync(_ context.Context, rs ...*kgo.Record) kgo.ProduceResults {
-	out := make(kgo.ProduceResults, len(rs))
-	for i, r := range rs {
-		out[i] = kgo.ProduceResult{Record: r}
-	}
-	return out
 }
 
 func makeUsageRecord(topic string, partition int32, offset int64, ev outbox.UsageEvent) *kgo.Record {

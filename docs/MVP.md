@@ -206,7 +206,12 @@ v1.1 额外锁定 **3 道正交接缝**，使 **v1.2（Track A 分布式管控�
 
 - **移除非核心支线**：移除前端控制面板（`web/`、`internal/ui/` 及对应构建/CI 作业）、知识库旧版 `overlap_chars` 历史回填逻辑（检索侧统一 `COALESCE(overlap_chars, 0)`），并将 Prometheus 指标前缀统一为 `capgate_*`；
 - **收敛单一鉴权路径**：移除 `single_user` / `DefaultResolver` / `static_token` 双轨分支与未鉴权 `X-Parent-Request-Id` 回退，网关与知识库统一运行在多租户 `api_key` + 单跳 EdDSA 委托架构下（本地开发由 `scripts/dev-env.sh` 生成密钥与密钥对）；保留 `/api/kb/*` 作为多格式文档上传管理 API；
-- **路由层增强**：候选路由支持 `ordered` / `weighted`（Nginx SWRR + 亲和回补权重）、429/5xx 冷却降权及 `within_turn` 工具循环内粘滞。
+- **路由层增强**：候选路由支持 `ordered` / `weighted`（Nginx SWRR + 亲和回补权重）、429/5xx 冷却降权及 `within_turn` 工具循环内粘滞；
+- **结算面收敛与零费用预留闭环**：
+  - 零费用终态（失败/取消/免费）、`admitting` 超时及准入后 `PromoteToRunning` 失败均在同一 PG 事务内向 Outbox 写入可重试的 `release` 释放意图事件，由 `settle` 幂等执行 `settle.lua` 清理 Redis `p:<rid>` 与 `pending`，`rollup` 跳过纯释放事件不计入用量；
+  - 去除 `capgate.dlq_messages`（追加 `migrations/00009_drop_dlq_messages.sql`）、`usage.v1.dlq` 与人工重放接口；生产端写 Outbox 前校验事件，`settle` 仅对不可恢复的格式/校验毒丸记结构化 `ERROR` 日志并递增 `capgate_settle_poison_messages_total{reason}` 后跳过，`missing_wallet` 与瞬态错保留未提交前缀原位重试；
+  - 移除 `internal/reconcile/` 后台扫描修复与 `?repair=true`，拍扁为 `internal/admin/reconcile.go` 单次只读快照事务核对 `wallet_mismatches`、`unsettled_terminal_requests` 与 `outbox_backlog`；
+  - 移除 `settlement.mode: sync`，生产入口 `cmd/capgate` 缺 Redis/Kafka 配置即 fail-fast，`cmd/worker` 独占请求清扫，并统一基础 `deploy/docker-compose.yml` 与 `-f` 双实例覆盖文件 `deploy/docker-compose.distributed.yml`。
 
 ### 后续可选演进（吃透核心架构后按需选择）
 

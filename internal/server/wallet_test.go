@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tsukisic/capgate/internal/admission"
 	"github.com/tsukisic/capgate/internal/call"
 	"github.com/tsukisic/capgate/internal/config"
 	"github.com/tsukisic/capgate/internal/delegation"
@@ -20,10 +21,48 @@ import (
 	"github.com/tsukisic/capgate/internal/pg/pgtest"
 	"github.com/tsukisic/capgate/internal/pricing"
 	"github.com/tsukisic/capgate/internal/protocol"
+	"github.com/tsukisic/capgate/internal/settle"
 	"github.com/tsukisic/capgate/internal/wallet"
+	"github.com/twmb/franz-go/pkg/kgo"
+	"gorm.io/gorm"
 )
 
-func TestAdminTopUpAndMultiTenantSyncCharging(t *testing.T) {
+func drainUsageOutboxToSettler(t *testing.T, db *gorm.DB, admitter *admission.Admission) {
+	t.Helper()
+	type row struct {
+		ID      int64
+		Topic   string
+		Key     string
+		Payload []byte
+	}
+	var rows []row
+	if err := db.Raw(`SELECT id, topic, key, payload FROM capgate.outbox WHERE published_at IS NULL AND topic = 'usage.v1' ORDER BY id`).Scan(&rows).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) == 0 {
+		return
+	}
+	records := make([]*kgo.Record, len(rows))
+	for i, r := range rows {
+		records[i] = &kgo.Record{
+			Topic:     r.Topic,
+			Partition: 0,
+			Offset:    int64(i),
+			Key:       []byte(r.Key),
+			Value:     r.Payload,
+		}
+	}
+	proc := settle.NewProcessor(db, admitter, settle.Config{}, slog.New(slog.DiscardHandler))
+	prefix, pending, err := proc.ProcessPartition(t.Context(), records)
+	if err != nil || prefix != records[len(records)-1] || len(pending) != 0 {
+		t.Fatalf("drainUsageOutboxToSettler: prefix=%v pending=%d err=%v", prefix, len(pending), err)
+	}
+	if err := db.Exec(`UPDATE capgate.outbox SET published_at = now() WHERE published_at IS NULL AND topic = 'usage.v1'`).Error; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAdminTopUpAndMultiTenantCharging(t *testing.T) {
 	const adminToken = "wallet-admin-secret"
 	const serviceToken = "wallet-kb-service-secret"
 
@@ -257,9 +296,13 @@ func TestAdminTopUpAndMultiTenantSyncCharging(t *testing.T) {
 	}, `{"model":"rerank-default","query":"q","documents":["doc1"]}`, 200)
 	delReqID := delResp.Header().Get("X-Request-Id")
 
+	// Drain async usage.v1 outbox events through Settler batch CTE.
+	drainUsageOutboxToSettler(t, db, nil)
+
 	// 4. Unpriced and failed calls must leave cost NULL and must not charge the wallet.
 	freeResp := doReq("POST", "/v1/chat/completions", aliceKey, nil, `{"model":"free-chat","messages":[{"role":"user","content":"hi"}]}`, 200)
 	failResp := doReq("POST", "/v1/chat/completions", aliceKey, nil, `{"model":"failing-chat","messages":[{"role":"user","content":"hi"}]}`, 500)
+	drainUsageOutboxToSettler(t, db, nil)
 	for _, unbilledID := range []string{freeResp.Header().Get("X-Request-Id"), failResp.Header().Get("X-Request-Id")} {
 		var cost sql.NullInt64
 		if err := db.Raw(`SELECT cost FROM capgate.requests WHERE id = ?`, unbilledID).Row().Scan(&cost); err != nil || cost.Valid {
@@ -288,9 +331,9 @@ func TestAdminTopUpAndMultiTenantSyncCharging(t *testing.T) {
 		}
 	}
 
-	// Alice: 100000 - 52 - 1000 - 1000 = 97948; version = 2 (topups) + 3 (charges) = 5.
+	// Alice: 100000 - 52 - 1000 - 1000 = 97948; version = 2 (topups) + 1 (aggregated batch CTE) = 3.
 	aliceSnap, err := wallet.Balance(t.Context(), db, "alice")
-	if err != nil || aliceSnap.Balance != 97948 || aliceSnap.Version != 5 {
+	if err != nil || aliceSnap.Balance != 97948 || aliceSnap.Version != 3 {
 		t.Fatalf("alice final wallet: %+v, %v", aliceSnap, err)
 	}
 	bal, sum, ok, err := wallet.VerifyInvariant(t.Context(), db, "alice")

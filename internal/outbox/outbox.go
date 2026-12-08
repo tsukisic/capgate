@@ -12,15 +12,25 @@ import (
 
 	"github.com/tsukisic/capgate/internal/config"
 	"github.com/tsukisic/capgate/internal/entitlement"
+	"github.com/tsukisic/capgate/internal/pricing"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"gorm.io/gorm"
 )
 
+const (
+	// UsageEventTypeUsage marks a regular usage/billing event (also implied when EventType is empty).
+	UsageEventTypeUsage = "usage"
+	// UsageEventTypeRelease marks a zero-cost reservation-release intent that settles Redis
+	// pending state without debiting PG wallets or incrementing rollup usage counters.
+	UsageEventTypeRelease = "release"
+)
+
 // UsageEvent is the usage.v1 Kafka payload contract (DESIGN.md §9.1).
 type UsageEvent struct {
 	EventID         string    `json:"event_id"`
+	EventType       string    `json:"event_type,omitempty"`
 	RequestID       string    `json:"request_id"`
 	ConsumerID      string    `json:"consumer_id"`
 	Capability      string    `json:"capability"`
@@ -32,6 +42,39 @@ type UsageEvent struct {
 	UsageStatus     string    `json:"usage_status"`
 	Cost            int64     `json:"cost"`
 	FinishedAt      time.Time `json:"finished_at"`
+}
+
+// IsRelease reports whether this usage.v1 event is a reservation-release-only intent.
+func (e UsageEvent) IsRelease() bool {
+	return e.EventType == UsageEventTypeRelease
+}
+
+// Validate checks producer-side invariants before writing a UsageEvent into capgate.outbox.
+func (e UsageEvent) Validate() error {
+	if e.EventID == "" {
+		return errors.New("outbox: usage event_id is required")
+	}
+	if e.RequestID == "" {
+		return errors.New("outbox: usage request_id is required")
+	}
+	if e.ConsumerID == "" {
+		return errors.New("outbox: usage consumer_id is required")
+	}
+	switch e.EventType {
+	case "", UsageEventTypeUsage, UsageEventTypeRelease:
+	default:
+		return fmt.Errorf("outbox: invalid usage event_type %q", e.EventType)
+	}
+	if e.Cost < 0 || e.Cost > pricing.MaxSafeAmount {
+		return fmt.Errorf("outbox: usage cost out of safe range: %d", e.Cost)
+	}
+	if e.IsRelease() && e.Cost != 0 {
+		return fmt.Errorf("outbox: release event must have zero cost, got %d", e.Cost)
+	}
+	if e.InputTokens < 0 || e.CachedTokens < 0 || e.ReasoningTokens < 0 || e.OutputTokens < 0 {
+		return errors.New("outbox: usage token counts must be non-negative")
+	}
+	return nil
 }
 
 const (
@@ -53,13 +96,18 @@ func NewEventID() string {
 	return "evt_" + rand.Text()
 }
 
-// InsertTx appends a JSON event to capgate.outbox inside an existing PostgreSQL transaction.
+// InsertTx validates and appends a JSON event to capgate.outbox inside an existing PostgreSQL transaction.
 func InsertTx(tx *gorm.DB, topic, key string, payload any) error {
 	if topic == "" {
 		return errors.New("outbox: topic is required")
 	}
 	if key == "" {
 		return errors.New("outbox: key is required")
+	}
+	if v, ok := payload.(interface{ Validate() error }); ok {
+		if err := v.Validate(); err != nil {
+			return err
+		}
 	}
 	var raw []byte
 	switch v := payload.(type) {
@@ -73,17 +121,6 @@ func InsertTx(tx *gorm.DB, topic, key string, payload any) error {
 		if err != nil {
 			return fmt.Errorf("outbox: marshal payload: %w", err)
 		}
-	}
-	if !json.Valid(raw) {
-		return errors.New("outbox: payload must be valid JSON")
-	}
-	return tx.Exec(insertOutboxSQL, topic, key, string(raw)).Error
-}
-
-// InsertRawTx appends a pre-serialized JSON payload to capgate.outbox inside tx (used for DLQ replay).
-func InsertRawTx(tx *gorm.DB, topic, key string, raw []byte) error {
-	if topic == "" {
-		return errors.New("outbox: topic is required")
 	}
 	if !json.Valid(raw) {
 		return errors.New("outbox: payload must be valid JSON")

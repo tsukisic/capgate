@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tsukisic/capgate/internal/admin"
 	"github.com/tsukisic/capgate/internal/admission"
 	"github.com/tsukisic/capgate/internal/admission/redistest"
 	"github.com/tsukisic/capgate/internal/call"
@@ -24,7 +25,6 @@ import (
 	"github.com/tsukisic/capgate/internal/outbox/kafkatest"
 	"github.com/tsukisic/capgate/internal/pg/pgtest"
 	"github.com/tsukisic/capgate/internal/protocol"
-	"github.com/tsukisic/capgate/internal/reconcile"
 	"github.com/tsukisic/capgate/internal/rollup"
 	"github.com/tsukisic/capgate/internal/settle"
 	"github.com/tsukisic/capgate/internal/wallet"
@@ -38,13 +38,9 @@ func TestAdminReconcileEndpoint(t *testing.T) {
 
 	_, priv := mustTestEd25519(t)
 	db := pgtest.Open(t)
-	rdb, redisURL := redistest.Start(t)
 	ctx := t.Context()
 
-	cfg := config.Config{
-		Redis:      config.RedisConfig{URL: redisURL}.WithDefaults(),
-		Settlement: config.SettlementConfig{Mode: config.SettlementAsync},
-	}
+	cfg := config.Config{}
 	cfg.Auth.AdminToken = adminToken
 	cfg.Auth.KBServiceToken = serviceToken
 	cfg.Auth.Delegation.KeyID = "k1"
@@ -54,7 +50,6 @@ func TestAdminReconcileEndpoint(t *testing.T) {
 	accounting := ledger.New(db)
 	router := New(log, nil)
 	RegisterRoutesWithOptions(router, cfg, db, nil, accounting, log, Options{
-		Redis:   rdb,
 		Metrics: metrics.New(),
 	})
 
@@ -69,50 +64,52 @@ func TestAdminReconcileEndpoint(t *testing.T) {
 		return serveKB(t, router, req, want)
 	}
 
-	// Provision consumer with initial balance and load wallet into Redis.
+	// Provision consumer with initial balance.
 	doReq("POST", "/admin/projects", `{"id":"acme","name":"Acme"}`, nil, 201)
 	doReq("POST", "/admin/plans", `{"id":"p1","project_id":"acme","name":"P1","capabilities":{},"max_concurrency":4,"enforce_balance":true}`, nil, 201)
 	doReq("POST", "/admin/consumers", `{"id":"alice","name":"Alice","project_id":"acme","plan_id":"p1","kind":"end_user"}`, nil, 201)
 	doReq("POST", "/admin/consumers/alice/topup", `{"amount":2000}`, map[string]string{"Idempotency-Key": "init-alice"}, 201)
 
-	adm := admission.New(rdb, db, cfg.Redis, metrics.New(), log)
-	if err := adm.LoadWallet(ctx, "alice"); err != nil {
-		t.Fatal(err)
-	}
-	// Charge in PG without repairing Redis, leaving stale p:req-stale and outdated balance.
-	if _, err := wallet.ChargeTx(db, "alice", "req-stale", 400); err != nil {
-		t.Fatal(err)
-	}
-	if err := rdb.HSet(ctx, admission.WalletKey("alice"), "p:req-stale", "finalized:400", "pending", "400").Err(); err != nil {
-		t.Fatal(err)
-	}
-
-	// Invalid query parameters return 400.
-	doReq("GET", "/admin/reconcile?repair=invalid", "", nil, 400)
-	doReq("GET", "/admin/reconcile?repair=", "", nil, 400)
+	// Any query parameters including ?repair=true must be rejected with 400.
+	doReq("GET", "/admin/reconcile?repair=true", "", nil, 400)
+	doReq("GET", "/admin/reconcile?repair=false", "", nil, 400)
 	doReq("GET", "/admin/reconcile?unknown=1", "", nil, 400)
 
-	// Default GET /admin/reconcile is read-only and reports 1 lingering pending entry.
-	rep := decodeTenantResponse[reconcile.Report](t, doReq("GET", "/admin/reconcile", "", nil, 200))
-	if rep.Repaired || rep.Clean || rep.RedisPendingCleaned != 0 || rep.RedisPendingRemaining != 1 {
-		t.Fatalf("unexpected read-only reconcile report: %+v", rep)
+	// Clean baseline.
+	rep := decodeTenantResponse[admin.ReconcileReport](t, doReq("GET", "/admin/reconcile", "", nil, 200))
+	if !rep.Clean || len(rep.WalletMismatches) != 0 || rep.UnsettledTerminalRequests != 0 || rep.OutboxBacklog != 0 {
+		t.Fatalf("unexpected clean reconcile report: %+v", rep)
 	}
 
-	// GET /admin/reconcile?repair=true cleans p:req-stale via settle.lua and refreshes balance to 1600.
-	repRepair := decodeTenantResponse[reconcile.Report](t, doReq("GET", "/admin/reconcile?repair=true", "", nil, 200))
-	if !repRepair.Repaired || !repRepair.Clean || repRepair.RedisPendingCleaned != 1 || repRepair.RedisPendingRemaining != 0 {
-		t.Fatalf("unexpected repair reconcile report: %+v", repRepair)
-	}
-	walMap, err := rdb.HGetAll(ctx, admission.WalletKey("alice")).Result()
-	if err != nil {
+	// Seed an unsettled terminal request + unpublished outbox row and verify read-only report detects both.
+	now := time.Now().UTC()
+	if err := db.Exec(`INSERT INTO capgate.requests (id, project_id, consumer_id, caller_id, kind, capability, status, cost, started_at, finished_at)
+	                   VALUES ('req-unsettled', 'acme', 'alice', 'alice', 'chat', 'chat-default', 'ok', 400, ?, ?)`, now, now).Error; err != nil {
 		t.Fatal(err)
 	}
-	if walMap["balance"] != "1600" || walMap["version"] != "2" || walMap["pending"] != "0" {
-		t.Fatalf("redis wallet not repaired via /admin/reconcile?repair=true: %+v", walMap)
+	if err := db.Exec(`INSERT INTO capgate.outbox (topic, key, payload) VALUES ('usage.v1', 'alice', '{"event_id":"e1"}'::jsonb)`).Error; err != nil {
+		t.Fatal(err)
+	}
+	dirty := decodeTenantResponse[admin.ReconcileReport](t, doReq("GET", "/admin/reconcile", "", nil, 200))
+	if dirty.Clean || dirty.UnsettledTerminalRequests != 1 || dirty.OutboxBacklog != 1 || len(dirty.WalletMismatches) != 0 {
+		t.Fatalf("unexpected dirty reconcile report: %+v", dirty)
+	}
+
+	// Settle via wallet.ChargeTx and mark outbox published -> clean again.
+	if _, err := wallet.ChargeTx(db, "alice", "req-unsettled", 400); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`UPDATE capgate.outbox SET published_at = now() WHERE published_at IS NULL`).Error; err != nil {
+		t.Fatal(err)
+	}
+	_ = ctx
+	cleanAgain := decodeTenantResponse[admin.ReconcileReport](t, doReq("GET", "/admin/reconcile", "", nil, 200))
+	if !cleanAgain.Clean || cleanAgain.UnsettledTerminalRequests != 0 || cleanAgain.OutboxBacklog != 0 {
+		t.Fatalf("expected clean reconcile report after settlement, got %+v", cleanAgain)
 	}
 }
 
-func TestThreeBreakpointDeterministicChaos(t *testing.T) {
+func TestDeterministicChaosBreakpoints(t *testing.T) {
 	const adminToken = "chaos-admin-token"
 	const serviceToken = "chaos-kb-token"
 
@@ -121,10 +118,8 @@ func TestThreeBreakpointDeterministicChaos(t *testing.T) {
 	rdb, redisURL := redistest.Start(t)
 	brokers := kafkatest.Start(t)
 	kafkatest.EnsureTopics(t, brokers, map[string]int32{
-		"usage.chaos.v1":     1,
-		"usage.chaos.v1.dlq": 1,
-		"usage.bp3.v1":       1,
-		"usage.bp3.v1.dlq":   1,
+		"usage.chaos.v1":  1,
+		"usage.poison.v1": 1,
 	})
 	ctx := t.Context()
 
@@ -135,12 +130,10 @@ func TestThreeBreakpointDeterministicChaos(t *testing.T) {
 	t.Cleanup(upstream.Close)
 
 	cfg := config.Config{
-		Redis:      config.RedisConfig{URL: redisURL, LeaseTTL: 15 * time.Second, RenewInterval: 3 * time.Second}.WithDefaults(),
-		Settlement: config.SettlementConfig{Mode: config.SettlementAsync},
+		Redis: config.RedisConfig{URL: redisURL, LeaseTTL: 15 * time.Second, RenewInterval: 3 * time.Second}.WithDefaults(),
 		Kafka: config.KafkaConfig{
 			Brokers:        brokers,
 			UsageTopic:     "usage.chaos.v1",
-			UsageDLQTopic:  "usage.chaos.v1.dlq",
 			ProduceTimeout: 5 * time.Second,
 			ClientID:       "gw-chaos",
 		}.WithDefaults(),
@@ -190,6 +183,13 @@ func TestThreeBreakpointDeterministicChaos(t *testing.T) {
 	adm := admission.New(rdb, db, cfg.Redis, metrics.New(), log)
 	pAlice := identity.Principal{ProjectID: "acme", ConsumerID: "alice", CallerID: "alice"}
 
+	prod, err := outbox.NewProducer(cfg.Kafka)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prod.Close()
+	relay := outbox.NewRelay(db, prod, outbox.RelayConfig{Interval: 20 * time.Millisecond, BatchSize: 50, ProduceTimeout: 5 * time.Second}, log)
+
 	// === Breakpoint #1: Crash after Redis admission succeeds, before PromoteToRunning / upstream ===
 	bp1RID := "req-bp1-crash"
 	oldStart := time.Now().Add(-10 * time.Minute)
@@ -208,10 +208,13 @@ func TestThreeBreakpointDeterministicChaos(t *testing.T) {
 	// Simulate crash before PromoteToRunning: stop lease renewal and do not call PromoteToRunning.
 	lease.Release()
 
-	// Worker sweeps overdue admitting row under advisory lock -> status=abandoned, cost=0, clears p:<rid>.
+	// Worker sweeps overdue admitting row under advisory lock -> status=abandoned, cost=0, writes release outbox event + clears p:<rid>.
 	sweepRes, err := accounting.SweepWithAdvisoryLock(ctx, time.Now().Add(-time.Minute), time.Now().Add(-time.Minute))
 	if err != nil || sweepRes.Skipped || sweepRes.AdmittingAbandoned != 1 {
 		t.Fatalf("BP1 sweep failed: res=%+v err=%v", sweepRes, err)
+	}
+	if published, err := relay.RelayOnce(ctx); err != nil || published != 1 {
+		t.Fatalf("BP1 release relay failed: published=%d err=%v", published, err)
 	}
 	var bp1Row struct {
 		Status string
@@ -231,7 +234,7 @@ func TestThreeBreakpointDeterministicChaos(t *testing.T) {
 	if walMap["pending"] != "0" || walMap["p:"+bp1RID] != "" {
 		t.Fatalf("BP1 redis pending not cleared: %+v", walMap)
 	}
-	repBP1 := decodeTenantResponse[reconcile.Report](t, doReq("GET", "/admin/reconcile", adminToken, nil, "", 200))
+	repBP1 := decodeTenantResponse[admin.ReconcileReport](t, doReq("GET", "/admin/reconcile", adminToken, nil, "", 200))
 	if !repBP1.Clean {
 		t.Fatalf("BP1 reconcile not clean: %+v", repBP1)
 	}
@@ -240,12 +243,6 @@ func TestThreeBreakpointDeterministicChaos(t *testing.T) {
 	respBP2 := doReq("POST", "/v1/chat/completions", aliceKey, nil, `{"model":"priced-chat","messages":[{"role":"user","content":"bp2"}]}`, 200)
 	bp2RID := respBP2.Header().Get("X-Request-Id")
 
-	prod, err := outbox.NewProducer(cfg.Kafka)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer prod.Close()
-	relay := outbox.NewRelay(db, prod, outbox.RelayConfig{Interval: 20 * time.Millisecond, BatchSize: 50, ProduceTimeout: 5 * time.Second}, log)
 	if published, err := relay.RelayOnce(ctx); err != nil || published != 1 {
 		t.Fatalf("BP2 relay failed: published=%d err=%v", published, err)
 	}
@@ -286,7 +283,8 @@ func TestThreeBreakpointDeterministicChaos(t *testing.T) {
 	}
 	pollCancel()
 
-	// Verify BP2 mid-crash state: PG debited to 4750, offset NOT committed, Redis still has p:<bp2RID>.
+	// Verify BP2 mid-crash state: PG debited to 4750, offset NOT past BP2 (offset 0 was BP1 release, offset 1 is BP2),
+	// Redis still has p:<bp2RID>.
 	admCl, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
 	if err != nil {
 		t.Fatal(err)
@@ -298,8 +296,8 @@ func TestThreeBreakpointDeterministicChaos(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if off, ok := offs.Lookup("usage.chaos.v1", 0); ok && off.At > 0 {
-		t.Fatalf("BP2 offset must not commit before Redis repair: %+v", off)
+	if off, ok := offs.Lookup("usage.chaos.v1", 0); ok && off.At > 1 {
+		t.Fatalf("BP2 offset must not commit past offset 1 before Redis repair: %+v", off)
 	}
 	snap, err = wallet.Balance(ctx, db, "alice")
 	if err != nil || snap.Balance != 4750 {
@@ -310,7 +308,7 @@ func TestThreeBreakpointDeterministicChaos(t *testing.T) {
 		t.Fatalf("BP2 expected stale Redis before recovery, got %+v", walMap)
 	}
 
-	// Retry/replay settles Redis via settle.lua without duplicating wallet_entries, and advances offset.
+	// Retry/replay settles Redis via settle.lua without duplicating wallet_entries, and advances offset to 2.
 	retryCtx, retryCancel := context.WithTimeout(ctx, 5*time.Second)
 	_, retryErr := settlerBP2.PollOnce(retryCtx)
 	retryCancel()
@@ -329,135 +327,66 @@ func TestThreeBreakpointDeterministicChaos(t *testing.T) {
 		t.Fatalf("BP2 redis not cleanly repaired after replay: %+v", walMap)
 	}
 	offs, _ = kadmCl.FetchOffsets(ctx, bp2Group)
-	if off, ok := offs.Lookup("usage.chaos.v1", 0); !ok || off.At != 1 {
-		t.Fatalf("BP2 offset after recovery=%+v (want At=1)", off)
+	if off, ok := offs.Lookup("usage.chaos.v1", 0); !ok || off.At != 2 {
+		t.Fatalf("BP2 offset after recovery=%+v (want At=2)", off)
 	}
 
-	// Also verify reconcile ?repair=true repairs a second BP2-style leftover independently.
-	respBP2b := doReq("POST", "/v1/chat/completions", aliceKey, nil, `{"model":"priced-chat","messages":[{"role":"user","content":"bp2-reconcile"}]}`, 200)
-	bp2bRID := respBP2b.Header().Get("X-Request-Id")
-	if published, err := relay.RelayOnce(ctx); err != nil || published != 1 {
-		t.Fatalf("BP2b relay failed: published=%d err=%v", published, err)
-	}
-	failBP2.Store(true)
-	pollCtx2, pollCancel2 := context.WithTimeout(ctx, 10*time.Second)
-	for {
-		_, err = settlerBP2.PollOnce(pollCtx2)
-		if errors.Is(err, bp2Crash) {
-			break
-		}
-		if pollCtx2.Err() != nil {
-			pollCancel2()
-			t.Fatalf("timed out waiting for BP2b hook, last err=%v", err)
-		}
-	}
-	pollCancel2()
-	// Trigger /admin/reconcile?repair=true before settler retries -> Redis is already repaired cleanly!
-	repBP2b := decodeTenantResponse[reconcile.Report](t, doReq("GET", "/admin/reconcile?repair=true", adminToken, nil, "", 200))
-	if !repBP2b.Clean || repBP2b.RedisPendingCleaned != 1 || repBP2b.RedisPendingRemaining != 0 {
-		t.Fatalf("BP2b reconcile repair unexpected: %+v", repBP2b)
-	}
-	walMap, _ = rdb.HGetAll(ctx, admission.WalletKey("alice")).Result()
-	if walMap["balance"] != "4500" || walMap["pending"] != "0" || walMap["p:"+bp2bRID] != "" {
-		t.Fatalf("BP2b redis wallet mismatch after reconcile repair: %+v", walMap)
-	}
-	// Let settler finish committing offset 2 idempotently.
-	retryCtx2, retryCancel2 := context.WithTimeout(ctx, 5*time.Second)
-	_, _ = settlerBP2.PollOnce(retryCtx2)
-	retryCancel2()
-
-	// === Breakpoint #3: Crash after DLQ persisted (acks=all + capgate.dlq_messages), before source offset commit ===
-	const bp3Group = "capgate-settler-bp3-chaos"
-	badRec := &kgo.Record{Topic: "usage.bp3.v1", Key: []byte("bad"), Value: []byte("{corrupt-json")}
+	// === Poison message skipped with metrics/log while subsequent valid charge settles idempotently ===
+	const poisonGroup = "capgate-settler-poison-chaos"
+	badRec := &kgo.Record{Topic: "usage.poison.v1", Key: []byte("bad"), Value: []byte("{corrupt-json")}
 	goodPayload, _ := json.Marshal(outbox.UsageEvent{
-		EventID:    "evt-bp3-good",
-		RequestID:  "req-bp3-good",
+		EventID:    "evt-poison-good",
+		RequestID:  "req-poison-good",
 		ConsumerID: "alice",
 		Capability: "priced-chat",
 		Kind:       "chat",
 		Cost:       300,
 		FinishedAt: time.Now().UTC(),
 	})
-	goodRec := &kgo.Record{Topic: "usage.bp3.v1", Key: []byte("alice"), Value: goodPayload}
+	goodRec := &kgo.Record{Topic: "usage.poison.v1", Key: []byte("alice"), Value: goodPayload}
 	if err := prod.ProduceSync(ctx, badRec, goodRec).FirstErr(); err != nil {
 		t.Fatal(err)
 	}
 
-	bp3Crash := errors.New("simulated crash after DLQ persisted before source offset commit")
-	var failBP3 atomic.Bool
-	failBP3.Store(true)
-	settlerBP3, err := settle.New(db, adm, settle.Config{
+	mPoison := metrics.New()
+	settlerPoison, err := settle.New(db, adm, settle.Config{
 		Kafka: config.KafkaConfig{
 			Brokers:        brokers,
-			UsageTopic:     "usage.bp3.v1",
-			UsageDLQTopic:  "usage.bp3.v1.dlq",
+			UsageTopic:     "usage.poison.v1",
 			ProduceTimeout: 5 * time.Second,
-			ClientID:       "gw-chaos-bp3",
+			ClientID:       "gw-chaos-poison",
 		},
-		Group:        bp3Group,
+		Group:        poisonGroup,
 		BatchSize:    10,
 		RetryBackoff: 20 * time.Millisecond,
-		Hooks: settle.Hooks{
-			AfterDLQPersistedBeforeCommit: func(_ context.Context, _ settle.DLQEnvelope) error {
-				if failBP3.Swap(false) {
-					return bp3Crash
-				}
-				return nil
-			},
-		},
+		Metrics:      mPoison,
 	}, log)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer settlerBP3.Close()
+	defer settlerPoison.Close()
 
-	bp3Ctx, bp3Cancel := context.WithTimeout(ctx, 10*time.Second)
+	poisonDeadline := time.Now().Add(10 * time.Second)
 	for {
-		_, err = settlerBP3.PollOnce(bp3Ctx)
-		if errors.Is(err, bp3Crash) {
-			break
+		pCtx, pCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		_, _ = settlerPoison.PollOnce(pCtx)
+		pCancel()
+		offsP, err := kadmCl.FetchOffsets(ctx, poisonGroup)
+		if err == nil {
+			if off, ok := offsP.Lookup("usage.poison.v1", 0); ok && off.At == 2 {
+				break
+			}
 		}
-		if bp3Ctx.Err() != nil {
-			bp3Cancel()
-			t.Fatalf("timed out waiting for BP3 hook, last err=%v", err)
+		if time.Now().After(poisonDeadline) {
+			t.Fatal("timed out waiting for poison+good partition recovery")
 		}
 	}
-	bp3Cancel()
-
-	// At BP3: DLQ row exists (count=1), source offset NOT committed (prefix stopped at offset 0).
-	var dlqCount int64
-	if err := db.Raw(`SELECT count(*) FROM capgate.dlq_messages WHERE dlq_topic = 'usage.bp3.v1.dlq'`).Scan(&dlqCount).Error; err != nil || dlqCount != 1 {
-		t.Fatalf("BP3 dlq count=%d (want 1), err=%v", dlqCount, err)
+	if bal, sum, ok, err := wallet.VerifyInvariant(ctx, db, "alice"); err != nil || !ok || bal != 4450 || sum != 4450 {
+		t.Fatalf("final invariant failed: bal=%d sum=%d ok=%t err=%v", bal, sum, ok, err)
 	}
-	offsBP3, err := kadmCl.FetchOffsets(ctx, bp3Group)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if off, ok := offsBP3.Lookup("usage.bp3.v1", 0); ok && off.At > 0 {
-		t.Fatalf("BP3 source offset must not commit before recovery: %+v", off)
-	}
-
-	// Retry recovers: DLQ stays idempotent (count=1), source offset advances to 2,
-	// and subsequent valid message on the same partition settles to 4500 - 300 = 4200!
-	bp3RetryCtx, bp3RetryCancel := context.WithTimeout(ctx, 5*time.Second)
-	_, retryBP3Err := settlerBP3.PollOnce(bp3RetryCtx)
-	bp3RetryCancel()
-	if retryBP3Err != nil && !errors.Is(retryBP3Err, context.DeadlineExceeded) {
-		t.Fatalf("BP3 retry failed: %v", retryBP3Err)
-	}
-	if err := db.Raw(`SELECT count(*) FROM capgate.dlq_messages WHERE dlq_topic = 'usage.bp3.v1.dlq'`).Scan(&dlqCount).Error; err != nil || dlqCount != 1 {
-		t.Fatalf("BP3 dlq count after replay=%d (want 1), err=%v", dlqCount, err)
-	}
-	offsBP3, _ = kadmCl.FetchOffsets(ctx, bp3Group)
-	if off, ok := offsBP3.Lookup("usage.bp3.v1", 0); !ok || off.At != 2 {
-		t.Fatalf("BP3 source offset after recovery=%+v (want At=2)", off)
-	}
-	if bal, sum, ok, err := wallet.VerifyInvariant(ctx, db, "alice"); err != nil || !ok || bal != 4200 || sum != 4200 {
-		t.Fatalf("BP3 final invariant failed: bal=%d sum=%d ok=%t err=%v", bal, sum, ok, err)
-	}
-	repFinal := decodeTenantResponse[reconcile.Report](t, doReq("GET", "/admin/reconcile", adminToken, nil, "", 200))
-	if !repFinal.Clean || repFinal.DLQTotal != 1 || repFinal.DLQUnreplayed != 1 {
-		t.Fatalf("BP3 final reconcile report unexpected: %+v", repFinal)
+	repFinal := decodeTenantResponse[admin.ReconcileReport](t, doReq("GET", "/admin/reconcile", adminToken, nil, "", 200))
+	if !repFinal.Clean || len(repFinal.WalletMismatches) != 0 || repFinal.UnsettledTerminalRequests != 0 || repFinal.OutboxBacklog != 0 {
+		t.Fatalf("final reconcile report unexpected: %+v", repFinal)
 	}
 }
 
@@ -470,8 +399,7 @@ func TestKafkaOutageRecoveryAndColdLoadOverdraftProtection(t *testing.T) {
 	rdb, redisURL := redistest.Start(t)
 	broker := kafkatest.StartRestartable(t)
 	kafkatest.EnsureTopics(t, broker.Brokers, map[string]int32{
-		"usage.outage.v1":     2,
-		"usage.outage.v1.dlq": 1,
+		"usage.outage.v1": 2,
 	})
 	ctx := t.Context()
 
@@ -482,12 +410,10 @@ func TestKafkaOutageRecoveryAndColdLoadOverdraftProtection(t *testing.T) {
 	t.Cleanup(upstream.Close)
 
 	cfg := config.Config{
-		Redis:      config.RedisConfig{URL: redisURL, LeaseTTL: 15 * time.Second, RenewInterval: 3 * time.Second}.WithDefaults(),
-		Settlement: config.SettlementConfig{Mode: config.SettlementAsync},
+		Redis: config.RedisConfig{URL: redisURL, LeaseTTL: 15 * time.Second, RenewInterval: 3 * time.Second}.WithDefaults(),
 		Kafka: config.KafkaConfig{
 			Brokers:        broker.Brokers,
 			UsageTopic:     "usage.outage.v1",
-			UsageDLQTopic:  "usage.outage.v1.dlq",
 			ProduceTimeout: 2 * time.Second,
 			ClientID:       "gw-outage",
 		}.WithDefaults(),
@@ -567,16 +493,17 @@ func TestKafkaOutageRecoveryAndColdLoadOverdraftProtection(t *testing.T) {
 
 	// 1. Warmup call #1 settles cleanly while Kafka is up (balance: 1000 -> 750).
 	doReq("POST", "/v1/chat/completions", aliceKey, nil, `{"model":"fixed-chat","messages":[{"role":"user","content":"call1"}]}`, 200)
-	waitClean := func(timeout time.Duration) reconcile.Report {
+	waitClean := func(timeout time.Duration) admin.ReconcileReport {
 		t.Helper()
 		deadline := time.Now().Add(timeout)
 		for {
-			rep := decodeTenantResponse[reconcile.Report](t, doReq("GET", "/admin/reconcile", adminToken, nil, "", 200))
-			if rep.Clean {
+			rep := decodeTenantResponse[admin.ReconcileReport](t, doReq("GET", "/admin/reconcile", adminToken, nil, "", 200))
+			walMap, _ := rdb.HGetAll(ctx, admission.WalletKey("alice")).Result()
+			if rep.Clean && walMap["pending"] == "0" {
 				return rep
 			}
 			if time.Now().After(deadline) {
-				t.Fatalf("timed out waiting for clean reconcile: %+v", rep)
+				t.Fatalf("timed out waiting for clean reconcile+redis: rep=%+v walMap=%+v", rep, walMap)
 			}
 			time.Sleep(100 * time.Millisecond)
 		}
@@ -594,8 +521,8 @@ func TestKafkaOutageRecoveryAndColdLoadOverdraftProtection(t *testing.T) {
 	doReq("POST", "/v1/chat/completions", aliceKey, nil, `{"model":"fixed-chat","messages":[{"role":"user","content":"call2"}]}`, 200)
 	doReq("POST", "/v1/chat/completions", aliceKey, nil, `{"model":"fixed-chat","messages":[{"role":"user","content":"call3"}]}`, 200)
 
-	outageRep := decodeTenantResponse[reconcile.Report](t, doReq("GET", "/admin/reconcile", adminToken, nil, "", 200))
-	if outageRep.Clean || outageRep.OutboxBacklog != 2 || outageRep.UnsettledTerminalRequests != 2 || outageRep.RedisPendingRemaining != 2 {
+	outageRep := decodeTenantResponse[admin.ReconcileReport](t, doReq("GET", "/admin/reconcile", adminToken, nil, "", 200))
+	if outageRep.Clean || outageRep.OutboxBacklog != 2 || outageRep.UnsettledTerminalRequests != 2 {
 		t.Fatalf("unexpected report during Kafka outage: %+v", outageRep)
 	}
 	walMap, _ := rdb.HGetAll(ctx, admission.WalletKey("alice")).Result()
@@ -618,13 +545,8 @@ func TestKafkaOutageRecoveryAndColdLoadOverdraftProtection(t *testing.T) {
 	broker.StartBroker(t)
 	finalRep := waitClean(45 * time.Second)
 
-	// Verify all 4 invariants zeroed out:
-	// (1) outbox_backlog == 0
-	// (2) no duplicate wallet_entries (exact 4 charges)
-	// (3) balance == topup - charge (0) and balance_discrepancies == []
-	// (4) no lingering p:<rid> in Redis and pending == 0
 	if finalRep.OutboxBacklog != 0 || finalRep.UnsettledTerminalRequests != 0 ||
-		len(finalRep.BalanceDiscrepancies) != 0 || finalRep.RedisPendingRemaining != 0 || !finalRep.Clean {
+		len(finalRep.WalletMismatches) != 0 || !finalRep.Clean {
 		t.Fatalf("final reconcile report not clean: %+v", finalRep)
 	}
 	var chargeCount int64

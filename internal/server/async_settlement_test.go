@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -23,14 +22,15 @@ import (
 	"github.com/tsukisic/capgate/internal/outbox"
 	"github.com/tsukisic/capgate/internal/outbox/kafkatest"
 	"github.com/tsukisic/capgate/internal/pg/pgtest"
+	"github.com/tsukisic/capgate/internal/pricing"
 	"github.com/tsukisic/capgate/internal/protocol"
 	"github.com/tsukisic/capgate/internal/rollup"
 	"github.com/tsukisic/capgate/internal/settle"
+	"github.com/tsukisic/capgate/internal/settlement"
 	"github.com/tsukisic/capgate/internal/wallet"
-	"github.com/twmb/franz-go/pkg/kgo"
 )
 
-func TestAsyncSettlementEndToEndWithRelaySettlerRollupAndDLQReplay(t *testing.T) {
+func TestAsyncSettlementEndToEndWithReleaseIntentsAndRollup(t *testing.T) {
 	const adminToken = "async-admin-secret"
 	const serviceToken = "async-kb-service-secret"
 
@@ -39,8 +39,7 @@ func TestAsyncSettlementEndToEndWithRelaySettlerRollupAndDLQReplay(t *testing.T)
 	rdb, redisURL := redistest.Start(t)
 	brokers := kafkatest.Start(t)
 	kafkatest.EnsureTopics(t, brokers, map[string]int32{
-		"usage.v1":     2,
-		"usage.v1.dlq": 1,
+		"usage.v1": 2,
 	})
 	ctx := t.Context()
 
@@ -65,11 +64,9 @@ func TestAsyncSettlementEndToEndWithRelaySettlerRollupAndDLQReplay(t *testing.T)
 			LeaseTTL:      15 * time.Second,
 			RenewInterval: 3 * time.Second,
 		}.WithDefaults(),
-		Settlement: config.SettlementConfig{Mode: config.SettlementAsync},
 		Kafka: config.KafkaConfig{
 			Brokers:        brokers,
 			UsageTopic:     "usage.v1",
-			UsageDLQTopic:  "usage.v1.dlq",
 			ProduceTimeout: 5 * time.Second,
 			ClientID:       "gw-e2e",
 		}.WithDefaults(),
@@ -147,15 +144,15 @@ func TestAsyncSettlementEndToEndWithRelaySettlerRollupAndDLQReplay(t *testing.T)
 
 	// Before worker runs:
 	// - PG wallet must NOT be debited yet (still 20000, version 1).
-	// - capgate.outbox has 2 unpublished rows (priced-chat + free-chat; failing-chat emitted none).
-	// - Redis wal:{alice} holds p:<pricedRID>="finalized:15", pending="15", and p:<failRID> is already cleared!
+	// - capgate.outbox has 3 unpublished rows (priced-chat + free-chat + failing-chat release intent).
+	// - Redis wal:{alice} holds p:<pricedRID>="finalized:15", pending="15", and p:<failRID> is already cleared by hot-path Complete.
 	snap, err := wallet.Balance(ctx, db, "alice")
 	if err != nil || snap.Balance != 20000 || snap.Version != 1 {
 		t.Fatalf("wallet before async worker: %+v, err=%v", snap, err)
 	}
 	var outboxCount int64
-	if err := db.Raw(`SELECT count(*) FROM capgate.outbox WHERE published_at IS NULL`).Scan(&outboxCount).Error; err != nil || outboxCount != 2 {
-		t.Fatalf("unpublished outbox before worker=%d (want 2), err=%v", outboxCount, err)
+	if err := db.Raw(`SELECT count(*) FROM capgate.outbox WHERE published_at IS NULL`).Scan(&outboxCount).Error; err != nil || outboxCount != 3 {
+		t.Fatalf("unpublished outbox before worker=%d (want 3), err=%v", outboxCount, err)
 	}
 	walMap, err := rdb.HGetAll(ctx, admission.WalletKey("alice")).Result()
 	if err != nil {
@@ -168,34 +165,90 @@ func TestAsyncSettlementEndToEndWithRelaySettlerRollupAndDLQReplay(t *testing.T)
 		t.Fatalf("failing zero-cost request leaked pending entry: %+v", walMap)
 	}
 
-	// 2. Also test async Sweep: overdue running row emits outbox with cost=reserved_amount and keeps finalized pending,
-	//    while overdue admitting row emits NO outbox and immediately releases pending.
+	// 2. Simulate skipped direct Complete/CancelReservation/postSweep across all 3 release-intent paths:
+	//    (a) zero-cost terminal failure after running (skipping Complete)
+	//    (b) PromoteToRunning abort via RejectAdmittingWithRelease (skipping CancelReservation)
+	//    (c) overdue admitting sweep with postSweep disabled (simulating crash before Redis cleanup)
+	//    Also include an overdue running sweep (cost=400).
 	oldStart := time.Now().Add(-time.Hour)
 	pAlice := identity.Principal{ProjectID: "acme", ConsumerID: "alice", CallerID: "alice"}
 	admitter := admission.New(rdb, db, cfg.Redis, metrics.New(), log)
 
+	// Separate ledger instance with NO postSweep hook to prove Outbox -> settle cleans Redis on its own.
+	noPostSweepLedger := ledger.New(db)
+	settlement.ConfigureLedger(noPostSweepLedger, nil, cfg, log)
+
+	// (a) Zero-cost failure skipping direct Complete.
+	if err := noPostSweepLedger.StartAdmitting(ctx, call.Call{ID: "rel-fail-nocomplete", Protocol: protocol.ProtocolChat, Capability: "failing-chat", ReservedAmount: 500, StartedAt: time.Now()}, pAlice, "c", "t"); err != nil {
+		t.Fatal(err)
+	}
+	if res, lease, err := admitter.Admit(ctx, admission.Request{RequestID: "rel-fail-nocomplete", ConsumerID: "alice", SlotKey: "alice", SlotLimit: 4, ReserveAmount: 500, EnforceBalance: true}); err != nil || !res.Allowed {
+		t.Fatalf("admit rel-fail-nocomplete: res=%+v err=%v", res, err)
+	} else {
+		lease.Release()
+	}
+	if won, err := noPostSweepLedger.PromoteToRunning(ctx, "rel-fail-nocomplete"); err != nil || !won {
+		t.Fatalf("promote rel-fail-nocomplete: won=%t err=%v", won, err)
+	}
+	if _, err := noPostSweepLedger.FinishWithResult(
+		call.Call{ID: "rel-fail-nocomplete", StartedAt: time.Now()},
+		call.Outcome{Status: call.StatusUpstreamError, EndedAt: time.Now()},
+		pricing.NewSnapshot(pricing.Rates{Currency: "CNY", PerCall: 500}),
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	// (b) Promote failure via RejectAdmittingWithRelease skipping CancelReservation.
+	if err := noPostSweepLedger.StartAdmitting(ctx, call.Call{ID: "rel-promote-fail", Protocol: protocol.ProtocolChat, Capability: "failing-chat", ReservedAmount: 200, StartedAt: time.Now()}, pAlice, "c", "t"); err != nil {
+		t.Fatal(err)
+	}
+	if res, lease, err := admitter.Admit(ctx, admission.Request{RequestID: "rel-promote-fail", ConsumerID: "alice", SlotKey: "alice", SlotLimit: 4, ReserveAmount: 200, EnforceBalance: true}); err != nil || !res.Allowed {
+		t.Fatalf("admit rel-promote-fail: res=%+v err=%v", res, err)
+	} else {
+		lease.Release()
+	}
+	if won, err := noPostSweepLedger.RejectAdmittingWithRelease(ctx, "rel-promote-fail", "promote_failed"); err != nil || !won {
+		t.Fatalf("RejectAdmittingWithRelease: won=%t err=%v", won, err)
+	}
+
+	// (c) Overdue admitting sweep without postSweep + overdue running sweep.
+	if err := noPostSweepLedger.StartAdmitting(ctx, call.Call{ID: "sweep-adm-1", Protocol: protocol.ProtocolChat, Capability: "priced-chat", ReservedAmount: 300, StartedAt: oldStart}, pAlice, "c", "t"); err != nil {
+		t.Fatal(err)
+	}
+	if res, lease, err := admitter.Admit(ctx, admission.Request{RequestID: "sweep-adm-1", ConsumerID: "alice", SlotKey: "alice", SlotLimit: 4, ReserveAmount: 300, EnforceBalance: true}); err != nil || !res.Allowed {
+		t.Fatalf("admit sweep-adm-1: res=%+v err=%v", res, err)
+	} else {
+		lease.Release()
+	}
 	if err := accounting.Start(ctx, call.Call{ID: "sweep-run-1", Protocol: protocol.ProtocolChat, Capability: "priced-chat", ReservedAmount: 400, StartedAt: oldStart}, pAlice, "c", "t"); err != nil {
 		t.Fatal(err)
 	}
-	if err := rdb.HSet(ctx, admission.WalletKey("alice"), "p:sweep-run-1", "reserved:400", "pending", "415").Err(); err != nil {
-		t.Fatal(err)
+	if res, lease, err := admitter.Admit(ctx, admission.Request{RequestID: "sweep-run-1", ConsumerID: "alice", SlotKey: "alice", SlotLimit: 4, ReserveAmount: 400, EnforceBalance: true}); err != nil || !res.Allowed {
+		t.Fatalf("admit sweep-run-1: res=%+v err=%v", res, err)
+	} else {
+		lease.Release()
 	}
-	if err := accounting.StartAdmitting(ctx, call.Call{ID: "sweep-adm-1", Protocol: protocol.ProtocolChat, Capability: "priced-chat", ReservedAmount: 300, StartedAt: oldStart}, pAlice, "c", "t"); err != nil {
-		t.Fatal(err)
+
+	// Sweep admitting via noPostSweepLedger (so Redis still holds p:sweep-adm-1 until settler runs)
+	// and sweep running via accounting.
+	admSweepRes, err := noPostSweepLedger.SweepWithCutoffs(ctx, time.Now().Add(-time.Minute), time.Time{})
+	if err != nil || admSweepRes.AdmittingAbandoned != 1 {
+		t.Fatalf("admitting sweep: res=%+v err=%v", admSweepRes, err)
 	}
-	if err := rdb.HSet(ctx, admission.WalletKey("alice"), "p:sweep-adm-1", "reserved:300", "pending", "715").Err(); err != nil {
-		t.Fatal(err)
+	runSweepRes, err := accounting.SweepWithCutoffs(ctx, time.Time{}, time.Now().Add(-time.Minute))
+	if err != nil || runSweepRes.RunningAbandoned != 1 {
+		t.Fatalf("running sweep: res=%+v err=%v", runSweepRes, err)
 	}
-	sweepRes, err := accounting.SweepWithCutoffs(ctx, time.Now().Add(-time.Minute), time.Now().Add(-time.Minute))
-	if err != nil || sweepRes.AdmittingAbandoned != 1 || sweepRes.RunningAbandoned != 1 {
-		t.Fatalf("async sweep: res=%+v err=%v", sweepRes, err)
-	}
+
+	// Confirm all 3 skipped-Complete release reservations + 2 positive charges sit in Redis before worker starts:
+	// pending = 15 (priced) + 500 (rel-fail-nocomplete) + 200 (rel-promote-fail) + 300 (sweep-adm-1) + 400 (sweep-run-1) = 1415.
 	walMap, _ = rdb.HGetAll(ctx, admission.WalletKey("alice")).Result()
-	if walMap["p:sweep-run-1"] != "finalized:400" || walMap["pending"] != "415" {
-		t.Fatalf("expected sweep-run-1 finalized:400 and sweep-adm-1 cleared: %+v", walMap)
-	}
-	if _, leaked := walMap["p:sweep-adm-1"]; leaked {
-		t.Fatalf("sweep-adm-1 leaked pending: %+v", walMap)
+	if walMap["pending"] != "1415" ||
+		walMap["p:rel-fail-nocomplete"] != "reserved:500" ||
+		walMap["p:rel-promote-fail"] != "reserved:200" ||
+		walMap["p:sweep-adm-1"] != "reserved:300" ||
+		walMap["p:sweep-run-1"] != "finalized:400" {
+		t.Fatalf("expected all pending entries in redis before worker: %+v", walMap)
 	}
 
 	// 3. Start Relay + Settler + Rollup against real PG + Redis + Kafka.
@@ -240,7 +293,8 @@ func TestAsyncSettlementEndToEndWithRelaySettlerRollupAndDLQReplay(t *testing.T)
 	go func() { settler.Run(workerCtx); doneCh <- struct{}{} }()
 	go func() { aggregator.Run(workerCtx); doneCh <- struct{}{} }()
 
-	// Wait until alice's wallet reaches 20000 - 15 - 400 = 19585, Redis pending == 0, and usage_daily populated.
+	// Wait until alice's wallet reaches 20000 - 15 - 400 = 19585, Redis pending == 0 (all 3 release intents cleaned!),
+	// outbox_backlog == 0, and usage_daily populated ONLY for priced-chat and free-chat (release intents skipped!).
 	today := time.Now().UTC().Format("2006-01-02")
 	deadline := time.Now().Add(20 * time.Second)
 	for {
@@ -256,16 +310,19 @@ func TestAsyncSettlementEndToEndWithRelaySettlerRollupAndDLQReplay(t *testing.T)
 
 		if err == nil && snap.Balance == 19585 && walMap["balance"] == "19585" && walMap["pending"] == "0" &&
 			unpublished == 0 && len(usageList.Items) == 2 {
-			// Verify no p:* entries remain.
 			for k := range walMap {
 				if strings.HasPrefix(k, "p:") {
 					t.Fatalf("unexpected lingering pending entry %s in redis: %+v", k, walMap)
 				}
 			}
-			// Verify usage_daily numbers: priced-chat (2 calls: 1 ok + 1 swept, cost 415, tokens 10/5) and free-chat (1 call, cost 0, tokens 10/5).
+			// Verify usage_daily: priced-chat (2 calls: 1 ok + 1 running sweep, cost 415, tokens 10/5)
+			// and free-chat (1 call, cost 0, tokens 10/5). Zero failing-chat or admitting-release calls!
 			byCap := make(map[string]rollup.DailyUsage)
 			for _, it := range usageList.Items {
 				byCap[it.Capability] = it
+			}
+			if _, hasFail := byCap["failing-chat"]; hasFail {
+				t.Fatalf("release-only failing-chat events must NOT appear in usage_daily: %+v", byCap)
 			}
 			if p := byCap["priced-chat"]; p.Calls != 2 || p.InputTokens != 10 || p.OutputTokens != 5 || p.Cost != 415 {
 				t.Fatalf("unexpected priced-chat usage_daily: %+v", p)
@@ -285,96 +342,14 @@ func TestAsyncSettlementEndToEndWithRelaySettlerRollupAndDLQReplay(t *testing.T)
 	if bal, sum, ok, err := wallet.VerifyInvariant(ctx, db, "alice"); err != nil || !ok || bal != 19585 || sum != 19585 {
 		t.Fatalf("alice invariant failed: bal=%d sum=%d ok=%t err=%v", bal, sum, ok, err)
 	}
+	rep := decodeTenantResponse[admin.ReconcileReport](t, doReq("GET", "/admin/reconcile", adminToken, nil, "", 200))
+	if !rep.Clean || len(rep.WalletMismatches) != 0 || rep.UnsettledTerminalRequests != 0 || rep.OutboxBacklog != 0 {
+		t.Fatalf("reconcile report not clean after E2E: %+v", rep)
+	}
 
 	// Verify /admin/usage validation.
 	doReq("GET", "/admin/usage?day=not-a-date", adminToken, nil, "", 400)
 	doReq("GET", "/admin/usage?unknown=1", adminToken, nil, "", 400)
-
-	// 4. End-to-end DLQ + POST /admin/dlq/:topic/messages/:id/replay + idempotent second replay.
-	doReq("POST", "/admin/consumers", adminToken, nil, `{"id":"bob","name":"Bob","project_id":"acme","plan_id":"plan-async","kind":"end_user"}`, 201)
-	// Temporarily delete bob's wallet so a valid usage event deterministically lands in DLQ.
-	if err := db.Exec(`DELETE FROM capgate.wallets WHERE consumer_id = 'bob'`).Error; err != nil {
-		t.Fatal(err)
-	}
-	bobPayload, _ := json.Marshal(outbox.UsageEvent{
-		EventID:    "evt-bob-dlq-1",
-		RequestID:  "req-bob-dlq-1",
-		ConsumerID: "bob",
-		Capability: "priced-chat",
-		Kind:       "chat",
-		Cost:       250,
-		FinishedAt: time.Now().UTC(),
-	})
-	if err := prod.ProduceSync(ctx, &kgo.Record{Topic: "usage.v1", Key: []byte("bob"), Value: bobPayload}).FirstErr(); err != nil {
-		t.Fatal(err)
-	}
-
-	var dlqID int64
-	dlqDeadline := time.Now().Add(15 * time.Second)
-	for {
-		err := db.Raw(`SELECT id FROM capgate.dlq_messages WHERE dlq_topic = 'usage.v1.dlq' AND message_key = 'bob'`).Row().Scan(&dlqID)
-		if err == nil && dlqID > 0 {
-			break
-		}
-		if time.Now().After(dlqDeadline) {
-			t.Fatalf("timed out waiting for bob DLQ row: err=%v", err)
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-
-	// Restore bob's wallet and top up 1000 micro-units, then replay the single DLQ message via Admin API.
-	if err := db.Exec(`INSERT INTO capgate.wallets (consumer_id, balance) VALUES ('bob', 0)`).Error; err != nil {
-		t.Fatal(err)
-	}
-	doReq("POST", "/admin/consumers/bob/topup", adminToken, map[string]string{"Idempotency-Key": "init-bob"}, `{"amount":1000}`, 201)
-
-	replayPath := fmt.Sprintf("/admin/dlq/usage.v1.dlq/messages/%d/replay", dlqID)
-	replayResp := doReq("POST", replayPath, adminToken, nil, "", 202)
-	replay1 := decodeTenantResponse[admin.DLQReplayResult](t, replayResp)
-	if replay1.ID != dlqID || replay1.ReplayCount != 1 || replay1.LastReplayRequestID != replayResp.Header().Get("X-Request-Id") || replay1.LastReplayRequestID == "" {
-		t.Fatalf("unexpected first replay audit: %+v", replay1)
-	}
-
-	// Wait until bob's wallet is settled to 1000 - 250 = 750.
-	bobDeadline := time.Now().Add(15 * time.Second)
-	for {
-		bobSnap, err := wallet.Balance(ctx, db, "bob")
-		if err == nil && bobSnap.Balance == 750 {
-			break
-		}
-		if time.Now().After(bobDeadline) {
-			t.Fatalf("timed out waiting for bob replay settlement: snap=%+v err=%v", bobSnap, err)
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-
-	// Second replay of the same DLQ message increments audit count to 2, and Settler remains idempotent (balance stays 750!).
-	replayResp2 := doReq("POST", replayPath, adminToken, nil, "", 202)
-	replay2 := decodeTenantResponse[admin.DLQReplayResult](t, replayResp2)
-	if replay2.ReplayCount != 2 || replay2.LastReplayRequestID != replayResp2.Header().Get("X-Request-Id") {
-		t.Fatalf("unexpected second replay audit: %+v", replay2)
-	}
-	// Wait for outbox row from second replay to be published and processed.
-	outboxDeadline := time.Now().Add(10 * time.Second)
-	for {
-		var unpub int64
-		_ = db.Raw(`SELECT count(*) FROM capgate.outbox WHERE published_at IS NULL`).Scan(&unpub).Error
-		if unpub == 0 {
-			break
-		}
-		if time.Now().After(outboxDeadline) {
-			t.Fatal("timed out waiting for second replay outbox flush")
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	time.Sleep(300 * time.Millisecond)
-	if bal, sum, ok, err := wallet.VerifyInvariant(ctx, db, "bob"); err != nil || !ok || bal != 750 || sum != 750 {
-		t.Fatalf("bob balance after idempotent second replay: bal=%d sum=%d ok=%t err=%v", bal, sum, ok, err)
-	}
-
-	// Verify DLQ replay 404 / 400 validation.
-	doReq("POST", "/admin/dlq/usage.v1.dlq/messages/999999/replay", adminToken, nil, "", 404)
-	doReq("POST", "/admin/dlq/usage.v1.dlq/messages/not-an-int/replay", adminToken, nil, "", 400)
 
 	// Graceful worker shutdown.
 	workerCancel()

@@ -22,7 +22,6 @@ import (
 	"github.com/tsukisic/capgate/internal/metrics"
 	"github.com/tsukisic/capgate/internal/outbox"
 	"github.com/tsukisic/capgate/internal/pg"
-	"github.com/tsukisic/capgate/internal/reconcile"
 	"github.com/tsukisic/capgate/internal/rollup"
 	"github.com/tsukisic/capgate/internal/settle"
 	"github.com/tsukisic/capgate/internal/settlement"
@@ -40,7 +39,6 @@ func ensureTopicsWithRetry(ctx context.Context, kafkaCfg config.KafkaConfig, par
 	}
 	topics := map[string]int32{
 		kafkaCfg.UsageTopic:       partitions,
-		kafkaCfg.UsageDLQTopic:    1,
 		kafkaCfg.EntitlementTopic: partitions,
 	}
 	var lastErr error
@@ -67,7 +65,7 @@ func ensureTopicsWithRetry(ctx context.Context, kafkaCfg config.KafkaConfig, par
 	return fmt.Errorf("ensure kafka topics after %d attempts: %w", topicEnsureAttempts, lastErr)
 }
 
-func startHealthServer(addr string, checks []func(context.Context) error, log *slog.Logger) (*http.Server, <-chan error) {
+func startHealthServer(addr string, checks []func(context.Context) error, m *metrics.Metrics, log *slog.Logger) (*http.Server, <-chan error) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -88,6 +86,9 @@ func startHealthServer(addr string, checks []func(context.Context) error, log *s
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.WriteString(w, "ok\n")
 	})
+	if m != nil {
+		mux.Handle("/metrics", m.Handler())
+	}
 
 	srv := &http.Server{
 		Addr:              addr,
@@ -132,6 +133,7 @@ func run(configPath string, log *slog.Logger) error {
 	}
 	defer func() { _ = pool.Close() }()
 
+	m := metrics.New()
 	readinessChecks := []func(context.Context) error{pool.PingContext}
 	var rdb *redis.Client
 	var admitter *admission.Admission
@@ -144,7 +146,7 @@ func run(configPath string, log *slog.Logger) error {
 		readinessChecks = append(readinessChecks, func(c context.Context) error {
 			return rdb.Ping(c).Err()
 		})
-		admitter = admission.New(rdb, db, cfg.Redis, metrics.New(), log)
+		admitter = admission.New(rdb, db, cfg.Redis, m, log)
 	}
 
 	if err := ensureTopicsWithRetry(ctx, kafkaCfg, workerCfg.TopicPartitions, log); err != nil {
@@ -168,6 +170,7 @@ func run(configPath string, log *slog.Logger) error {
 		Kafka:     kafkaCfg,
 		Group:     workerCfg.SettleGroup,
 		BatchSize: workerCfg.SettleBatchSize,
+		Metrics:   m,
 	}, log)
 	if err != nil {
 		return err
@@ -187,22 +190,18 @@ func run(configPath string, log *slog.Logger) error {
 	accounting := ledger.New(db)
 	settlement.ConfigureLedger(accounting, admitter, cfg, log)
 
-	reconciler := reconcile.New(db, rdb, admitter, reconcile.Config{}, log)
-
 	var healthSrv *http.Server
 	var healthErrCh <-chan error
 	if workerCfg.HealthListen != "" {
-		healthSrv, healthErrCh = startHealthServer(workerCfg.HealthListen, readinessChecks, log)
+		healthSrv, healthErrCh = startHealthServer(workerCfg.HealthListen, readinessChecks, m, log)
 	}
 
 	log.Info("worker starting",
 		"brokers", kafkaCfg.Brokers,
 		"usage_topic", kafkaCfg.UsageTopic,
-		"usage_dlq_topic", kafkaCfg.UsageDLQTopic,
 		"entitlement_topic", kafkaCfg.EntitlementTopic,
 		"settle_group", workerCfg.SettleGroup,
 		"rollup_group", workerCfg.RollupGroup,
-		"reconcile_interval", workerCfg.ReconcileInterval.String(),
 		"sweep_interval", cfg.Lifecycle.SweepInterval.String(),
 	)
 
@@ -219,7 +218,6 @@ func run(configPath string, log *slog.Logger) error {
 			log,
 		)
 	})
-	wg.Go(func() { reconciler.Run(ctx, workerCfg.ReconcileInterval) })
 
 	var runErr error
 	select {

@@ -74,7 +74,6 @@ func TestRoutesGolden(t *testing.T) {
 		"POST /admin/consumers/:id/grants",
 		"POST /admin/consumers/:id/keys",
 		"POST /admin/consumers/:id/topup",
-		"POST /admin/dlq/:topic/messages/:id/replay",
 		"POST /admin/plans",
 		"POST /admin/projects",
 		"PUT /admin/plans/:id",
@@ -103,46 +102,26 @@ func TestRoutesGolden(t *testing.T) {
 		want        []string
 	}{
 		{
-			name: "no_redis_sync",
-			cfg: func() config.Config {
-				var c config.Config
-				c.Settlement.Mode = config.SettlementSync
-				return c
-			}(),
+			name:        "no_redis",
 			withMetrics: true,
 			want:        apiKeyWant,
 		},
 		{
-			name: "no_redis_without_metrics",
-			cfg: func() config.Config {
-				var c config.Config
-				c.Settlement.Mode = config.SettlementSync
-				return c
-			}(),
+			name:        "no_redis_without_metrics",
 			withMetrics: false,
 			want:        noMetricsWant,
 		},
 		{
-			name: "with_redis_sync",
-			cfg: func() config.Config {
-				var c config.Config
-				c.Settlement.Mode = config.SettlementSync
-				return c
-			}(),
+			name:        "with_redis",
 			opts:        Options{Redis: dummyRedis, Metrics: metrics.New()},
 			withMetrics: true,
 			want:        apiKeyWant,
 		},
 		{
-			name: "with_redis_async",
-			cfg: func() config.Config {
-				var c config.Config
-				c.Settlement.Mode = config.SettlementAsync
-				return c
-			}(),
-			opts:        Options{Redis: dummyRedis, Metrics: metrics.New()},
-			withMetrics: true,
-			want:        apiKeyWant,
+			name:        "with_redis_without_metrics",
+			opts:        Options{Redis: dummyRedis},
+			withMetrics: false,
+			want:        noMetricsWant,
 		},
 	}
 
