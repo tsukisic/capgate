@@ -110,7 +110,7 @@ v1.0 分五个里程碑交付。第一个里程碑一次搭好地基，之后每
 | 0.4.0 知识库入库 | Compose 部署知识库，网关经 gRPC 提交任务；支持 Markdown、纯文本、HTML 与带文字层的 PDF；异步解析、切块、经 `/v1/embeddings` 生成向量、写入 BM25 索引、原子切换生效版本与延后清理 | 文档页（目录、上传、任务、切块预览、标签、删除），请求详情显示入库的 embedding 子调用 | Python + uv、gRPC + buf、psycopg、httpx、ParadeDB（PG 17，pg_search、pgvector、pg_trgm）、markdown-it-py、pymupdf4llm / PyMuPDF、Beautiful Soup、markdownify |
 | 1.0.0 检索与 MCP | 混合检索与装载；`/mcp` 与五个工具；第 2.4 节全部验收通过 | 无新页面 | MCP go-sdk |
 
-Milestone 以版本号命名，该里程碑最后一个 PR 提升 `VERSION`，合并后打 `v<版本>` tag。v1.1 起每个版本一个里程碑：1.1.0 到 1.3.0，后续大规模评测按需开展。
+Milestone 以版本号命名，该里程碑最后一个 PR 提升 `VERSION`，合并后打 `v<版本>` tag。v1.1 起每个版本一个里程碑：1.1.0 到 1.4.0，后续大规模评测按需开展。
 
 ## 3. 预留的接缝：后加功能时侵入性有多大
 
@@ -143,7 +143,8 @@ v1.1 额外锁定 **3 道正交接缝**，使 **v1.2（Track A 分布式管控�
 | **v1.1 共享底座** | 精简多租户、单跳 EdDSA 委托与全入口 ACL、防死锁槽、微单位计费与 `/v1/rerank` | 无（Go/Python JWT EdDSA 库） |
 | **v1.2 分布式管控与异步结算**（Track A） | `1.2a` Redis 原子准入与同步基线 → `1.2b` Outbox + Kafka 异步批量结算、水位广播与混沌对账 | Redis、Prometheus、Kafka（单节点 KRaft） |
 | **v1.3 RAG 核心闭环与轻量联合观测**（Track B） | 修复 BM25 召回、三段短事务接入 `/v1/rerank`、`get_job_status`、旁路观测表与 `GET /admin/traces/{trace_id}` 引用可追溯 API | 无 |
-| **后续可选演进**（吃透 v1.3 后按需选择） | 大规模固定集 RAG 消融、`A0–A3` Agent × RAG 真实任务联合评测、小样本验证长出的检索旋钮或前端 Trace 页 | 按需（`eval/`、`demo/`） |
+| **v1.4 生产加固、日汇总观测与无状态远程 MCP 聚合** | 结算面收敛与零费用预留释放、代理/路由加固、日汇总 AI 观测维度、MCP 指引与轻量 Prompt、无状态远程 MCP 聚合与按需懒加载 | 无 |
+| **后续可选演进**（吃透核心架构后按需选择） | 大规模固定集 RAG 消融、`A0–A3` Agent × RAG 真实任务联合评测、小样本验证长出的检索旋钮 | 按需（`eval/`、`demo/`） |
 
 ### v1.1 共享底座：多租户、单跳委托、防死锁槽与统一计费出口
 
@@ -200,9 +201,9 @@ v1.1 额外锁定 **3 道正交接缝**，使 **v1.2（Track A 分布式管控�
   - 三段短事务重排成功、重排超时/错误优雅降级、重排期间文档切版/撤权在短事务 2 被正确过滤；
   - `get_job_status` 具备完整租户 ACL；含空格路径 `kb://` 引用与单 POST 多工具关联准确，`GET /admin/traces/{trace_id}` 准确汇总调用树与引用可追溯指标；从 `v1.2.0` 存量库顺序升级至 `v1.3.0` 通过。
 
-### 架构收敛（v1.3 之后）
+### v1.4 生产加固、日汇总观测与无状态远程 MCP 聚合
 
-在保留上述 v1.0–v1.3 历史里程碑演进记录的基础上，当前仓库已围绕**纯后端多租户 AI 能力网关**完成收口：
+在保留上述 v1.0–v1.3 历史里程碑演进记录的基础上，v1.4 围绕**纯后端多租户 AI 能力网关**完成了架构收敛、代理加固、观测补齐与远程工具聚合（`VERSION` 提升至 `1.4.0`）：
 
 - **移除非核心支线**：移除前端控制面板（`web/`、`internal/ui/` 及对应构建/CI 作业）、知识库旧版 `overlap_chars` 历史回填逻辑（检索侧统一 `COALESCE(overlap_chars, 0)`），并将 Prometheus 指标前缀统一为 `capgate_*`；
 - **收敛单一鉴权路径**：移除 `single_user` / `DefaultResolver` / `static_token` 双轨分支与未鉴权 `X-Parent-Request-Id` 回退，网关与知识库统一运行在多租户 `api_key` + 单跳 EdDSA 委托架构下（本地开发由 `scripts/dev-env.sh` 生成密钥与密钥对）；保留 `/api/kb/*` 作为多格式文档上传管理 API；
@@ -224,11 +225,17 @@ v1.1 额外锁定 **3 道正交接缝**，使 **v1.2（Track A 分布式管控�
   - 升级 `ServerOptions.Instructions` 与 `get_job_status` 描述：保留 `outline=true` 与 `kb://<path>#chunk-N` 引用契约，补齐同 Bearer API Key 经 `POST /api/kb/documents`（`multipart/form-data`）上传 ≤ 10 MiB PDF/HTML/MD/TXT 并轮询 `get_job_status`（或 `GET /api/kb/jobs/:id`）的指引，`get_job_status` 覆盖 `save_knowledge` 与 HTTP 上传两类任务；
   - `search_knowledge` 在健康态保持文本原样零噪音，在异常态（`results==0 || bm25==0 || vec==0 || !reranked`）于文本末尾追加单行 `[search_diagnostics: bm25=%d vec=%d fused=%d reranked=%t degrade=%s]`（空 `degrade` 规范化为 `none`），同时保持 `structuredContent` 字节级不变；
   - 新增唯一轻量通用 Prompt `kb_usage_guide`：按请求复用同一权限谓词（需 KB `read` 授权且套餐含至少一个授权 KB 读工具）动态注册并在接收中间件校验 `prompts/get` 防止越权直调，仅当具备 KB `write` 授权时附带单句写入/HTTP 上传提示，`prompts/list` 与 `prompts/get` 零账本写入、零消费者并发槽占用。
+- **无状态远程 Streamable HTTP MCP 聚合、按需懒加载与按次计费**：
+  - 新增顶层 `mcp_upstreams` 与 `mcp.on_demand_threshold`（默认 `10`，`0` 关闭自动折叠）配置与严格校验，仅允许 `per_call` 微单位计费；
+  - 新增 `internal/mcproxy`：复用 `http.Client`（阻断跨源重定向与凭证外泄）与每上游可重建 `mcp.ClientSession`（`DisableStandaloneSSE: true`、`MaxRetries: -1`，禁止自动重放 `tools/call`），自定义 `RoundTripper` 仅注入配置凭证与 `X-Trace-Id`、拒绝 `Mcp-Session-Id` 有状态对端、按 `max_response_bytes + 1` 显式拦截超限响应，并通过全分页 `ListTools` + `singleflight` + `catalog_ttl` 缓存实现单上游局部降级；
+  - 统一多租户精确 `<upstream_id>__<tool>` 权限校验与按需懒加载（`X-MCP-Exposure: deferred|full` 或超出阈值时以 `find_tools` + `call_tool` 替代 N 个远程工具 schema，`find_tools` 零账本/零并发槽且严格租户隔离，`call_tool` 与直调共用准入、按次计费、Trace 与指标管线）；
+  - 付费远程工具接入 `StartAdmitting → admission.Admit → PromoteToRunning → 1 条真实 MCP attempt → Outbox/Settler/Rollup` 闭环，仅确认成功（`!IsError && !NeedsInput()`）按 `per_call` 计费，失败/`IsError`/超时/取消及超龄 `running` `kind='tool'` `Sweep` 一律走零费用释放；
+  - 扩展 `internal/observe`（`kind="mcp_tool"` 与 `TraceCost.tool_cost`）和 `internal/metrics`（`capgate_mcp_tool_calls_total`、`capgate_mcp_tool_duration_seconds`），零新增数据库迁移。
 
 ### 后续可选演进（吃透核心架构后按需选择）
 
-以下内容不再串行绑定在 v1.3 开发中，待完全理解并掌握 v1.0–v1.3 核心架构后，再按小样本实测暴露出的真实需求选择性定量推进：
+以下内容不再串行绑定在主线开发中，按小样本实测暴露出的真实需求选择性定量推进：
 
-- **小量级对比验证与按需参数**：用小规模固定题集对比 `BM25(OR)`、`Vector`、`Hybrid`、`Hybrid + Rerank` 与 `gopi` × `gateway` 端到端链路；若实测暴露出具体场景需要检索参数或 `outline_document` 等原语，再自然生长。
-- **大规模联合评测与压测收口（原 v1.4 规划）**：固定集双基线盲测消融、真实上游 `A0–A3` 工具组对照、完整三时间线同步 vs 异步压测战报（`eval/`、`demo/`）。
+- **小量级对比验证与按需参数**：用小规模固定题集对比 `BM25(OR)`、`Vector`、`Hybrid`、`Hybrid + Rerank` 端到端检索效果；若实测暴露出具体场景需要检索参数或 `outline_document` 等原语，再自然生长。
+- **大规模联合评测与压测收口**：固定集双基线盲测消融、真实上游 `A0–A3` 工具组对照、完整三时间线同步 vs 异步压测战报（`eval/`、`demo/`）。
 - **明确延后/不做**：按路径前缀写死的静态多域路由策略、控制面板前端 `TraceDetail` 可视化页、输入桶构成估算与外部 Harness 自定义上报协议。

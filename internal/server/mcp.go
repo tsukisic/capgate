@@ -13,14 +13,18 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/tsukisic/capgate/internal/admission"
 	"github.com/tsukisic/capgate/internal/call"
+	"github.com/tsukisic/capgate/internal/config"
 	"github.com/tsukisic/capgate/internal/consumerslots"
 	"github.com/tsukisic/capgate/internal/delegation"
 	"github.com/tsukisic/capgate/internal/entitlement"
 	"github.com/tsukisic/capgate/internal/identity"
 	"github.com/tsukisic/capgate/internal/ledger"
+	"github.com/tsukisic/capgate/internal/mcproxy"
 	"github.com/tsukisic/capgate/internal/metrics"
 	"github.com/tsukisic/capgate/internal/observe"
+	"github.com/tsukisic/capgate/internal/protocol"
 	"github.com/tsukisic/capgate/internal/requestid"
 	"github.com/tsukisic/capgate/internal/tools/kb"
 	"google.golang.org/grpc/codes"
@@ -37,14 +41,28 @@ const mcpServerInstructions = "Knowledge base over kb:// virtual paths. Follow p
 	"then poll the returned job_id with get_job_status (when enabled in your plan) or GET /api/kb/jobs/:id."
 
 type knowledgeTools struct {
-	client     *kb.Client
-	accounting *ledger.Ledger
-	log        *slog.Logger
-	access     *entitlement.Snapshot
-	signer     *delegation.Signer
-	slots      consumerslots.ConsumerSlots
-	observer   *observe.Recorder
-	metrics    *metrics.Metrics
+	client            *kb.Client
+	accounting        *ledger.Ledger
+	log               *slog.Logger
+	access            *entitlement.Snapshot
+	signer            *delegation.Signer
+	slots             consumerslots.ConsumerSlots
+	admitter          *admission.Admission
+	observer          *observe.Recorder
+	metrics           *metrics.Metrics
+	mcpManager        *mcproxy.Manager
+	onDemandThreshold int
+	exposureMode      string
+}
+
+type mcpOptions struct {
+	signer            *delegation.Signer
+	slots             consumerslots.ConsumerSlots
+	admitter          *admission.Admission
+	observer          *observe.Recorder
+	metrics           *metrics.Metrics
+	mcpManager        *mcproxy.Manager
+	onDemandThreshold int
 }
 
 func RegisterMCP(r *gin.RouterGroup, client *kb.Client, accounting *ledger.Ledger, log *slog.Logger) {
@@ -52,21 +70,39 @@ func RegisterMCP(r *gin.RouterGroup, client *kb.Client, accounting *ledger.Ledge
 }
 
 func registerMCP(r *gin.RouterGroup, client *kb.Client, accounting *ledger.Ledger, log *slog.Logger, signer *delegation.Signer, slots consumerslots.ConsumerSlots, observer *observe.Recorder, m *metrics.Metrics) {
-	options := &mcp.ServerOptions{
+	registerMCPWithOptions(r, client, accounting, log, mcpOptions{
+		signer:            signer,
+		slots:             slots,
+		observer:          observer,
+		metrics:           m,
+		onDemandThreshold: config.DefaultMCPOnDemandThreshold,
+	})
+}
+
+func registerMCPWithOptions(r *gin.RouterGroup, client *kb.Client, accounting *ledger.Ledger, log *slog.Logger, opts mcpOptions) {
+	schemaCache := &mcp.SchemaCache{}
+	baseOptions := &mcp.ServerOptions{
 		Instructions: mcpServerInstructions,
 		Logger:       log,
-		SchemaCache:  &mcp.SchemaCache{},
+		SchemaCache:  schemaCache,
 	}
 	handler := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
+		mode, _ := parseExposureMode(r.Header.Get(mcpExposureHeader))
 		tools := knowledgeTools{
-			client: client, accounting: accounting, log: log,
-			access:   entitlement.FromContext(r.Context()),
-			signer:   signer,
-			slots:    slots,
-			observer: observer,
-			metrics:  m,
+			client:            client,
+			accounting:        accounting,
+			log:               log,
+			access:            entitlement.FromContext(r.Context()),
+			signer:            opts.signer,
+			slots:             opts.slots,
+			admitter:          opts.admitter,
+			observer:          opts.observer,
+			metrics:           opts.metrics,
+			mcpManager:        opts.mcpManager,
+			onDemandThreshold: opts.onDemandThreshold,
+			exposureMode:      mode,
 		}
-		server := mcp.NewServer(&mcp.Implementation{Name: "capgate"}, options)
+		server := mcp.NewServer(&mcp.Implementation{Name: "capgate"}, baseOptions)
 		tools.register(server)
 		server.AddReceivingMiddleware(tools.record(r))
 		return server
@@ -76,6 +112,10 @@ func registerMCP(r *gin.RouterGroup, client *kb.Client, accounting *ledger.Ledge
 		MaxRequestBodyBytes: 6*kb.MaxUploadBytes + 1024*1024,
 	})
 	r.Any("", func(c *gin.Context) {
+		if _, ok := parseExposureMode(c.GetHeader(mcpExposureHeader)); !ok {
+			protocol.WriteError(c.Writer, http.StatusBadRequest, "invalid_request", "X-MCP-Exposure must be deferred or full")
+			return
+		}
 		handler.ServeHTTP(c.Writer, c.Request)
 	})
 }
@@ -145,10 +185,80 @@ func (tools knowledgeTools) record(r *http.Request) mcp.Middleware {
 				}
 				return next(ctx, method, req)
 			}
+			if method == "initialize" || method == "server/discover" {
+				res, err := next(ctx, method, req)
+				if err != nil {
+					return res, err
+				}
+				authorized := tools.authorizedRemoteTools(ctx)
+				if len(authorized) > 0 {
+					deferred := useDeferredExposure(tools.exposureMode, tools.onDemandThreshold, len(authorized))
+					instructions := buildMCPInstructions(len(authorized), deferred)
+					switch typed := res.(type) {
+					case *mcp.InitializeResult:
+						typed.Instructions = instructions
+						if typed.Capabilities == nil {
+							typed.Capabilities = &mcp.ServerCapabilities{}
+						}
+						if typed.Capabilities.Tools == nil {
+							typed.Capabilities.Tools = &mcp.ToolCapabilities{}
+						}
+					case *mcp.DiscoverResult:
+						typed.Instructions = instructions
+						if typed.Capabilities == nil {
+							typed.Capabilities = &mcp.ServerCapabilities{}
+						}
+						if typed.Capabilities.Tools == nil {
+							typed.Capabilities.Tools = &mcp.ToolCapabilities{}
+						}
+					}
+				}
+				return res, nil
+			}
+			if method == "tools/list" {
+				res, err := next(ctx, method, req)
+				if err != nil {
+					return res, err
+				}
+				listRes, ok := res.(*mcp.ListToolsResult)
+				if !ok || listRes == nil {
+					return res, nil
+				}
+				authorized := tools.authorizedRemoteTools(ctx)
+				if len(authorized) == 0 {
+					return listRes, nil
+				}
+				if useDeferredExposure(tools.exposureMode, tools.onDemandThreshold, len(authorized)) {
+					listRes.Tools = append(listRes.Tools, findToolsSpec(authorized), callToolSpec())
+				} else {
+					for _, spec := range authorized {
+						listRes.Tools = append(listRes.Tools, spec.Tool)
+					}
+				}
+				return listRes, nil
+			}
 			if method != "tools/call" {
 				return next(ctx, method, req)
 			}
-			name := req.(*mcp.CallToolRequest).Params.Name
+			callReq := req.(*mcp.CallToolRequest)
+			name := callReq.Params.Name
+			if name == findToolsName {
+				if !tools.consumerMayUseRemoteTools() {
+					return toolRejection("remote tool discovery is not allowed by the consumer plan"), nil
+				}
+				authorized := tools.authorizedRemoteTools(ctx)
+				return handleFindTools(authorized, callReq.Params.Arguments), nil
+			}
+			if name == callToolName {
+				targetName, innerArgs, err := parseCallToolInput(callReq.Params.Arguments)
+				if err != nil {
+					return toolRejection(err.Error()), nil
+				}
+				return tools.executeRemoteTool(ctx, r, &firstCall, targetName, innerArgs), nil
+			}
+			if _, _, isRemote := mcproxy.SplitQualifiedName(name); isRemote {
+				return tools.executeRemoteTool(ctx, r, &firstCall, name, callReq.Params.Arguments), nil
+			}
 			if !tools.allows(name) {
 				return toolRejection("knowledge tool is not allowed by the consumer plan and grants"), nil
 			}

@@ -27,6 +27,8 @@ type Metrics struct {
 	upstreamCooldownTotal     *prometheus.CounterVec
 	firstOutputDuration       *prometheus.HistogramVec
 	kbSearchTotal             *prometheus.CounterVec
+	mcpToolCallsTotal         *prometheus.CounterVec
+	mcpToolDuration           *prometheus.HistogramVec
 	settlePoisonMessagesTotal *prometheus.CounterVec
 }
 
@@ -84,6 +86,15 @@ func New() *Metrics {
 			Name: "capgate_kb_search_total",
 			Help: "Knowledge search calls by rerank status and degrade reason.",
 		}, []string{"reranked", "degrade_reason"}),
+		mcpToolCallsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "capgate_mcp_tool_calls_total",
+			Help: "Authorized remote MCP tool calls by upstream, tool name, and terminal status.",
+		}, []string{"upstream", "tool", "status"}),
+		mcpToolDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "capgate_mcp_tool_duration_seconds",
+			Help:    "Duration of authorized remote MCP tool calls in seconds.",
+			Buckets: prometheus.DefBuckets,
+		}, []string{"upstream", "tool"}),
 		settlePoisonMessagesTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "capgate_settle_poison_messages_total",
 			Help: "Unrecoverable malformed or invalid usage messages skipped by the settler.",
@@ -102,6 +113,8 @@ func New() *Metrics {
 		m.upstreamCooldownTotal,
 		m.firstOutputDuration,
 		m.kbSearchTotal,
+		m.mcpToolCallsTotal,
+		m.mcpToolDuration,
 		m.settlePoisonMessagesTotal,
 	)
 	return m
@@ -196,6 +209,25 @@ func (m *Metrics) IncKBSearch(reranked bool, degradeReason string) {
 		return
 	}
 	m.kbSearchTotal.WithLabelValues(strconv.FormatBool(reranked), normalizeDegradeReason(degradeReason)).Inc()
+}
+
+func (m *Metrics) ObserveMCPToolCall(upstream, tool, status string, d time.Duration) {
+	if m == nil {
+		return
+	}
+	m.mcpToolCallsTotal.WithLabelValues(upstream, tool, normalizeMCPToolStatus(status)).Inc()
+	if d >= 0 {
+		m.mcpToolDuration.WithLabelValues(upstream, tool).Observe(d.Seconds())
+	}
+}
+
+func normalizeMCPToolStatus(status string) string {
+	switch status {
+	case "ok", "upstream_failed", "client_canceled", "rejected":
+		return status
+	default:
+		return "other"
+	}
 }
 
 func (m *Metrics) IncSettlePoisonMessage(reason string) {

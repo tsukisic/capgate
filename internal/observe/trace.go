@@ -61,10 +61,11 @@ type CitationTrace struct {
 
 // TraceObservation is the side-channel summary attached to one request.
 type TraceObservation struct {
-	Kind   string         `json:"kind"`
-	Search *SearchPayload `json:"search,omitempty"`
-	Tool   *ToolPayload   `json:"tool,omitempty"`
-	Turn   *TurnPayload   `json:"turn,omitempty"`
+	Kind    string          `json:"kind"`
+	Search  *SearchPayload  `json:"search,omitempty"`
+	Tool    *ToolPayload    `json:"tool,omitempty"`
+	MCPTool *MCPToolPayload `json:"mcp_tool,omitempty"`
+	Turn    *TurnPayload    `json:"turn,omitempty"`
 	// Citations classifies each llm_turn reference against what earlier tool
 	// calls of the same trace delivered.
 	Citations []CitationTrace `json:"citations,omitempty"`
@@ -96,6 +97,7 @@ type TraceCost struct {
 	LLMCost              int64 `json:"llm_cost"`
 	RetrievalSubcallCost int64 `json:"retrieval_subcall_cost"`
 	IngestSubcallCost    int64 `json:"ingest_subcall_cost"`
+	ToolCost             int64 `json:"tool_cost"`
 }
 
 // CacheStat aggregates provider-reported cache usage for one delivered
@@ -247,6 +249,8 @@ func BuildTrace(ctx context.Context, db *gorm.DB, traceID, projectID string) (*T
 		switch row.Kind {
 		case kindChat:
 			detail.Cost.LLMCost += valueOf(row.Cost)
+		case kindTool:
+			detail.Cost.ToolCost += valueOf(row.Cost)
 		case kindEmbedding, kindRerank:
 			switch classifySubcallCost(row, rowsByID) {
 			case subcallIngest:
@@ -356,6 +360,11 @@ func decodeObservation(row traceObservationRow) (*TraceObservation, error) {
 	case KindKBTool:
 		decoded.Tool = &ToolPayload{}
 		if err := json.Unmarshal(row.Payload, decoded.Tool); err != nil {
+			return nil, err
+		}
+	case KindMCPTool:
+		decoded.MCPTool = &MCPToolPayload{}
+		if err := json.Unmarshal(row.Payload, decoded.MCPTool); err != nil {
 			return nil, err
 		}
 	case KindLLMTurn:

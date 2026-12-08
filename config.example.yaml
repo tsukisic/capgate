@@ -102,6 +102,23 @@ lifecycle:
 proxy:
   first_output_timeout: 45s
 
+# 远程无状态 Streamable HTTP MCP 聚合与按需懒加载配置（可选）。
+# on_demand_threshold 默认 10（范围 0..10000，可通过 CAPGATE_MCP_ON_DEMAND_THRESHOLD 覆盖）；
+# 消费者已授权远程工具数 > 阈值时，tools/list 自动以 find_tools + call_tool 替代完整 schema；设为 0 关闭自动折叠。
+# mcp:
+#   on_demand_threshold: 10
+# mcp_upstreams:
+#   - id: ext-tools               # 仅允许 ^[a-z0-9_-]+$ 且不含 "__"，工具名自动命名空间化为 ext-tools__<tool>
+#     url: https://mcp.example.com/mcp
+#     api_key_env: EXT_MCP_API_KEY # 可选；不设时不发送 Authorization
+#     timeout: 30s                 # 默认 30s，上限 5m
+#     max_response_bytes: 2097152  # 默认 2 MiB，上限 32 MiB
+#     catalog_ttl: 5m              # 默认 5m，上限 24h
+#     # 可选按次微单位计费（仅允许 per_call，不可与 token 费率混用）：
+#     # price:
+#     #   currency: CNY
+#     #   per_call: 500
+
 # Redis 分布式准入、租约续期与两级权益缓存配置（cmd/capgate 生产启动必填，可通过 CAPGATE_REDIS_URL 覆盖）。
 # 生产部署须在 Redis 侧关闭淘汰策略（--maxmemory-policy noeviction）。
 redis:

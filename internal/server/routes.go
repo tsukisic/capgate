@@ -16,6 +16,7 @@ import (
 	"github.com/tsukisic/capgate/internal/entitlement"
 	"github.com/tsukisic/capgate/internal/identity"
 	"github.com/tsukisic/capgate/internal/ledger"
+	"github.com/tsukisic/capgate/internal/mcproxy"
 	"github.com/tsukisic/capgate/internal/metrics"
 	"github.com/tsukisic/capgate/internal/observe"
 	"github.com/tsukisic/capgate/internal/pg"
@@ -34,6 +35,7 @@ type Options struct {
 	Metrics          *metrics.Metrics
 	APIKeyCache      *identity.APIKeyCache
 	EntitlementCache *entitlement.Cache
+	MCPManager       *mcproxy.Manager
 }
 
 func RegisterRoutes(router *gin.Engine, cfg config.Config, db *gorm.DB, knowledge *kb.Client, accounting *ledger.Ledger, log *slog.Logger) {
@@ -126,7 +128,19 @@ func RegisterRoutesWithOptions(router *gin.Engine, cfg config.Config, db *gorm.D
 
 	registerKB(kbRoutes, knowledge, accounting, log, signer, slots)
 	recorder := observe.NewRecorder(db, log)
-	registerMCP(mcpRoutes, knowledge, accounting, log, signer, slots, recorder, opts.Metrics)
+	mcpManager := opts.MCPManager
+	if mcpManager == nil && len(cfg.MCPUpstreams) > 0 {
+		mcpManager = mcproxy.New(cfg.MCPUpstreams, log)
+	}
+	registerMCPWithOptions(mcpRoutes, knowledge, accounting, log, mcpOptions{
+		signer:            signer,
+		slots:             slots,
+		admitter:          admitter,
+		observer:          recorder,
+		metrics:           opts.Metrics,
+		mcpManager:        mcpManager,
+		onDemandThreshold: cfg.MCP.EffectiveOnDemandThreshold(),
+	})
 
 	forwarder := proxy.New(upstreamslots.New(cfg.Upstreams)).
 		WithFirstOutputTimeout(cfg.Proxy.WithDefaults().FirstOutputTimeout)

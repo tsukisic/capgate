@@ -199,6 +199,8 @@ lifecycle:
 		t.Setenv("CAPGATE_LIFECYCLE_DRAIN_TIMEOUT", "1s")
 		// Proxy override
 		t.Setenv("CAPGATE_PROXY_FIRST_OUTPUT_TIMEOUT", "30s")
+		// MCP override
+		t.Setenv("CAPGATE_MCP_ON_DEMAND_THRESHOLD", "25")
 		// Redis overrides
 		t.Setenv("CAPGATE_REDIS_URL", "rediss://redis.prod:6380/2")
 		t.Setenv("CAPGATE_REDIS_DIAL_TIMEOUT", "3s")
@@ -250,6 +252,7 @@ lifecycle:
 		want.Lifecycle.ReadinessWait = 3 * time.Second
 		want.Lifecycle.DrainTimeout = 60 * time.Second
 		want.Proxy = ProxyConfig{FirstOutputTimeout: 30 * time.Second}
+		want.MCP = MCPConfig{OnDemandThreshold: new(25)}
 		want.Redis = RedisConfig{
 			URL:                   "rediss://redis.prod:6380/2",
 			DialTimeout:           3 * time.Second,
