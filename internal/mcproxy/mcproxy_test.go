@@ -468,6 +468,7 @@ func TestTimeoutIsolationZeroAutoReplayAndSessionRebuildOnTransportError(t *test
 	var slowCalls atomic.Int32
 	var fastDone atomic.Bool
 	var initCount atomic.Int32
+	var failNext503 atomic.Bool
 	var breakNextSession atomic.Bool
 
 	srv := newStatelessMCPServer(t, func(s *mcp.Server) {
@@ -496,6 +497,10 @@ func TestTimeoutIsolationZeroAutoReplayAndSessionRebuildOnTransportError(t *test
 			_ = json.Unmarshal(raw, &env)
 			if env.Method == "initialize" || env.Method == "server/discover" {
 				initCount.Add(1)
+			}
+			if env.Method == "tools/call" && failNext503.CompareAndSwap(true, false) {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
 			}
 			if env.Method == "tools/call" && breakNextSession.CompareAndSwap(true, false) {
 				// Return a malformed JSON-RPC body with HTTP 200 to permanently fail the SDK session.
@@ -553,6 +558,18 @@ func TestTimeoutIsolationZeroAutoReplayAndSessionRebuildOnTransportError(t *test
 	// Total tool calls so far: warm(1) + B(1) + A(1) = 3 (zero auto-replay).
 	if got := slowCalls.Load(); got != 3 {
 		t.Fatalf("expected 3 upstream calls (zero replay), got %d", got)
+	}
+
+	// Single transient HTTP 503 must NOT tear down the healthy shared session.
+	failNext503.Store(true)
+	if _, err := mgr.CallTool(t.Context(), "svc", "sleep", map[string]any{"ms": 1}, ""); err == nil {
+		t.Fatal("expected HTTP 503 error")
+	}
+	if res, err := mgr.CallTool(t.Context(), "svc", "sleep", map[string]any{"ms": 1}, ""); err != nil || res.Result == nil || res.Result.IsError {
+		t.Fatalf("call after transient 503 failed: res=%+v err=%v", res, err)
+	}
+	if initCount.Load() != baseInits {
+		t.Fatalf("transient 503 should not rebuild healthy shared session: inits=%d want %d", initCount.Load(), baseInits)
 	}
 
 	// Now inject a session-breaking malformed response -> invalidates session asynchronously and rebuilds on NEXT call.

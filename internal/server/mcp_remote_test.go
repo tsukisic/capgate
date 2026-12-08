@@ -18,6 +18,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/tsukisic/capgate/internal/call"
 	"github.com/tsukisic/capgate/internal/config"
 	"github.com/tsukisic/capgate/internal/entitlement"
 	"github.com/tsukisic/capgate/internal/identity"
@@ -767,5 +768,28 @@ func TestMCPRemoteDiscoverySkipsUnauthorizedHungUpstreamAndPropagatesLegacyCance
 	}
 	if reqErr := <-errCh; !errors.Is(reqErr, context.Canceled) {
 		t.Fatalf("client err = %v, want context.Canceled", reqErr)
+	}
+}
+
+func TestClassifyRemoteToolCallChecksRawHTTPContextSynchronously(t *testing.T) {
+	// Even if merged parentCtx has not yet observed cancellation from context.AfterFunc,
+	// a canceled or expired raw HTTP context MUST prevent classifying an upstream result as succeeded.
+	okRes := mcproxy.CallResult{
+		Dispatched: true,
+		Result:     &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}},
+	}
+
+	canceledHTTP, cancel := context.WithCancel(t.Context())
+	cancel()
+	status, res := classifyRemoteToolCall(context.Background(), canceledHTTP, "alpha", "lookup", okRes, nil)
+	if status != call.StatusClientCanceled || res == nil || !res.IsError {
+		t.Fatalf("canceled raw HTTP ctx: status=%s res=%+v, want client_canceled error", status, res)
+	}
+
+	expiredHTTP, expireCancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer expireCancel()
+	status, res = classifyRemoteToolCall(context.Background(), expiredHTTP, "alpha", "lookup", okRes, nil)
+	if status != call.StatusRequestTimeout || res == nil || !res.IsError {
+		t.Fatalf("expired raw HTTP ctx: status=%s res=%+v, want request_timeout error", status, res)
 	}
 }

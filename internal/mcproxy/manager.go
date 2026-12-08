@@ -354,14 +354,17 @@ func (u *upstreamClient) invalidateSession(bad *mcp.ClientSession) {
 	if u.session == bad {
 		toClose = u.session
 		u.session = nil
+		// Register on closeWG while holding sessionMu so concurrent close()
+		// cannot observe an empty session and empty WaitGroup before the close
+		// goroutine starts.
+		u.closeWG.Add(1)
 	}
 	u.sessionMu.Unlock()
 	if toClose != nil {
-		// Close detached sessions off the caller's return path so one failing
-		// request never blocks on another in-flight request draining the old session.
-		u.closeWG.Go(func() {
+		go func() {
+			defer u.closeWG.Done()
 			_ = toClose.Close()
-		})
+		}()
 	}
 }
 
@@ -651,10 +654,29 @@ func shouldInvalidateSession(err error, tracker *callTracker) bool {
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || errors.Is(err, ErrUpstreamKeyMissing) {
 		return false
 	}
+	if tracker != nil && isTransientHTTPStatus(tracker.getHTTPStatus()) {
+		return false
+	}
 	if _, ok := errors.AsType[*jsonrpc.Error](err); ok {
 		return false
 	}
 	return true
+}
+
+// isTransientHTTPStatus mirrors the MCP SDK's non-connection-breaking HTTP
+// status codes so single-request overload responses (429/500/502/503/504) keep
+// the healthy shared stateless session intact.
+func isTransientHTTPStatus(code int) bool {
+	switch code {
+	case http.StatusTooManyRequests,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
 }
 
 func cloneTool(raw *mcp.Tool, qualifiedName string) (*mcp.Tool, int) {

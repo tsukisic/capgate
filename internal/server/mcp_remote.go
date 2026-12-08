@@ -204,7 +204,7 @@ func (tools knowledgeTools) executeRemoteTool(
 		releaseSlot()
 	}
 
-	attemptStatus, toolResult := classifyRemoteToolCall(ctx, upstreamID, remoteTool, callRes, callErr)
+	attemptStatus, toolResult := classifyRemoteToolCall(ctx, r.Context(), upstreamID, remoteTool, callRes, callErr)
 	outcome := buildRemoteToolOutcome(startedAt, upstreamID, remoteTool, callRes, attemptStatus)
 	telemetryStatus := string(outcome.RequestStatus())
 
@@ -310,7 +310,7 @@ func (tools knowledgeTools) executeAdmittedRemoteTool(
 	callRes, callErr := tools.mcpManager.CallTool(leaseCtx, upstreamID, remoteTool, args, traceID)
 	lease.Release()
 
-	attemptStatus, toolResult := classifyRemoteToolCall(ctx, upstreamID, remoteTool, callRes, callErr)
+	attemptStatus, toolResult := classifyRemoteToolCall(ctx, r.Context(), upstreamID, remoteTool, callRes, callErr)
 	outcome := buildRemoteToolOutcome(startedAt, upstreamID, remoteTool, callRes, attemptStatus)
 	telemetryStatus := string(outcome.RequestStatus())
 
@@ -354,17 +354,29 @@ func unconfirmedSettlementResult(finishErr error) (*mcp.CallToolResult, string) 
 	return toolRejection("tool execution lost terminal settlement ownership; the upstream tool may have already executed, do not automatically retry"), string(call.RequestAbandoned)
 }
 
+func firstContextErr(ctxs ...context.Context) error {
+	for _, c := range ctxs {
+		if c != nil {
+			if err := c.Err(); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func classifyRemoteToolCall(
-	parentCtx context.Context,
+	parentCtx, httpCtx context.Context,
 	upstreamID, remoteTool string,
 	res mcproxy.CallResult,
 	callErr error,
 ) (call.Status, *mcp.CallToolResult) {
+	ctxErr := firstContextErr(parentCtx, httpCtx)
 	if callErr != nil {
 		var status call.Status
 		switch {
-		case parentCtx.Err() != nil:
-			if errors.Is(parentCtx.Err(), context.DeadlineExceeded) {
+		case ctxErr != nil:
+			if errors.Is(ctxErr, context.DeadlineExceeded) {
 				status = call.StatusRequestTimeout
 			} else {
 				status = call.StatusClientCanceled
@@ -378,8 +390,11 @@ func classifyRemoteToolCall(
 		}
 		return status, toolRejection(formatRemoteToolError(upstreamID, remoteTool, callErr))
 	}
-	if parentCtx.Err() != nil {
-		if errors.Is(parentCtx.Err(), context.DeadlineExceeded) {
+	// Synchronously check both the merged call context and the raw HTTP request
+	// context so a disconnect racing with an upstream success never bills even if
+	// context.AfterFunc has not fired yet.
+	if ctxErr != nil {
+		if errors.Is(ctxErr, context.DeadlineExceeded) {
 			return call.StatusRequestTimeout, toolRejection(formatRemoteToolError(upstreamID, remoteTool, context.DeadlineExceeded))
 		}
 		return call.StatusClientCanceled, toolRejection(formatRemoteToolError(upstreamID, remoteTool, context.Canceled))
