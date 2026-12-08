@@ -139,7 +139,7 @@ HTTP 生命周期由 [server.Lifecycle](../internal/server/lifecycle.go) 持有�
 
 HTTP Client 整体超时为零；克隆自 `http.DefaultTransport` 的 `*http.Transport` 显式配置连接池参数（`MaxIdleConns=512`、`MaxIdleConnsPerHost=128`、`IdleConnTimeout=90s`）与响应头上限 60 秒；流读取有独立的 120 秒空闲计时器，收到一行后重置，超时取消上游 context。所有读 SSE 的模型尝试（含跨协议下游非流式）额外受 `proxy.first_output_timeout`（默认 45s，范围 `1s..10m`）约束：仅在首个有效 IR/SSE 输出事件（`Event.StartsOutput()`）到达时停表，SSE 注释行（如 `: keep-alive`）或空心跳/纯角色帧不会停表；取消归因严格分层——父 context 专责客户端取消、停机、失租与总截止 `MaxRequestDuration`，子 attempt context 专责 `FirstOutputTimeout`，并与首个有效输出到达加锁同步消除竞态。SSE 单行上限 8 MiB，超过上限（含 scanner 缓冲超限）记为 `sse_line_too_large`；一帧内各 data 行累计上限 8 MiB，上游一直不发空行分隔时内存有界，超过记为 `sse_frame_too_large`；首字超时记为 `upstream_first_output_timeout`，流空闲到期记为 `upstream_idle_timeout`，其余读错误或缺少协议终止帧的 EOF 记为 `broken_stream`。流在读错误或 EOF 处留下的未以换行结束的尾部按 SSE 规则丢弃，不转发给客户端。入口请求体上限 32 MiB，超过上限返回 413，其他正文读取失败返回 400。两种读取失败都在 JSON 错误体的 message 中保留读取原因。客户端 context 取消会关闭上游请求，最终状态为 `client_canceled`；代理返回前关闭响应体并停止计时器。
 
-[call 契约](../internal/call/call.go) 定义 Call、Attempt、Outcome 与内部传输原因 Status，持久化终态由 Attempt.Terminal 统一映射。Outcome 返回终态、可选 usage、可选首包观察时间、结束时间与 attempts；每次 attempt 包含上游、模型、协议、起止时间、HTTP 状态和用量。Attempt.FirstByteAt 由代理首次读到上游响应正文字节时设置，写入 attempts.first_byte_ms。Attempt.FirstOutputAt 与 Outcome.FirstOutputAt 在流式交付首个有效内容，或含有效内容的非流式整包就绪时设置，写入 requests.first_output_ms。角色帧、空内容与纯 usage 帧到达时，首字节可已有值，首个有效内容时间保持为空。跨协议非流式请求通过 IR 收集上游流，整包就绪前断流按输出前失败处理。Attempt.Terminal 使用 FirstOutputAt 判定部分输出失败。usage 缺失保持 nil，流式使用上游提供的 usage 帧；网关对 Chat 上游的 stream:true 设置 stream_options.include_usage:true，保留其他 stream_options 字段，因为兼容上游依赖此选项才在流末报告 usage；usage 帧原样透传。报告用量时 usage_status=reported，否则 unknown。handler 在 DispatchCandidates 前创建请求记录，返回后用独立于客户端取消的 context 持久化 Outcome，代理层保持与账本解耦。身份与记账由入口组装。
+[call 契约](../internal/call/call.go) 定义 Call、Attempt、Outcome 与内部传输原因 Status，持久化终态由 Attempt.Terminal 统一映射。Outcome 返回终态、可选 usage、可选首包观察时间、结束时间、attempts 与 `Rerouted`（仅当成功或已提交交付的候选节点偏离本请求实际候选计划首位 `candidates[0]` 时为真，覆盖槽满跳过与提交前切备；SWRR 正常选中非首位配置节点、亲和正常命中或冷却规划时降位均属计划首位，不计改道，且与亲和 `StoodIn` 解耦）；每次 attempt 包含上游、模型、协议、起止时间、HTTP 状态和用量。Attempt.FirstByteAt 由代理首次读到上游响应正文字节时设置，写入 attempts.first_byte_ms。Attempt.FirstOutputAt 与 Outcome.FirstOutputAt 在流式交付首个有效内容，或含有效内容的非流式整包就绪时设置，写入 requests.first_output_ms。角色帧、空内容与纯 usage 帧到达时，首字节可已有值，首个有效内容时间保持为空。跨协议非流式请求通过 IR 收集上游流，整包就绪前断流按输出前失败处理。Attempt.Terminal 使用 FirstOutputAt 判定部分输出失败。usage 缺失保持 nil，流式使用上游提供的 usage 帧；网关对 Chat 上游的 stream:true 设置 stream_options.include_usage:true，保留其他 stream_options 字段，因为兼容上游依赖此选项才在流末报告 usage；usage 帧原样透传。报告用量时 usage_status=reported，否则 unknown。handler 在 DispatchCandidates 前创建请求记录，返回后用独立于客户端取消的 context 持久化 Outcome，代理层保持与账本解耦。身份与记账由入口组装。
 
 ### 4.1 IR [0.2.0]
 
@@ -405,7 +405,7 @@ API Key 明文仅在签发时返回，数据库保存 SHA-256 摘要和供识别
 
 钱包表 `capgate.wallets`、不可变流水表 `capgate.wallet_entries`、存量消费者 `0` 余额回填与两段态清扫部分索引定义见 [钱包迁移](../migrations/00005_wallets.sql)，幂等充值、流水扣费与账实不变量校验见 [钱包包](../internal/wallet/wallet.go)。新建消费者在 [管理写入](../internal/admin/access.go) 同一事务内初始化 `0` 余额钱包。`capgate.wallet_entries` 按 `request_id` 唯一保证单请求至多扣费一次，按 `(consumer_id, idempotency_key)` 唯一保证充值幂等。
 
-事务发件箱表 `capgate.outbox`（带未发布部分索引 `gw_outbox_unpublished_idx`）、日汇总表 `capgate.usage_daily`、非幂等消费去重表 `capgate.processed_events` 以及权益单调序号 `capgate.entitlement_epoch_seq` 与 `consumers`/`plans` 的 `entitlement_epoch` 列定义见 [Outbox 与日汇总迁移](../migrations/00006_outbox_rollup.sql)；历史 `capgate.dlq_messages` 表由 [删除死信表迁移](../migrations/00009_drop_dlq_messages.sql) 移除。
+事务发件箱表 `capgate.outbox`（带未发布部分索引 `gw_outbox_unpublished_idx`）、日汇总表 `capgate.usage_daily`、非幂等消费去重表 `capgate.processed_events` 以及权益单调序号 `capgate.entitlement_epoch_seq` 与 `consumers`/`plans` 的 `entitlement_epoch` 列定义见 [Outbox 与日汇总迁移](../migrations/00006_outbox_rollup.sql)；历史 `capgate.dlq_messages` 表由 [删除死信表迁移](../migrations/00009_drop_dlq_messages.sql) 移除；`capgate.usage_daily` 的 5 个可累加 AI 观测维度列（`cached_tokens`、`reasoning_tokens`、`rerouted_calls`、`first_output_ms_sum`、`first_output_samples`，均 `BIGINT NOT NULL DEFAULT 0`）由 [日汇总 AI 观测维度迁移](../migrations/00010_usage_daily_ai_metrics.sql) 追加（升级前存量行的 5 列以 `0` 作为基线）。
 
 旁路观测摘要表 `capgate.request_observations` 及内置默认套餐补齐 `get_job_status` 定义见 [旁路观测迁移](../migrations/00007_request_observations.sql)；请求结束后的最佳努力写入、流式 `kb://` 引用提取与 Trace 聚合实现见 [旁路观测包](../internal/observe/observe.go)、[引用提取器](../internal/observe/citation.go) 与 [Trace 聚合](../internal/observe/trace.go)，管理查询入口见 [只读管理接口](../internal/admin/admin.go)（`GET /admin/traces/{trace_id}`）。
 
@@ -534,7 +534,7 @@ cool:{upstream}      STRING 上游冷却截止时间戳（ms），429/流内限�
 | `usage.v1` | `consumer_id` | 请求结束事务、清扫事务 | `settler`、`rollup` |
 | `entitlement.v1` | `consumer_id` 或 `plan_id` | 管理接口修改套餐、消费者、Key、授权的事务 | 每个网关实例（独立 consumer group `capgate-<instance_id>`） |
 
-`usage.v1` 事件体携带 `event_id`、可选 `event_type`（缺省或 `usage` 为正常用量/计费事件，要求显式非空整数 `cost`；`release` 为零费用预留释放意图；`wallet_sync` 为充值事务同写的持久单调余额刷新意图，保持对旧版无 `event_type` JSON 的兼容）、`request_id`、`consumer_id`、`capability`、`kind`、`input_tokens`、`cached_tokens`、`reasoning_tokens`、`output_tokens`、`usage_status`、`cost`、`finished_at`，生产端在写入 `capgate.outbox` 前执行契约校验（上游上报负 token 等非法用量在写库前降级为 `usage_status="unknown"`，避免回滚终态导致清扫按预留额误扣）。`entitlement.v1` 事件体（定义见 [outbox.go](../internal/outbox/outbox.go) 与 [subscriber.go](../internal/entitlement/subscriber.go)）携带 `event_id`、`scope_kind`（`consumer`/`plan`）、`scope_id`、`consumer_id`、`plan_id`、`key_hash`（撤销 Key 时）、`action`（`plan_updated`/`consumer_disabled`/`key_revoked`/`grant_added`/`grant_deleted`）、`epoch` 与 `occurred_at`。
+`usage.v1` 事件体携带 `event_id`、可选 `event_type`（缺省或 `usage` 为正常用量/计费事件，要求显式非空整数 `cost`；`release` 为零费用预留释放意图；`wallet_sync` 为充值事务同写的持久单调余额刷新意图，保持对旧版无 `event_type` JSON 的兼容）、`request_id`、`consumer_id`、`capability`、`kind`、`input_tokens`、`cached_tokens`、`reasoning_tokens`、`output_tokens`、`usage_status`、`cost`、可选 `rerouted`（缺省 `false`）、可选 `first_output_ms`（指针整数，缺省 `nil` 表示无首字观测，显式 `0` 表示 `0ms` 有效样本）与 `finished_at`，生产端在写入 `capgate.outbox` 前执行契约校验（上游上报负 token 等非法用量在写库前降级为 `usage_status="unknown"`，负值时钟偏差首字耗时不写入事件，避免回滚终态导致清扫按预留额误扣）。`entitlement.v1` 事件体（定义见 [outbox.go](../internal/outbox/outbox.go) 与 [subscriber.go](../internal/entitlement/subscriber.go)）携带 `event_id`、`scope_kind`（`consumer`/`plan`）、`scope_id`、`consumer_id`、`plan_id`、`key_hash`（撤销 Key 时）、`action`（`plan_updated`/`consumer_disabled`/`key_revoked`/`grant_added`/`grant_deleted`）、`epoch` 与 `occurred_at`。
 
 ### 9.2 为什么结算走异步
 
@@ -558,12 +558,12 @@ cool:{upstream}      STRING 上游冷却截止时间戳（ms），429/流内限�
 3. **按每分区连续处理完的前缀提交 Kafka offset**（rebalance 时释放已撤回分区的待重试队列并仅提交仍持有分区的已完成前缀；绝不在某条记录失败时把同分区后续 offset 一并提交导致丢消息）。
 
 **错误分级**：
-- **不可恢复的格式/校验毒丸**（仅限 `invalid_json`、`missing_required_field`（含正常用量事件缺失或 `null` 的 `cost`）、`invalid_cost`）：记结构化 `ERROR` 日志（尽量包含可解析的 `event_id`/`request_id`）并递增固定标签计数器 `capgate_settle_poison_messages_total{reason}` 后跳过推进，避免坏格式阻塞分区；不再维护独立 DLQ 表、DLQ topic 或人工重放接口。
+- **不可恢复的格式/校验毒丸**（仅限 `invalid_json`、`missing_required_field`（含正常用量事件缺失或 `null` 的 `cost`）、`invalid_cost`）：结算解码与 `rollup` 保持一致的核心字段契约，仅忽略 4 个可选 AI 观测字段（`cached_tokens`、`reasoning_tokens`、`rerouted`、`first_output_ms`），避免可选观测字段异常导致跨消费者分歧；对坏格式记结构化 `ERROR` 日志（尽量包含可解析的 `event_id`/`request_id`）并递增固定标签计数器 `capgate_settle_poison_messages_total{reason}` 后跳过推进，避免坏格式阻塞分区；不再维护独立 DLQ 表、DLQ topic 或人工重放接口。
 - **可恢复异常（含 `missing_wallet` 与 DB/Redis 瞬态错）**：`missing_wallet` 属于可修复的数据完整性异常，绝不按毒丸跳过；与 PG/Redis 抖动、超时同样保留在未提交前缀中阻塞、记 `ERROR` 报警并由 Kafka 原位退避重试，修复钱包或基础设施恢复后原位落账。
 
 ### 9.5 Rollup
 
-实现见 [日汇总消费与查询](../internal/rollup/rollup.go)与 [SQL 定义](../internal/rollup/queries.go)，管理查询接口见 [只读管理接口](../internal/admin/admin.go)（`GET /admin/usage?consumer_id=&day=`）。独立消费组使用 `capgate.processed_events(consumer_group, event_id)` 去重后按 UTC 日期累加 `capgate.usage_daily`，直接跳过 `event_type="release"` 与 `event_type="wallet_sync"` 非用量事件（不计入 `calls` 或任何用量汇总），与 settler 一致跳过缺失/`null` `cost` 等确定性畸形消息防队头阻塞，并独立维护按分区连续完成前缀提交。
+实现见 [日汇总消费与查询](../internal/rollup/rollup.go)与 [SQL 定义](../internal/rollup/queries.go)，管理查询接口见 [只读管理接口](../internal/admin/admin.go)（`GET /admin/usage?consumer_id=&day=`）。独立消费组使用 `capgate.processed_events(consumer_group, event_id)` 去重后按 UTC 日期累加 `capgate.usage_daily`（含 `calls`、`input_tokens`、`output_tokens`、`cost` 及 `00010` 追加的 `cached_tokens`、`reasoning_tokens`、`rerouted_calls`、`first_output_ms_sum`、`first_output_samples`；P95/P99 分位保留在 Prometheus `capgate_first_output_seconds` 直方图，不在日汇总表做近似估算）。TTFT 仅在 `first_output_ms != nil` 时累加（显式 `0ms` 计 1 个样本；负耗时统一省略为 `NULL`/`nil`，旧版缺省字段、无首字观测的非流式/工具/清扫调用均对和与样本数加 `0`）；仅已向客户端提交输出的请求保留用量、改道与首字归因（已交付但未收到 usage 帧的中断流发出零费用观测事件以保留改道与首字并释放预留，未向客户端提交的失败/取消请求清零用量与改道归因）；`00010` 升级前存量 `usage_daily` 行的新增 5 列以 `0` 为基线。消费侧直接跳过 `event_type="release"` 与 `event_type="wallet_sync"` 非用量事件（不计入 `calls` 或任何新增观测维度），与 settler 一致跳过缺失/`null` `cost` 等确定性畸形消息防队头阻塞；对新增可选 AI 观测字段（`cached_tokens`、`reasoning_tokens`、`rerouted`、`first_output_ms`）的负值、非法类型或 `int64`/`BIGINT` 累加溢出（批内与 SQL UPSERT 双层检查）仅钳制/剔除该可选字段并记结构化 `WARN` 日志，绝不将合法计费账单整条丢弃或回滚卡死分区，并独立维护按分区连续完成前缀提交。
 
 ### 9.6 为什么用 Kafka 与单节点边界
 
@@ -615,14 +615,14 @@ cool:{upstream}      STRING 上游冷却截止时间戳（ms），429/流内限�
 | --- | --- | --- |
 | `GET /admin/requests?consumer_id=&trace_id=&since=&client=&limit=&cursor=` | v1.0 | 请求列表，按 `started_at DESC, id DESC` keyset 分页 |
 | `GET /admin/requests/{id}` | v1.0 | 请求详情、全部 `attempts` 与直接子请求 `children` |
-| `GET /admin/capabilities` | v1.0 | 当前生效的上游与能力配置（不含密钥） |
+| `GET /admin/capabilities` | v1.0 | 当前生效的上游与能力静态配置（不含密钥）；补充各候选生效静态权重 `weight` 与能力静态路由摘要 `routing`（`strategy`、`affinity`），不含动态冷却态 |
 | `POST /admin/projects` | v1.1 | 创建项目 |
 | `POST /admin/plans`、`PUT /admin/plans/{id}` | v1.1 | 创建、替换套餐，项目归属固定，更新时提升套餐版本；v1.2 起同事务写 `entitlement.v1` |
 | `POST /admin/consumers`、`POST /admin/consumers/{id}/disable` | v1.1 | 创建消费者（v1.2 起同事务建 0 余额钱包）；禁用并推高权限版本 |
 | `POST /admin/consumers/{id}/keys`、`DELETE /admin/keys/{id}` | v1.1 | 签发 Key（明文仅返回一次）、撤销并提升消费者权限版本 |
 | `POST /admin/consumers/{id}/grants`、`DELETE /admin/grants/{id}` | v1.1 | 授予、收回文档读写权限，同语句提升消费者权限版本 |
 | `POST /admin/consumers/{id}/topup` | v1.2 | 带调用方可重用 `Idempotency-Key` 充值流水并更新钱包（首次 `201 Created`，同键同额重放 `200 OK`，同键异额 `409 Conflict`）；同事务写入 `usage.v1` `wallet_sync` 持久刷新意图，接入 Redis 后同时触发热路径即时刷新 |
-| `GET /admin/usage?consumer_id=&day=` | v1.2 | 读取 `usage_daily` |
+| `GET /admin/usage?consumer_id=&day=` | v1.2 | 读取 `usage_daily`（含 `cached_tokens`、`reasoning_tokens`、`rerouted_calls`、`first_output_ms_sum`、`first_output_samples`） |
 | `GET /admin/reconcile` | v1.2 | 单次 `REPEATABLE READ READ ONLY` 快照只读核对 3 项 PG 账务不变量：`wallet_mismatches`（钱包余额与流水和不一致）、`unsettled_terminal_requests`（已终态正费用请求缺少匹配消费者、请求 ID 与 `amount = -cost` 的扣费流水）与 `outbox_backlog`（未发布 outbox 行数），返回 `ReconcileReport{..., Clean}`（实现见 [只读核账](../internal/admin/reconcile.go)） |
 | `GET /admin/traces/{trace_id}` | v1.3 | 按项目隔离聚合一次 Trace 的调用树、检索漏斗、缓存命中与引用可追溯指标 |
 

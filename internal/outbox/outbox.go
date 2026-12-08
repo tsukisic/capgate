@@ -45,6 +45,8 @@ type UsageEvent struct {
 	OutputTokens    int64     `json:"output_tokens"`
 	UsageStatus     string    `json:"usage_status"`
 	Cost            int64     `json:"cost"`
+	Rerouted        bool      `json:"rerouted,omitempty"`
+	FirstOutputMs   *int64    `json:"first_output_ms,omitempty"`
 	FinishedAt      time.Time `json:"finished_at"`
 }
 
@@ -87,6 +89,9 @@ func (e UsageEvent) Validate() error {
 	}
 	if e.InputTokens < 0 || e.CachedTokens < 0 || e.ReasoningTokens < 0 || e.OutputTokens < 0 {
 		return errors.New("outbox: usage token counts must be non-negative")
+	}
+	if e.FirstOutputMs != nil && *e.FirstOutputMs < 0 {
+		return fmt.Errorf("outbox: usage first_output_ms must be non-negative: %d", *e.FirstOutputMs)
 	}
 	return nil
 }

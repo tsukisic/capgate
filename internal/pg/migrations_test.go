@@ -317,3 +317,83 @@ func TestUpgradeDropDLQMessages(t *testing.T) {
 		}
 	})
 }
+
+func TestUpgradeUsageDailyAIMetrics(t *testing.T) {
+	db, migration := pgtest.Start(t)
+	ctx := t.Context()
+	if _, err := migration.UpTo(ctx, 9); err != nil {
+		t.Fatalf("migrate to v9: %v", err)
+	}
+	if err := db.Exec(`
+		INSERT INTO capgate.usage_daily (consumer_id, day, capability, calls, input_tokens, output_tokens, cost)
+		VALUES ('me', '2026-12-01', 'chat-default', 3, 120, 45, 900)
+	`).Error; err != nil {
+		t.Fatalf("seed usage_daily at v9: %v", err)
+	}
+	if err := db.Exec(`
+		INSERT INTO capgate.processed_events (consumer_group, event_id)
+		VALUES ('capgate-rollup', 'ev-pre-00010')
+	`).Error; err != nil {
+		t.Fatalf("seed processed_events at v9: %v", err)
+	}
+
+	applied, err := migration.UpTo(ctx, 10)
+	if err != nil || len(applied) != 1 {
+		t.Fatalf("migrate usage_daily ai metrics: %v, %v", applied, err)
+	}
+
+	var (
+		calls, inputTokens, outputTokens, cost       int64
+		cachedTokens, reasoningTokens, reroutedCalls int64
+		firstOutputMsSum, firstOutputSamples         int64
+	)
+	if err := db.Raw(`
+		SELECT calls, input_tokens, output_tokens, cost,
+		       cached_tokens, reasoning_tokens, rerouted_calls,
+		       first_output_ms_sum, first_output_samples
+		FROM capgate.usage_daily
+		WHERE consumer_id = 'me' AND day = '2026-12-01' AND capability = 'chat-default'
+	`).Row().Scan(
+		&calls, &inputTokens, &outputTokens, &cost,
+		&cachedTokens, &reasoningTokens, &reroutedCalls,
+		&firstOutputMsSum, &firstOutputSamples,
+	); err != nil {
+		t.Fatalf("scan pre-existing usage_daily row after v10: %v", err)
+	}
+	if calls != 3 || inputTokens != 120 || outputTokens != 45 || cost != 900 ||
+		cachedTokens != 0 || reasoningTokens != 0 || reroutedCalls != 0 ||
+		firstOutputMsSum != 0 || firstOutputSamples != 0 {
+		t.Fatalf("unexpected pre-existing row after v10: calls=%d in=%d out=%d cost=%d cached=%d reasoning=%d rerouted=%d ms_sum=%d samples=%d",
+			calls, inputTokens, outputTokens, cost, cachedTokens, reasoningTokens, reroutedCalls, firstOutputMsSum, firstOutputSamples)
+	}
+
+	// Deduplication row in processed_events must remain intact and still enforce uniqueness.
+	var dedupCount int64
+	if err := db.Raw(`SELECT count(*) FROM capgate.processed_events WHERE consumer_group = 'capgate-rollup' AND event_id = 'ev-pre-00010'`).Row().Scan(&dedupCount); err != nil || dedupCount != 1 {
+		t.Fatalf("processed_events preserved count=%d err=%v", dedupCount, err)
+	}
+	if db.Exec(`INSERT INTO capgate.processed_events (consumer_group, event_id) VALUES ('capgate-rollup', 'ev-pre-00010')`).Error == nil {
+		t.Fatal("expected duplicate processed_events primary key violation after v10")
+	}
+
+	// New columns must enforce NOT NULL and accept positive BIGINT values.
+	if err := db.Exec(`
+		INSERT INTO capgate.usage_daily (
+			consumer_id, day, capability, calls, input_tokens, output_tokens, cost,
+			cached_tokens, reasoning_tokens, rerouted_calls, first_output_ms_sum, first_output_samples
+		) VALUES ('me', '2026-12-02', 'chat-default', 2, 200, 80, 500, 90, 40, 1, 350, 2)
+	`).Error; err != nil {
+		t.Fatalf("insert new usage_daily row at v10: %v", err)
+	}
+	for _, stmt := range []string{
+		`INSERT INTO capgate.usage_daily (consumer_id, day, capability, cached_tokens) VALUES ('me', '2026-12-03', 'c1', NULL)`,
+		`INSERT INTO capgate.usage_daily (consumer_id, day, capability, reasoning_tokens) VALUES ('me', '2026-12-03', 'c2', NULL)`,
+		`INSERT INTO capgate.usage_daily (consumer_id, day, capability, rerouted_calls) VALUES ('me', '2026-12-03', 'c3', NULL)`,
+		`INSERT INTO capgate.usage_daily (consumer_id, day, capability, first_output_ms_sum) VALUES ('me', '2026-12-03', 'c4', NULL)`,
+		`INSERT INTO capgate.usage_daily (consumer_id, day, capability, first_output_samples) VALUES ('me', '2026-12-03', 'c5', NULL)`,
+	} {
+		if db.Exec(stmt).Error == nil {
+			t.Errorf("expected NOT NULL violation for %s", stmt)
+		}
+	}
+}

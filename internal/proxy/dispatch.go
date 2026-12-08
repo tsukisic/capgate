@@ -49,7 +49,8 @@ func (p *Proxy) DispatchCandidates(w http.ResponseWriter, r *http.Request, c cal
 	var result candidateResult
 	var delivery *bufferedResponse
 	var last route.Candidate
-	for _, candidate := range candidates {
+	lastIdx := -1
+	for i, candidate := range candidates {
 		if len(attempts) >= maxAttempts {
 			break
 		}
@@ -77,6 +78,7 @@ func (p *Proxy) DispatchCandidates(w http.ResponseWriter, r *http.Request, c cal
 		}
 		delivery = newBufferedResponse(w)
 		last = candidate
+		lastIdx = i
 		var leaseLost bool
 		result = func() candidateResult {
 			defer release()
@@ -135,6 +137,8 @@ func (p *Proxy) DispatchCandidates(w http.ResponseWriter, r *http.Request, c cal
 			result.Status = call.StatusClientCanceled
 		}
 	}
+	deliveredBeforeFinish := delivery != nil && delivery.phase == deliveryCommitted
+	succeededBeforeFinish := result.Status == call.StatusSucceeded
 	if !clientGone(r.Context()) {
 		shutdown := errors.Is(context.Cause(r.Context()), call.ErrShutdown)
 		if err := finishDelivery(w, delivery, c, request, candidates, last, result, shutdown); err != nil {
@@ -143,13 +147,36 @@ func (p *Proxy) DispatchCandidates(w http.ResponseWriter, r *http.Request, c cal
 				attempts[len(attempts)-1].Status = call.StatusClientWriteError
 			}
 		}
+	} else if delivery != nil && delivery.phase != deliveryCommitted && succeededBeforeFinish {
+		// The client disconnected before a buffered non-streaming response was committed.
+		// Mark the call and last attempt canceled so neither billing nor rerouted attribution fires.
+		result.Status = call.StatusClientCanceled
+		result.EndedAt = time.Now()
+		if len(attempts) > 0 {
+			attempts[len(attempts)-1].Status = call.StatusClientCanceled
+		}
+	}
+	// A candidate's response counts as delivered if it committed before finishDelivery
+	// (streaming output or same-protocol body), or if a succeeded buffered response was
+	// committed inside finishDelivery (even if a write/flush error occurred mid-commit).
+	// Forwarding an upstream 4xx/5xx error body on exhaustion never sets delivered.
+	delivered := deliveredBeforeFinish || (succeededBeforeFinish && delivery != nil && delivery.phase == deliveryCommitted)
+	if !delivered {
+		// Undelivered attempts never report usage, TTFT, or citations to accounting/rollup.
+		// Also clear the last attempt's FirstOutputAt so RequestStatus() does not classify
+		// an uncommitted buffered response (e.g. cross-protocol shutdown/deadline before commit)
+		// as RequestBrokenAfterOutput.
+		result.Usage = nil
+		result.FirstOutputAt = nil
+		result.Citations = nil
+		if len(attempts) > 0 {
+			attempts[len(attempts)-1].FirstOutputAt = nil
+		}
 	}
 	result.Attempts = attempts
-	// Only the delivered candidate keeps its references; output of a discarded
-	// fallback candidate is dropped together with that candidate's extractor.
-	if delivery.phase != deliveryCommitted && result.Status != call.StatusSucceeded {
-		result.Citations = nil
-	}
+	reroutedTarget := lastIdx > 0 && len(candidates) > 0 &&
+		(last.Upstream.ID != candidates[0].Upstream.ID || last.Model != candidates[0].Model)
+	result.Rerouted = delivered && reroutedTarget
 	return result.Outcome
 }
 
