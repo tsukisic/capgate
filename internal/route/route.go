@@ -34,6 +34,7 @@ type Target struct {
 
 type Capability struct {
 	Kind       config.CapabilityKind
+	Metadata   *config.CapabilityMetadata
 	Price      pricing.Snapshot
 	Routing    config.RoutingConfig
 	Candidates []Candidate
@@ -64,9 +65,10 @@ func New(cfg config.Config) *Router {
 	for _, cap := range cfg.Capabilities {
 		r.names = append(r.names, cap.Name)
 		capability := Capability{
-			Kind:    cap.Kind,
-			Price:   cap.Price.Snapshot(),
-			Routing: cap.Routing,
+			Kind:     cap.Kind,
+			Metadata: cap.Metadata.Clone(),
+			Price:    cap.Price.Snapshot(),
+			Routing:  cap.Routing,
 		}
 		for _, c := range cap.Candidates {
 			capability.Candidates = append(capability.Candidates, Candidate{
@@ -94,6 +96,7 @@ func (r *Router) setNow(now func() time.Time) {
 
 func (r *Router) Lookup(name string) (Capability, bool) {
 	capability, ok := r.capabilities[name]
+	capability.Metadata = capability.Metadata.Clone()
 	capability.Candidates = slices.Clone(capability.Candidates)
 	return capability, ok
 }

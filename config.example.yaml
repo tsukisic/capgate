@@ -17,77 +17,12 @@ auth:
 kb:
   # Compose 通过 CAPGATE_KB_ADDRESS 覆盖地址。
   address: "127.0.0.1:50051"
-upstreams:
-  - id: commandcode
-    base_url: https://api.commandcode.ai/provider/v1
-    protocol: chat
-    api_key_env: COMMANDCODE_API_KEY
-    max_concurrency: 10
-  - id: commandcode-responses
-    base_url: https://api.commandcode.ai/provider/v1
-    protocol: responses
-    api_key_env: COMMANDCODE_API_KEY
-    max_concurrency: 10
-  - id: bge
-    # Compose 中网关容器经 host.docker.internal 访问宿主机上的服务；直接在宿主机运行时改为 127.0.0.1。
-    base_url: http://host.docker.internal:18080/v1
-    protocol: embedding
-    # 自建服务未开启鉴权时不设 api_key_env，网关不发送 Authorization；开启后设为保存密钥的环境变量名。
-    max_concurrency: 1
-  - id: bge-rerank
-    base_url: http://host.docker.internal:18080/v1
-    protocol: rerank
-    max_concurrency: 1
-capabilities:
-  - name: chat-default
-    kind: chat
-    # 可选动态路由策略：ordered（默认主备）| weighted（Nginx 平滑加权轮询 SWRR）
-    # affinity：auto（默认缓存价值感知亲和：工具回环必锁、普通跨轮需 prompt/cached >= 1024、ordered 替补主节点恢复后回切）
-    #          | within_turn（仅 Agent 工具循环内锁上游）| session | off
-    # cooldown：429 / HTTP 200 流内 rate_limit_error 立即冷却，401/403 立即按 max_duration 冷却，
-    #          408 / 连续 5xx 退避降权，首字超时独立连续计数达到阈值后冷却
-    # routing:
-    #   strategy: weighted
-    #   affinity: within_turn
-    #   cooldown:
-    #     base_duration: 15s
-    #     max_duration: 5m
-    #     failure_threshold: 2
-    # 可选微单位计费（1 货币主单位 = 1,000,000 微单位）；未配置时不计费。
-    # price:
-    #   currency: CNY
-    #   input_per_mtok: 2000000
-    #   cached_input_per_mtok: 500000
-    #   output_per_mtok: 8000000
-    candidates:
-      - upstream: commandcode
-        model: deepseek/deepseek-v4-flash
-        weight: 3
-      - upstream: commandcode-responses
-        model: deepseek/deepseek-v4-flash
-        weight: 1
 
-  - name: responses-default
-    kind: chat
-    candidates:
-      - upstream: commandcode-responses
-        model: deepseek/deepseek-v4-flash
-
-  - name: embed-default
-    kind: embedding
-    candidates:
-      - upstream: bge
-        model: BAAI/bge-m3 # 1024 维
-
-  - name: rerank-default
-    kind: rerank
-    # 按次计费示例（per_call 与 token 费率互斥）：
-    # price:
-    #   currency: CNY
-    #   per_call: 1000
-    candidates:
-      - upstream: bge-rerank
-        model: BAAI/bge-reranker-v2-m3
+# 可选外部渠道与能力目录文件（相对路径按当前配置文件所在目录解析）。
+# - 设置 CAPGATE_PROVIDERS_FILE 环境变量时优先加载该文件，并覆盖 providers_file 与主配置内联目录段。
+# - 仅在主配置中设置 providers_file 时，禁止同时在主配置内联声明 upstreams / mcp_upstreams / capabilities。
+# - 两者均未设置时保持单文件 YAML 兼容行为。
+providers_file: providers.example.yaml
 
 # 请求上限与进程生命周期
 lifecycle:
@@ -102,22 +37,11 @@ lifecycle:
 proxy:
   first_output_timeout: 45s
 
-# 远程无状态 Streamable HTTP MCP 聚合与按需懒加载配置（可选）。
+# 远程无状态 Streamable HTTP MCP 按需懒加载阈值（可选；具体 mcp_upstreams 渠道清单在 providers 文件中声明）。
 # on_demand_threshold 默认 10（范围 0..10000，可通过 CAPGATE_MCP_ON_DEMAND_THRESHOLD 覆盖）；
 # 消费者已授权远程工具数 > 阈值时，tools/list 自动以 find_tools + call_tool 替代完整 schema；设为 0 关闭自动折叠。
 # mcp:
 #   on_demand_threshold: 10
-# mcp_upstreams:
-#   - id: ext-tools               # 仅允许 ^[a-z0-9_-]+$、不含 "__" 且不以 "_" 结尾，工具名自动命名空间化为 ext-tools__<tool>
-#     url: https://mcp.example.com/mcp
-#     api_key_env: EXT_MCP_API_KEY # 可选；不设时不发送 Authorization
-#     timeout: 30s                 # 默认 30s，上限 5m
-#     max_response_bytes: 2097152  # 默认 2 MiB，上限 32 MiB
-#     catalog_ttl: 5m              # 默认 5m，上限 24h
-#     # 可选按次微单位计费（仅允许 per_call，不可与 token 费率混用）：
-#     # price:
-#     #   currency: CNY
-#     #   per_call: 500
 
 # Redis 分布式准入、租约续期与两级权益缓存配置（cmd/capgate 生产启动必填，可通过 CAPGATE_REDIS_URL 覆盖）。
 # 生产部署须在 Redis 侧关闭淘汰策略（--maxmemory-policy noeviction）。

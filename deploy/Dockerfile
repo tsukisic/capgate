@@ -9,5 +9,6 @@ FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c
 WORKDIR /app
 COPY --from=build /capgate /app/capgate
 COPY config.example.yaml /app/config.yaml
+COPY providers.example.yaml /app/providers.example.yaml
 EXPOSE 8080
 ENTRYPOINT ["/app/capgate"]

@@ -50,10 +50,11 @@ type CapabilityRouting struct {
 	Affinity string `json:"affinity"`
 }
 type Capability struct {
-	Name       string            `json:"name"`
-	Kind       string            `json:"kind"`
-	Routing    CapabilityRouting `json:"routing"`
-	Candidates []Candidate       `json:"candidates"`
+	Name       string                     `json:"name"`
+	Kind       string                     `json:"kind"`
+	Metadata   *config.CapabilityMetadata `json:"metadata,omitempty"`
+	Routing    CapabilityRouting          `json:"routing"`
+	Candidates []Candidate                `json:"candidates"`
 }
 type Capabilities struct {
 	Upstreams    []Upstream   `json:"upstreams"`
@@ -251,8 +252,9 @@ func capabilitiesFrom(cfg config.Config) Capabilities {
 	}
 	for _, configured := range cfg.Capabilities {
 		capability := Capability{
-			Name: configured.Name,
-			Kind: string(configured.Kind),
+			Name:     configured.Name,
+			Kind:     string(configured.Kind),
+			Metadata: configured.Metadata.Clone(),
 			Routing: CapabilityRouting{
 				Strategy: configured.Routing.EffectiveStrategy(),
 				Affinity: configured.Routing.EffectiveAffinity(),

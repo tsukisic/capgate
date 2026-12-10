@@ -298,3 +298,90 @@ func TestDecodeWireErrorRateLimit(t *testing.T) {
 		})
 	}
 }
+
+func TestDecodeReasoningFallback(t *testing.T) {
+	t.Run("streaming delta falls back to reasoning when reasoning_content is empty", func(t *testing.T) {
+		var decoder chat.Decoder
+		var collector ir.Collector
+		chunks := []string{
+			`{"choices":[{"index":0,"delta":{"role":"assistant","reasoning":"step 1"}}]}`,
+			`{"choices":[{"index":0,"delta":{"reasoning":" + step 2"}}]}`,
+			`{"choices":[{"index":0,"delta":{"content":"answer"},"finish_reason":"stop"}]}`,
+		}
+		for _, chunk := range chunks {
+			if err := decoder.DecodeChunk([]byte(chunk), collector.Add); err != nil {
+				t.Fatal(err)
+			}
+		}
+		res, err := collector.Result()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Parts) != 2 ||
+			res.Parts[0].Kind != ir.PartReasoning || res.Parts[0].Text != "step 1 + step 2" ||
+			res.Parts[1].Kind != ir.PartText || res.Parts[1].Text != "answer" {
+			t.Fatalf("unexpected parts: %+v", res.Parts)
+		}
+	})
+
+	t.Run("streaming delta preserves reasoning_content precedence over reasoning", func(t *testing.T) {
+		var decoder chat.Decoder
+		var collector ir.Collector
+		chunk := `{"choices":[{"index":0,"delta":{"reasoning_content":"primary","reasoning":"fallback"},"finish_reason":"stop"}]}`
+		if err := decoder.DecodeChunk([]byte(chunk), collector.Add); err != nil {
+			t.Fatal(err)
+		}
+		res, err := collector.Result()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Parts) != 1 || res.Parts[0].Kind != ir.PartReasoning || res.Parts[0].Text != "primary" {
+			t.Fatalf("expected reasoning_content precedence, got %+v", res.Parts)
+		}
+	})
+
+	t.Run("non-streaming message falls back to reasoning and preserves reasoning_content precedence", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, body, want string
+		}{
+			{
+				name: "fallback to reasoning",
+				body: `{"choices":[{"index":0,"message":{"role":"assistant","reasoning":"openrouter thought","content":"done"},"finish_reason":"stop"}]}`,
+				want: "openrouter thought",
+			},
+			{
+				name: "reasoning_content precedence",
+				body: `{"choices":[{"index":0,"message":{"role":"assistant","reasoning_content":"native thought","reasoning":"ignored","content":"done"},"finish_reason":"stop"}]}`,
+				want: "native thought",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var decoder chat.Decoder
+				var collector ir.Collector
+				if err := decoder.DecodeResponse([]byte(tc.body), collector.Add); err != nil {
+					t.Fatal(err)
+				}
+				res, err := collector.Result()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(res.Parts) != 2 ||
+					res.Parts[0].Kind != ir.PartReasoning || res.Parts[0].Text != tc.want ||
+					res.Parts[1].Kind != ir.PartText || res.Parts[1].Text != "done" {
+					t.Fatalf("unexpected parts: %+v", res.Parts)
+				}
+			})
+		}
+	})
+
+	t.Run("encoder only writes reasoning_content", func(t *testing.T) {
+		var buf bytes.Buffer
+		enc := chat.NewEncoder(&buf, "id", "m", 1)
+		if err := enc.Encode(ir.Event{Kind: ir.EventReasoningDelta, Text: "think"}); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Contains(buf.Bytes(), []byte(`"reasoning_content":"think"`)) || bytes.Contains(buf.Bytes(), []byte(`"reasoning":`)) {
+			t.Fatalf("unexpected encoded reasoning frame: %s", buf.Bytes())
+		}
+	})
+}

@@ -23,7 +23,7 @@ docker compose -f deploy/docker-compose.yml exec kb python -m kb_service.healthc
 docker compose -f deploy/docker-compose.yml exec postgres psql -U capgate -d capgate -c 'table capgate.projects'
 ```
 
-Compose 等待 ParadeDB（PG 17）、Redis（`--maxmemory-policy noeviction`）与单节点 KRaft Kafka（`apache/kafka:3.9.1`，默认 3 分区）健康，依次执行 `capgate` 与 `kb` 迁移，再启动 `kb`、`worker`（启动自动建 topic、运行 `Relay`/`Settler`/`Rollup`/`Sweep` 并通过 `/app/worker -healthcheck-url=http://127.0.0.1:8081/readyz` 做就绪检查）与单实例网关 `capgate`。数据库保存在 `pgdata` 卷中，知识库原文件目录挂载 `kbdata` 卷，Kafka KRaft 日志（`/var/lib/kafka/data`）挂载 `kafkadata` 卷。网关经 Compose 网络连接 `kb:50051`，知识库 gRPC 端口只在该网络内监听。容器内默认使用镜像附带的 [config.example.yaml](config.example.yaml)，运行配置可挂载到 `/app/config.yaml`。网关与知识库就绪后，使用 `CAPGATE_ADMIN_TOKEN` 调用 `/admin` 创建项目、套餐、消费者并签发 API Key 与文档授权；支持经 `POST /api/kb/documents` 上传 Markdown、纯文本、HTML 或带文字层的 PDF，或经 MCP `save_knowledge` 写入 Markdown 笔记。
+Compose 等待 ParadeDB（PG 17）、Redis（`--maxmemory-policy noeviction`）与单节点 KRaft Kafka（`apache/kafka:3.9.1`，默认 3 分区）健康，依次执行 `capgate` 与 `kb` 迁移，再启动 `kb`、`worker`（启动自动建 topic、运行 `Relay`/`Settler`/`Rollup`/`Sweep` 并通过 `/app/worker -healthcheck-url=http://127.0.0.1:8081/readyz` 做就绪检查）与单实例网关 `capgate`。数据库保存在 `pgdata` 卷中，知识库原文件目录挂载 `kbdata` 卷，Kafka KRaft 日志（`/var/lib/kafka/data`）挂载 `kafkadata` 卷。网关经 Compose 网络连接 `kb:50051`，知识库 gRPC 端口只在该网络内监听。容器内默认使用镜像附带的 [config.example.yaml](config.example.yaml) 与 [providers.example.yaml](providers.example.yaml)，运行配置与渠道目录可分别挂载到 `/app/config.yaml` 与 `/app/providers.yaml`。网关与知识库就绪后，使用 `CAPGATE_ADMIN_TOKEN` 调用 `/admin` 创建项目、套餐、消费者并签发 API Key 与文档授权；支持经 `POST /api/kb/documents` 上传 Markdown、纯文本、HTML 或带文字层的 PDF，或经 MCP `save_knowledge` 写入 Markdown 笔记。
 
 ### 双实例分布式运行（Compose 覆盖：capgate-a + capgate-b + Nginx）
 
@@ -36,13 +36,14 @@ curl -i http://127.0.0.1:8080/readyz
 curl -i -H "Authorization: Bearer $CAPGATE_ADMIN_TOKEN" http://127.0.0.1:8080/admin/reconcile
 ```
 
-可选环境变量：`CAPGATE_CONFIG_PATH` 覆盖挂载到 `/app/config.yaml` 的配置文件路径，`CAPGATE_KAFKA_BROKERS`（默认 `kafka:9092`）、`CAPGATE_PORT` / `CAPGATE_DISTRIBUTED_PORT`（默认 `8080`）、`CAPGATE_PG_PORT`（默认 `5432`）、`CAPGATE_REDIS_PORT`（默认 `6379`）、`CAPGATE_KAFKA_PORT`（默认 `9092`，映射至 Kafka 宿主机外部监听器）、`CAPGATE_BENCHSTUB_PORT`（默认 `19090`）调整运行参数与宿主机监听端口。附加 `--profile bench` 可同步拉起本地可控压测桩 `benchstub`（`cmd/benchstub`）以在压测中剥离外网抖动。
+可选环境变量：`CAPGATE_CONFIG_PATH` 覆盖挂载到 `/app/config.yaml` 的运行配置文件路径，`CAPGATE_PROVIDERS_PATH` 覆盖挂载到 `/app/providers.yaml` 的渠道与能力目录路径（默认 `../providers.example.yaml`，本地建议复制为 `providers.local.yaml`），`KB_EMBED_MAX_BATCH`（默认 `64`）调整知识库单批 embedding 分块上限，`CAPGATE_KAFKA_BROKERS`（默认 `kafka:9092`）、`CAPGATE_PORT` / `CAPGATE_DISTRIBUTED_PORT`（默认 `8080`）、`CAPGATE_PG_PORT`（默认 `5432`）、`CAPGATE_REDIS_PORT`（默认 `6379`）、`CAPGATE_KAFKA_PORT`（默认 `9092`，映射至 Kafka 宿主机外部监听器）、`CAPGATE_BENCHSTUB_PORT`（默认 `19090`）调整运行参数与宿主机监听端口。附加 `--profile bench` 可同步拉起本地可控压测桩 `benchstub`（`cmd/benchstub`）以在压测中剥离外网抖动。
 
 ### 本地开发
 
 ```bash
 mise install
 cp config.example.yaml config.yaml
+cp providers.example.yaml providers.local.yaml # 可选：按需编辑后设 CAPGATE_PROVIDERS_FILE=providers.local.yaml
 set -a
 eval "$(sh scripts/dev-env.sh)"
 export CAPGATE_KB_SERVICE_TOKEN="$KB_SERVICE_TOKEN"
@@ -53,7 +54,7 @@ mise exec -- go run ./cmd/worker &
 mise exec -- go run ./cmd/capgate
 ```
 
-`CAPGATE_LISTEN`、`CAPGATE_INSTANCE_ID`（留空时运行时自动生成唯一实例 ID 用于 `entitlement.v1` 独立消费组 `capgate-<instance_id>`）、`CAPGATE_DATABASE_URL`、`CAPGATE_REDIS_URL`（以及 `CAPGATE_REDIS_*` 租约与缓存调优项）、`CAPGATE_KAFKA_BROKERS`（以及 `CAPGATE_KAFKA_*` / `CAPGATE_WORKER_*` 异步结算与 worker 调优项）、`CAPGATE_PROXY_FIRST_OUTPUT_TIMEOUT`、`CAPGATE_MCP_ON_DEMAND_THRESHOLD`、`CAPGATE_AUTH_ADMIN_TOKEN_ENV`、`CAPGATE_AUTH_DELEGATION_PRIVATE_KEY_ENV`、`CAPGATE_AUTH_DELEGATION_KEY_ID`、`CAPGATE_AUTH_DELEGATION_OLD_PUBLIC_KEYS_ENV`、`CAPGATE_KB_ADDRESS` 覆盖 YAML 对应字段，空环境变量也参与覆盖。`cmd/capgate` 启动缺少 `redis.url` 或 `kafka.brokers` 时立即 fail-fast 退出，请求清扫由 `cmd/worker` 独占运行。
+`CAPGATE_LISTEN`、`CAPGATE_INSTANCE_ID`（留空时运行时自动生成唯一实例 ID 用于 `entitlement.v1` 独立消费组 `capgate-<instance_id>`）、`CAPGATE_PROVIDERS_FILE`（指定外部渠道/能力目录文件，覆盖主配置 `providers_file` 与内联目录段）、`CAPGATE_DATABASE_URL`、`CAPGATE_REDIS_URL`（以及 `CAPGATE_REDIS_*` 租约与缓存调优项）、`CAPGATE_KAFKA_BROKERS`（以及 `CAPGATE_KAFKA_*` / `CAPGATE_WORKER_*` 异步结算与 worker 调优项）、`CAPGATE_PROXY_FIRST_OUTPUT_TIMEOUT`、`CAPGATE_MCP_ON_DEMAND_THRESHOLD`、`CAPGATE_AUTH_ADMIN_TOKEN_ENV`、`CAPGATE_AUTH_DELEGATION_PRIVATE_KEY_ENV`、`CAPGATE_AUTH_DELEGATION_KEY_ID`、`CAPGATE_AUTH_DELEGATION_OLD_PUBLIC_KEYS_ENV`、`CAPGATE_KB_ADDRESS` 覆盖 YAML 对应字段，空环境变量也参与覆盖。`cmd/capgate` 启动缺少 `redis.url` 或 `kafka.brokers` 时立即 fail-fast 退出，请求清扫由 `cmd/worker` 独占运行。
 
 `/admin/*` 使用 `auth.admin_token_env` 管理员凭证；`/v1/*`、`/mcp` 与 `/api/kb/*` 使用消费者 API Key（`Authorization: Bearer <key>`），知识库回调 `/v1/embeddings` 与 `/v1/rerank` 强制使用服务令牌与 `X-On-Behalf-Of` 单跳 EdDSA 委托令牌。`X-Client` 与 `X-Trace-Id`（缺省兼容解析 W3C `traceparent`）写入请求记录。`/healthz` 检查进程存活，`/readyz` 在两秒内检查 PostgreSQL（配置 Redis 时同步检查 Redis），`/metrics` 暴露 `capgate_*` 前缀的 Prometheus 指标。响应头 `X-Request-Id` 与请求 context、JSON 请求日志共享新生成的 ID。
 
@@ -70,13 +71,13 @@ PYTHONPATH=kb:kb/generated mise exec -- uv run --project kb --locked python -m k
 
 知识库进程同时运行 gRPC 服务与两个入库 worker（默认监听 `127.0.0.1:50051`）。所有业务 RPC 在 metadata 中校验服务令牌 `authorization: Bearer <令牌>` 与网关签发的 `x-delegation` EdDSA 委托令牌，健康检查仅校验服务令牌。仅运行模型网关时，可将 `kb.address` 与 `auth.kb_service_token_env` 留空。
 
-单文件上传上限为 10 MiB。文件解析、结构分析与切块在独立子进程执行，`KB_PARSE_TIMEOUT_SECONDS`（默认 120）限定时长，Linux 上 `KB_PARSER_MEMORY_MIB`（默认 512）限定地址空间，主进程以 `KB_PARSER_OUTPUT_MIB`（默认 32）限制回传字节数。检索在召回与装载两个短事务之间经网关 `rerank-default` 重排候选，未配置、超时或出错时自动降级回 RRF 顺序并在 `search_knowledge` 的 `diagnostics.degrade_reason` 记录原因；`KB_RERANK_ENABLED`（默认 `true`）与 `KB_RERANK_MODEL`（默认 `rerank-default`）可覆盖默认行为。后台清理任务定时回收过期的软删文档、旧版本块与无引用原文件（`KB_CLEANUP_RETENTION_SECONDS` 默认 7 天，`KB_CLEANUP_INTERVAL_SECONDS` 默认 1 小时）。
+单文件上传上限为 10 MiB。文件解析、结构分析与切块在独立子进程执行，`KB_PARSE_TIMEOUT_SECONDS`（默认 120）限定时长，Linux 上 `KB_PARSER_MEMORY_MIB`（默认 512）限定地址空间，主进程以 `KB_PARSER_OUTPUT_MIB`（默认 32）限制回传字节数；入库向量化单批分块上限由 `KB_EMBED_MAX_BATCH`（默认 64）控制。检索在召回与装载两个短事务之间经网关 `rerank-default` 重排候选，未配置、超时或出错时自动降级回 RRF 顺序并在 `search_knowledge` 的 `diagnostics.degrade_reason` 记录原因；`KB_RERANK_ENABLED`（默认 `true`）与 `KB_RERANK_MODEL`（默认 `rerank-default`）可覆盖默认行为。后台清理任务定时回收过期的软删文档、旧版本块与无引用原文件（`KB_CLEANUP_RETENTION_SECONDS` 默认 7 天，`KB_CLEANUP_INTERVAL_SECONDS` 默认 1 小时）。
 
 `mise run proto:generate` 更新 Go 和 Python 绑定。`mise run check` 使用 Docker 跑 Go 和知识库的真实数据库集成测试，同时检查 lint、契约生成一致性与 CI 规则。
 
 ### 模型路由与回退
 
-[配置示例](config.example.yaml) 中的 `chat-default` 配置 Chat、Responses 两个候选，`responses-default` 使用单个 Responses 候选；调用前注入上游环境变量（如 `COMMANDCODE_API_KEY`）。`embed-default` 与 `rerank-default` 分别经非流式 `POST /v1/embeddings` 与 `POST /v1/rerank` 访问 BGE 服务（Compose 容器经 `host.docker.internal` 访问宿主机端口，宿主机直跑改为 `127.0.0.1`）。
+[渠道与能力目录示例](providers.example.yaml)（由 [运行配置示例](config.example.yaml) 引用）中的 `chat-default` 配置 Chat、Responses 两个候选，`responses-default` 使用单个 Responses 候选；调用前注入上游环境变量（如 `COMMANDCODE_API_KEY`）。`embed-default` 与 `rerank-default` 分别经非流式 `POST /v1/embeddings` 与 `POST /v1/rerank` 访问 BGE 服务（Compose 容器经 `host.docker.internal` 访问宿主机端口，宿主机直跑改为 `127.0.0.1`）。
 
 能力候选路由支持主备顺序（`ordered`，默认）与 Nginx 平滑加权轮询（`weighted`），配合 429(`Retry-After`)/5xx 冷却降权及软前缀亲和（`auto` / `within_turn` / `session` / `off`）。代理按候选计划最多尝试三次：首个有效输出前暂存响应，连接失败、429、5xx 或提前断流触发切备；流式有效输出提交后发生断流按客户端协议发送错误帧。每个上游的 `max_concurrency` 限制在途尝试数，容量满时跳过，全部满载返回 429 `upstream_capacity`。
 

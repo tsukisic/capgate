@@ -1,0 +1,183 @@
+# 渠道与能力目录示例（由 config.yaml 的 providers_file 或 CAPGATE_PROVIDERS_FILE 加载）。
+#
+# 本地部署建议复制为 providers.local.yaml（已加入 .gitignore），并经 CAPGATE_PROVIDERS_PATH 挂载到 Compose。
+# 命名建议：本地自定义能力优先采用语义化能力名（例如 ds-flash、gemini-pro、embed-default），
+# 与底层具体厂商解耦，避免在客户端或套餐中硬编码上游模型 ID；同时保留下方默认能力名以兼容示例迁移与测试。
+
+upstreams:
+  - id: commandcode
+    base_url: https://api.commandcode.ai/provider/v1
+    protocol: chat
+    api_key_env: COMMANDCODE_API_KEY
+    max_concurrency: 10
+  - id: commandcode-responses
+    base_url: https://api.commandcode.ai/provider/v1
+    protocol: responses
+    api_key_env: COMMANDCODE_API_KEY
+    max_concurrency: 10
+  - id: bge
+    # Compose 中网关容器经 host.docker.internal 访问宿主机上的服务；直接在宿主机运行时改为 127.0.0.1。
+    base_url: http://host.docker.internal:18080/v1
+    protocol: embedding
+    # 自建服务未开启鉴权时不设 api_key_env，网关不发送 Authorization；开启后设为保存密钥的环境变量名。
+    max_concurrency: 1
+  - id: bge-rerank
+    base_url: http://host.docker.internal:18080/v1
+    protocol: rerank
+    max_concurrency: 1
+
+  # --- 常见外部供应商模板（按需取消注释并在 deploy/.env 注入对应 API Key） ---
+  #
+  # DeepSeek 官方（OpenAI Chat Completions 兼容）：
+  # - id: deepseek-official
+  #   base_url: https://api.deepseek.com/v1
+  #   protocol: chat
+  #   api_key_env: DEEPSEEK_API_KEY
+  #   max_concurrency: 10
+  #
+  # OpenRouter（Chat + 1024 维 bge-m3 Embedding + Cohere Rerank）：
+  # - id: openrouter-chat
+  #   base_url: https://openrouter.ai/api/v1
+  #   protocol: chat
+  #   api_key_env: OPENROUTER_API_KEY
+  #   max_concurrency: 10
+  # - id: openrouter-embed
+  #   base_url: https://openrouter.ai/api/v1
+  #   protocol: embedding
+  #   api_key_env: OPENROUTER_API_KEY
+  #   max_concurrency: 4
+  # - id: openrouter-rerank
+  #   base_url: https://openrouter.ai/api/v1
+  #   protocol: rerank
+  #   api_key_env: OPENROUTER_API_KEY
+  #   max_concurrency: 4
+  #
+  # Google Gemini AI Studio（OpenAI 兼容接口）：
+  # - id: gemini-aistudio
+  #   base_url: https://generativelanguage.googleapis.com/v1beta/openai
+  #   protocol: chat
+  #   api_key_env: GEMINI_API_KEY
+  #   max_concurrency: 10
+
+capabilities:
+  - name: chat-default
+    kind: chat
+    # 可选能力 SLA 元数据（透出到 GET /v1/models 与 GET /admin/capabilities）：
+    metadata:
+      display_name: "Chat Default"
+      context_window: 131072
+      max_output_tokens: 16384
+      reasoning_levels: ["low", "medium", "high"]
+    # 可选动态路由策略：ordered（默认主备）| weighted（Nginx 平滑加权轮询 SWRR）
+    # affinity：auto（默认缓存价值感知亲和：工具回环必锁、普通跨轮需 prompt/cached >= 1024、ordered 替补主节点恢复后回切）
+    #          | within_turn（仅 Agent 工具循环内锁上游）| session | off
+    # cooldown：429 / HTTP 200 流内 rate_limit_error 立即冷却，401/403 立即按 max_duration 冷却，
+    #          408 / 连续 5xx 退避降权，首字超时独立连续计数达到阈值后冷却
+    # routing:
+    #   strategy: weighted
+    #   affinity: within_turn
+    #   cooldown:
+    #     base_duration: 15s
+    #     max_duration: 5m
+    #     failure_threshold: 2
+    # 可选微单位计费（1 货币主单位 = 1,000,000 微单位）；未配置时不计费。
+    # price:
+    #   currency: CNY
+    #   input_per_mtok: 2000000
+    #   cached_input_per_mtok: 500000
+    #   output_per_mtok: 8000000
+    candidates:
+      - upstream: commandcode
+        model: deepseek/deepseek-v4-flash
+        weight: 3
+      - upstream: commandcode-responses
+        model: deepseek/deepseek-v4-flash
+        weight: 1
+
+  - name: responses-default
+    kind: chat
+    metadata:
+      display_name: "Responses Default"
+      context_window: 131072
+      max_output_tokens: 16384
+      reasoning_levels: ["low", "medium", "high"]
+    candidates:
+      - upstream: commandcode-responses
+        model: deepseek/deepseek-v4-flash
+
+  - name: embed-default
+    kind: embedding
+    metadata:
+      display_name: "BGE-M3 Embedding (1024d)"
+      context_window: 8192
+    candidates:
+      - upstream: bge
+        model: BAAI/bge-m3 # 1024 维
+
+  - name: rerank-default
+    kind: rerank
+    metadata:
+      display_name: "BGE Reranker v2 M3"
+      context_window: 8192
+    # 按次计费示例（per_call 与 token 费率互斥）：
+    # price:
+    #   currency: CNY
+    #   per_call: 1000
+    candidates:
+      - upstream: bge-rerank
+        model: BAAI/bge-reranker-v2-m3
+
+  # --- 本地语义化能力模板示例（配合上方外部上游模板使用） ---
+  #
+  # - name: ds-flash
+  #   kind: chat
+  #   metadata:
+  #     display_name: "DeepSeek Chat"
+  #     context_window: 131072
+  #     max_output_tokens: 8192
+  #   candidates:
+  #     - upstream: deepseek-official
+  #       model: deepseek-chat
+  #     - upstream: openrouter-chat
+  #       model: deepseek/deepseek-chat
+  #
+  # - name: embed-openrouter
+  #   kind: embedding
+  #   metadata:
+  #     display_name: "OpenRouter BGE-M3 (1024d)"
+  #     context_window: 8192
+  #   candidates:
+  #     - upstream: openrouter-embed
+  #       model: baai/bge-m3 # 1024 维，配合 KB 使用时可按上限调整 KB_EMBED_MAX_BATCH
+  #
+  # - name: rerank-openrouter
+  #   kind: rerank
+  #   metadata:
+  #     display_name: "OpenRouter Cohere Rerank"
+  #   candidates:
+  #     - upstream: openrouter-rerank
+  #       model: cohere/rerank-v3.5 # 或 cohere/rerank-5-fast
+  #
+  # - name: gemini-flash
+  #   kind: chat
+  #   metadata:
+  #     display_name: "Gemini 2.5 Flash"
+  #     context_window: 1048576
+  #     max_output_tokens: 65536
+  #     reasoning_levels: ["low", "medium", "high"]
+  #   candidates:
+  #     - upstream: gemini-aistudio
+  #       model: gemini-2.5-flash
+
+# 远程无状态 Streamable HTTP MCP 上游清单（可选；按需懒加载阈值见 config.yaml 的 mcp.on_demand_threshold）。
+# mcp_upstreams:
+#   - id: ext-tools               # 仅允许 ^[a-z0-9_-]+$、不含 "__" 且不以 "_" 结尾，工具名自动命名空间化为 ext-tools__<tool>
+#     url: https://mcp.example.com/mcp
+#     api_key_env: EXT_MCP_API_KEY # 可选；不设时不发送 Authorization
+#     timeout: 30s                 # 默认 30s，上限 5m
+#     max_response_bytes: 2097152  # 默认 2 MiB，上限 32 MiB
+#     catalog_ttl: 5m              # 默认 5m，上限 24h
+#     # 可选按次微单位计费（仅允许 per_call，不可与 token 费率混用）：
+#     # price:
+#     #   currency: CNY
+#     #   per_call: 500
