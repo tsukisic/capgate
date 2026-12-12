@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/moby/moby/client"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
 	"github.com/tsukisic/capgate/internal/outbox"
@@ -221,7 +222,7 @@ func NewVolume(t *testing.T) string {
 		defer func() { _ = provider.Close() }()
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		if err := provider.Client().VolumeRemove(ctx, name, true); err != nil &&
+		if _, err := provider.Client().VolumeRemove(ctx, name, client.VolumeRemoveOptions{Force: true}); err != nil &&
 			!strings.Contains(strings.ToLower(err.Error()), "no such volume") {
 			t.Errorf("remove kafka test volume %s: %v", name, err)
 		}
