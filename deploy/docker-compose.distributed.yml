@@ -12,6 +12,7 @@ x-capgate-env: &capgate-env
   CAPGATE_DELEGATION_OLD_PUBLIC_KEYS: ${CAPGATE_DELEGATION_OLD_PUBLIC_KEYS:-}
   CAPGATE_REDIS_LEASE_TTL:
   CAPGATE_REDIS_RENEW_INTERVAL:
+  CAPGATE_PROVIDERS_FILE: /app/providers.yaml
 
 x-capgate-common: &capgate-common
   stop_grace_period: 135s
@@ -23,6 +24,7 @@ x-capgate-common: &capgate-common
       required: false
   volumes:
     - ${CAPGATE_CONFIG_PATH:-../config.example.yaml}:/app/config.yaml:ro
+    - ${CAPGATE_PROVIDERS_PATH:-../providers.example.yaml}:/app/providers.yaml:ro
   extra_hosts:
     - "host.docker.internal:host-gateway"
   depends_on:

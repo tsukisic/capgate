@@ -92,15 +92,58 @@ func (v *V1) Register(r *gin.RouterGroup) {
 	v.registerRerank(r)
 }
 
+type v1Model struct {
+	ID              string   `json:"id"`
+	Object          string   `json:"object"`
+	OwnedBy         string   `json:"owned_by"`
+	Kind            string   `json:"kind"`
+	NativeEndpoints []string `json:"native_endpoints"`
+	DisplayName     string   `json:"display_name,omitempty"`
+	ContextWindow   int      `json:"context_window,omitempty"`
+	MaxOutputTokens int      `json:"max_output_tokens,omitempty"`
+	ReasoningLevels []string `json:"reasoning_levels,omitempty"`
+}
+
+func nativeEndpointsFor(cap route.Capability) []string {
+	switch cap.Kind {
+	case config.CapabilityEmbedding:
+		return []string{"/v1/embeddings"}
+	case config.CapabilityRerank:
+		return []string{"/v1/rerank"}
+	default:
+		if len(cap.Candidates) > 0 && cap.Candidates[0].Upstream.Protocol == protocol.ProtocolResponses {
+			return []string{"/v1/responses", "/v1/chat/completions"}
+		}
+		return []string{"/v1/chat/completions", "/v1/responses"}
+	}
+}
+
 func (v *V1) registerModels(r *gin.RouterGroup) {
 	r.GET("/models", func(c *gin.Context) {
 		access := entitlement.FromContext(c.Request.Context())
-		models := make([]map[string]string, 0)
+		models := make([]v1Model, 0)
 		for _, name := range v.routes.Names() {
 			if access != nil && !access.AllowsCapability(name) {
 				continue
 			}
-			models = append(models, map[string]string{"id": name, "object": "model", "owned_by": "capgate"})
+			cap, ok := v.routes.Lookup(name)
+			if !ok {
+				continue
+			}
+			item := v1Model{
+				ID:              name,
+				Object:          "model",
+				OwnedBy:         "capgate",
+				Kind:            string(cap.Kind),
+				NativeEndpoints: nativeEndpointsFor(cap),
+			}
+			if cap.Metadata != nil {
+				item.DisplayName = cap.Metadata.DisplayName
+				item.ContextWindow = cap.Metadata.ContextWindow
+				item.MaxOutputTokens = cap.Metadata.MaxOutputTokens
+				item.ReasoningLevels = cap.Metadata.ReasoningLevels
+			}
+			models = append(models, item)
 		}
 		c.JSON(http.StatusOK, gin.H{"object": "list", "data": models})
 	})

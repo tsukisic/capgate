@@ -11,6 +11,7 @@ DEFAULT_CLEANUP_RETENTION_SECONDS = 7 * 24 * 60 * 60
 DEFAULT_CLEANUP_INTERVAL_SECONDS = 60 * 60
 DEFAULT_SEARCH_MAX_CHARS = 6000
 DEFAULT_RERANK_MODEL = "rerank-default"
+DEFAULT_EMBED_MAX_BATCH = 64
 
 
 def parser_memory_limit_bytes() -> int:
@@ -89,6 +90,7 @@ class Settings:
     # order of the fused candidates and never fails the search.
     rerank_model: str = DEFAULT_RERANK_MODEL
     rerank_enabled: bool = True
+    embed_max_batch: int = DEFAULT_EMBED_MAX_BATCH
 
     def validate_auth(self) -> None:
         if not self.delegation_public_keys:
@@ -127,6 +129,9 @@ class Settings:
                 rerank_model=os.getenv("KB_RERANK_MODEL", "").strip()
                 or DEFAULT_RERANK_MODEL,
                 rerank_enabled=boolean_env("KB_RERANK_ENABLED", True),
+                embed_max_batch=positive_integer(
+                    "KB_EMBED_MAX_BATCH", DEFAULT_EMBED_MAX_BATCH
+                ),
             )
             settings.validate_auth()
             return settings

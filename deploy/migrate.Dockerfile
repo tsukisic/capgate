@@ -1,4 +1,4 @@
-FROM golang:1.27.4-bookworm AS build
+FROM golang:1.27.5-bookworm AS build
 RUN CGO_ENABLED=0 go install -tags='no_clickhouse no_libsql no_mssql no_mysql no_sqlite3 no_vertica no_ydb' github.com/pressly/goose/v3/cmd/goose@v3.26.0
 FROM alpine:3.23.4
 WORKDIR /app

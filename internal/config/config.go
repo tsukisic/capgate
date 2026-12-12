@@ -7,7 +7,9 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -218,17 +220,18 @@ type Config struct {
 		ReadinessWait      time.Duration `mapstructure:"readiness_wait"`
 		DrainTimeout       time.Duration `mapstructure:"drain_timeout"`
 	} `mapstructure:"lifecycle"`
-	Proxy        ProxyConfig   `mapstructure:"proxy"`
-	Redis        RedisConfig   `mapstructure:"redis"`
-	Kafka        KafkaConfig   `mapstructure:"kafka"`
-	Worker       WorkerConfig  `mapstructure:"worker"`
-	Upstreams    []Upstream    `mapstructure:"upstreams"`
-	Capabilities []Capability  `mapstructure:"capabilities"`
-	MCPUpstreams []MCPUpstream `mapstructure:"mcp_upstreams"`
-	MCP          MCPConfig     `mapstructure:"mcp"`
-	Listen       string        `mapstructure:"listen"`
-	InstanceID   string        `mapstructure:"instance_id"`
-	Database     struct {
+	Proxy         ProxyConfig   `mapstructure:"proxy"`
+	Redis         RedisConfig   `mapstructure:"redis"`
+	Kafka         KafkaConfig   `mapstructure:"kafka"`
+	Worker        WorkerConfig  `mapstructure:"worker"`
+	Upstreams     []Upstream    `mapstructure:"upstreams"`
+	Capabilities  []Capability  `mapstructure:"capabilities"`
+	MCPUpstreams  []MCPUpstream `mapstructure:"mcp_upstreams"`
+	MCP           MCPConfig     `mapstructure:"mcp"`
+	ProvidersFile string        `mapstructure:"providers_file"`
+	Listen        string        `mapstructure:"listen"`
+	InstanceID    string        `mapstructure:"instance_id"`
+	Database      struct {
 		URL string `mapstructure:"url"`
 	} `mapstructure:"database"`
 	Auth struct {
@@ -296,7 +299,7 @@ func Load(path string) (Config, error) {
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
 	v.AllowEmptyEnv(true)
 	for _, key := range []string{
-		"listen", "instance_id", "database.url", "auth.admin_token_env",
+		"listen", "instance_id", "providers_file", "database.url", "auth.admin_token_env",
 		"auth.delegation.private_key_env", "auth.delegation.key_id", "auth.delegation.old_public_keys_env",
 		"kb.address",
 		"mcp.on_demand_threshold",
@@ -322,6 +325,9 @@ func Load(path string) (Config, error) {
 		decoder.DecodeHook = mapstructure.ComposeDecodeHookFunc(decodePriceInput, decoder.DecodeHook)
 	}); err != nil {
 		return cfg, fmt.Errorf("config: %w", err)
+	}
+	if err := loadCatalogOverrides(path, v, &cfg); err != nil {
+		return cfg, err
 	}
 	cfg.Kafka.Brokers = normalizeBrokers(cfg.Kafka.Brokers)
 	if err := cfg.validate(); err != nil {
@@ -350,6 +356,72 @@ func Load(path string) (Config, error) {
 		return cfg, err
 	}
 	return cfg, nil
+}
+
+type providerCatalog struct {
+	Upstreams    []Upstream    `mapstructure:"upstreams"`
+	MCPUpstreams []MCPUpstream `mapstructure:"mcp_upstreams"`
+	Capabilities []Capability  `mapstructure:"capabilities"`
+}
+
+func resolveRelativePath(baseConfigPath, target string) string {
+	if filepath.IsAbs(target) {
+		return target
+	}
+	return filepath.Join(filepath.Dir(baseConfigPath), target)
+}
+
+func loadProvidersFile(path string) (providerCatalog, error) {
+	var cat providerCatalog
+	pv := viper.New()
+	pv.SetConfigFile(path)
+	if err := pv.ReadInConfig(); err != nil {
+		return cat, fmt.Errorf("providers_file %q: %w", path, err)
+	}
+	if err := pv.UnmarshalExact(&cat, func(decoder *mapstructure.DecoderConfig) {
+		decoder.DecodeHook = mapstructure.ComposeDecodeHookFunc(decodePriceInput, decoder.DecodeHook)
+	}); err != nil {
+		return cat, fmt.Errorf("providers_file %q: %w", path, err)
+	}
+	return cat, nil
+}
+
+func loadCatalogOverrides(configPath string, v *viper.Viper, cfg *Config) error {
+	envProvidersFile := os.Getenv("CAPGATE_PROVIDERS_FILE")
+	switch {
+	case envProvidersFile != "":
+		if strings.TrimSpace(envProvidersFile) == "" {
+			return fmt.Errorf("providers_file: must not be whitespace-only")
+		}
+		cat, err := loadProvidersFile(resolveRelativePath(configPath, envProvidersFile))
+		if err != nil {
+			return err
+		}
+		cfg.Upstreams = cat.Upstreams
+		cfg.MCPUpstreams = cat.MCPUpstreams
+		cfg.Capabilities = cat.Capabilities
+	case cfg.ProvidersFile != "":
+		if strings.TrimSpace(cfg.ProvidersFile) == "" {
+			return fmt.Errorf("providers_file: must not be whitespace-only")
+		}
+		var inline []string
+		for _, key := range []string{"upstreams", "mcp_upstreams", "capabilities"} {
+			if v.InConfig(key) {
+				inline = append(inline, key)
+			}
+		}
+		if len(inline) > 0 {
+			return fmt.Errorf("providers_file: cannot also define inline %s in %s", strings.Join(inline, ", "), configPath)
+		}
+		cat, err := loadProvidersFile(resolveRelativePath(configPath, cfg.ProvidersFile))
+		if err != nil {
+			return err
+		}
+		cfg.Upstreams = cat.Upstreams
+		cfg.MCPUpstreams = cat.MCPUpstreams
+		cfg.Capabilities = cat.Capabilities
+	}
+	return nil
 }
 
 func loadDelegationKeys(cfg *Config) error {
@@ -724,12 +796,30 @@ func (r RoutingConfig) EffectiveAffinity() string {
 	return r.Affinity
 }
 
+type CapabilityMetadata struct {
+	DisplayName     string   `mapstructure:"display_name" json:"display_name,omitempty"`
+	ContextWindow   int      `mapstructure:"context_window" json:"context_window,omitempty"`
+	MaxOutputTokens int      `mapstructure:"max_output_tokens" json:"max_output_tokens,omitempty"`
+	ReasoningLevels []string `mapstructure:"reasoning_levels" json:"reasoning_levels,omitempty"`
+}
+
+// Clone returns a deep copy of CapabilityMetadata, or nil if m is nil.
+func (m *CapabilityMetadata) Clone() *CapabilityMetadata {
+	if m == nil {
+		return nil
+	}
+	cp := *m
+	cp.ReasoningLevels = slices.Clone(m.ReasoningLevels)
+	return &cp
+}
+
 type Capability struct {
-	Name       string         `mapstructure:"name"`
-	Kind       CapabilityKind `mapstructure:"kind"`
-	Candidates []Candidate    `mapstructure:"candidates"`
-	Routing    RoutingConfig  `mapstructure:"routing"`
-	Price      *PriceConfig   `mapstructure:"price"`
+	Name       string              `mapstructure:"name"`
+	Kind       CapabilityKind      `mapstructure:"kind"`
+	Metadata   *CapabilityMetadata `mapstructure:"metadata"`
+	Candidates []Candidate         `mapstructure:"candidates"`
+	Routing    RoutingConfig       `mapstructure:"routing"`
+	Price      *PriceConfig        `mapstructure:"price"`
 }
 
 func (c Config) validateRoutes() error {
@@ -770,6 +860,11 @@ func (c Config) validateRoutes() error {
 		if len(cap.Candidates) == 0 {
 			return fmt.Errorf("%s.candidates: at least one candidate required", field)
 		}
+		if cap.Metadata != nil {
+			if err := validateCapabilityMetadata(field, cap.Metadata); err != nil {
+				return err
+			}
+		}
 		if cap.Price != nil {
 			if err := cap.Price.validate(); err != nil {
 				return fmt.Errorf("%s.price: %w", field, err)
@@ -794,6 +889,26 @@ func (c Config) validateRoutes() error {
 				return fmt.Errorf("%s.candidates[%d].weight: must be 0..1000", field, j)
 			}
 		}
+	}
+	return nil
+}
+
+func validateCapabilityMetadata(field string, m *CapabilityMetadata) error {
+	if m.ContextWindow < 0 {
+		return fmt.Errorf("%s.metadata.context_window: must be >= 0", field)
+	}
+	if m.MaxOutputTokens < 0 {
+		return fmt.Errorf("%s.metadata.max_output_tokens: must be >= 0", field)
+	}
+	seen := make(map[string]struct{}, len(m.ReasoningLevels))
+	for i, level := range m.ReasoningLevels {
+		if level == "" || strings.ContainsAny(level, " \t\r\n") {
+			return fmt.Errorf("%s.metadata.reasoning_levels[%d]: must be non-empty without whitespace", field, i)
+		}
+		if _, dup := seen[level]; dup {
+			return fmt.Errorf("%s.metadata.reasoning_levels[%d]: duplicate %q", field, i, level)
+		}
+		seen[level] = struct{}{}
 	}
 	return nil
 }

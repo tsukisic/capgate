@@ -7,10 +7,10 @@ from email.utils import parsedate_to_datetime
 import httpx
 
 from .chunks import Chunk
-from .config import Settings, authorization
+from .config import DEFAULT_EMBED_MAX_BATCH, Settings, authorization
 
 DIMENSIONS = 1024
-MAX_BATCH = 64
+MAX_BATCH = DEFAULT_EMBED_MAX_BATCH
 MAX_BODY_BYTES = 2 * 1024 * 1024
 MAX_429_RETRIES = 2
 MAX_INLINE_DELAY = 30
@@ -40,7 +40,11 @@ class QueryTooLarge(EmbeddingError):
     pass
 
 
-def batches(chunks: list[Chunk], title: str) -> Iterator[tuple[bytes, int]]:
+def batches(
+    chunks: list[Chunk], title: str, max_batch: int = MAX_BATCH
+) -> Iterator[tuple[bytes, int]]:
+    if max_batch < 1:
+        raise ValueError("max_batch must be >= 1")
     encoded: list[bytes] = []
     base_size = len(BODY_PREFIX) + len(BODY_SUFFIX)
     size = base_size
@@ -51,7 +55,7 @@ def batches(chunks: list[Chunk], title: str) -> Iterator[tuple[bytes, int]]:
                 f"chunk {chunk.ord} exceeds the embedding request limit"
             )
         if (
-            len(encoded) == MAX_BATCH
+            len(encoded) == max_batch
             or size + len(item) + bool(encoded) > MAX_BODY_BYTES
         ):
             yield BODY_PREFIX + b",".join(encoded) + BODY_SUFFIX, len(encoded)
@@ -113,9 +117,12 @@ def decode_response(
 
 class Embeddings:
     def __init__(self, client: httpx.AsyncClient, settings: Settings):
+        if settings.embed_max_batch < 1:
+            raise ValueError("embed_max_batch must be >= 1")
         self.client = client
         self.url = settings.gateway_url.rstrip("/") + "/v1/embeddings"
         self.auth = authorization(settings.service_token)
+        self.max_batch = settings.embed_max_batch
 
     async def request(
         self,
@@ -205,7 +212,7 @@ class Embeddings:
     ) -> tuple[str, list[str]]:
         model = ""
         vectors: list[str] = []
-        for body, count in batches(chunks, title):
+        for body, count in batches(chunks, title, max_batch=self.max_batch):
             response = await self.request(
                 body, parent_request_id, delegation_token=delegation_token
             )

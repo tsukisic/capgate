@@ -40,11 +40,19 @@ type toolChoiceObject struct {
 }
 
 type message struct {
-	Role       string          `json:"role,omitempty"`
-	Content    json.RawMessage `json:"content,omitempty"`
-	Reasoning  string          `json:"reasoning_content,omitempty"`
-	ToolCalls  []toolCall      `json:"tool_calls,omitempty"`
-	ToolCallID string          `json:"tool_call_id,omitempty"`
+	Role              string          `json:"role,omitempty"`
+	Content           json.RawMessage `json:"content,omitempty"`
+	Reasoning         string          `json:"reasoning_content,omitempty"`
+	ReasoningFallback string          `json:"reasoning,omitempty"`
+	ToolCalls         []toolCall      `json:"tool_calls,omitempty"`
+	ToolCallID        string          `json:"tool_call_id,omitempty"`
+}
+
+func (m message) effectiveReasoning() string {
+	if m.Reasoning != "" {
+		return m.Reasoning
+	}
+	return m.ReasoningFallback
 }
 
 type imageURL struct {

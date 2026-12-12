@@ -69,6 +69,12 @@ func TestGetCapabilitiesStaticRoutingAndWeights(t *testing.T) {
 			{
 				Name: "chat-pool",
 				Kind: config.CapabilityChat,
+				Metadata: &config.CapabilityMetadata{
+					DisplayName:     "Chat Pool",
+					ContextWindow:   65536,
+					MaxOutputTokens: 8192,
+					ReasoningLevels: []string{"low", "high"},
+				},
 				Routing: config.RoutingConfig{
 					Strategy: config.RouteWeighted,
 					Affinity: config.AffinityWithinTurn,
@@ -112,17 +118,31 @@ func TestGetCapabilitiesStaticRoutingAndWeights(t *testing.T) {
 		t.Fatalf("capabilities len = %d, want 2", len(got.Capabilities))
 	}
 
-	// Default routing & default effective weight (=1).
+	// Default routing & default effective weight (=1); nil metadata omitted.
 	c0 := got.Capabilities[0]
-	if c0.Name != "chat-default" || c0.Kind != "chat" ||
+	if c0.Name != "chat-default" || c0.Kind != "chat" || c0.Metadata != nil ||
 		c0.Routing.Strategy != config.RouteOrdered || c0.Routing.Affinity != config.AffinityAuto ||
 		len(c0.Candidates) != 1 || c0.Candidates[0].Upstream != "u1" || c0.Candidates[0].Model != "m1" || c0.Candidates[0].Weight != 1 {
 		t.Fatalf("default capability mismatch: %+v", c0)
 	}
 
-	// Explicit routing & mixed explicit/default effective weights.
+	// Verify metadata is omitted from JSON when nil and preserved when set.
+	var rawCaps struct {
+		Capabilities []map[string]any `json:"capabilities"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &rawCaps); err != nil {
+		t.Fatalf("unmarshal raw capabilities: %v", err)
+	}
+	if _, exists := rawCaps.Capabilities[0]["metadata"]; exists {
+		t.Fatalf("expected metadata omitted for chat-default, got %+v", rawCaps.Capabilities[0])
+	}
+
+	// Explicit routing, metadata & mixed explicit/default effective weights.
 	c1 := got.Capabilities[1]
 	if c1.Name != "chat-pool" || c1.Kind != "chat" ||
+		c1.Metadata == nil || c1.Metadata.DisplayName != "Chat Pool" ||
+		c1.Metadata.ContextWindow != 65536 || c1.Metadata.MaxOutputTokens != 8192 ||
+		len(c1.Metadata.ReasoningLevels) != 2 || c1.Metadata.ReasoningLevels[0] != "low" || c1.Metadata.ReasoningLevels[1] != "high" ||
 		c1.Routing.Strategy != config.RouteWeighted || c1.Routing.Affinity != config.AffinityWithinTurn ||
 		len(c1.Candidates) != 2 ||
 		c1.Candidates[0].Upstream != "u1" || c1.Candidates[0].Model != "m1" || c1.Candidates[0].Weight != 3 ||

@@ -49,7 +49,10 @@ Agent 循环编排与容器沙箱、Graph RAG、自动参数搜索（RSI）、�
 - **Principal**：一次请求的调用方，字段 `project_id`、`consumer_id`、`caller_id`、`kind`（`end_user | service`）、`plan_id`。
 - **Consumer**：项目里的用户，是账本、钱包、配额和文档权限的归属单位。
 - **Plan**：一组允许调用的能力及消费者整体并发上限、TPM 与是否强制余额（`enforce_balance`）。文档权限按消费者单独授权（`kb_grants`），不放在套餐里。
-- **Capability**：YAML 配置里声明的一种可调用能力，带 `kind`（`chat | embedding | rerank | tool`）、有序候选与可选微单位价格。
+- **Capability**：YAML 配置里声明的一种逻辑可调用能力契约，带 `kind`（`chat | embedding | rerank | tool`）、可选 SLA `metadata`（`display_name`、`context_window`、`max_output_tokens`、`reasoning_levels`，透出至 `GET /v1/models` 与 `GET /admin/capabilities`）、有序候选与可选微单位价格。能力与渠道按三层心智模型解耦：
+  1. **Upstream（物理渠道）**：绑定 `base_url`、`protocol`、`api_key_env` 与 `max_concurrency`（或远程 MCP 上游 `mcp_upstreams`）。
+  2. **内联 `(upstream, model)` 目标**：候选条目将逻辑能力映射到具体物理渠道与上游模型名（及可选权重）。
+  3. **Capability（逻辑契约）**：对外暴露给客户端与套餐的稳定能力名，可按需构成 **1:1 直通**（单候选模型）、**1:N 路由池**（多候选主备或加权容灾）或 **1:1 工具**（内置 KB 工具 / 命名空间化远程 MCP 工具）。
 
 ### 2.2 不变量
 
@@ -299,11 +302,17 @@ Command Code 的 deepseek/deepseek-v4-flash 接受任意名称 custom 工具：e
 
 ### 6.1 模型 [v1.0；rerank 与微单位计费 v1.1]
 
-上游、候选顺序和并发配置以 [配置示例](../config.example.yaml) 为准。每项能力至少有一个候选，配置保留在 YAML 中不迁入 PG。启动时校验引用、URL 和候选的协议种类。Chat 能力使用 `chat` 或 `responses` 上游，embedding 能力使用 `embedding` 上游，rerank 能力使用 `rerank` 上游。声明 `api_key_env` 时，网关从环境变量读取密钥；自建无鉴权服务不设 `api_key_env`，网关不发 `Authorization`。
+上游、候选顺序和并发配置以 [渠道与能力目录示例](../providers.example.yaml)（由 [运行配置示例](../config.example.yaml) 经 `providers_file` 引入）为准。配置保留在 YAML 中不迁入 PG，并支持运行配置（`config.yaml`）与渠道/能力目录（`providers.yaml`）的可选拆分：
+
+- 设置非空环境变量 `CAPGATE_PROVIDERS_FILE` 时，优先从该路径加载 `upstreams`、`mcp_upstreams` 与 `capabilities`（覆盖主配置中的 `providers_file` 与内联目录段，便于 Compose 挂载本地 `providers.local.yaml`）。
+- 仅在主配置 YAML 中设置 `providers_file`（相对路径按主配置文件所在目录解析）时，加载对应目录文件，并拒绝主配置同时内联定义 `upstreams`/`mcp_upstreams`/`capabilities` 的二义性配置。
+- 两者均未设置时保持单文件 YAML 行为不变。
+
+每项能力至少有一个候选，启动时校验引用、URL、元数据边界和候选的协议种类。Chat 能力使用 `chat` 或 `responses` 上游，embedding 能力使用 `embedding` 上游，rerank 能力使用 `rerank` 上游；`GET /v1/models` 统一返回结构化能力元数据（`kind`、`native_endpoints` 及可选 `metadata` 字段）。声明 `api_key_env` 时，网关从环境变量读取密钥；自建无鉴权服务不设 `api_key_env`，网关不发 `Authorization`。
 
 `embed-default` 与 `rerank-default` 均访问自建 BGE 服务（默认同一宿主机端口 `18080/v1`，分别对应 `BAAI/bge-m3` 与 `BAAI/bge-reranker-v2-m3`）。`/v1/rerank` 复用候选回退、上游并发槽与账本。上游成功响应必须包含非空 `results` 数组，长度受文档数和可选的 `top_n` 限制。每个 `index` 在文档范围内且唯一，每个 `relevance_score` 为有限数值。网关完成校验后才提交响应。损坏响应触发回退，最后一次尝试仍收到损坏响应时返回 502 `upstream_error`。
 
-v1.1 引入微单位计费（`int64`，1 主单位 = `1,000,000` 微单位，避免浮点误差），配置形状见 [配置示例](../config.example.yaml)，计费与校验逻辑见 [费率计算](../internal/pricing/pricing.go)。
+v1.1 引入微单位计费（`int64`，1 主单位 = `1,000,000` 微单位，避免浮点误差），配置形状见 [渠道与能力目录示例](../providers.example.yaml)，计费与校验逻辑见 [费率计算](../internal/pricing/pricing.go)。
 
 计费契约
 

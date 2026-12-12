@@ -75,6 +75,7 @@ services:
       KB_STORAGE_DIR: /data
       KB_GATEWAY_URL: ${KB_GATEWAY_URL:-http://capgate:8080}
       KB_LISTEN: 0.0.0.0:50051
+      KB_EMBED_MAX_BATCH: ${KB_EMBED_MAX_BATCH:-64}
       KB_DELEGATION_PUBLIC_KEYS: ${KB_DELEGATION_PUBLIC_KEYS:?set KB_DELEGATION_PUBLIC_KEYS (run scripts/dev-env.sh)}
     volumes:
       - kbdata:/data
@@ -109,8 +110,10 @@ services:
       CAPGATE_WORKER_RELAY_INTERVAL:
       # Pin container-internal health listen address to match the /readyz healthcheck below.
       CAPGATE_WORKER_HEALTH_LISTEN: ":8081"
+      CAPGATE_PROVIDERS_FILE: /app/providers.yaml
     volumes:
       - ${CAPGATE_CONFIG_PATH:-../config.example.yaml}:/app/config.yaml:ro
+      - ${CAPGATE_PROVIDERS_PATH:-../providers.example.yaml}:/app/providers.yaml:ro
     depends_on:
       postgres:
         condition: service_healthy
@@ -146,8 +149,10 @@ services:
       CAPGATE_DELEGATION_OLD_PUBLIC_KEYS: ${CAPGATE_DELEGATION_OLD_PUBLIC_KEYS:-}
       CAPGATE_REDIS_LEASE_TTL:
       CAPGATE_REDIS_RENEW_INTERVAL:
+      CAPGATE_PROVIDERS_FILE: /app/providers.yaml
     volumes:
       - ${CAPGATE_CONFIG_PATH:-../config.example.yaml}:/app/config.yaml:ro
+      - ${CAPGATE_PROVIDERS_PATH:-../providers.example.yaml}:/app/providers.yaml:ro
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:

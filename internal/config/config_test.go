@@ -247,6 +247,12 @@ func TestLoadAPIKeyAuth(t *testing.T) {
 		if err != nil || cfg.Auth.AdminToken != "example-admin-secret" || cfg.Auth.Delegation.KeyID != "k1" || cfg.Proxy.FirstOutputTimeout != 45*time.Second {
 			t.Fatalf("example config failed to load: %+v proxy=%+v, %v", cfg.Auth, cfg.Proxy, err)
 		}
+		if cfg.ProvidersFile != "providers.example.yaml" || len(cfg.Upstreams) != 4 || len(cfg.Capabilities) != 4 {
+			t.Fatalf("example providers not loaded: providers_file=%q upstreams=%d caps=%d", cfg.ProvidersFile, len(cfg.Upstreams), len(cfg.Capabilities))
+		}
+		if cfg.Capabilities[0].Name != "chat-default" || cfg.Capabilities[0].Metadata == nil || cfg.Capabilities[0].Metadata.ContextWindow <= 0 {
+			t.Fatalf("example capability metadata missing: %+v", cfg.Capabilities[0])
+		}
 	})
 }
 
@@ -759,6 +765,219 @@ mcp_upstreams:
 		t.Run("invalid/"+tc.name, func(t *testing.T) {
 			file := filepath.Join(t.TempDir(), "config.yaml")
 			if err := os.WriteFile(file, []byte(base+tc.yaml), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Load(file); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want error containing %q, got %v", tc.want, err)
+			}
+		})
+	}
+}
+
+func TestProvidersFileSplitAndOverrides(t *testing.T) {
+	seedTestAuthEnv(t)
+	const base = "listen: ':8080'\ndatabase:\n  url: postgres://localhost/db\n" + testAuthYAML
+
+	const catalogYAML = `upstreams:
+  - id: u-ext
+    base_url: "https://api.example.com/v1"
+    protocol: chat
+    api_key_env: EXT_KEY
+    max_concurrency: 5
+mcp_upstreams:
+  - id: ext-mcp
+    url: "https://mcp.example.com/v1"
+    price:
+      currency: CNY
+      per_call: 500
+capabilities:
+  - name: ds-flash
+    kind: chat
+    metadata:
+      display_name: "DeepSeek Flash"
+      context_window: 131072
+      max_output_tokens: 8192
+      reasoning_levels: ["low", "high"]
+    price:
+      currency: USD
+      input_per_mtok: 100000
+      output_per_mtok: 200000
+    candidates:
+      - upstream: u-ext
+        model: deepseek-chat
+`
+
+	t.Run("relative providers_file resolves against config directory", func(t *testing.T) {
+		dir := t.TempDir()
+		sub := filepath.Join(dir, "catalog")
+		if err := os.MkdirAll(sub, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(sub, "providers.yaml"), []byte(catalogYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfgFile := filepath.Join(dir, "config.yaml")
+		if err := os.WriteFile(cfgFile, []byte(base+"providers_file: catalog/providers.yaml\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(cfgFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(cfg.Upstreams) != 1 || cfg.Upstreams[0].ID != "u-ext" ||
+			len(cfg.Capabilities) != 1 || cfg.Capabilities[0].Name != "ds-flash" ||
+			cfg.Capabilities[0].Metadata == nil || cfg.Capabilities[0].Metadata.DisplayName != "DeepSeek Flash" ||
+			len(cfg.MCPUpstreams) != 1 || cfg.MCPUpstreams[0].Timeout != DefaultMCPTimeout {
+			t.Fatalf("unexpected catalog loaded: up=%+v cap=%+v mcp=%+v", cfg.Upstreams, cfg.Capabilities, cfg.MCPUpstreams)
+		}
+	})
+
+	for _, tc := range []struct {
+		name   string
+		inline string
+		want   string
+	}{
+		{"inline upstreams", "upstreams:\n  - {id: u1, base_url: 'http://localhost/v1', protocol: chat, max_concurrency: 1}\n", "upstreams"},
+		{"inline mcp_upstreams", "mcp_upstreams:\n  - {id: m1, url: 'https://mcp.example.com/v1'}\n", "mcp_upstreams"},
+		{"inline capabilities", "capabilities:\n  - {name: c1, kind: chat, candidates: [{upstream: u1, model: m1}]}\n", "capabilities"},
+	} {
+		t.Run("rejects dual definition/"+tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "providers.yaml"), []byte(catalogYAML), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfgFile := filepath.Join(dir, "config.yaml")
+			if err := os.WriteFile(cfgFile, []byte(base+"providers_file: providers.yaml\n"+tc.inline), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := Load(cfgFile)
+			if err == nil || !strings.Contains(err.Error(), "providers_file") || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want dual-definition error mentioning providers_file & %q, got %v", tc.want, err)
+			}
+		})
+	}
+
+	t.Run("CAPGATE_PROVIDERS_FILE overrides providers_file and replaces inline catalog", func(t *testing.T) {
+		dir := t.TempDir()
+		overrideFile := filepath.Join(dir, "providers.local.yaml")
+		if err := os.WriteFile(overrideFile, []byte(catalogYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfgFile := filepath.Join(dir, "config.yaml")
+		inlineMain := base + `providers_file: missing-default.yaml
+upstreams:
+  - {id: inline-u, base_url: "http://localhost/v1", protocol: chat, max_concurrency: 1}
+mcp_upstreams:
+  - {id: inline-m, url: "https://inline.example/mcp"}
+capabilities:
+  - {name: inline-cap, kind: chat, candidates: [{upstream: inline-u, model: m}]}
+`
+		if err := os.WriteFile(cfgFile, []byte(inlineMain), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("CAPGATE_PROVIDERS_FILE", overrideFile)
+		cfg, err := Load(cfgFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(cfg.Upstreams) != 1 || cfg.Upstreams[0].ID != "u-ext" ||
+			len(cfg.Capabilities) != 1 || cfg.Capabilities[0].Name != "ds-flash" ||
+			len(cfg.MCPUpstreams) != 1 || cfg.MCPUpstreams[0].ID != "ext-mcp" {
+			t.Fatalf("env override did not replace inline catalog: up=%+v cap=%+v mcp=%+v", cfg.Upstreams, cfg.Capabilities, cfg.MCPUpstreams)
+		}
+	})
+
+	t.Run("empty CAPGATE_PROVIDERS_FILE falls back to single-file inline config", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgFile := filepath.Join(dir, "config.yaml")
+		inlineMain := base + `providers_file: nonexistent.yaml
+upstreams:
+  - {id: inline-u, base_url: "http://localhost/v1", protocol: chat, max_concurrency: 1}
+capabilities:
+  - {name: inline-cap, kind: chat, candidates: [{upstream: inline-u, model: m}]}
+`
+		if err := os.WriteFile(cfgFile, []byte(inlineMain), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("CAPGATE_PROVIDERS_FILE", "")
+		cfg, err := Load(cfgFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.ProvidersFile != "" || len(cfg.Capabilities) != 1 || cfg.Capabilities[0].Name != "inline-cap" {
+			t.Fatalf("unexpected fallback result: providers_file=%q caps=%+v", cfg.ProvidersFile, cfg.Capabilities)
+		}
+	})
+
+	t.Run("strict decoding rejects unknown keys and float prices in providers file", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgFile := filepath.Join(dir, "config.yaml")
+		if err := os.WriteFile(cfgFile, []byte(base+"providers_file: providers.yaml\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name, body, want string
+		}{
+			{"unknown key", "listen: ':9090'\n", "listen"},
+			{"float price", "upstreams:\n  - {id: u, base_url: 'http://localhost/v1', protocol: rerank, max_concurrency: 1}\ncapabilities:\n  - {name: r, kind: rerank, candidates: [{upstream: u, model: m}], price: {currency: CNY, per_call: 1.5}}\n", "per_call: expected an int64 integer"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if err := os.WriteFile(filepath.Join(dir, "providers.yaml"), []byte(tc.body), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := Load(cfgFile); err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("want error containing %q, got %v", tc.want, err)
+				}
+			})
+		}
+	})
+}
+
+func TestCapabilityMetadataValidation(t *testing.T) {
+	seedTestAuthEnv(t)
+	const prefix = `listen: ":8080"
+database:
+  url: postgres://localhost/db
+` + testAuthYAML + `upstreams:
+  - {id: u1, base_url: "http://localhost/v1", protocol: chat, max_concurrency: 1}
+capabilities:
+  - name: chat-meta
+    kind: chat
+    candidates: [{upstream: u1, model: m1}]
+`
+	t.Run("valid metadata", func(t *testing.T) {
+		file := filepath.Join(t.TempDir(), "config.yaml")
+		body := prefix + `    metadata:
+      display_name: "Chat Meta"
+      context_window: 131072
+      max_output_tokens: 16384
+      reasoning_levels: ["low", "medium", "high"]
+`
+		if err := os.WriteFile(file, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := cfg.Capabilities[0].Metadata
+		if m == nil || m.DisplayName != "Chat Meta" || m.ContextWindow != 131072 || m.MaxOutputTokens != 16384 || len(m.ReasoningLevels) != 3 {
+			t.Fatalf("unexpected metadata: %+v", m)
+		}
+	})
+
+	for _, tc := range []struct {
+		name, meta, want string
+	}{
+		{"negative context_window", "    metadata:\n      context_window: -1\n", "metadata.context_window"},
+		{"negative max_output_tokens", "    metadata:\n      max_output_tokens: -1\n", "metadata.max_output_tokens"},
+		{"empty reasoning level", "    metadata:\n      reasoning_levels: ['low', '']\n", "metadata.reasoning_levels[1]"},
+		{"whitespace reasoning level", "    metadata:\n      reasoning_levels: ['very high']\n", "metadata.reasoning_levels[0]"},
+		{"duplicate reasoning level", "    metadata:\n      reasoning_levels: ['low', 'low']\n", "duplicate"},
+	} {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(file, []byte(prefix+tc.meta), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := Load(file); err == nil || !strings.Contains(err.Error(), tc.want) {

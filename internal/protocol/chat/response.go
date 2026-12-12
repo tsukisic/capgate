@@ -106,8 +106,8 @@ func (d *Decoder) decode(w response, emit func(ir.Event)) error {
 		if m == nil {
 			m = &message{}
 		}
-		if m.Reasoning != "" {
-			emit(ir.Event{Kind: ir.EventReasoningDelta, Text: m.Reasoning})
+		if reasoning := m.effectiveReasoning(); reasoning != "" {
+			emit(ir.Event{Kind: ir.EventReasoningDelta, Text: reasoning})
 		}
 		if len(m.Content) > 0 && string(m.Content) != "null" {
 			var text string
