@@ -11,7 +11,7 @@ concurrency:
 jobs:
   scope:
     name: Change scope
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, linux, x64, gcp]
     timeout-minutes: 10
     outputs:
       go: ${{ steps.scope.outputs.go }}
@@ -38,39 +38,45 @@ jobs:
     name: Go checks
     needs: scope
     if: needs.scope.outputs.go == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    runs-on: [self-hosted, linux, x64, gcp]
+    timeout-minutes: 35
     env:
       GOFLAGS: -mod=readonly
     steps:
       - uses: actions/checkout@v4.2.2
       - uses: jdx/mise-action@v2.4.0
+        with:
+          cache: false
       - run: mise run go:check
   kb:
     name: Python knowledge base
     needs: scope
     if: needs.scope.outputs.kb == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, linux, x64, gcp]
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4.2.2
       - uses: jdx/mise-action@v2.4.0
+        with:
+          cache: false
       - run: mise run kb:check
   proto:
     name: Protobuf generation
     needs: scope
     if: needs.scope.outputs.proto == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, linux, x64, gcp]
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4.2.2
       - uses: jdx/mise-action@v2.4.0
+        with:
+          cache: false
       - run: mise run proto:check
   migrations:
     name: Migration append-only
     needs: scope
     if: needs.scope.outputs.migrations == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, linux, x64, gcp]
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4.2.2
@@ -88,7 +94,7 @@ jobs:
     name: Gitleaks
     needs: scope
     if: needs.scope.outputs.secrets == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, linux, x64, gcp]
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4.2.2
@@ -109,7 +115,7 @@ jobs:
     name: CI acceptance
     if: always()
     needs: [scope, go, kb, proto, migrations, secrets]
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, linux, x64, gcp]
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4.2.2
