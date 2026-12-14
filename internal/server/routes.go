@@ -142,8 +142,10 @@ func RegisterRoutesWithOptions(router *gin.Engine, cfg config.Config, db *gorm.D
 		onDemandThreshold: cfg.MCP.EffectiveOnDemandThreshold(),
 	})
 
+	proxyCfg := cfg.Proxy.WithDefaults()
 	forwarder := proxy.New(upstreamslots.New(cfg.Upstreams)).
-		WithFirstOutputTimeout(cfg.Proxy.WithDefaults().FirstOutputTimeout)
+		WithFirstOutputTimeout(proxyCfg.FirstOutputTimeout).
+		WithMaxIdleConnsPerHost(proxyCfg.MaxIdleConnsPerHost)
 	if admitter != nil {
 		forwarder.WithLeaseSlots(admitter.UpstreamSlots(cfg.Upstreams))
 	}

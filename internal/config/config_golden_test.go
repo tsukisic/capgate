@@ -30,6 +30,8 @@ func defaultExpectedConfig(listen, dbURL string, priv ed25519.PrivateKey) Config
 	var want Config
 	want.Listen = listen
 	want.Database.URL = dbURL
+	want.Database.MaxOpenConns = 10
+	want.Database.MaxIdleConns = 5
 	want.Auth.AdminTokenEnv = "TEST_ADMIN_TOKEN"
 	want.Auth.AdminToken = "management-only"
 	want.Auth.Delegation.KeyID = "k1"
@@ -78,6 +80,8 @@ func TestLoadGoldenMatrix(t *testing.T) {
 listen: ":8080"
 database:
   url: postgres://localhost:5432/gw
+  max_idle_conns: 0
+  conn_max_lifetime: 0s
 ` + testAuthYAML + `lifecycle:
   sweep_grace: 0s
   readiness_wait: 0s
@@ -107,6 +111,7 @@ capabilities:
 			t.Fatal(err)
 		}
 		want := defaultExpectedConfig(":8080", "postgres://localhost:5432/gw", priv)
+		want.Database.MaxIdleConns = 0
 		want.Lifecycle.SweepGrace = 0
 		want.Lifecycle.ReadinessWait = 0
 		want.Worker.OutboxRetention = 0
@@ -192,6 +197,9 @@ lifecycle:
 		t.Setenv("CAPGATE_LISTEN", "127.0.0.1:18080")
 		t.Setenv("CAPGATE_INSTANCE_ID", "gw-node-1")
 		t.Setenv("CAPGATE_DATABASE_URL", "postgresql://env-db:5433/capgate")
+		t.Setenv("CAPGATE_DATABASE_MAX_OPEN_CONNS", "24")
+		t.Setenv("CAPGATE_DATABASE_MAX_IDLE_CONNS", "12")
+		t.Setenv("CAPGATE_DATABASE_CONN_MAX_LIFETIME", "30m")
 		t.Setenv("CAPGATE_KB_ADDRESS", "kb.svc:50051")
 		// Unbound lifecycle env vars must NOT override YAML values.
 		t.Setenv("CAPGATE_LIFECYCLE_MAX_REQUEST_DURATION", "1s")
@@ -199,10 +207,12 @@ lifecycle:
 		t.Setenv("CAPGATE_LIFECYCLE_DRAIN_TIMEOUT", "1s")
 		// Proxy override
 		t.Setenv("CAPGATE_PROXY_FIRST_OUTPUT_TIMEOUT", "30s")
+		t.Setenv("CAPGATE_PROXY_MAX_IDLE_CONNS_PER_HOST", "256")
 		// MCP override
 		t.Setenv("CAPGATE_MCP_ON_DEMAND_THRESHOLD", "25")
 		// Redis overrides
 		t.Setenv("CAPGATE_REDIS_URL", "rediss://redis.prod:6380/2")
+		t.Setenv("CAPGATE_REDIS_POOL_SIZE", "64")
 		t.Setenv("CAPGATE_REDIS_DIAL_TIMEOUT", "3s")
 		t.Setenv("CAPGATE_REDIS_READ_TIMEOUT", "4s")
 		t.Setenv("CAPGATE_REDIS_WRITE_TIMEOUT", "5s")
@@ -237,6 +247,9 @@ lifecycle:
 		want.Listen = "127.0.0.1:18080"
 		want.InstanceID = "gw-node-1"
 		want.Database.URL = "postgresql://env-db:5433/capgate"
+		want.Database.MaxOpenConns = 24
+		want.Database.MaxIdleConns = 12
+		want.Database.ConnMaxLifetime = 30 * time.Minute
 		want.Auth.AdminTokenEnv = "TEST_ADMIN_TOKEN"
 		want.Auth.AdminToken = "management-only"
 		want.Auth.Delegation.KeyID = "k1"
@@ -251,10 +264,11 @@ lifecycle:
 		want.Lifecycle.AdmittingTimeout = 45 * time.Second
 		want.Lifecycle.ReadinessWait = 3 * time.Second
 		want.Lifecycle.DrainTimeout = 60 * time.Second
-		want.Proxy = ProxyConfig{FirstOutputTimeout: 30 * time.Second}
+		want.Proxy = ProxyConfig{FirstOutputTimeout: 30 * time.Second, MaxIdleConnsPerHost: 256}
 		want.MCP = MCPConfig{OnDemandThreshold: new(25)}
 		want.Redis = RedisConfig{
 			URL:                   "rediss://redis.prod:6380/2",
+			PoolSize:              64,
 			DialTimeout:           3 * time.Second,
 			ReadTimeout:           4 * time.Second,
 			WriteTimeout:          5 * time.Second,

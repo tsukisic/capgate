@@ -986,3 +986,32 @@ capabilities:
 		})
 	}
 }
+
+func TestPoolConfigValidation(t *testing.T) {
+	seedTestAuthEnv(t)
+	const base = "listen: ':8080'\n" + testAuthYAML
+	const dbURL = "database:\n  url: postgres://localhost/db\n"
+	for _, tc := range []struct {
+		name, body, want string
+	}{
+		{"db max_open 0", "database:\n  url: postgres://localhost/db\n  max_open_conns: 0\n", "database.max_open_conns"},
+		{"db max_open >500", "database:\n  url: postgres://localhost/db\n  max_open_conns: 501\n", "database.max_open_conns"},
+		{"db max_idle <0", "database:\n  url: postgres://localhost/db\n  max_idle_conns: -1\n", "database.max_idle_conns"},
+		{"db max_idle >open", "database:\n  url: postgres://localhost/db\n  max_open_conns: 4\n  max_idle_conns: 5\n", "database.max_idle_conns"},
+		{"db conn_max_lifetime <0", "database:\n  url: postgres://localhost/db\n  conn_max_lifetime: -1s\n", "database.conn_max_lifetime"},
+		{"redis pool_size <0", dbURL + "redis:\n  pool_size: -1\n", "redis.pool_size"},
+		{"redis pool_size >2048", dbURL + "redis:\n  pool_size: 2049\n", "redis.pool_size"},
+		{"proxy idle 0", dbURL + "proxy:\n  max_idle_conns_per_host: 0\n", "proxy.max_idle_conns_per_host"},
+		{"proxy idle >4096", dbURL + "proxy:\n  max_idle_conns_per_host: 4097\n", "proxy.max_idle_conns_per_host"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(file, []byte(base+tc.body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Load(file); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want error containing %q, got %v", tc.want, err)
+			}
+		})
+	}
+}

@@ -242,4 +242,12 @@ func TestTransportConnectionPoolConfig(t *testing.T) {
 		t.Fatalf("unexpected transport pool config: maxIdle=%d maxIdlePerHost=%d idleTimeout=%s headerTimeout=%s",
 			tr.MaxIdleConns, tr.MaxIdleConnsPerHost, tr.IdleConnTimeout, tr.ResponseHeaderTimeout)
 	}
+	p.WithMaxIdleConnsPerHost(64)
+	if tr.MaxIdleConnsPerHost != 64 || tr.MaxIdleConns != 512 {
+		t.Fatalf("after 64: maxIdle=%d maxIdlePerHost=%d", tr.MaxIdleConns, tr.MaxIdleConnsPerHost)
+	}
+	p.WithMaxIdleConnsPerHost(256)
+	if tr.MaxIdleConnsPerHost != 256 || tr.MaxIdleConns != 1024 {
+		t.Fatalf("after 256: maxIdle=%d maxIdlePerHost=%d", tr.MaxIdleConns, tr.MaxIdleConnsPerHost)
+	}
 }
