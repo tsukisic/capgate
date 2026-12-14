@@ -1,4 +1,4 @@
-from kb_service.chunks import split_document
+from kb_service.chunks import _merge_small_spans, split_document
 from kb_service.parsers import ParsedDocument
 
 
@@ -42,3 +42,22 @@ def test_heading_path_drops_inline_markup():
     chunks = split_document(ParsedDocument("# **Intro** to `gw`\n\n## *Setup*\n\nbody"))
     chunk = chunks[-1]
     assert chunk.heading_path == "Intro to gw > Setup"
+
+
+def test_merge_small_orphans_recomputes_overlap_and_preserves_short_sections():
+    # Unheaded <80 preamble + duplicate empty-shell heading merge cleanly.
+    md = "Cover note.\n\n## Alpha\n\n## Alpha\n\n" + ("word " * 40)
+    chunks = split_document(ParsedDocument(md, ((0, len(md), 1),)))
+    assert len(chunks) == 1 and chunks[0].heading_path == "Alpha" and chunks[0].text == md
+    # Forward-merging a <80 overlapping span recomputes overlap_chars strictly without truncation.
+    body = "字" * 500 + "甲" * 15 + "乙" * 120
+    spans = [(0, 500, "S", 1, 1), (480, 515, "S", 1, 2), (500, len(body), "S", 2, 2)]
+    merged = _merge_small_spans(body, spans)
+    assert [c.ord for c in merged] == [0, 1]
+    assert merged[1].overlap_chars == 20
+    assert merged[0].text.endswith(merged[1].text[: merged[1].overlap_chars])
+    assert "".join(c.text[c.overlap_chars :] for c in merged) == body
+    # Legitimate single short doc and distinct short sections stay intact.
+    assert [c.text for c in split_document(ParsedDocument("Short note."))] == ["Short note."]
+    distinct = split_document(ParsedDocument("# One\n\nShort.\n\n## Two\n\nAlso short."))
+    assert [c.heading_path for c in distinct] == ["One", "One > Two"]

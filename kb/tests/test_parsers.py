@@ -1,9 +1,12 @@
 import sys
 
+import pymupdf
 import pytest
 
 from kb_service.parsers import (
     ParseError,
+    _build_toc_index,
+    _sanitize_pdf_page,
     parse_document,
     parse_html,
     parse_pdf,
@@ -114,3 +117,55 @@ async def test_parser_enforces_address_space_limit(tmp_path, monkeypatch):
     monkeypatch.setenv("KB_PARSER_MEMORY_MIB", "64")
     with pytest.raises(ParseError, match="^parser memory limit exceeded$"):
         await parse_document("html", html)
+
+
+def test_pdf_toc_anchoring_and_code_comment_sanitization(tmp_path):
+    pdf_path = tmp_path / "toc.pdf"
+    with pymupdf.open() as doc:
+        p1 = doc.new_page()
+        p1.insert_text((72, 72), "TRADE-OFFS IN DATA SYSTEMS", fontsize=18)
+        p1.insert_text((72, 105), "# TODO: retry on 503")
+        p1.insert_text((72, 125), "# include <stdio.h>")
+        p1.insert_text((72, 145), "# max_conns = 100")
+        p1.insert_text((72, 165), "# stray unlisted l1 comment")
+        p2 = doc.new_page()
+        p2.insert_text((72, 72), "Bridge paragraph.")
+        p3 = doc.new_page()
+        p3.insert_text((72, 72), "Scaling Reads", fontsize=14)
+        p3.insert_text((72, 100), "Use read replicas.")
+        doc.set_toc([[1, "Chapter 1. Trade-Offs in Data Systems", 1], [2, "1.1 Scaling Reads", 2]])
+        doc.save(pdf_path)
+    parsed = parse_pdf(pdf_path)
+    assert "# TRADE-OFFS IN DATA SYSTEMS" in parsed.markdown
+    assert "## Scaling Reads" in parsed.markdown
+    for kept in ("TODO: retry on 503", "include <stdio.h>", "max_conns = 100", "stray unlisted"):
+        assert kept in parsed.markdown and f"# {kept}" not in parsed.markdown
+    # Split-line TOC heading merges and fenced code block stays untouched.
+    toc_idx, max_lv = _build_toc_index([[1, "Chapter 2 - Production Systems at Scale", 5]])
+    sanitized = _sanitize_pdf_page(
+        "#### Chapter 2 - Production\n#### Systems at Scale\n```sh\n# keep fence\n```\n# export A=1",
+        5, toc_idx, max_lv, set(),
+    )
+    assert "# Chapter 2 - Production Systems at Scale" in sanitized
+    assert "```sh\n# keep fence\n```" in sanitized and "\nexport A=1" in sanitized
+
+
+def test_pdf_no_toc_fallback_preserves_headings_and_filters_noise(tmp_path):
+    pdf_path = tmp_path / "notoc.pdf"
+    with pymupdf.open() as doc:
+        for i in range(1, 4):
+            p = doc.new_page()
+            p.insert_text((72, 50), "Running Book Header", fontsize=18)
+            p.insert_text((72, 95), f"Intro body paragraph on page {i}.", fontsize=11)
+            if i == 1:
+                p.insert_text((72, 140), "Storage Engine", fontsize=18)
+                p.insert_text((72, 175), "Engine stores pages on disk.", fontsize=11)
+                p.insert_text((72, 220), "Page 1", fontsize=18)
+                p.insert_text((72, 255), "Footer note text here.", fontsize=11)
+                p.insert_text((72, 300), "This is a prose sentence.", fontsize=18)
+                p.insert_text((72, 335), "# define MAX_RETRY 3", fontsize=11)
+        doc.save(pdf_path)
+    parsed = parse_pdf(pdf_path)
+    assert "# Storage Engine" in parsed.markdown
+    for demoted in ("Running Book Header", "Page 1", "This is a prose sentence.", "define MAX_RETRY 3"):
+        assert demoted in parsed.markdown and f"# {demoted}" not in parsed.markdown
