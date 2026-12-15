@@ -98,6 +98,9 @@ func TestEmbeddings(t *testing.T) {
 			if w.Code != 200 || w.Body.String() != embeddingResponse {
 				t.Fatalf("%d %s", w.Code, w.Body)
 			}
+			if gotModel := w.Header().Get("X-CapGate-Upstream-Model"); gotModel != "BAAI/bge-m3" {
+				t.Fatalf("X-CapGate-Upstream-Model = %q, want %q", gotModel, "BAAI/bge-m3")
+			}
 			got := detail(w.Header().Get("X-Request-Id"))
 			r := got.Request
 			if r.Kind != "embedding" || r.Status != call.RequestOK || r.Stream || r.UsageStatus == nil || *r.UsageStatus != "reported" || r.InputTokens == nil || *r.InputTokens != 5 || r.ParentRequestID != nil || r.CallerID != "me" {
