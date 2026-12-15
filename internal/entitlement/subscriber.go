@@ -28,6 +28,11 @@ const (
 	ActionKeyRevoked       = "key_revoked"
 	ActionGrantAdded       = "grant_added"
 	ActionGrantDeleted     = "grant_deleted"
+
+	// DefaultLookbackDuration bounds how far back a newly started or offset-reset
+	// entitlement subscriber rewinds via KIP-734 LookbackOffset. AdvanceWatermark
+	// is strictly monotonic, so replaying recent events is idempotent.
+	DefaultLookbackDuration = 15 * time.Minute
 )
 
 // Event is the entitlement.v1 Kafka payload contract (DESIGN.md §5.2, §9.1).
@@ -248,7 +253,8 @@ type Subscriber struct {
 }
 
 // NewSubscriber builds an entitlement.v1 subscriber with an instance-unique
-// consumer group ("capgate-" + cfg.InstanceID) starting at the latest offset.
+// static-membership consumer group ("capgate-" + cfg.InstanceID) and a
+// DefaultLookbackDuration lookback window for initial and reset offsets.
 func NewSubscriber(
 	rdb *redis.Client,
 	entCache *Cache,
@@ -277,12 +283,15 @@ func NewSubscriber(
 		readyCh:  make(chan struct{}),
 	}
 
+	lookback := kgo.LookbackOffset(DefaultLookbackDuration)
 	client, err := kgo.NewClient(
 		kgo.SeedBrokers(cfg.Brokers...),
 		kgo.ClientID(cfg.ClientID+"-entitlement-"+cfg.InstanceID),
 		kgo.ConsumerGroup(group),
+		kgo.InstanceID(group),
 		kgo.ConsumeTopics(cfg.Topic),
-		kgo.ConsumeResetOffset(kgo.NewOffset().AtEnd()),
+		kgo.ConsumeStartOffset(lookback),
+		kgo.ConsumeResetOffset(lookback),
 		kgo.DisableAutoCommit(),
 		kgo.FetchMaxWait(250*time.Millisecond),
 		kgo.OnPartitionsAssigned(func(_ context.Context, _ *kgo.Client, assigned map[string][]int32) {

@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -180,4 +182,88 @@ func TestStartPprofServer(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status=%d, want 200", resp.StatusCode)
 	}
+}
+
+func TestWaitEntitlementReady(t *testing.T) {
+	t.Run("ready immediately returns true", func(t *testing.T) {
+		var buf bytes.Buffer
+		log := slog.New(slog.NewJSONHandler(&buf, nil))
+		ready := make(chan struct{})
+		close(ready)
+
+		if ok := waitEntitlementReady(t.Context(), ready, 50*time.Millisecond, log, "capgate-gw-a"); !ok {
+			t.Fatal("waitEntitlementReady = false, want true")
+		}
+		if buf.Len() != 0 {
+			t.Fatalf("unexpected log output on ready: %s", buf.String())
+		}
+	})
+
+	t.Run("timeout returns false and logs entitlement_degraded", func(t *testing.T) {
+		var buf bytes.Buffer
+		log := slog.New(slog.NewJSONHandler(&buf, nil))
+		ready := make(chan struct{})
+
+		start := time.Now()
+		ok := waitEntitlementReady(t.Context(), ready, 25*time.Millisecond, log, "capgate-gw-a")
+		elapsed := time.Since(start)
+		if ok {
+			t.Fatal("waitEntitlementReady = true, want false on timeout")
+		}
+		if elapsed > time.Second {
+			t.Fatalf("waitEntitlementReady blocked for %v", elapsed)
+		}
+
+		var entry map[string]any
+		if err := json.Unmarshal(buf.Bytes(), &entry); err != nil {
+			t.Fatalf("unmarshal log %q: %v", buf.String(), err)
+		}
+		if entry["level"] != "WARN" {
+			t.Fatalf("level = %v, want WARN", entry["level"])
+		}
+		if entry["entitlement_degraded"] != true {
+			t.Fatalf("entitlement_degraded = %v, want true", entry["entitlement_degraded"])
+		}
+		if entry["reason"] != "timeout" {
+			t.Fatalf("reason = %v, want timeout", entry["reason"])
+		}
+		if entry["group"] != "capgate-gw-a" {
+			t.Fatalf("group = %v, want capgate-gw-a", entry["group"])
+		}
+	})
+
+	t.Run("canceled context returns false without blocking", func(t *testing.T) {
+		var buf bytes.Buffer
+		log := slog.New(slog.NewJSONHandler(&buf, nil))
+		ready := make(chan struct{})
+		ctx, cancel := context.WithCancel(t.Context())
+		go func() {
+			time.Sleep(15 * time.Millisecond)
+			cancel()
+		}()
+
+		start := time.Now()
+		ok := waitEntitlementReady(ctx, ready, 5*time.Second, log, "capgate-gw-b")
+		elapsed := time.Since(start)
+		if ok {
+			t.Fatal("waitEntitlementReady = true, want false on cancel")
+		}
+		if elapsed > time.Second {
+			t.Fatalf("waitEntitlementReady blocked for %v after cancel", elapsed)
+		}
+
+		var entry map[string]any
+		if err := json.Unmarshal(buf.Bytes(), &entry); err != nil {
+			t.Fatalf("unmarshal log %q: %v", buf.String(), err)
+		}
+		if entry["level"] != "WARN" {
+			t.Fatalf("level = %v, want WARN", entry["level"])
+		}
+		if entry["entitlement_degraded"] != true {
+			t.Fatalf("entitlement_degraded = %v, want true", entry["entitlement_degraded"])
+		}
+		if entry["reason"] != "context_canceled" {
+			t.Fatalf("reason = %v, want context_canceled", entry["reason"])
+		}
+	})
 }

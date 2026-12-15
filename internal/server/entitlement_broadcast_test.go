@@ -194,7 +194,7 @@ func TestDualInstanceEntitlementBroadcastUnderOneSecond(t *testing.T) {
 			t.Fatalf("timed out waiting for %s entitlement subscriber Ready", gw.id)
 		}
 	}
-	// Let franz-go finish initial AtEnd ListOffsets before issuing mutations.
+	// Let franz-go finish initial ListOffsets before issuing mutations.
 	time.Sleep(150 * time.Millisecond)
 
 	mustAdmin := func(gw *testGatewayInstance, method, path, body string, want int) *httptest.ResponseRecorder {
@@ -411,6 +411,148 @@ func TestDualInstanceEntitlementBroadcastUnderOneSecond(t *testing.T) {
 		if code := gw.do("GET", "/v1/models", carolKey.Key, "").Code; code != http.StatusUnauthorized {
 			t.Fatalf("%s expected 401 for disabled carol immediately after anti-resurrection, got %d", gw.id, code)
 		}
+	}
+}
+
+func TestStaticMembershipImmediateReconnectAfterDisconnect(t *testing.T) {
+	const adminToken = "static-reconnect-admin-secret"
+	const serviceToken = "static-reconnect-kb-secret"
+
+	_, priv := mustTestEd25519(t)
+	db := pgtest.Open(t)
+	rdb, redisURL := redistest.Start(t)
+	brokers := kafkatest.Start(t)
+	kafkatest.EnsureTopics(t, brokers, map[string]int32{
+		"entitlement.v1": 2,
+		"usage.v1":       1,
+	})
+	ctx := t.Context()
+
+	cfg := config.Config{
+		Redis: config.RedisConfig{
+			URL:              redisURL,
+			EntitlementL1TTL: 30 * time.Second,
+			EntitlementL2TTL: 10 * time.Minute,
+			NegativeKeyTTL:   60 * time.Second,
+		}.WithDefaults(),
+		Kafka: config.KafkaConfig{
+			Brokers:          brokers,
+			EntitlementTopic: "entitlement.v1",
+			ClientID:         "gw-static-test",
+		}.WithDefaults(),
+	}
+	cfg.Auth.AdminToken = adminToken
+	cfg.Auth.KBServiceToken = serviceToken
+	cfg.Auth.Delegation.KeyID = "k1"
+	cfg.Auth.Delegation.PrivateKey = priv
+
+	log := slog.New(slog.DiscardHandler)
+	gwA := newTestGatewayInstance(t, "gw-a", cfg, db, rdb, log)
+	gwB1 := newTestGatewayInstance(t, "gw-b", cfg, db, rdb, log)
+	defer gwA.sub.Close()
+
+	prod, err := outbox.NewProducer(cfg.Kafka)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prod.Close()
+	relay := outbox.NewRelay(db, prod, outbox.RelayConfig{
+		Interval:       20 * time.Millisecond,
+		BatchSize:      50,
+		ProduceTimeout: 5 * time.Second,
+	}, log)
+
+	baseCtx, baseCancel := context.WithCancel(ctx)
+	baseDone := make(chan struct{}, 2)
+	go func() { relay.Run(baseCtx); baseDone <- struct{}{} }()
+	go func() { gwA.sub.Run(baseCtx); baseDone <- struct{}{} }()
+	defer func() {
+		baseCancel()
+		for range 2 {
+			select {
+			case <-baseDone:
+			case <-time.After(10 * time.Second):
+				t.Fatal("base goroutine did not exit cleanly")
+			}
+		}
+	}()
+
+	b1Ctx, b1Cancel := context.WithCancel(ctx)
+	b1Done := make(chan struct{}, 1)
+	go func() { gwB1.sub.Run(b1Ctx); b1Done <- struct{}{} }()
+
+	for _, gw := range []*testGatewayInstance{gwA, gwB1} {
+		select {
+		case <-gw.sub.Ready():
+		case <-time.After(15 * time.Second):
+			t.Fatalf("timed out waiting for %s Ready", gw.id)
+		}
+	}
+
+	mustAdmin := func(gw *testGatewayInstance, method, path, body string, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		rec := gw.do(method, path, adminToken, body)
+		if rec.Code != want {
+			t.Fatalf("%s %s %s: status=%d want=%d body=%s", gw.id, method, path, rec.Code, want, rec.Body.String())
+		}
+		return rec
+	}
+
+	mustAdmin(gwA, "POST", "/admin/projects", `{"id":"acme","name":"Acme"}`, 201)
+	mustAdmin(gwA, "POST", "/admin/plans", `{"id":"plan-static","project_id":"acme","name":"Static","capabilities":{},"max_concurrency":4,"enforce_balance":false}`, 201)
+	mustAdmin(gwA, "POST", "/admin/consumers", `{"id":"dave","name":"Dave","project_id":"acme","plan_id":"plan-static","kind":"end_user"}`, 201)
+	type issuedKey struct {
+		ID  string `json:"id"`
+		Key string `json:"key"`
+	}
+	daveKey := decodeTenantResponse[issuedKey](t, mustAdmin(gwA, "POST", "/admin/consumers/dave/keys", "", 201))
+
+	if rec := gwB1.do("GET", "/v1/models", daveKey.Key, ""); rec.Code != http.StatusOK {
+		t.Fatalf("gw-b1 warm-up dave: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Simulate abrupt disconnect of gw-b: static membership does not send LeaveGroup on Close.
+	b1Cancel()
+	<-b1Done
+	gwB1.sub.Close()
+
+	// Disable dave while gw-b is offline.
+	mustAdmin(gwA, "POST", "/admin/consumers/dave/disable", "", 204)
+
+	// Reconnect immediately with the exact same instanceID ("gw-b").
+	reconnectStart := time.Now()
+	gwB2 := newTestGatewayInstance(t, "gw-b", cfg, db, rdb, log)
+	defer gwB2.sub.Close()
+	b2Ctx, b2Cancel := context.WithCancel(ctx)
+	b2Done := make(chan struct{}, 1)
+	go func() { gwB2.sub.Run(b2Ctx); b2Done <- struct{}{} }()
+	defer func() {
+		b2Cancel()
+		select {
+		case <-b2Done:
+		case <-time.After(10 * time.Second):
+			t.Fatal("gw-b2 did not exit cleanly")
+		}
+	}()
+
+	select {
+	case <-gwB2.sub.Ready():
+	case <-time.After(10 * time.Second):
+		t.Fatal("gw-b2 timed out waiting for static-membership Ready")
+	}
+	if readyElapsed := time.Since(reconnectStart); readyElapsed >= 10*time.Second {
+		t.Fatalf("gw-b2 Ready took %v, expected fast static-membership rejoin", readyElapsed)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if code := gwB2.do("GET", "/v1/models", daveKey.Key, "").Code; code == http.StatusUnauthorized {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("gw-b2 did not enforce dave revocation after static-membership reconnect")
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 
