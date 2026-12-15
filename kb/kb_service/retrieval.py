@@ -303,6 +303,12 @@ def fuse(*routes: list[int]) -> dict[int, Fraction]:
     return {chunk_id: scores[chunk_id] for chunk_id in ordered[:FUSION_LIMIT]}
 
 
+def _same_section(a: Chunk, b: Chunk) -> bool:
+    return a.version_id == b.version_id and (a.heading_path or "") == (
+        b.heading_path or ""
+    )
+
+
 def load_passages(chunks, hits, scores, budget):
     strongest = hits[0]
     if len(strongest.text) > budget:
@@ -328,9 +334,9 @@ def load_passages(chunks, hits, scores, budget):
         previous = selected.get((chunk.version_id, chunk.ord - 1))
         following = selected.get((chunk.version_id, chunk.ord + 1))
         cost = len(chunk.text)
-        if previous is not None:
+        if previous is not None and _same_section(previous, chunk):
             cost -= chunk.overlap_chars
-        if following is not None:
+        if following is not None and _same_section(chunk, following):
             cost -= following.overlap_chars
         if cost > budget:
             return False
@@ -345,7 +351,7 @@ def load_passages(chunks, hits, scores, budget):
     for hit in admitted:
         for ord_ in (hit.ord - 1, hit.ord + 1):
             neighbor = chunks.get((hit.version_id, ord_))
-            if neighbor is not None and neighbor.heading_path == hit.heading_path:
+            if neighbor is not None and _same_section(neighbor, hit):
                 add(neighbor)
 
     # Each selected span contains a hit. Use the first hit in retrieval order
@@ -355,7 +361,7 @@ def load_passages(chunks, hits, scores, budget):
     for chunk in sorted(selected.values(), key=lambda chunk: chunk.key):
         if (
             not span
-            or chunk.version_id != span[-1].version_id
+            or not _same_section(span[-1], chunk)
             or chunk.ord != span[-1].ord + 1
         ):
             span = []

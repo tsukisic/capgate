@@ -544,6 +544,101 @@ async def test_load_prefers_hit_then_merges_neighbors_and_truncated_hit_can_be_r
     assert read.chunks[0].text == code
 
 
+def _make_chunk(
+    id_: int,
+    *,
+    version_id: str = "v1",
+    version_seq: int = 1,
+    path: str = "doc.md",
+    ord_: int = 0,
+    heading_path: str | None = "Section A",
+    text: str = "body",
+    overlap_chars: int = 0,
+) -> retrieval.Chunk:
+    return retrieval.Chunk(
+        id=id_,
+        version_id=version_id,
+        version_seq=version_seq,
+        path=path,
+        ord=ord_,
+        heading_path=heading_path,
+        text=text,
+        page_start=None,
+        page_end=None,
+        overlap_chars=overlap_chars,
+    )
+
+
+def test_load_passages_does_not_merge_across_different_headings_and_keeps_budget():
+    # 1. Adjacent ords in the same version with different headings must emit
+    # two separate SearchResults with intact text/citations, and must not deduct
+    # overlap_chars across the heading boundary.
+    c0 = _make_chunk(1, ord_=0, heading_path="Sec A", text="alpha-body", overlap_chars=0)
+    c1 = _make_chunk(2, ord_=1, heading_path="Sec B", text="bravo-body", overlap_chars=4)
+    chunks = {c0.key: c0, c1.key: c1}
+    scores = {1: 0.9, 2: 0.8}
+
+    # Budget fits len(c0) + len(c1) - overlap_chars (16), but not full len(c0) + len(c1) (20).
+    tight = retrieval.load_passages(chunks, [c0, c1], scores, budget=len(c0.text) + len(c1.text) - 1)
+    assert len(tight) == 1
+    assert (tight[0].chunk.heading_path, tight[0].hit_chunk, tight[0].chunk.text) == (
+        "Sec A",
+        0,
+        "alpha-body",
+    )
+
+    # Exact full budget admits both as independent SearchResults.
+    full = retrieval.load_passages(chunks, [c0, c1], scores, budget=len(c0.text) + len(c1.text))
+    assert len(full) == 2
+    assert [
+        (r.chunk.heading_path, r.hit_chunk, r.chunk_start, r.chunk_end, r.chunk.text)
+        for r in full
+    ] == [
+        ("Sec A", 0, 0, 0, "alpha-body"),
+        ("Sec B", 1, 1, 1, "bravo-body"),
+    ]
+
+    # Reverse hit order (following selected before previous) must also not deduct overlap.
+    rev_tight = retrieval.load_passages(
+        chunks, [c1, c0], {1: 0.8, 2: 0.9}, budget=len(c0.text) + len(c1.text) - 1
+    )
+    assert len(rev_tight) == 1
+    assert rev_tight[0].hit_chunk == 1
+
+
+def test_load_passages_keeps_different_versions_and_headingless_boundary_separate():
+    # 2. Different versions with the same ord and heading never merge.
+    v1_c0 = _make_chunk(10, version_id="v1", path="a.md", ord_=0, heading_path="Same", text="from-v1")
+    v2_c0 = _make_chunk(11, version_id="v2", path="b.md", ord_=0, heading_path="Same", text="from-v2")
+    res_ver = retrieval.load_passages(
+        {v1_c0.key: v1_c0, v2_c0.key: v2_c0},
+        [v1_c0, v2_c0],
+        {10: 0.9, 11: 0.8},
+        budget=100,
+    )
+    assert [(r.chunk.uri, r.hit_chunk, r.chunk.text) for r in res_ver] == [
+        ("kb://a.md", 0, "from-v1"),
+        ("kb://b.md", 0, "from-v2"),
+    ]
+
+    # 3. Headingless long paragraph followed by a short-heading chunk never merges.
+    body_only = _make_chunk(20, ord_=0, heading_path="", text="L" * 120)
+    short_head = _make_chunk(21, ord_=1, heading_path="Short", text="heading section", overlap_chars=5)
+    res_head = retrieval.load_passages(
+        {body_only.key: body_only, short_head.key: short_head},
+        [body_only, short_head],
+        {20: 0.9, 21: 0.8},
+        budget=200,
+    )
+    assert [
+        (r.chunk.heading_path, r.hit_chunk, r.chunk_start, r.chunk_end, r.chunk.text)
+        for r in res_head
+    ] == [
+        ("", 0, 0, 0, "L" * 120),
+        ("Short", 1, 1, 1, "heading section"),
+    ]
+
+
 async def wait_for_request(gateway, parent):
     async with asyncio.timeout(3):
         while not any(
