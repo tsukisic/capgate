@@ -122,7 +122,8 @@ gw 实例                                 Redis                    PostgreSQL   
 
 - `/healthz`：进程存活即返回 200，供容器重启策略使用。
 - `/readyz`：检查 PG 与 Redis，探测超时为 2s，任一不可达或处于排空期返回 503（实现见 [基础设施路由](../internal/server/server.go) 与 [网关入口](../cmd/capgate/main.go)）。
-- `/metrics`：暴露有限基数 `capgate_*` Prometheus 指标（请求计数/耗时、准入结果、权益与 API Key 缓存、租约续期与失租、钱包冷加载、上游尝试与冷却计数、首包耗时、知识库重排降级计数、授权远程 MCP 工具调用计数与耗时 `capgate_mcp_tool_calls_total{upstream,status}` / `capgate_mcp_tool_duration_seconds{upstream}` 及 `capgate_settle_poison_messages_total{reason}`，见 [指标包](../internal/metrics/metrics.go)）。
+- `/metrics`：暴露有限基数 `capgate_*` Prometheus 指标（请求计数/耗时、准入结果、权益与 API Key 缓存、租约续期与失租、钱包冷加载、上游尝试与冷却计数、首包耗时、知识库重排降级计数、授权远程 MCP 工具调用计数与耗时 `capgate_mcp_tool_calls_total{upstream,status}` / `capgate_mcp_tool_duration_seconds{upstream}` 及 `capgate_settle_poison_messages_total{reason}`，见 [指标包](../internal/metrics/metrics.go)），同时注册标准 Go 运行时（`go_*`）、进程（`process_*`）与数据库连接池（`go_sql_*`）采集器。`cmd/capgate` 另支持按需启用的环境变量 `CAPGATE_PPROF_LISTEN`（默认空完全禁用；非空时开启 mutex 采样并在独立 `http.Server` 仅挂载 `net/http/pprof`，不进入主 Gin 路由，随进程优雅退出）。
+- 连接池与上游 keepalive：PG（`database.max_open_conns: 10`、`database.max_idle_conns: 5`、`database.conn_max_lifetime: 0`）、Redis（`redis.pool_size: 0` 沿用 go-redis 默认）、Proxy（`proxy.max_idle_conns_per_host: 128`，且 `MaxIdleConns >= max(512, max_idle_conns_per_host*4)`）均支持 YAML 与 `CAPGATE_*` 环境变量覆盖，Nginx 上游连接池默认 `keepalive 256`（见 [配置示例](../config.example.yaml) 与 [Nginx 配置](../deploy/nginx.conf)）。注意知识库服务 [documents.py:124](../kb/kb_service/documents.py#L124) 当前无连接池（按请求直连 `psycopg.AsyncConnection.connect`），规划 PG `max_connections` 预算时须将并发 KB 请求连接数纳入考量。
 
 HTTP 生命周期由 [server.Lifecycle](../internal/server/lifecycle.go) 持有排空状态、请求时限、根 context 和在途 handler 计数；[shutdown](../cmd/capgate/main.go) 按以下顺序协调停机。关闭连接后继续等待 handler 的独立限时记账完成，随后关闭连接池。
 

@@ -4,6 +4,9 @@ listen: ":8080"
 # instance_id: ""
 database:
   url: postgres://capgate:capgate@127.0.0.1:5432/capgate?sslmode=disable
+  max_open_conns: 10
+  max_idle_conns: 5
+  conn_max_lifetime: 0s
 auth:
   # 管理员凭证环境变量名（用于 /admin 多租户管理接口）。
   admin_token_env: CAPGATE_ADMIN_TOKEN
@@ -33,9 +36,10 @@ lifecycle:
   readiness_wait: 5s
   drain_timeout: 120s
 
-# 代理首字超时配置（覆盖所有读 SSE 的模型尝试，范围 1s..10m，可通过 CAPGATE_PROXY_FIRST_OUTPUT_TIMEOUT 覆盖）
+# 代理首字超时与上游连接池配置（可通过 CAPGATE_PROXY_* 覆盖）
 proxy:
   first_output_timeout: 45s
+  max_idle_conns_per_host: 128
 
 # 远程无状态 Streamable HTTP MCP 按需懒加载阈值（可选；具体 mcp_upstreams 渠道清单在 providers 文件中声明）。
 # on_demand_threshold 默认 10（范围 0..10000，可通过 CAPGATE_MCP_ON_DEMAND_THRESHOLD 覆盖）；
@@ -47,6 +51,7 @@ proxy:
 # 生产部署须在 Redis 侧关闭淘汰策略（--maxmemory-policy noeviction）。
 redis:
   url: redis://127.0.0.1:6379/0 # 支持 redis:// 与 rediss://
+  pool_size: 0 # 0 保持 go-redis 默认连接池大小
   dial_timeout: 2s
   read_timeout: 2s
   write_timeout: 2s

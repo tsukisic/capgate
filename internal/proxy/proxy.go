@@ -89,6 +89,18 @@ func (p *Proxy) WithFirstOutputTimeout(d time.Duration) *Proxy {
 	return p
 }
 
+// WithMaxIdleConnsPerHost configures the transport's per-host idle pool size
+// while ensuring MaxIdleConns >= max(512, n*4).
+func (p *Proxy) WithMaxIdleConnsPerHost(n int) *Proxy {
+	if n > 0 {
+		if t, ok := p.client.Transport.(*http.Transport); ok {
+			t.MaxIdleConnsPerHost = n
+			t.MaxIdleConns = max(maxIdleConns, n*4)
+		}
+	}
+	return p
+}
+
 // WithLeaseSlots configures a distributed lease-backed upstream slot limiter.
 func (p *Proxy) WithLeaseSlots(slots UpstreamLeaseSlots) *Proxy {
 	p.leaseSlots = slots

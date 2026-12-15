@@ -4,10 +4,14 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/http/pprof"
 	"os"
 	"os/signal"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -44,7 +48,11 @@ func run(configPath string, log *slog.Logger) error {
 	if err := validateRuntimeDeps(cfg); err != nil {
 		return err
 	}
-	db, err := pg.Open(cfg.Database.URL)
+	db, err := pg.OpenWithPool(cfg.Database.URL, pg.PoolConfig{
+		MaxOpenConns:    cfg.Database.MaxOpenConns,
+		MaxIdleConns:    cfg.Database.MaxIdleConns,
+		ConnMaxLifetime: cfg.Database.ConnMaxLifetime,
+	})
 	if err != nil {
 		return err
 	}
@@ -68,6 +76,7 @@ func run(configPath string, log *slog.Logger) error {
 	lifecycle := server.NewLifecycle(cfg.Lifecycle.MaxRequestDuration)
 	defer lifecycle.CancelRequests()
 	m := metrics.New()
+	m.RegisterDBStats(pool, "capgate")
 	router := server.NewWithMetrics(log, lifecycle.Readiness(server.CompositePing(readinessChecks...)), m)
 	router.Use(lifecycle.Middleware())
 	accounting := ledger.New(db)
@@ -142,6 +151,18 @@ func run(configPath string, log *slog.Logger) error {
 		MCPManager:       mcpManager,
 	})
 
+	if pprofAddr := strings.TrimSpace(os.Getenv("CAPGATE_PPROF_LISTEN")); pprofAddr != "" {
+		pprofSrv, err := startPprofServer(pprofAddr, log)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			pprofCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = pprofSrv.Shutdown(pprofCtx)
+		}()
+	}
+
 	srv := &http.Server{
 		Addr:              cfg.Listen,
 		BaseContext:       lifecycle.BaseContext,
@@ -160,6 +181,28 @@ func run(configPath string, log *slog.Logger) error {
 		shutdown(srv, lifecycle, cfg.Lifecycle.ReadinessWait, cfg.Lifecycle.DrainTimeout)
 		return nil
 	}
+}
+
+func startPprofServer(addr string, log *slog.Logger) (*http.Server, error) {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, fmt.Errorf("pprof listen %q: %w", addr, err)
+	}
+	runtime.SetMutexProfileFraction(1)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/debug/pprof/", pprof.Index)
+	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	srv := &http.Server{Addr: ln.Addr().String(), Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	go func() {
+		log.Info("pprof server listening", "addr", srv.Addr)
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Error("pprof server failed", "error", err)
+		}
+	}()
+	return srv, nil
 }
 
 func shutdown(srv *http.Server, lifecycle *server.Lifecycle, readinessWait, drainTimeout time.Duration) {

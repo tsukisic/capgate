@@ -134,7 +134,11 @@ func run(configPath string, log *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
-	db, err := pg.Open(cfg.Database.URL)
+	db, err := pg.OpenWithPool(cfg.Database.URL, pg.PoolConfig{
+		MaxOpenConns:    cfg.Database.MaxOpenConns,
+		MaxIdleConns:    cfg.Database.MaxIdleConns,
+		ConnMaxLifetime: cfg.Database.ConnMaxLifetime,
+	})
 	if err != nil {
 		return err
 	}
@@ -145,6 +149,7 @@ func run(configPath string, log *slog.Logger) error {
 	defer func() { _ = pool.Close() }()
 
 	m := metrics.New()
+	m.RegisterDBStats(pool, "capgate")
 	rdb, err := admission.NewRedisClient(cfg.Redis)
 	if err != nil {
 		return err

@@ -2,11 +2,13 @@
 package metrics
 
 import (
+	"database/sql"
 	"net/http"
 	"strconv"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
@@ -101,6 +103,8 @@ func New() *Metrics {
 		}, []string{"reason"}),
 	}
 	reg.MustRegister(
+		collectors.NewGoCollector(),
+		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 		m.requestsTotal,
 		m.requestDuration,
 		m.admissionTotal,
@@ -118,6 +122,14 @@ func New() *Metrics {
 		m.settlePoisonMessagesTotal,
 	)
 	return m
+}
+
+// RegisterDBStats registers Go's sql.DBStats collector on this registry.
+func (m *Metrics) RegisterDBStats(sqlDB *sql.DB, dbName string) {
+	if m == nil || sqlDB == nil {
+		return
+	}
+	m.registry.MustRegister(collectors.NewDBStatsCollector(sqlDB, dbName))
 }
 
 // Handler serves the Prometheus exposition format for this registry.

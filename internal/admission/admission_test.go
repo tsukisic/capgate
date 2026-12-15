@@ -739,3 +739,14 @@ func TestSettledTombstoneAndIndependentTPMAdjustment(t *testing.T) {
 		t.Fatalf("TPM adjusted twice: %s -> %s", tokAfter1Str, tokAfter2Str)
 	}
 }
+
+func TestNewRedisClientPoolSize(t *testing.T) {
+	c1, err := admission.NewRedisClient(config.RedisConfig{URL: "redis://127.0.0.1:6379/0", PoolSize: 64})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c1.Close() }()
+	if c1.Options().PoolSize != 64 {
+		t.Fatalf("PoolSize=%d, want 64", c1.Options().PoolSize)
+	}
+}

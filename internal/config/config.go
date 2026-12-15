@@ -148,6 +148,7 @@ func (w WorkerConfig) WithDefaults() WorkerConfig {
 
 type RedisConfig struct {
 	URL                   string        `mapstructure:"url"`
+	PoolSize              int           `mapstructure:"pool_size"`
 	DialTimeout           time.Duration `mapstructure:"dial_timeout"`
 	ReadTimeout           time.Duration `mapstructure:"read_timeout"`
 	WriteTimeout          time.Duration `mapstructure:"write_timeout"`
@@ -200,13 +201,17 @@ func (r RedisConfig) WithDefaults() RedisConfig {
 }
 
 type ProxyConfig struct {
-	FirstOutputTimeout time.Duration `mapstructure:"first_output_timeout"`
+	FirstOutputTimeout  time.Duration `mapstructure:"first_output_timeout"`
+	MaxIdleConnsPerHost int           `mapstructure:"max_idle_conns_per_host"`
 }
 
 // WithDefaults fills unset zero-valued ProxyConfig fields with production defaults.
 func (p ProxyConfig) WithDefaults() ProxyConfig {
 	if p.FirstOutputTimeout == 0 {
 		p.FirstOutputTimeout = 45 * time.Second
+	}
+	if p.MaxIdleConnsPerHost == 0 {
+		p.MaxIdleConnsPerHost = 128
 	}
 	return p
 }
@@ -232,7 +237,10 @@ type Config struct {
 	Listen        string        `mapstructure:"listen"`
 	InstanceID    string        `mapstructure:"instance_id"`
 	Database      struct {
-		URL string `mapstructure:"url"`
+		URL             string        `mapstructure:"url"`
+		MaxOpenConns    int           `mapstructure:"max_open_conns"`
+		MaxIdleConns    int           `mapstructure:"max_idle_conns"`
+		ConnMaxLifetime time.Duration `mapstructure:"conn_max_lifetime"`
 	} `mapstructure:"database"`
 	Auth struct {
 		AdminTokenEnv     string `mapstructure:"admin_token_env"`
@@ -261,6 +269,9 @@ func Load(path string) (Config, error) {
 	kafkaDefaults := KafkaConfig{}.WithDefaults()
 	workerDefaults := WorkerConfig{}.WithDefaults()
 	for key, val := range map[string]any{
+		"database.max_open_conns":        10,
+		"database.max_idle_conns":        5,
+		"database.conn_max_lifetime":     time.Duration(0),
 		"lifecycle.max_request_duration": "30m",
 		"lifecycle.sweep_interval":       "1m",
 		"lifecycle.sweep_grace":          "2m",
@@ -268,6 +279,8 @@ func Load(path string) (Config, error) {
 		"lifecycle.readiness_wait":       "5s",
 		"lifecycle.drain_timeout":        "120s",
 		"proxy.first_output_timeout":     proxyDefaults.FirstOutputTimeout,
+		"proxy.max_idle_conns_per_host":  proxyDefaults.MaxIdleConnsPerHost,
+		"redis.pool_size":                redisDefaults.PoolSize,
 		"redis.dial_timeout":             redisDefaults.DialTimeout,
 		"redis.read_timeout":             redisDefaults.ReadTimeout,
 		"redis.write_timeout":            redisDefaults.WriteTimeout,
@@ -299,12 +312,14 @@ func Load(path string) (Config, error) {
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
 	v.AllowEmptyEnv(true)
 	for _, key := range []string{
-		"listen", "instance_id", "providers_file", "database.url", "auth.admin_token_env",
+		"listen", "instance_id", "providers_file",
+		"database.url", "database.max_open_conns", "database.max_idle_conns", "database.conn_max_lifetime",
+		"auth.admin_token_env",
 		"auth.delegation.private_key_env", "auth.delegation.key_id", "auth.delegation.old_public_keys_env",
 		"kb.address",
 		"mcp.on_demand_threshold",
-		"proxy.first_output_timeout",
-		"redis.url", "redis.dial_timeout", "redis.read_timeout", "redis.write_timeout",
+		"proxy.first_output_timeout", "proxy.max_idle_conns_per_host",
+		"redis.url", "redis.pool_size", "redis.dial_timeout", "redis.read_timeout", "redis.write_timeout",
 		"redis.lease_ttl", "redis.renew_interval",
 		"redis.entitlement_l1_ttl", "redis.entitlement_l1_size", "redis.entitlement_l2_ttl",
 		"redis.negative_key_ttl", "redis.negative_key_max_entries", "redis.pg_fallback_timeout",
@@ -535,6 +550,15 @@ func (c Config) validate() error {
 	if err := c.validateRoutes(); err != nil {
 		return err
 	}
+	if c.Database.MaxOpenConns < 1 || c.Database.MaxOpenConns > 500 {
+		return fmt.Errorf("database.max_open_conns: must be 1..500")
+	}
+	if c.Database.MaxIdleConns < 0 || c.Database.MaxIdleConns > c.Database.MaxOpenConns {
+		return fmt.Errorf("database.max_idle_conns: must be 0..database.max_open_conns")
+	}
+	if c.Database.ConnMaxLifetime < 0 {
+		return fmt.Errorf("database.conn_max_lifetime: must be >= 0")
+	}
 	if address := c.KB.Address; address != "" {
 		if err := checkHostPort("kb.address", address); err != nil {
 			return err
@@ -555,6 +579,9 @@ func (c Config) validate() error {
 	}
 	if c.Proxy.FirstOutputTimeout < time.Second || c.Proxy.FirstOutputTimeout > 10*time.Minute {
 		return fmt.Errorf("proxy.first_output_timeout: must be 1s..10m")
+	}
+	if c.Proxy.MaxIdleConnsPerHost < 1 || c.Proxy.MaxIdleConnsPerHost > 4096 {
+		return fmt.Errorf("proxy.max_idle_conns_per_host: must be 1..4096")
 	}
 	for _, fn := range []func() error{c.validateRedis, c.validateKafka, c.validateWorker, c.validateMCP} {
 		if err := fn(); err != nil {
@@ -719,6 +746,9 @@ func (c Config) validateRedis() error {
 	}
 	if r.RenewInterval <= 0 || r.RenewInterval >= r.LeaseTTL {
 		return fmt.Errorf("redis.renew_interval: must be positive and < redis.lease_ttl")
+	}
+	if r.PoolSize < 0 || r.PoolSize > 2048 {
+		return fmt.Errorf("redis.pool_size: must be 0..2048")
 	}
 	return checkPositiveInts(
 		intRangeRule{"redis.entitlement_l1_size", r.EntitlementL1Size, 1_000_000},
