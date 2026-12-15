@@ -405,7 +405,7 @@ HTTP 文档上传接口（`/api/kb/documents`）与 MCP `save_knowledge` 共用�
 - **BM25 修复**：将全词合取 `&&&` 改为 `|||`（OR 匹配），并在 `pdb.tokenize_jieba` 之后通过精简中英文停用词表过滤纯虚词噪音，避免自然语言问句或跨语种查询导致 BM25 归零（见 [检索实现](../kb/kb_service/retrieval.py)）；先不修改既有索引迁移。
 - **三段短事务（避免外部 HTTP 占用 DB 快照，且重排作用于 RRF Top-30 而非截断后的 `top_k`）**：
   1. **短事务 1（`REPEATABLE READ, READ ONLY`）**：按显式 ACL 谓词完成 BM25(50) + 向量(50) 两路召回，RRF 融合取前 30 候选及其正文后立即结束事务释放连接；
-  2. **事务外**：携带同一总 `deadline`、父请求 ID 与委托令牌经 [重排客户端](../kb/kb_service/rerank.py) 调用网关 `/v1/rerank`（拼接非空 `heading_path + text`；成功重排时 `SearchResult.score` 输出重排 `relevance_score` 保持与结果顺序单调一致，未配置、超时、4xx 或 5xx 自动降级回 RRF 顺序与 RRF 分数并在 `SearchDiagnostics.degrade_reason` 记录降级原因）；
+  2. **事务外**：携带同一总 `deadline`、父请求 ID 与委托令牌经 [重排客户端](../kb/kb_service/rerank.py) 调用网关 `/v1/rerank`（拼接非空有效文档标题 `COALESCE(NULLIF(d.title, ''), d.path)` + `heading_path` + `text`，与入库 embedding 格式同构；成功重排时 `SearchResult.score` 输出重排 `relevance_score` 保持与结果顺序单调一致，未配置、超时、4xx 或 5xx 自动降级回 RRF 顺序与 RRF 分数并在 `SearchDiagnostics.degrade_reason` 记录降级原因）；
   3. **短事务 2（`REPEATABLE READ, READ ONLY`）**：按候选 `version_id` 复核仍为 `active_version_id` 且仍满足显式 ACL（外部调用期间已切版、软删或权限收窄的候选丢弃），随后执行既有的同标题邻块扩展、去重合并与字符预算装载。
 - **范围克制**：不按目录前缀写死多域静态路由策略，也不向 Agent 暴露底层检索旋钮；后续是否按需补充索引子词列或查询参数，由实际小样本归因驱动。
 

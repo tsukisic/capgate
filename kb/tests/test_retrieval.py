@@ -28,13 +28,15 @@ def search_request(query="redis recovery", **kwargs):
     return pb.SearchRequest(query=query, parent_request_id="parent-search", **kwargs)
 
 
-async def seed_document(db, path, *, tags=(), project="default", deleted=False):
+async def seed_document(
+    db, path, *, tags=(), project="default", deleted=False, title=None
+):
     await db.execute(
         """
-        INSERT INTO kb.documents (id, path, project_id, created_by, tags, deleted_at)
-        VALUES (%s, %s, %s, 'me', %s, CASE WHEN %s THEN now() END)
+        INSERT INTO kb.documents (id, path, title, project_id, created_by, tags, deleted_at)
+        VALUES (%s, %s, %s, %s, 'me', %s, CASE WHEN %s THEN now() END)
         """,
-        (f"{project}:{path}", path, project, list(tags), deleted),
+        (f"{project}:{path}", path, title, project, list(tags), deleted),
     )
     return f"{project}:{path}"
 
@@ -219,13 +221,67 @@ async def test_rerank_reorders_fused_candidates_and_reports_diagnostics(
         "model": "rerank-default",
         "query": "redis recovery",
         "documents": [
-            "Recovery\nredis recovery setex",
-            "Recovery\nredis recovery expire",
+            "a.md\nRecovery\nredis recovery setex",
+            "b.md\nRecovery\nredis recovery expire",
         ],
     }
     # Reranked results report the active reranker scores in monotonic order.
     assert [r.score for r in result.results] == [pytest.approx(1.0), pytest.approx(0.9)]
     assert [r.chunk_start for r in result.results] == [0, 0]
+
+
+async def test_rerank_candidate_input_includes_effective_title_and_keeps_acl(
+    client, settings, gateway
+):
+    async with await psycopg.AsyncConnection.connect(settings.database_url) as db:
+        titled = await seed_document(
+            db, "docs/titled.md", title="Redis 运维手册", tags=["ops"]
+        )
+        await seed_version(
+            db, titled, [block("redis recovery titled", heading="主从切换")], model="old"
+        )
+        empty_title = await seed_document(
+            db, "docs/empty-title.md", title="", tags=["ops"]
+        )
+        await seed_version(
+            db, empty_title, [block("redis recovery empty", heading="排查")], model="old"
+        )
+        null_title = await seed_document(
+            db, "docs/null-title.md", title=None, tags=["ops"]
+        )
+        await seed_version(
+            db, null_title, [block("redis recovery null", heading="")], model="old"
+        )
+        # Deleted, cross-tenant, and out-of-scope documents must never enter rerank.
+        deleted = await seed_document(
+            db, "docs/deleted.md", title="已删除", tags=["ops"], deleted=True
+        )
+        await seed_version(db, deleted, [block("redis recovery deleted")], model="old")
+        other_tenant = await seed_document(
+            db, "docs/other.md", title="他租户", project="other", tags=["ops"]
+        )
+        await seed_version(
+            db, other_tenant, [block("redis recovery other")], model="old"
+        )
+        untagged = await seed_document(db, "docs/untagged.md", title="未授权标签")
+        await seed_version(db, untagged, [block("redis recovery untagged")], model="old")
+
+    gateway.rerank_respond = gateway.ranking(0, 1, 2)
+    result = await client(
+        "Search", search_request(scope="docs/", tags=["ops"], top_k=5)
+    )
+    assert [r.chunk.uri for r in result.results] == [
+        "kb://docs/titled.md",
+        "kb://docs/empty-title.md",
+        "kb://docs/null-title.md",
+    ]
+    path, _, body = gateway.requests[-1]
+    assert path == "/v1/rerank"
+    assert set(body["documents"]) == {
+        "Redis 运维手册\n主从切换\nredis recovery titled",
+        "docs/empty-title.md\n排查\nredis recovery empty",
+        "docs/null-title.md\nredis recovery null",
+    }
 
 
 def test_decode_ranking_keeps_omitted_candidates_monotonic():

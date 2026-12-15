@@ -9,6 +9,7 @@ from psycopg import sql
 from psycopg.rows import class_row
 
 from .auth import ReadACL, read_acl_sql
+from .chunks import format_chunk_text
 
 RECALL_LIMIT = 50
 FUSION_LIMIT = 30
@@ -88,8 +89,11 @@ VECTOR_RECALL = f"""
 """
 
 LOAD_CANDIDATES = """
-    SELECT c.id, c.version_id, c.heading_path, c.text
+    SELECT c.id, c.version_id, c.heading_path, c.text,
+           COALESCE(NULLIF(d.title, ''), d.path) AS doc_title
     FROM kb.chunks AS c
+    JOIN kb.document_versions AS v ON v.id = c.version_id
+    JOIN kb.documents AS d ON d.id = v.document_id
     WHERE c.id = ANY (%s)
 """
 
@@ -170,9 +174,10 @@ class Candidate:
     version_id: str
     heading_path: str | None
     text: str
+    doc_title: str = ""
 
     def rerank_input(self) -> str:
-        return "\n".join(part for part in (self.heading_path, self.text) if part)
+        return format_chunk_text(self.doc_title, self.heading_path, self.text)
 
 
 @dataclass(frozen=True)

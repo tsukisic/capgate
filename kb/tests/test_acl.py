@@ -956,7 +956,7 @@ async def test_rerank_window_acl_narrowing_drops_candidates(api_key_env):
     assert path == "/v1/rerank"
     assert headers["X-Parent-Request-Id"] == "p-acl"
     assert headers["X-On-Behalf-Of"] == tok
-    assert body["documents"] == ["Recovery\nredis recovery"]
+    assert body["documents"] == ["docs/a.md\nRecovery\nredis recovery"]
 
 
 async def test_read_outline_enforces_acl_and_project_isolation(api_key_env):
