@@ -40,23 +40,19 @@ class ChunkedDocument:
     scanned_page_count: int | None
 
 
-_PRESERVE_CJK_PUNCT_RE = re.compile(r"([，！？；：（）]+)")
+_PDF_NORMALIZE_RE = re.compile(r"[\u2e80-\u2fdf\uf900-\ufaff\ufb00-\ufb06]")
 
 
 def _normalize_text(text: str) -> str:
     if text.isascii():
         return text
-    parts = _PRESERVE_CJK_PUNCT_RE.split(text)
-    if len(parts) == 1:
-        return unicodedata.normalize("NFKC", text)
-    return "".join(
-        part if i % 2 else unicodedata.normalize("NFKC", part)
-        for i, part in enumerate(parts)
+    return _PDF_NORMALIZE_RE.sub(
+        lambda match: unicodedata.normalize("NFKC", match.group(0)), text
     )
 
 
 def parse_utf8(path: Path) -> ParsedDocument:
-    return ParsedDocument(_normalize_text(path.read_bytes().decode("utf-8-sig")))
+    return ParsedDocument(path.read_bytes().decode("utf-8-sig"))
 
 
 def parse_html(path: Path) -> ParsedDocument:
@@ -69,7 +65,7 @@ def parse_html(path: Path) -> ParsedDocument:
     markdown = MarkdownConverter(
         heading_style="ATX", table_infer_header=True
     ).convert_soup(soup)
-    return ParsedDocument(_normalize_text(markdown))
+    return ParsedDocument(markdown)
 
 
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")

@@ -313,6 +313,97 @@ func TestKBDisabled(t *testing.T) {
 	serveKB(t, kbTestRouter(nil, nil), req, 503)
 }
 
+type sizeCountingKnowledge struct {
+	pb.UnimplementedKnowledgeServer
+	sizes chan int
+}
+
+func (s sizeCountingKnowledge) CreateDocument(stream pb.Knowledge_CreateDocumentServer) error {
+	if err := checkKBContext(stream.Context()); err != nil {
+		return err
+	}
+	first, err := stream.Recv()
+	if err != nil {
+		return err
+	}
+	if first.GetMetadata() == nil {
+		return status.Error(codes.InvalidArgument, "missing metadata")
+	}
+	total := 0
+	for {
+		frame, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		total += len(frame.GetData())
+	}
+	s.sizes <- total
+	return stream.SendAndClose(&pb.CreateDocumentResponse{JobId: testKBJob})
+}
+
+func TestKBUploadAndSaveLimits(t *testing.T) {
+	if kb.MaxUploadBytes != 30<<20 {
+		t.Fatalf("MaxUploadBytes = %d, want 30 MiB", kb.MaxUploadBytes)
+	}
+	if kb.MaxMarkdownBytes != 10<<20 {
+		t.Fatalf("MaxMarkdownBytes = %d, want 10 MiB", kb.MaxMarkdownBytes)
+	}
+	if maxPreviewRecvBytes != 11<<20 {
+		t.Fatalf("maxPreviewRecvBytes = %d, want 11 MiB", maxPreviewRecvBytes)
+	}
+
+	accounting := ledger.New(pgtest.Open(t))
+	fake := sizeCountingKnowledge{sizes: make(chan int, 2)}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rpc := grpc.NewServer()
+	pb.RegisterKnowledgeServer(rpc, fake)
+	go func() { _ = rpc.Serve(listener) }()
+	t.Cleanup(rpc.Stop)
+	client, err := kb.New(listener.Addr().String(), "internal-only", 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+
+	log := slog.New(slog.DiscardHandler)
+	router := New(log, func(context.Context) error { return nil })
+	auth := Authenticate(testStaticResolver{StaticToken: "door"})
+	RegisterKB(router.Group("/api/kb", auth), client, accounting, log)
+	registerMCP(router.Group("/mcp", auth), client, accounting, log, nil, nil, nil, nil)
+
+	// HTTP upload: exactly 30 MiB succeeds; 30 MiB + 1 B returns 413.
+	serveKB(t, router, kbMultipart(t, testKBPath, strings.Repeat("a", kb.MaxUploadBytes)), http.StatusAccepted)
+	if got := <-fake.sizes; got != kb.MaxUploadBytes {
+		t.Fatalf("uploaded size = %d, want %d", got, kb.MaxUploadBytes)
+	}
+	serveKB(t, router, kbMultipart(t, testKBPath, strings.Repeat("a", kb.MaxUploadBytes+1)), http.StatusRequestEntityTooLarge)
+
+	// MCP save_knowledge: remains capped at 10 MiB.
+	callSave := func(size int) string {
+		t.Helper()
+		body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"save_knowledge","arguments":{"path":"` +
+			testKBPath + `","content":"` + strings.Repeat("b", size) + `"}}}`
+		req := mcpPost(t.Context(), "/mcp", "2025-11-25", body)
+		req.Header.Set("Authorization", "Bearer door")
+		return serveKB(t, router, req, http.StatusOK).Body.String()
+	}
+	if resp := callSave(kb.MaxMarkdownBytes); !strings.Contains(resp, "searchable once indexing completes") {
+		t.Fatalf("save_knowledge at 10 MiB failed: %s", resp)
+	}
+	if got := <-fake.sizes; got != kb.MaxMarkdownBytes {
+		t.Fatalf("save_knowledge size = %d, want %d", got, kb.MaxMarkdownBytes)
+	}
+	if resp := callSave(kb.MaxMarkdownBytes + 1); !strings.Contains(resp, `"isError":true`) || !strings.Contains(resp, "10 MiB") {
+		t.Fatalf("save_knowledge at 10 MiB + 1 B did not reject: %s", resp)
+	}
+}
+
 func kbTestRouter(client *kb.Client, accounting *ledger.Ledger) *gin.Engine {
 	log := slog.New(slog.DiscardHandler)
 	router := New(log, func(context.Context) error { return nil })
