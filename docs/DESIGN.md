@@ -372,7 +372,7 @@ Search 和 Grep 的 RPC `uri` 均为无片段的文档 URI。网关用零基 `hi
 
 ### 6.4 工具设计 [v1.0；任务查询与结构化诊断 v1.3]
 
-工具按 Agent 的使用方式设计：MCP 服务端通过 `ServerOptions.Instructions` 明确 L0（`list_knowledge`）→ 搜索/精确查（`search_knowledge`/`grep_knowledge`）→ L1（`read_document(outline=true)`）→ L2（`read_document` 分块读取）的渐进披露工作流、`kb://<path>#chunk-N` 原样引用契约，以及使用同一 Bearer API Key 通过 `POST /api/kb/documents`（`multipart/form-data`，字段 `path`、`file` 与可选重复 `tags`）上传 ≤ 10 MiB 本地 PDF/HTML/MD/TXT 并以 `get_job_status`（或 `GET /api/kb/jobs/:id`）轮询入库状态的指引；只读工具显式声明 `ReadOnlyHint=true`、`DestructiveHint=false`、`IdempotentHint=true`、`OpenWorldHint=false`；文本通道保持紧凑，结构化数据经 `structuredContent` 提供给观测与评测；返回量有上限并提示续读方式；报错给出下一步可执行建议。具体响应格式以 [MCP 工具实现](../internal/server/mcp_tools.go) 为准。
+工具按 Agent 的使用方式设计：MCP 服务端通过 `ServerOptions.Instructions` 明确 L0（`list_knowledge`）→ 搜索/精确查（`search_knowledge`/`grep_knowledge`）→ L1（`read_document(outline=true)`）→ L2（`read_document` 分块读取）的渐进披露工作流、`kb://<path>#chunk-N` 原样引用契约，以及使用同一 Bearer API Key 通过 `POST /api/kb/documents`（`multipart/form-data`，字段 `path`、`file` 与可选重复 `tags`）上传 ≤ 30 MiB 本地 PDF/HTML/MD/TXT（`save_knowledge` Markdown 写入保持 ≤ 10 MiB）并以 `get_job_status`（或 `GET /api/kb/jobs/:id`）轮询入库状态的指引；只读工具显式声明 `ReadOnlyHint=true`、`DestructiveHint=false`、`IdempotentHint=true`、`OpenWorldHint=false`；文本通道保持紧凑，结构化数据经 `structuredContent` 提供给观测与评测；返回量有上限并提示续读方式；报错给出下一步可执行建议。具体响应格式以 [MCP 工具实现](../internal/server/mcp_tools.go) 为准。
 
 | 工具 | 版本 | 参数 | 返回与适用场景 |
 | --- | --- | --- | --- |

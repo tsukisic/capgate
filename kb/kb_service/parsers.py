@@ -4,6 +4,7 @@ import asyncio
 import json
 import re
 import sys
+import unicodedata
 from collections import defaultdict
 from collections.abc import Callable
 from contextlib import redirect_stdout
@@ -39,8 +40,23 @@ class ChunkedDocument:
     scanned_page_count: int | None
 
 
+_PRESERVE_CJK_PUNCT_RE = re.compile(r"([，！？；：（）]+)")
+
+
+def _normalize_text(text: str) -> str:
+    if text.isascii():
+        return text
+    parts = _PRESERVE_CJK_PUNCT_RE.split(text)
+    if len(parts) == 1:
+        return unicodedata.normalize("NFKC", text)
+    return "".join(
+        part if i % 2 else unicodedata.normalize("NFKC", part)
+        for i, part in enumerate(parts)
+    )
+
+
 def parse_utf8(path: Path) -> ParsedDocument:
-    return ParsedDocument(path.read_bytes().decode("utf-8-sig"))
+    return ParsedDocument(_normalize_text(path.read_bytes().decode("utf-8-sig")))
 
 
 def parse_html(path: Path) -> ParsedDocument:
@@ -53,7 +69,7 @@ def parse_html(path: Path) -> ParsedDocument:
     markdown = MarkdownConverter(
         heading_style="ATX", table_infer_header=True
     ).convert_soup(soup)
-    return ParsedDocument(markdown)
+    return ParsedDocument(_normalize_text(markdown))
 
 
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
@@ -105,7 +121,7 @@ def _build_toc_index(toc: list[list]) -> tuple[dict[int, list[tuple[int, int, st
     by_page: dict[int, list[tuple[int, int, str, str]]] = defaultdict(list)
     max_level = 0
     for idx, entry in enumerate(toc):
-        if len(entry) >= 3 and int(entry[2]) > 0 and (norm := _norm_heading(str(entry[1]))[1]):
+        if len(entry) >= 3 and int(entry[2]) > 0 and (norm := _norm_heading(_normalize_text(str(entry[1])))[1]):
             level = max(1, min(6, int(entry[0])))
             max_level = max(max_level, level)
             by_page[int(entry[2])].append((idx, level, norm, _PREFIX_RE.sub("", norm, count=1).strip()))
@@ -206,6 +222,8 @@ def parse_pdf(path: Path) -> ParsedDocument:
                 pdf, pages=text_pages, page_chunks=True, ignore_images=True
             )
 
+    for chunk in page_chunks:
+        chunk["text"] = _normalize_text(chunk["text"])
     running = _running_headers(page_chunks)
     markdown_parts = []
     pages = []
@@ -335,7 +353,7 @@ def main(kind: str, filename: str) -> None:
         limit_parser_memory()
         path = Path(filename)
         if path.stat().st_size > MAX_UPLOAD_BYTES:
-            raise ParseError("upload exceeds 10 MiB")
+            raise ParseError("upload exceeds 30 MiB")
         parsed = PARSERS[kind](path)
         if "\0" in parsed.markdown:
             raise ParseError(

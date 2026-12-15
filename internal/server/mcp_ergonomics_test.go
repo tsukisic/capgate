@@ -117,7 +117,7 @@ func TestMCPErgonomicsDiscovery(t *testing.T) {
 		"HTML",
 		"MD",
 		"TXT",
-		"10 MiB",
+		"30 MiB",
 		"Bearer",
 		"get_job_status",
 	} {
@@ -340,7 +340,7 @@ func TestMCPPromptEntitlementIsolationAndZeroOverhead(t *testing.T) {
 	if rpcErr != nil {
 		t.Fatalf("read-write-full prompts/get failed: %+v", rpcErr)
 	}
-	for _, want := range []string{listKnowledge, saveKnowledge, getJobStatus, "POST /api/kb/documents", "multipart/form-data", "10 MiB", "Bearer"} {
+	for _, want := range []string{listKnowledge, saveKnowledge, getJobStatus, "POST /api/kb/documents", "multipart/form-data", "30 MiB", "Bearer"} {
 		if !strings.Contains(rwFullText, want) {
 			t.Fatalf("read-write-full prompt missing %q:\n%s", want, rwFullText)
 		}

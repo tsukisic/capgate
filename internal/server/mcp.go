@@ -36,7 +36,7 @@ const mcpServerInstructions = "Knowledge base over kb:// virtual paths. Follow p
 	"call read_document with outline=true (L1) to inspect a long document's section-to-chunk map before reading chunks, " +
 	"and call read_document (L2) to read specific chunk ranges. " +
 	"When citing retrieved knowledge in your answer, include verbatim kb://<path>#chunk-N references so citations remain traceable. " +
-	"To upload local PDF, HTML, Markdown (MD), or plain text (TXT) files up to 10 MiB (requires KB write access), send multipart/form-data " +
+	"To upload local PDF, HTML, Markdown (MD), or plain text (TXT) files up to 30 MiB (requires KB write access), send multipart/form-data " +
 	"(fields: path, file, optional repeated tags) to POST /api/kb/documents using the same Bearer API key, " +
 	"then poll the returned job_id with get_job_status (when enabled in your plan) or GET /api/kb/jobs/:id."
 
@@ -109,7 +109,7 @@ func registerMCPWithOptions(r *gin.RouterGroup, client *kb.Client, accounting *l
 	}, &mcp.StreamableHTTPOptions{
 		Stateless: true, JSONResponse: true, PropagateRequestCancellation: true, Logger: log,
 		// A Markdown byte may occupy six JSON bytes when Unicode-escaped.
-		MaxRequestBodyBytes: 6*kb.MaxUploadBytes + 1024*1024,
+		MaxRequestBodyBytes: 6*kb.MaxMarkdownBytes + 1024*1024,
 	})
 	r.Any("", func(c *gin.Context) {
 		if _, ok := parseExposureMode(c.GetHeader(mcpExposureHeader)); !ok {

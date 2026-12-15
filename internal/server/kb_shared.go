@@ -158,7 +158,7 @@ func ingestRequestStatus(err error) call.RequestStatus {
 
 func httpGRPCError(method string, rpc *status.Status) (int, string) {
 	if rpc.Code() == codes.ResourceExhausted && method == http.MethodPost {
-		return http.StatusRequestEntityTooLarge, "upload exceeds 10 MiB"
+		return http.StatusRequestEntityTooLarge, "upload exceeds 30 MiB"
 	}
 	m := lookupGRPCError(rpc.Code())
 	if m.httpMessage != "" {

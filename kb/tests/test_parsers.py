@@ -169,3 +169,13 @@ def test_pdf_no_toc_fallback_preserves_headings_and_filters_noise(tmp_path):
     assert "# Storage Engine" in parsed.markdown
     for demoted in ("Running Book Header", "Page 1", "This is a prose sentence.", "define MAX_RETRY 3"):
         assert demoted in parsed.markdown and f"# {demoted}" not in parsed.markdown
+
+
+def test_parse_utf8_normalizes_kangxi_and_ligatures_preserving_cjk_punct(tmp_path):
+    from kb_service.parsers import parse_utf8
+
+    doc = tmp_path / "kangxi.md"
+    # ⽤ (U+2F64), ⽆ (U+2F46), ⾏ (U+2F8F), ﬁ (U+FB01), ﬂ (U+FB02)
+    doc.write_text("# ⽤户⽆法运⾏\n\n请检查 ﬁlter 与 ﬂow（例如：参数，超时；重试！）。\n", encoding="utf-8")
+    parsed = parse_utf8(doc)
+    assert parsed.markdown == "# 用户无法运行\n\n请检查 filter 与 flow（例如：参数，超时；重试！）。\n"

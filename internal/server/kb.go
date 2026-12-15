@@ -188,7 +188,7 @@ func (api kbAPI) upload(c *gin.Context) {
 	}
 	header := files[0]
 	if header.Size > kb.MaxUploadBytes {
-		kbError(c, http.StatusRequestEntityTooLarge, "upload exceeds 10 MiB")
+		kbError(c, http.StatusRequestEntityTooLarge, "upload exceeds 30 MiB")
 		return
 	}
 	file, err := header.Open()

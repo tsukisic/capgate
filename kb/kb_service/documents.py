@@ -370,7 +370,7 @@ class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
                 )
         except UploadTooLarge:
             await context.abort(
-                grpc.StatusCode.RESOURCE_EXHAUSTED, "upload exceeds 10 MiB"
+                grpc.StatusCode.RESOURCE_EXHAUSTED, "upload exceeds 30 MiB"
             )
         except OSError as error:
             logger.warning("could not store upload (%s)", type(error).__name__)
