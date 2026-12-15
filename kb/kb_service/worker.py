@@ -3,6 +3,7 @@ import logging
 
 import httpx
 import psycopg
+from psycopg_pool import AsyncConnectionPool
 
 from .config import Settings
 from .embeddings import EmbeddingError, Embeddings
@@ -16,9 +17,19 @@ POLL_INTERVAL = 0.25
 
 
 class Worker:
-    def __init__(self, settings: Settings, embeddings: Embeddings):
+    def __init__(
+        self,
+        settings: Settings,
+        embeddings: Embeddings,
+        *,
+        pool: AsyncConnectionPool | None = None,
+    ):
         self.storage_dir = settings.storage_dir
-        self.jobs = Jobs(settings.database_url)
+        self.jobs = Jobs(
+            settings.database_url,
+            pool=pool,
+            pool_timeout=settings.pool_timeout_seconds,
+        )
         self.embeddings = embeddings
 
     async def run(self) -> None:
@@ -98,11 +109,15 @@ class Worker:
             )
 
 
-async def run_workers(settings: Settings) -> None:
+async def run_workers(
+    settings: Settings,
+    *,
+    pool: AsyncConnectionPool | None = None,
+) -> None:
     # The callbacks go to the configured gateway, with no ambient proxy
     # credentials or redirects carrying the internal service token.
     async with httpx.AsyncClient(trust_env=False) as client:
-        worker = Worker(settings, Embeddings(client, settings))
+        worker = Worker(settings, Embeddings(client, settings), pool=pool)
         async with asyncio.TaskGroup() as group:
             for _ in range(WORKER_COUNT):
                 group.create_task(worker.run())

@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import math
 import re
 from contextlib import asynccontextmanager
 from pathlib import PurePosixPath
@@ -8,10 +9,12 @@ from uuid import uuid4
 import grpc
 import httpx
 import psycopg
+import psycopg_pool
 from knowledge.v1 import knowledge_pb2 as pb
 from knowledge.v1 import knowledge_pb2_grpc
 from psycopg import sql
 from psycopg.rows import dict_row
+from psycopg_pool import AsyncConnectionPool
 
 from .auth import (
     ACL_DENY_ALL,
@@ -114,19 +117,50 @@ async def upload_bytes(requests, context):
 
 
 class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
-    def __init__(self, settings: Settings):
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        pool: AsyncConnectionPool | None = None,
+        http_client: httpx.AsyncClient | None = None,
+    ):
         self.settings = settings
+        self._pool = pool
+        self._http_client = http_client
+        self._owns_http_client = http_client is None
+
+    def _get_http_client(self) -> httpx.AsyncClient:
+        if self._http_client is None:
+            self._http_client = httpx.AsyncClient(trust_env=False, timeout=None)
+            self._owns_http_client = True
+        return self._http_client
+
+    async def close(self) -> None:
+        if self._owns_http_client and self._http_client is not None:
+            client = self._http_client
+            self._http_client = None
+            await client.aclose()
 
     @asynccontextmanager
     async def database(self, context):
         try:
-            async with await psycopg.AsyncConnection.connect(
-                self.settings.database_url, connect_timeout=2
-            ) as db:
-                yield db
+            if self._pool is not None:
+                async with (
+                    self._pool.connection(
+                        timeout=self.settings.pool_timeout_seconds
+                    ) as db,
+                    db.transaction(),
+                ):
+                    yield db
+            else:
+                async with await psycopg.AsyncConnection.connect(
+                    self.settings.database_url,
+                    connect_timeout=max(1, math.ceil(self.settings.pool_timeout_seconds)),
+                ) as db:
+                    yield db
         except psycopg.errors.QueryCanceled:
             raise
-        except psycopg.OperationalError as error:
+        except (psycopg_pool.PoolTimeout, psycopg.OperationalError) as error:
             logger.warning(
                 "knowledge database operation failed (%s)", type(error).__name__
             )
@@ -150,10 +184,8 @@ class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
         await validate_parent_id(request.parent_request_id, context)
         if auth.acl.read.mode == ACL_DENY_ALL:
             return pb.SearchResponse(diagnostics=pb.SearchDiagnostics())
-        async with (
-            retrieval_deadline(context) as deadline,
-            httpx.AsyncClient(trust_env=False, timeout=None) as client,
-        ):
+        client = self._get_http_client()
+        async with retrieval_deadline(context) as deadline:
             try:
                 model, vector = await Embeddings(client, self.settings).query(
                     query,
@@ -197,6 +229,7 @@ class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
                     model,
                     vector,
                     deadline,
+                    bm25_max_parallel_workers=self.settings.bm25_max_parallel_workers,
                 )
 
             diagnostics = pb.SearchDiagnostics(

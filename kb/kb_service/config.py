@@ -1,3 +1,4 @@
+import math
 import os
 import sys
 from dataclasses import dataclass, field
@@ -12,6 +13,13 @@ DEFAULT_CLEANUP_INTERVAL_SECONDS = 60 * 60
 DEFAULT_SEARCH_MAX_CHARS = 6000
 DEFAULT_RERANK_MODEL = "rerank-default"
 DEFAULT_EMBED_MAX_BATCH = 64
+DEFAULT_SEARCH_POOL_MIN_SIZE = 2
+DEFAULT_SEARCH_POOL_MAX_SIZE = 16
+DEFAULT_WORKER_POOL_MIN_SIZE = 1
+DEFAULT_WORKER_POOL_MAX_SIZE = 4
+DEFAULT_POOL_TIMEOUT_SECONDS = 2.0
+DEFAULT_BM25_MAX_PARALLEL_WORKERS = -1
+MAX_BM25_PARALLEL_WORKERS = 32
 
 
 def parser_memory_limit_bytes() -> int:
@@ -75,6 +83,37 @@ def boolean_env(name: str, default: bool) -> bool:
     raise SystemExit(f"{name} must be true or false")
 
 
+def positive_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    try:
+        value = float(raw)
+    except ValueError as error:
+        raise ValueError(f"{name} must be a positive number") from error
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be a positive number")
+    return value
+
+
+def bm25_max_parallel_workers_env() -> int:
+    name = "KB_BM25_MAX_PARALLEL_WORKERS"
+    raw = os.getenv(name)
+    if raw is None:
+        return DEFAULT_BM25_MAX_PARALLEL_WORKERS
+    try:
+        value = int(raw)
+    except ValueError as error:
+        raise ValueError(
+            f"{name} must be -1 or an integer from 0 to {MAX_BM25_PARALLEL_WORKERS}"
+        ) from error
+    if not -1 <= value <= MAX_BM25_PARALLEL_WORKERS:
+        raise ValueError(
+            f"{name} must be -1 or an integer from 0 to {MAX_BM25_PARALLEL_WORKERS}"
+        )
+    return value
+
+
 @dataclass(frozen=True)
 class Settings:
     database_url: str
@@ -91,6 +130,42 @@ class Settings:
     rerank_model: str = DEFAULT_RERANK_MODEL
     rerank_enabled: bool = True
     embed_max_batch: int = DEFAULT_EMBED_MAX_BATCH
+    search_pool_min_size: int = DEFAULT_SEARCH_POOL_MIN_SIZE
+    search_pool_max_size: int = DEFAULT_SEARCH_POOL_MAX_SIZE
+    worker_pool_min_size: int = DEFAULT_WORKER_POOL_MIN_SIZE
+    worker_pool_max_size: int = DEFAULT_WORKER_POOL_MAX_SIZE
+    pool_timeout_seconds: float = DEFAULT_POOL_TIMEOUT_SECONDS
+    bm25_max_parallel_workers: int = DEFAULT_BM25_MAX_PARALLEL_WORKERS
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.bm25_max_parallel_workers, bool)
+            or not isinstance(self.bm25_max_parallel_workers, int)
+            or not -1 <= self.bm25_max_parallel_workers <= MAX_BM25_PARALLEL_WORKERS
+        ):
+            raise ValueError(
+                "bm25_max_parallel_workers must be -1 or an integer from 0 to "
+                f"{MAX_BM25_PARALLEL_WORKERS}"
+            )
+        if (
+            self.search_pool_min_size < 1
+            or self.search_pool_max_size < self.search_pool_min_size
+        ):
+            raise ValueError(
+                "search_pool_min_size must be >= 1 and <= search_pool_max_size"
+            )
+        if (
+            self.worker_pool_min_size < 1
+            or self.worker_pool_max_size < self.worker_pool_min_size
+        ):
+            raise ValueError(
+                "worker_pool_min_size must be >= 1 and <= worker_pool_max_size"
+            )
+        if (
+            not math.isfinite(self.pool_timeout_seconds)
+            or self.pool_timeout_seconds <= 0
+        ):
+            raise ValueError("pool_timeout_seconds must be a positive finite number")
 
     def validate_auth(self) -> None:
         if not self.delegation_public_keys:
@@ -132,6 +207,22 @@ class Settings:
                 embed_max_batch=positive_integer(
                     "KB_EMBED_MAX_BATCH", DEFAULT_EMBED_MAX_BATCH
                 ),
+                search_pool_min_size=positive_integer(
+                    "KB_SEARCH_POOL_MIN_SIZE", DEFAULT_SEARCH_POOL_MIN_SIZE
+                ),
+                search_pool_max_size=positive_integer(
+                    "KB_SEARCH_POOL_MAX_SIZE", DEFAULT_SEARCH_POOL_MAX_SIZE
+                ),
+                worker_pool_min_size=positive_integer(
+                    "KB_WORKER_POOL_MIN_SIZE", DEFAULT_WORKER_POOL_MIN_SIZE
+                ),
+                worker_pool_max_size=positive_integer(
+                    "KB_WORKER_POOL_MAX_SIZE", DEFAULT_WORKER_POOL_MAX_SIZE
+                ),
+                pool_timeout_seconds=positive_float(
+                    "KB_POOL_TIMEOUT_SECONDS", DEFAULT_POOL_TIMEOUT_SECONDS
+                ),
+                bm25_max_parallel_workers=bm25_max_parallel_workers_env(),
             )
             settings.validate_auth()
             return settings
