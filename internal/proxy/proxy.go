@@ -132,6 +132,9 @@ func (p *Proxy) forwardSameProtocolDetailed(w http.ResponseWriter, r *http.Reque
 	var message string
 	var upstreamErrorDelivered bool
 	out := p.attemptUpstream(r, candidate, body, c.Stream, func(resp *http.Response, reader io.Reader, cancel context.CancelCauseFunc, firstOut *firstOutputTimer, a *call.Attempt) call.Status {
+		if a.Protocol == protocol.ProtocolEmbedding && resp.StatusCode >= 200 && resp.StatusCode < 300 && a.Model != "" {
+			w.Header().Set("X-CapGate-Upstream-Model", a.Model)
+		}
 		writeUpstreamHeaders(w, resp)
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 || !c.Stream {
 			return copyBody(w, reader, resp.StatusCode, a, func(data []byte, a *call.Attempt) bool {

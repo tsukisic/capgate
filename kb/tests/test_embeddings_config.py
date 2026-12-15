@@ -8,7 +8,7 @@ from cryptography.hazmat.primitives.asymmetric import ed25519
 
 from kb_service.chunks import Chunk
 from kb_service.config import DEFAULT_EMBED_MAX_BATCH, Settings
-from kb_service.embeddings import DIMENSIONS, Embeddings, batches
+from kb_service.embeddings import DIMENSIONS, EmbeddingError, Embeddings, batches
 
 
 def _seed_env(monkeypatch, tmp_path: Path) -> None:
@@ -90,3 +90,49 @@ async def test_embeddings_embed_uses_settings_embed_max_batch(tmp_path):
     assert model == "baai/bge-m3"
     assert len(vectors) == 7
     assert seen_batch_sizes == [3, 3, 1]
+
+
+async def test_embeddings_canonical_model_header_pins_aliases_and_detects_drift(
+    tmp_path,
+):
+    settings = Settings(
+        database_url="postgresql://capgate:capgate@127.0.0.1:5432/capgate",
+        service_token="service-token",
+        storage_dir=tmp_path,
+        gateway_url="http://gateway.test",
+        listen="127.0.0.1:0",
+        embed_max_batch=1,
+    )
+    chunks = [
+        Chunk(ord=i, heading_path="", text=f"c{i}", page_start=None, page_end=None)
+        for i in range(2)
+    ]
+
+    def transport(pairs: list[tuple[str, str]]) -> httpx.MockTransport:
+        it = iter(pairs)
+
+        def handler(_: httpx.Request) -> httpx.Response:
+            body_model, header_model = next(it)
+            vec = [1.0] + [0.0] * (DIMENSIONS - 1)
+            return httpx.Response(
+                200,
+                headers={"X-CapGate-Upstream-Model": header_model},
+                json={"model": body_model, "data": [{"index": 0, "embedding": vec}]},
+            )
+
+        return httpx.MockTransport(handler)
+
+    same = [("parasail-bge-m3", "baai/bge-m3"), ("BAAI/bge-m3", "baai/bge-m3")]
+    async with httpx.AsyncClient(transport=transport(same)) as client:
+        model, vectors = await Embeddings(client, settings).embed(chunks, "d", "p1")
+    assert model == "baai/bge-m3" and len(vectors) == 2
+
+    drift = [
+        ("parasail-bge-m3", "baai/bge-m3"),
+        ("BAAI/bge-m3", "intfloat/multilingual-e5-large"),
+    ]
+    async with httpx.AsyncClient(transport=transport(drift)) as client:
+        with pytest.raises(
+            EmbeddingError, match="embedding model changed between batches"
+        ):
+            await Embeddings(client, settings).embed(chunks, "d", "p2")

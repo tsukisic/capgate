@@ -112,6 +112,9 @@ def decode_response(
             by_index[index] = vector
     except (KeyError, TypeError, ValueError) as error:
         raise EmbeddingError("invalid embedding response") from error
+    canonical = response.headers.get("X-CapGate-Upstream-Model", "").strip()
+    if canonical and "\0" not in canonical:
+        model = canonical
     return model, [by_index[index] for index in range(count)]
 
 
