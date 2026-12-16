@@ -3,6 +3,7 @@ import json
 import time
 from contextlib import closing
 from dataclasses import replace
+from fractions import Fraction
 from threading import Event
 
 import grpc
@@ -15,6 +16,7 @@ from test_ingest import DONE, FAILED, terminal, upload
 
 from kb_service import retrieval
 from kb_service.auth import DELEGATION_METADATA_KEY
+from kb_service.config import DEFAULT_SEARCH_MAX_CHARS
 from kb_service.embeddings import Embeddings
 from kb_service.rerank import Rerank, RerankError, decode_ranking
 from kb_service.server import create_server
@@ -28,13 +30,15 @@ def search_request(query="redis recovery", **kwargs):
     return pb.SearchRequest(query=query, parent_request_id="parent-search", **kwargs)
 
 
-async def seed_document(db, path, *, tags=(), project="default", deleted=False):
+async def seed_document(
+    db, path, *, tags=(), project="default", deleted=False, title=None
+):
     await db.execute(
         """
-        INSERT INTO kb.documents (id, path, project_id, created_by, tags, deleted_at)
-        VALUES (%s, %s, %s, 'me', %s, CASE WHEN %s THEN now() END)
+        INSERT INTO kb.documents (id, path, title, project_id, created_by, tags, deleted_at)
+        VALUES (%s, %s, %s, %s, 'me', %s, CASE WHEN %s THEN now() END)
         """,
-        (f"{project}:{path}", path, project, list(tags), deleted),
+        (f"{project}:{path}", path, title, project, list(tags), deleted),
     )
     return f"{project}:{path}"
 
@@ -219,13 +223,67 @@ async def test_rerank_reorders_fused_candidates_and_reports_diagnostics(
         "model": "rerank-default",
         "query": "redis recovery",
         "documents": [
-            "Recovery\nredis recovery setex",
-            "Recovery\nredis recovery expire",
+            "a.md\nRecovery\nredis recovery setex",
+            "b.md\nRecovery\nredis recovery expire",
         ],
     }
     # Reranked results report the active reranker scores in monotonic order.
     assert [r.score for r in result.results] == [pytest.approx(1.0), pytest.approx(0.9)]
     assert [r.chunk_start for r in result.results] == [0, 0]
+
+
+async def test_rerank_candidate_input_includes_effective_title_and_keeps_acl(
+    client, settings, gateway
+):
+    async with await psycopg.AsyncConnection.connect(settings.database_url) as db:
+        titled = await seed_document(
+            db, "docs/titled.md", title="Redis 运维手册", tags=["ops"]
+        )
+        await seed_version(
+            db, titled, [block("redis recovery titled", heading="主从切换")], model="old"
+        )
+        empty_title = await seed_document(
+            db, "docs/empty-title.md", title="", tags=["ops"]
+        )
+        await seed_version(
+            db, empty_title, [block("redis recovery empty", heading="排查")], model="old"
+        )
+        null_title = await seed_document(
+            db, "docs/null-title.md", title=None, tags=["ops"]
+        )
+        await seed_version(
+            db, null_title, [block("redis recovery null", heading="")], model="old"
+        )
+        # Deleted, cross-tenant, and out-of-scope documents must never enter rerank.
+        deleted = await seed_document(
+            db, "docs/deleted.md", title="已删除", tags=["ops"], deleted=True
+        )
+        await seed_version(db, deleted, [block("redis recovery deleted")], model="old")
+        other_tenant = await seed_document(
+            db, "docs/other.md", title="他租户", project="other", tags=["ops"]
+        )
+        await seed_version(
+            db, other_tenant, [block("redis recovery other")], model="old"
+        )
+        untagged = await seed_document(db, "docs/untagged.md", title="未授权标签")
+        await seed_version(db, untagged, [block("redis recovery untagged")], model="old")
+
+    gateway.rerank_respond = gateway.ranking(0, 1, 2)
+    result = await client(
+        "Search", search_request(scope="docs/", tags=["ops"], top_k=5)
+    )
+    assert [r.chunk.uri for r in result.results] == [
+        "kb://docs/titled.md",
+        "kb://docs/empty-title.md",
+        "kb://docs/null-title.md",
+    ]
+    path, _, body = gateway.requests[-1]
+    assert path == "/v1/rerank"
+    assert set(body["documents"]) == {
+        "Redis 运维手册\n主从切换\nredis recovery titled",
+        "docs/empty-title.md\n排查\nredis recovery empty",
+        "docs/null-title.md\nredis recovery null",
+    }
 
 
 def test_decode_ranking_keeps_omitted_candidates_monotonic():
@@ -453,14 +511,18 @@ async def test_failed_upload_keeps_search_and_grep_on_previous_version(
 async def test_load_prefers_hit_then_merges_neighbors_and_truncated_hit_can_be_read(
     client, settings
 ):
-    code = "```text\nredis recovery\n" + "命" * 7300 + "\n```\n"
+    code = (
+        "```text\nredis recovery\n"
+        + "命" * (DEFAULT_SEARCH_MAX_CHARS + 1300)
+        + "\n```\n"
+    )
     async with await psycopg.AsyncConnection.connect(settings.database_url) as db:
         document = await seed_document(db, "near/guide.md")
         await seed_version(
             db,
             document,
             [
-                block("前" * 5990, DISTANT_VECTOR, page=1),
+                block("前" * (DEFAULT_SEARCH_MAX_CHARS - 10), DISTANT_VECTOR, page=1),
                 block("redis recovery\nshared\n", page=2),
                 block("shared\nafter\n", DISTANT_VECTOR, overlap=7, page=3),
                 block("different heading", DISTANT_VECTOR, heading="Other", page=4),
@@ -477,7 +539,7 @@ async def test_load_prefers_hit_then_merges_neighbors_and_truncated_hit_can_be_r
 
     (hit,) = (await client("Search", search_request(scope="far/"))).results
     assert hit.truncated
-    assert len(hit.chunk.text) == 6000
+    assert len(hit.chunk.text) == DEFAULT_SEARCH_MAX_CHARS
     assert code.startswith(hit.chunk.text)
     read = await client(
         "Read",
@@ -486,6 +548,176 @@ async def test_load_prefers_hit_then_merges_neighbors_and_truncated_hit_can_be_r
         ),
     )
     assert read.chunks[0].text == code
+
+
+def _make_chunk(
+    id_: int,
+    *,
+    version_id: str = "v1",
+    version_seq: int = 1,
+    path: str = "doc.md",
+    ord_: int = 0,
+    heading_path: str | None = "Section A",
+    text: str = "body",
+    overlap_chars: int = 0,
+) -> retrieval.Chunk:
+    return retrieval.Chunk(
+        id=id_,
+        version_id=version_id,
+        version_seq=version_seq,
+        path=path,
+        ord=ord_,
+        heading_path=heading_path,
+        text=text,
+        page_start=None,
+        page_end=None,
+        overlap_chars=overlap_chars,
+    )
+
+
+def test_load_passages_does_not_merge_across_different_headings_and_keeps_budget():
+    # 1. Adjacent ords in the same version with different headings must emit
+    # two separate SearchResults with intact text/citations, and must not deduct
+    # overlap_chars across the heading boundary.
+    c0 = _make_chunk(1, ord_=0, heading_path="Sec A", text="alpha-body", overlap_chars=0)
+    c1 = _make_chunk(2, ord_=1, heading_path="Sec B", text="bravo-body", overlap_chars=4)
+    chunks = {c0.key: c0, c1.key: c1}
+    scores = {1: 0.9, 2: 0.8}
+
+    # Budget fits len(c0) + len(c1) - overlap_chars (16), but not full len(c0) + len(c1) (20).
+    tight = retrieval.load_passages(chunks, [c0, c1], scores, budget=len(c0.text) + len(c1.text) - 1)
+    assert len(tight) == 1
+    assert (tight[0].chunk.heading_path, tight[0].hit_chunk, tight[0].chunk.text) == (
+        "Sec A",
+        0,
+        "alpha-body",
+    )
+
+    # Exact full budget admits both as independent SearchResults.
+    full = retrieval.load_passages(chunks, [c0, c1], scores, budget=len(c0.text) + len(c1.text))
+    assert len(full) == 2
+    assert [
+        (r.chunk.heading_path, r.hit_chunk, r.chunk_start, r.chunk_end, r.chunk.text)
+        for r in full
+    ] == [
+        ("Sec A", 0, 0, 0, "alpha-body"),
+        ("Sec B", 1, 1, 1, "bravo-body"),
+    ]
+
+    # Reverse hit order (following selected before previous) must also not deduct overlap.
+    rev_tight = retrieval.load_passages(
+        chunks, [c1, c0], {1: 0.8, 2: 0.9}, budget=len(c0.text) + len(c1.text) - 1
+    )
+    assert len(rev_tight) == 1
+    assert rev_tight[0].hit_chunk == 1
+
+
+def test_load_passages_keeps_different_versions_and_headingless_boundary_separate():
+    # 2. Different versions with the same ord and heading never merge.
+    v1_c0 = _make_chunk(10, version_id="v1", path="a.md", ord_=0, heading_path="Same", text="from-v1")
+    v2_c0 = _make_chunk(11, version_id="v2", path="b.md", ord_=0, heading_path="Same", text="from-v2")
+    res_ver = retrieval.load_passages(
+        {v1_c0.key: v1_c0, v2_c0.key: v2_c0},
+        [v1_c0, v2_c0],
+        {10: 0.9, 11: 0.8},
+        budget=100,
+    )
+    assert [(r.chunk.uri, r.hit_chunk, r.chunk.text) for r in res_ver] == [
+        ("kb://a.md", 0, "from-v1"),
+        ("kb://b.md", 0, "from-v2"),
+    ]
+
+    # 3. Headingless long paragraph followed by a short-heading chunk never merges.
+    body_only = _make_chunk(20, ord_=0, heading_path="", text="L" * 120)
+    short_head = _make_chunk(21, ord_=1, heading_path="Short", text="heading section", overlap_chars=5)
+    res_head = retrieval.load_passages(
+        {body_only.key: body_only, short_head.key: short_head},
+        [body_only, short_head],
+        {20: 0.9, 21: 0.8},
+        budget=200,
+    )
+    assert [
+        (r.chunk.heading_path, r.hit_chunk, r.chunk_start, r.chunk_end, r.chunk.text)
+        for r in res_head
+    ] == [
+        ("", 0, 0, 0, "L" * 120),
+        ("Short", 1, 1, 1, "heading section"),
+    ]
+
+
+def test_bm25_consensus_weight_and_fuse_behaviors():
+    # 1. High consensus (overlap >= 0.40) drives weight close to 1.0.
+    high_kw = list(range(1, 51))
+    high_vec = list(range(1, 21)) + list(range(101, 131))  # overlap_ratio = 0.40
+    high_w = retrieval.bm25_consensus_weight(high_kw, high_vec)
+    assert isinstance(high_w, Fraction)
+    assert float(high_w) >= 0.98
+
+    # 2. Zero consensus large sets (e.g. zh->en cross-lingual 50 vs 50 disjoint)
+    # suppress BM25 weight (< 0.05) so Dense top-10 (in fact top-30) stay clean.
+    disjoint_kw = list(range(1001, 1051))
+    disjoint_vec = list(range(1, 51))
+    low_w = retrieval.bm25_consensus_weight(disjoint_kw, disjoint_vec)
+    assert isinstance(low_w, Fraction)
+    assert float(low_w) < 0.05
+    fused_disjoint = retrieval.fuse(disjoint_kw, disjoint_vec)
+    assert list(fused_disjoint)[:10] == disjoint_vec[:10]
+    assert len(fused_disjoint) == retrieval.FUSION_LIMIT
+    assert all(chunk_id in disjoint_vec for chunk_id in fused_disjoint)
+
+    # 3. Sparse exact match (len(keywords) <= 5, disjoint from dense) keeps full weight.
+    sparse_kw = [9001, 9002, 9003, 9004, 9005]
+    assert retrieval.bm25_consensus_weight(sparse_kw, disjoint_vec) == Fraction(1)
+    fused_sparse = retrieval.fuse(sparse_kw, disjoint_vec)
+    assert 9001 in list(fused_sparse)[:2]
+
+    # 4. Vector-degraded single-route recall (vectors=[]) keeps full weight;
+    # empty keywords yields Fraction(0).
+    assert retrieval.bm25_consensus_weight(disjoint_kw, []) == Fraction(1)
+    assert retrieval.bm25_consensus_weight([], disjoint_vec) == Fraction(0)
+    fused_bm25_only = retrieval.fuse(disjoint_kw, [])
+    assert list(fused_bm25_only) == disjoint_kw[: retrieval.FUSION_LIMIT]
+    assert fused_bm25_only[1001] == Fraction(1, retrieval.RRF_K + 1)
+
+    # 5. Exact deterministic Fraction scores and tie-breaking by ascending chunk_id.
+    tie_fused = retrieval.fuse([200], [100])
+    assert list(tie_fused) == [100, 200]
+    assert all(isinstance(score, Fraction) for score in tie_fused.values())
+    assert tie_fused[100] == tie_fused[200] == Fraction(1, retrieval.RRF_K + 1)
+
+
+def test_load_passages_default_budget_admits_four_english_chunks():
+    assert DEFAULT_SEARCH_MAX_CHARS == 12000
+    hits = [
+        _make_chunk(
+            idx + 1,
+            version_id=f"v{idx + 1}",
+            path=f"rfc/doc-{idx + 1}.md",
+            ord_=0,
+            heading_path=f"Section {idx + 1}",
+            text=f"passage-{idx + 1} " + ("a" * 2390),
+        )
+        for idx in range(4)
+    ]
+    assert all(len(c.text) == 2400 for c in hits)
+    chunks = {c.key: c for c in hits}
+    scores = {c.id: 1.0 - 0.1 * i for i, c in enumerate(hits)}
+
+    # Under the former 6000-char budget, the 3rd chunk breaks admission (only 2 kept).
+    legacy = retrieval.load_passages(chunks, hits, scores, budget=6000)
+    assert len(legacy) == 2
+
+    # Under the new 12000-char default budget, all 4 English chunks are admitted.
+    admitted = retrieval.load_passages(
+        chunks, hits, scores, budget=DEFAULT_SEARCH_MAX_CHARS
+    )
+    assert [r.chunk.uri for r in admitted] == [
+        "kb://rfc/doc-1.md",
+        "kb://rfc/doc-2.md",
+        "kb://rfc/doc-3.md",
+        "kb://rfc/doc-4.md",
+    ]
+    assert all(not r.truncated for r in admitted)
 
 
 async def wait_for_request(gateway, parent):

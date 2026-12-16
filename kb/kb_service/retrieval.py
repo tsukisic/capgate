@@ -1,4 +1,5 @@
 import asyncio
+import math
 from bisect import bisect_left
 from dataclasses import dataclass
 from fractions import Fraction
@@ -9,10 +10,14 @@ from psycopg import sql
 from psycopg.rows import class_row
 
 from .auth import ReadACL, read_acl_sql
+from .chunks import format_chunk_text
 
 RECALL_LIMIT = 50
 FUSION_LIMIT = 30
 RRF_K = 60
+BM25_SPARSE_EXACT_LIMIT = 5
+RRF_CONSENSUS_MIDPOINT = 0.20
+RRF_CONSENSUS_STEEPNESS = 20.0
 GREP_LIMIT = 50
 GREP_LINE_CHARS = 1000
 
@@ -88,8 +93,11 @@ VECTOR_RECALL = f"""
 """
 
 LOAD_CANDIDATES = """
-    SELECT c.id, c.version_id, c.heading_path, c.text
+    SELECT c.id, c.version_id, c.heading_path, c.text,
+           COALESCE(NULLIF(d.title, ''), d.path) AS doc_title
     FROM kb.chunks AS c
+    JOIN kb.document_versions AS v ON v.id = c.version_id
+    JOIN kb.documents AS d ON d.id = v.document_id
     WHERE c.id = ANY (%s)
 """
 
@@ -170,9 +178,10 @@ class Candidate:
     version_id: str
     heading_path: str | None
     text: str
+    doc_title: str = ""
 
     def rerank_input(self) -> str:
-        return "\n".join(part for part in (self.heading_path, self.text) if part)
+        return format_chunk_text(self.doc_title, self.heading_path, self.text)
 
 
 @dataclass(frozen=True)
@@ -289,13 +298,47 @@ async def load(db, scope, read_acl, recall, order, scores, top_k, budget, deadli
     )
 
 
-def fuse(*routes: list[int]) -> dict[int, Fraction]:
+def bm25_consensus_weight(keywords: list[int], vectors: list[int]) -> Fraction:
+    """Scale BM25's RRF weight by dimensionless overlap with dense recall.
+
+    Sparse exact-match hits (e.g. error codes) and vector-degraded queries keep
+    full weight, while large non-overlapping keyword sets (such as cross-lingual
+    noise) are smoothly attenuated so they do not crowd out dense candidates.
+    """
+    if not keywords:
+        return Fraction(0)
+    if not vectors or len(keywords) <= BM25_SPARSE_EXACT_LIMIT:
+        return Fraction(1)
+    overlap_ratio = len(set(keywords) & set(vectors)) / min(
+        len(keywords), len(vectors)
+    )
+    weight = 1.0 / (
+        1.0
+        + math.exp(
+            -RRF_CONSENSUS_STEEPNESS * (overlap_ratio - RRF_CONSENSUS_MIDPOINT)
+        )
+    )
+    return Fraction(round(weight * 1000), 1000)
+
+
+def fuse(keywords: list[int], vectors: list[int]) -> dict[int, Fraction]:
     scores: dict[int, Fraction] = {}
-    for route in routes:
-        for rank, chunk_id in enumerate(route, start=1):
-            scores[chunk_id] = scores.get(chunk_id, 0) + Fraction(1, RRF_K + rank)
+    bm25_weight = bm25_consensus_weight(keywords, vectors)
+    if bm25_weight > 0:
+        for rank, chunk_id in enumerate(keywords, start=1):
+            scores[chunk_id] = scores.get(chunk_id, Fraction(0)) + bm25_weight * Fraction(
+                1, RRF_K + rank
+            )
+    for rank, chunk_id in enumerate(vectors, start=1):
+        scores[chunk_id] = scores.get(chunk_id, Fraction(0)) + Fraction(1, RRF_K + rank)
     ordered = sorted(scores, key=lambda chunk_id: (-scores[chunk_id], chunk_id))
     return {chunk_id: scores[chunk_id] for chunk_id in ordered[:FUSION_LIMIT]}
+
+
+def _same_section(a: Chunk, b: Chunk) -> bool:
+    return a.version_id == b.version_id and (a.heading_path or "") == (
+        b.heading_path or ""
+    )
 
 
 def load_passages(chunks, hits, scores, budget):
@@ -323,9 +366,9 @@ def load_passages(chunks, hits, scores, budget):
         previous = selected.get((chunk.version_id, chunk.ord - 1))
         following = selected.get((chunk.version_id, chunk.ord + 1))
         cost = len(chunk.text)
-        if previous is not None:
+        if previous is not None and _same_section(previous, chunk):
             cost -= chunk.overlap_chars
-        if following is not None:
+        if following is not None and _same_section(chunk, following):
             cost -= following.overlap_chars
         if cost > budget:
             return False
@@ -340,7 +383,7 @@ def load_passages(chunks, hits, scores, budget):
     for hit in admitted:
         for ord_ in (hit.ord - 1, hit.ord + 1):
             neighbor = chunks.get((hit.version_id, ord_))
-            if neighbor is not None and neighbor.heading_path == hit.heading_path:
+            if neighbor is not None and _same_section(neighbor, hit):
                 add(neighbor)
 
     # Each selected span contains a hit. Use the first hit in retrieval order
@@ -350,7 +393,7 @@ def load_passages(chunks, hits, scores, budget):
     for chunk in sorted(selected.values(), key=lambda chunk: chunk.key):
         if (
             not span
-            or chunk.version_id != span[-1].version_id
+            or not _same_section(span[-1], chunk)
             or chunk.ord != span[-1].ord + 1
         ):
             span = []

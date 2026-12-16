@@ -169,3 +169,90 @@ def test_pdf_no_toc_fallback_preserves_headings_and_filters_noise(tmp_path):
     assert "# Storage Engine" in parsed.markdown
     for demoted in ("Running Book Header", "Page 1", "This is a prose sentence.", "define MAX_RETRY 3"):
         assert demoted in parsed.markdown and f"# {demoted}" not in parsed.markdown
+
+
+def test_pdf_narrow_normalization_and_page_offsets(tmp_path, monkeypatch):
+    import pymupdf4llm
+
+    from kb_service.chunks import split_document
+    from kb_service.parsers import _normalize_text
+
+    # Four targeted Unicode ranges are normalized via NFKC:
+    # - CJK Radicals Supplement (\u2e80-\u2eff): ⺟ (\u2e9f) -> 母, ⻳ (\u2ef3) -> 龟
+    # - Kangxi Radicals (\u2f00-\u2fdf): ⽤ (\u2f64) -> 用, ⽆ (\u2f46) -> 无, ⾏ (\u2f8f) -> 行
+    # - CJK Compatibility Ideographs (\uf900-\ufaff): 豈 (\uf900) -> 豈, 更 (\uf901) -> 更
+    # - Latin ligatures (\ufb00-\ufb06): ﬀ, ﬁ, ﬂ, ﬃ, ﬄ, ﬅ, ﬆ
+    assert _normalize_text("\u2e9f\u2ef3\u2f64\u2f46\u2f8f\uf900\uf901") == "母龟用无行豈更"
+    assert _normalize_text("ﬀ ﬁ ﬂ ﬃ ﬄ ﬅ ﬆ") == "ff fi fl ffi ffl st st"
+    # Everything outside the four ranges stays verbatim.
+    preserved = "＃ 并非标题\nx² + 10⁻³\n`＃ x² + 10⁻³`（参数，超时；重试！）"
+    assert _normalize_text(preserved) == preserved
+
+    pdf_path = tmp_path / "narrow.pdf"
+    with pymupdf.open() as doc:
+        doc.new_page().insert_text((72, 72), "page one")
+        doc.new_page().insert_text((72, 72), "page two")
+        doc.save(pdf_path)
+
+    page1_raw = (
+        "＃ 全角井号不触发标题\n\n"
+        "⽤户⽆法运⾏，⺟版与⻳速，豈有更新。\n"
+        "Check ﬁlter, ﬂow, ﬀ, ﬃ and ﬄ.\n"
+        "Formula: x² + 10⁻³\n"
+        "```python\nval = '＃ x² + 10⁻³'\n```"
+    )
+    page2_raw = "Second page with ﬁnal ﬂush and x² + 10⁻³."
+
+    monkeypatch.setattr(
+        pymupdf4llm,
+        "to_markdown",
+        lambda *_args, **_kwargs: [
+            {"text": page1_raw, "metadata": {"page": 1}},
+            {"text": page2_raw, "metadata": {"page": 2}},
+        ],
+    )
+
+    parsed = parse_pdf(pdf_path)
+    expected_p1 = (
+        "＃ 全角井号不触发标题\n\n"
+        "用户无法运行，母版与龟速，豈有更新。\n"
+        "Check filter, flow, ff, ffi and ffl.\n"
+        "Formula: x² + 10⁻³\n"
+        "```python\nval = '＃ x² + 10⁻³'\n```"
+    )
+    expected_p2 = "Second page with final flush and x² + 10⁻³."
+    assert parsed.markdown == f"{expected_p1}\n\n{expected_p2}"
+    # Page offsets must be recomputed against the post-normalization text.
+    assert len(parsed.pages) == 2
+    (s1, e1, p1), (s2, e2, p2) = parsed.pages
+    assert (p1, p2) == (1, 2)
+    assert parsed.markdown[s1:e1] == expected_p1
+    assert parsed.markdown[s2:e2] == expected_p2
+    # Fullwidth ＃ must not produce an ATX H1 heading when chunked.
+    chunks = split_document(parsed)
+    assert all(chunk.heading_path == "" for chunk in chunks)
+
+
+def test_markdown_and_html_do_not_normalize_text(tmp_path):
+    from kb_service.chunks import split_document
+    from kb_service.parsers import parse_utf8
+
+    raw_md = (
+        "＃ 全角井号不触发标题\n\n"
+        "保留原样：⽤户 ﬁlter x² + 10⁻³\n\n"
+        "```python\nval = '＃ x² + 10⁻³ ﬁlter'\n```\n"
+    )
+    md_path = tmp_path / "verbatim.md"
+    md_path.write_text(raw_md, encoding="utf-8")
+    parsed_md = parse_utf8(md_path)
+    assert parsed_md.markdown == raw_md
+    assert all(chunk.heading_path == "" for chunk in split_document(parsed_md))
+
+    html_path = tmp_path / "verbatim.html"
+    html_path.write_text(
+        "<p>＃ 并非标题 ⽤户 ﬁlter x² + 10⁻³</p><pre><code>＃ x² + 10⁻³</code></pre>",
+        encoding="utf-8",
+    )
+    parsed_html = parse_html(html_path)
+    assert "＃ 并非标题 ⽤户 ﬁlter x² + 10⁻³" in parsed_html.markdown
+    assert "＃ x² + 10⁻³" in parsed_html.markdown

@@ -15,9 +15,10 @@ import (
 )
 
 const (
-	DefaultTimeout = 15 * time.Second
-	MaxUploadBytes = 10 * 1024 * 1024
-	uploadFrame    = 64 * 1024
+	DefaultTimeout   = 15 * time.Second
+	MaxUploadBytes   = 30 * 1024 * 1024
+	MaxMarkdownBytes = 10 * 1024 * 1024
+	uploadFrame      = 64 * 1024
 )
 
 type Client struct {

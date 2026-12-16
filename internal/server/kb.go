@@ -27,6 +27,8 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+const maxPreviewRecvBytes = 11 << 20
+
 type kbAPI struct {
 	client     *kb.Client
 	accounting *ledger.Ledger
@@ -188,7 +190,7 @@ func (api kbAPI) upload(c *gin.Context) {
 	}
 	header := files[0]
 	if header.Size > kb.MaxUploadBytes {
-		kbError(c, http.StatusRequestEntityTooLarge, "upload exceeds 10 MiB")
+		kbError(c, http.StatusRequestEntityTooLarge, "upload exceeds 30 MiB")
 		return
 	}
 	file, err := header.Open()
@@ -265,7 +267,7 @@ func (api kbAPI) preview(c *gin.Context) {
 	if !ok {
 		return
 	}
-	res, err := api.client.Read(ctx, query, grpc.MaxCallRecvMsgSize(kb.MaxUploadBytes+1024*1024))
+	res, err := api.client.Read(ctx, query, grpc.MaxCallRecvMsgSize(maxPreviewRecvBytes))
 	if err != nil {
 		api.rpcError(c, err)
 		return

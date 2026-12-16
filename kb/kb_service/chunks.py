@@ -17,6 +17,12 @@ LINE_END = re.compile(r"\r\n?|\n")
 ATOMIC_BLOCKS = {"table_open", "fence", "code_block"}
 
 
+def format_chunk_text(
+    title: str | None, heading_path: str | None, text: str
+) -> str:
+    return "\n".join(part for part in (title, heading_path, text) if part)
+
+
 @dataclass(frozen=True)
 class Chunk:
     ord: int
@@ -27,7 +33,7 @@ class Chunk:
     overlap_chars: int = 0
 
     def embedding_input(self, title: str) -> str:
-        return "\n".join(part for part in (title, self.heading_path, self.text) if part)
+        return format_chunk_text(title, self.heading_path, self.text)
 
 
 @dataclass(frozen=True)

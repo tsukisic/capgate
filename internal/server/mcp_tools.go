@@ -114,9 +114,9 @@ func kbUsageGuideText(tools knowledgeTools) string {
 			pollHint = "get_job_status or GET /api/kb/jobs/:id"
 		}
 		if tools.allows(saveKnowledge) {
-			b.WriteString("\n\nTo write or update documents, use save_knowledge for Markdown notes or POST /api/kb/documents (multipart/form-data with path, file, optional tags; PDF/HTML/MD/TXT up to 10 MiB; same Bearer API key), then poll job_id with ")
+			b.WriteString("\n\nTo write or update documents, use save_knowledge for Markdown notes or POST /api/kb/documents (multipart/form-data with path, file, optional tags; PDF/HTML/MD/TXT up to 30 MiB; same Bearer API key), then poll job_id with ")
 		} else {
-			b.WriteString("\n\nTo upload documents, send multipart/form-data (fields: path, file, optional tags; PDF/HTML/MD/TXT up to 10 MiB) to POST /api/kb/documents using the same Bearer API key, then poll job_id with ")
+			b.WriteString("\n\nTo upload documents, send multipart/form-data (fields: path, file, optional tags; PDF/HTML/MD/TXT up to 30 MiB) to POST /api/kb/documents using the same Bearer API key, then poll job_id with ")
 		}
 		b.WriteString(pollHint)
 		b.WriteByte('.')
@@ -590,7 +590,7 @@ func (tools knowledgeTools) job(ctx context.Context, in getJobStatusInput) (stri
 }
 
 func (tools knowledgeTools) save(ctx context.Context, in saveKnowledgeInput) (string, any, error) {
-	if len(in.Content) > kb.MaxUploadBytes {
+	if len(in.Content) > kb.MaxMarkdownBytes {
 		return "", nil, status.Error(codes.ResourceExhausted, "Markdown exceeds the 10 MiB upload limit")
 	}
 	ctx, err := tools.delegateContext(ctx, delegation.CapsForIngest(), true)

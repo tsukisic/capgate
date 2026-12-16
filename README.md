@@ -71,7 +71,7 @@ PYTHONPATH=kb:kb/generated mise exec -- uv run --project kb --locked python -m k
 
 知识库进程同时运行 gRPC 服务与两个入库 worker（默认监听 `127.0.0.1:50051`）。所有业务 RPC 在 metadata 中校验服务令牌 `authorization: Bearer <令牌>` 与网关签发的 `x-delegation` EdDSA 委托令牌，健康检查仅校验服务令牌。仅运行模型网关时，可将 `kb.address` 与 `auth.kb_service_token_env` 留空。
 
-单文件上传上限为 10 MiB。文件解析、结构分析与切块在独立子进程执行，`KB_PARSE_TIMEOUT_SECONDS`（默认 120）限定时长，Linux 上 `KB_PARSER_MEMORY_MIB`（默认 512）限定地址空间，主进程以 `KB_PARSER_OUTPUT_MIB`（默认 32）限制回传字节数；入库向量化单批分块上限由 `KB_EMBED_MAX_BATCH`（默认 64）控制。检索在召回与装载两个短事务之间经网关 `rerank-default` 重排候选，未配置、超时或出错时自动降级回 RRF 顺序并在 `search_knowledge` 的 `diagnostics.degrade_reason` 记录原因；`KB_RERANK_ENABLED`（默认 `true`）与 `KB_RERANK_MODEL`（默认 `rerank-default`）可覆盖默认行为。后台清理任务定时回收过期的软删文档、旧版本块与无引用原文件（`KB_CLEANUP_RETENTION_SECONDS` 默认 7 天，`KB_CLEANUP_INTERVAL_SECONDS` 默认 1 小时）。
+HTTP 单文件上传上限为 30 MiB（MCP `save_knowledge` 保持 10 MiB）。文件解析、结构分析与切块在独立子进程执行，`KB_PARSE_TIMEOUT_SECONDS`（默认 120）限定时长，Linux 上 `KB_PARSER_MEMORY_MIB`（默认 512）限定地址空间，主进程以 `KB_PARSER_OUTPUT_MIB`（默认 32）限制回传字节数；入库向量化单批分块上限由 `KB_EMBED_MAX_BATCH`（默认 64）控制。检索在召回与装载两个短事务之间经网关 `rerank-default` 重排候选，未配置、超时或出错时自动降级回 RRF 顺序并在 `search_knowledge` 的 `diagnostics.degrade_reason` 记录原因；`KB_RERANK_ENABLED`（默认 `true`）与 `KB_RERANK_MODEL`（默认 `rerank-default`）可覆盖默认行为。后台清理任务定时回收过期的软删文档、旧版本块与无引用原文件（`KB_CLEANUP_RETENTION_SECONDS` 默认 7 天，`KB_CLEANUP_INTERVAL_SECONDS` 默认 1 小时）。
 
 `mise run proto:generate` 更新 Go 和 Python 绑定。`mise run check` 使用 Docker 跑 Go 和知识库的真实数据库集成测试，同时检查 lint、契约生成一致性与 CI 规则。
 

@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+MAX_UPLOAD_BYTES = 30 * 1024 * 1024
 SHA256_FILENAME = re.compile(r"[0-9a-f]{64}")
 UPLOAD_PREFIX = ".upload-"
 

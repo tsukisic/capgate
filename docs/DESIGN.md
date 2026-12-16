@@ -373,7 +373,7 @@ Search 和 Grep 的 RPC `uri` 均为无片段的文档 URI。网关用零基 `hi
 
 ### 6.4 工具设计 [v1.0；任务查询与结构化诊断 v1.3]
 
-工具按 Agent 的使用方式设计：MCP 服务端通过 `ServerOptions.Instructions` 明确 L0（`list_knowledge`）→ 搜索/精确查（`search_knowledge`/`grep_knowledge`）→ L1（`read_document(outline=true)`）→ L2（`read_document` 分块读取）的渐进披露工作流、`kb://<path>#chunk-N` 原样引用契约，以及使用同一 Bearer API Key 通过 `POST /api/kb/documents`（`multipart/form-data`，字段 `path`、`file` 与可选重复 `tags`）上传 ≤ 10 MiB 本地 PDF/HTML/MD/TXT 并以 `get_job_status`（或 `GET /api/kb/jobs/:id`）轮询入库状态的指引；只读工具显式声明 `ReadOnlyHint=true`、`DestructiveHint=false`、`IdempotentHint=true`、`OpenWorldHint=false`；文本通道保持紧凑，结构化数据经 `structuredContent` 提供给观测与评测；返回量有上限并提示续读方式；报错给出下一步可执行建议。具体响应格式以 [MCP 工具实现](../internal/server/mcp_tools.go) 为准。
+工具按 Agent 的使用方式设计：MCP 服务端通过 `ServerOptions.Instructions` 明确 L0（`list_knowledge`）→ 搜索/精确查（`search_knowledge`/`grep_knowledge`）→ L1（`read_document(outline=true)`）→ L2（`read_document` 分块读取）的渐进披露工作流、`kb://<path>#chunk-N` 原样引用契约，以及使用同一 Bearer API Key 通过 `POST /api/kb/documents`（`multipart/form-data`，字段 `path`、`file` 与可选重复 `tags`）上传 ≤ 30 MiB 本地 PDF/HTML/MD/TXT（`save_knowledge` Markdown 写入保持 ≤ 10 MiB）并以 `get_job_status`（或 `GET /api/kb/jobs/:id`）轮询入库状态的指引；只读工具显式声明 `ReadOnlyHint=true`、`DestructiveHint=false`、`IdempotentHint=true`、`OpenWorldHint=false`；文本通道保持紧凑，结构化数据经 `structuredContent` 提供给观测与评测；返回量有上限并提示续读方式；报错给出下一步可执行建议。具体响应格式以 [MCP 工具实现](../internal/server/mcp_tools.go) 为准。
 
 | 工具 | 版本 | 参数 | 返回与适用场景 |
 | --- | --- | --- | --- |
@@ -405,9 +405,9 @@ HTTP 文档上传接口（`/api/kb/documents`）与 MCP `save_knowledge` 共用�
 **BM25 OR 召回修复与三段短事务重排 [v1.3]**：
 - **BM25 修复**：将全词合取 `&&&` 改为 `|||`（OR 匹配），并在 `pdb.tokenize_jieba` 之后通过精简中英文停用词表过滤纯虚词噪音，避免自然语言问句或跨语种查询导致 BM25 归零（见 [检索实现](../kb/kb_service/retrieval.py)）；先不修改既有索引迁移。
 - **三段短事务（避免外部 HTTP 占用 DB 快照，且重排作用于 RRF Top-30 而非截断后的 `top_k`）**：
-  1. **短事务 1（`REPEATABLE READ, READ ONLY`）**：按显式 ACL 谓词完成 BM25(50) + 向量(50) 两路召回，RRF 融合取前 30 候选及其正文后立即结束事务释放连接；
-  2. **事务外**：携带同一总 `deadline`、父请求 ID 与委托令牌经 [重排客户端](../kb/kb_service/rerank.py) 调用网关 `/v1/rerank`（拼接非空 `heading_path + text`；成功重排时 `SearchResult.score` 输出重排 `relevance_score` 保持与结果顺序单调一致，未配置、超时、4xx 或 5xx 自动降级回 RRF 顺序与 RRF 分数并在 `SearchDiagnostics.degrade_reason` 记录降级原因）；
-  3. **短事务 2（`REPEATABLE READ, READ ONLY`）**：按候选 `version_id` 复核仍为 `active_version_id` 且仍满足显式 ACL（外部调用期间已切版、软删或权限收窄的候选丢弃），随后执行既有的同标题邻块扩展、去重合并与字符预算装载。
+  1. **短事务 1（`REPEATABLE READ, READ ONLY`）**：按显式 ACL 谓词完成 BM25(50) + 向量(50) 两路召回，按双路无量纲共识度平滑加权 BM25 的 RRF 融合（稀疏精确命中与向量单路降级保持 BM25 满权）取前 30 候选及其正文后立即结束事务释放连接；
+  2. **事务外**：携带同一总 `deadline`、父请求 ID 与委托令牌经 [重排客户端](../kb/kb_service/rerank.py) 调用网关 `/v1/rerank`（拼接非空有效文档标题 `COALESCE(NULLIF(d.title, ''), d.path)` + `heading_path` + `text`，与入库 embedding 格式同构；成功重排时 `SearchResult.score` 输出重排 `relevance_score` 保持与结果顺序单调一致，未配置、超时、4xx 或 5xx 自动降级回 RRF 顺序与 RRF 分数并在 `SearchDiagnostics.degrade_reason` 记录降级原因）；
+  3. **短事务 2（`REPEATABLE READ, READ ONLY`）**：按候选 `version_id` 复核仍为 `active_version_id` 且仍满足显式 ACL（外部调用期间已切版、软删或权限收窄的候选丢弃），随后执行同版本同标题（`_same_section`）约束下的邻块扩展、span 去重合并与重叠字符预算抵扣，确保跨标题相邻块不会被误合并或误扣预算。
 - **范围克制**：不按目录前缀写死多域静态路由策略，也不向 Agent 暴露底层检索旋钮；后续是否按需补充索引子词列或查询参数，由实际小样本归因驱动。
 
 ## 7. 数据模型

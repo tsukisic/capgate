@@ -372,7 +372,7 @@ func TestMCPKnowledge(t *testing.T) {
 	}
 	assertCall("save_knowledge", markdownArgs(5<<20), call.RequestOK, "searchable once indexing completes")
 	<-fake.uploads
-	assertCall("save_knowledge", markdownArgs(kb.MaxUploadBytes+1), call.RequestRejected, "10 MiB")
+	assertCall("save_knowledge", markdownArgs(kb.MaxMarkdownBytes+1), call.RequestRejected, "10 MiB")
 	_, busyText := assertCall("search_knowledge", `{"query":"busy"}`, call.RequestRejected, "retry the search")
 	if busyText != "query embedding busy; retry the search" {
 		t.Fatalf("unexpected busy search error: %q", busyText)
