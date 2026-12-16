@@ -11,10 +11,11 @@ concurrency:
 jobs:
   scope:
     name: Change scope
-    runs-on: [self-hosted, linux, x64, gcp]
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
       go: ${{ steps.scope.outputs.go }}
+      go_deps: ${{ steps.scope.outputs.go_deps }}
       kb: ${{ steps.scope.outputs.kb }}
       proto: ${{ steps.scope.outputs.proto }}
       migrations: ${{ steps.scope.outputs.migrations }}
@@ -38,45 +39,74 @@ jobs:
     name: Go checks
     needs: scope
     if: needs.scope.outputs.go == 'true'
-    runs-on: [self-hosted, linux, x64, gcp]
-    timeout-minutes: 35
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: paradedb/paradedb:v0.26.0-pg17
+        env:
+          POSTGRES_USER: capgate
+          POSTGRES_PASSWORD: capgate
+          POSTGRES_DB: capgate
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U capgate -d postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     env:
       GOFLAGS: -mod=readonly
+      CAPGATE_TEST_PG_DSN: postgres://capgate:capgate@127.0.0.1:5432/postgres?sslmode=disable
     steps:
       - uses: actions/checkout@v4.2.2
       - uses: jdx/mise-action@v2.4.0
+      - uses: actions/cache@v4
         with:
-          cache: false
-      - run: mise run go:check
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+            ~/.cache/golangci-lint
+          key: capgate-go-${{ runner.os }}-${{ hashFiles('go.sum', '.golangci.yml') }}
+          restore-keys: |
+            capgate-go-${{ runner.os }}-
+      - name: Run full Go checks (main push or dependency change)
+        if: github.event_name == 'push' || needs.scope.outputs.go_deps == 'true'
+        run: mise run go:check
+      - name: Run PR Go checks (skip redundant mod/vuln scan)
+        if: github.event_name != 'push' && needs.scope.outputs.go_deps != 'true'
+        run: mise run go:check:code
   kb:
     name: Python knowledge base
     needs: scope
     if: needs.scope.outputs.kb == 'true'
-    runs-on: [self-hosted, linux, x64, gcp]
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4.2.2
       - uses: jdx/mise-action@v2.4.0
+      - uses: actions/cache@v4
         with:
-          cache: false
+          path: ~/.cache/uv
+          key: capgate-uv-${{ runner.os }}-${{ hashFiles('kb/uv.lock') }}
+          restore-keys: |
+            capgate-uv-${{ runner.os }}-
       - run: mise run kb:check
   proto:
     name: Protobuf generation
     needs: scope
     if: needs.scope.outputs.proto == 'true'
-    runs-on: [self-hosted, linux, x64, gcp]
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4.2.2
       - uses: jdx/mise-action@v2.4.0
-        with:
-          cache: false
       - run: mise run proto:check
   migrations:
     name: Migration append-only
     needs: scope
     if: needs.scope.outputs.migrations == 'true'
-    runs-on: [self-hosted, linux, x64, gcp]
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4.2.2
@@ -94,28 +124,37 @@ jobs:
     name: Gitleaks
     needs: scope
     if: needs.scope.outputs.secrets == 'true'
-    runs-on: [self-hosted, linux, x64, gcp]
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4.2.2
         with:
           fetch-depth: 0
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/gitleaks-v8.30.0
+          key: gitleaks-linux-x64-v8.30.0
       - name: Scan PR changes
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
-          curl -fsSL https://github.com/gitleaks/gitleaks/releases/download/v8.30.0/gitleaks_8.30.0_linux_x64.tar.gz -o gitleaks.tar.gz
-          # SHA-256 from the v8.30.0 official release checksums file.
-          echo '79a3ab579b53f71efd634f3aaf7e04a0fa0cf206b7ed434638d1547a2470a66e  gitleaks.tar.gz' | sha256sum -c -
-          tar xzf gitleaks.tar.gz gitleaks
-          bash scripts/test-gitleaks.sh ./gitleaks
-          ./gitleaks git --redact --log-opts="$BASE..$HEAD" .
+          GITLEAKS="$HOME/.cache/gitleaks-v8.30.0/gitleaks"
+          if [ ! -x "$GITLEAKS" ]; then
+            mkdir -p "$HOME/.cache/gitleaks-v8.30.0"
+            curl -fsSL https://github.com/gitleaks/gitleaks/releases/download/v8.30.0/gitleaks_8.30.0_linux_x64.tar.gz -o gitleaks.tar.gz
+            # SHA-256 from the v8.30.0 official release checksums file.
+            echo '79a3ab579b53f71efd634f3aaf7e04a0fa0cf206b7ed434638d1547a2470a66e  gitleaks.tar.gz' | sha256sum -c -
+            tar xzf gitleaks.tar.gz -C "$HOME/.cache/gitleaks-v8.30.0" gitleaks
+            rm -f gitleaks.tar.gz
+          fi
+          bash scripts/test-gitleaks.sh "$GITLEAKS"
+          "$GITLEAKS" git --redact --log-opts="$BASE..$HEAD" .
   acceptance:
     name: CI acceptance
     if: always()
     needs: [scope, go, kb, proto, migrations, secrets]
-    runs-on: [self-hosted, linux, x64, gcp]
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4.2.2

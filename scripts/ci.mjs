@@ -18,6 +18,10 @@ const GO_PATHS = [
   /^config\.example\.yaml$/,
 ];
 
+const GO_DEPS_PATHS = [
+  /^go\.(mod|sum)$/,
+];
+
 const MIGRATION_PATHS = [
   /^migrations\//,
   /^kb\/migrations\//,
@@ -36,6 +40,11 @@ const PROTO_PATHS = [
   /^kb\/generated\//,
   /^kb\/(?:pyproject\.toml|uv\.lock)$/,
 ];
+
+export function needsGoDeps(paths) {
+  const matches = rules => paths.some(path => rules.some(rule => rule.test(path)));
+  return matches(INFRA_PATHS) || matches(GO_DEPS_PATHS);
+}
 
 export function scope(paths) {
   const matches = rules => paths.some(path => rules.some(rule => rule.test(path)));
@@ -69,6 +78,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     const paths = execFileSync('git', ['diff', '--no-renames', '--name-only', '-z', base, head], { encoding: 'utf8' }).split('\0').filter(Boolean);
     const required = scope(paths);
     for (const [key, value] of Object.entries(required)) console.log(`${key}=${value}`);
+    console.log(`go_deps=${needsGoDeps(paths)}`);
     console.log(`required=${JSON.stringify(required)}`);
   } else if (command === 'migrations') {
     checkMigrations(base, head);

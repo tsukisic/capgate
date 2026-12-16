@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { scope, accepts, checkMigrations } from './ci.mjs';
+import { scope, needsGoDeps, accepts, checkMigrations } from './ci.mjs';
 
 test('文档跳过 Go；相关作业失败、取消、意外跳过均拒绝', () => {
   const docs = scope(['README.md', 'docs/DESIGN.md']);
@@ -90,4 +90,13 @@ test('知识库与契约按路径触发，汇总要求相关作业成功', () =>
       assert.equal(accepts(required, { ...results, [job]: result }), false);
     }
   }
+});
+
+test('Go 依赖与漏洞门禁仅在 go.mod/go.sum 或基础设施改动时触发', () => {
+  assert.equal(needsGoDeps(['internal/server/server.go']), false);
+  assert.equal(needsGoDeps(['README.md']), false);
+  assert.equal(needsGoDeps(['go.mod']), true);
+  assert.equal(needsGoDeps(['go.sum']), true);
+  assert.equal(needsGoDeps(['mise.toml']), true);
+  assert.equal(needsGoDeps(['.github/workflows/ci.yml']), true);
 });

@@ -27,6 +27,15 @@ run = [
     "go test -short -race -shuffle=on -count=1 ./...",
 ]
 
+[tasks."go:check:code"]
+description = "Go PR 门禁（格式、vet、lint 与全量容器竞态测试；无依赖改动时跳过 mod/vuln 扫描）"
+run = [
+    "golangci-lint fmt --diff ./...",
+    "go vet ./...",
+    "golangci-lint run ./...",
+    "go test -race -shuffle=on -count=1 ./...",
+]
+
 [tasks."go:check"]
 description = "Go 全量门禁（含容器集成测试、依赖完整性与漏洞扫描）"
 run = [

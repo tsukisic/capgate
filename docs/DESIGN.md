@@ -716,7 +716,7 @@ v1.0 的验收见 [MVP.md](MVP.md) 第 2.4 节；压测中仅用本地可控 SSE
 
 | 项目与位置 | 它的做法 | 本项目的取舍 |
 | --- | --- | --- |
-| magpie `internal/gateway/ir.go` | 四种协议共用 Part / Event / collector 的中间格式 | 采用同一结构，只保留 Chat 与 Responses 需要的字段 |
+| 统一多协议 IR 网关设计 | 多协议共用 Part / Event / collector 的中间格式 | 采用统一 IR 结构，精简收敛到 Chat 与 Responses 所需字段 |
 | higress `ai-proxy/provider/claude_to_openai.go` | 每对协议一个直接转换器 | 对比项：N 种协议需要 N² 个转换器 |
 | higress `ai-quota/main.go` | 请求前检查余额大于 0，结束后 `DecrBy` 实际用量 | 改为准入预留、结束单向状态机补差，稳态透支有上界 |
 | new-api `service/billing_session.go` | 预扣 → 结算补差 → 失败退款 | 沿用生命周期，扣余额改为 outbox + Kafka 异步 |
