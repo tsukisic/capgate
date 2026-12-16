@@ -410,6 +410,10 @@ HTTP 文档上传接口（`/api/kb/documents`）与 MCP `save_knowledge` 共用�
   3. **短事务 2（`REPEATABLE READ, READ ONLY`）**：按候选 `version_id` 复核仍为 `active_version_id` 且仍满足显式 ACL（外部调用期间已切版、软删或权限收窄的候选丢弃），随后执行同版本同标题（`_same_section`）约束下的邻块扩展、span 去重合并与重叠字符预算抵扣，确保跨标题相邻块不会被误合并或误扣预算。
 - **范围克制**：不按目录前缀写死多域静态路由策略，也不向 Agent 暴露底层检索旋钮；后续是否按需补充索引子词列或查询参数，由实际小样本归因驱动。
 
+**连接池、HTTP 复用与 BM25 并行策略**：
+- **双连接池与生命周期归属**：[KB 服务端](../kb/kb_service/server.py) 独立托管 `search_pool` 与 `worker_pool` 两个 `psycopg_pool.AsyncConnectionPool`（`open=False` 延迟打开，服务启动时 `open(wait=True)`，停机时先排空 gRPC 再关闭池与客户端），将在线读检索与后台入库写入的连接预算隔离；[清理任务](../kb/kb_service/cleanup.py) 保持独立短直连。所有借池读写统一使用显式 `async with pool.connection(timeout=...) as db, db.transaction():`，外部 Embedding/Rerank HTTP 调用严格位于 DB 上下文之外，池耗尽（`PoolTimeout`）与连接故障在 RPC 边界映射为 gRPC `UNAVAILABLE`。
+- **共享 HTTP 客户端与事务级 BM25 并行控制**：[文档 RPC](../kb/kb_service/documents.py) 在 `Knowledge` 生命周期内复用单个 `httpx.AsyncClient`（停机时 `aclose()`）避免每次检索重建连接；[检索实现](../kb/kb_service/retrieval.py) 按 `KB_BM25_MAX_PARALLEL_WORKERS`（默认值与范围见 [配置](../kb/kb_service/config.py)）决定是否在 BM25 召回事务内通过参数化 `set_config('max_parallel_workers_per_gather', %s, true)` 限制并行工作进程，默认 `-1` 保持 PostgreSQL 原配置，且 `SET LOCAL` 随事务结束自动回退不污染连接池。
+
 ## 7. 数据模型
 
 构造候选上游正文失败时返回 400，请求终态为 `rejected`；账本仍保留先前实际尝试。全部候选因容量满被跳过时返回 429，attempt 列表为空。请求层映射由 [Outcome.RequestStatus](../internal/call/call.go) 负责，Attempt.Terminal 维护传输结果词汇。入口解析或路由失败在创建账本前返回。

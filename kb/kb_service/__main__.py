@@ -22,7 +22,9 @@ async def serve():
     logging.getLogger(__name__).info("Knowledge gRPC listening on %s", settings.listen)
     try:
         async with asyncio.TaskGroup() as group:
-            workers = group.create_task(run_workers(settings))
+            workers = group.create_task(
+                run_workers(settings, pool=server.worker_pool)
+            )
             cleanup = group.create_task(run_cleanup(settings))
             await stop.wait()
             workers.cancel()

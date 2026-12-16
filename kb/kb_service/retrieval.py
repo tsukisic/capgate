@@ -206,7 +206,17 @@ async def set_statement_timeout(db, deadline: float) -> None:
     )
 
 
-async def recall(db, scope, read_acl, query, model, vector, deadline):
+async def recall(
+    db,
+    scope,
+    read_acl,
+    query,
+    model,
+    vector,
+    deadline,
+    *,
+    bm25_max_parallel_workers: int = -1,
+):
     """Recall and fuse candidates inside one short, read-only transaction.
 
     The caller closes this transaction before the external rerank call so the
@@ -221,6 +231,11 @@ async def recall(db, scope, read_acl, query, model, vector, deadline):
 
     keywords = []
     if terms:
+        if bm25_max_parallel_workers >= 0:
+            await db.execute(
+                "SELECT set_config('max_parallel_workers_per_gather', %s, true)",
+                (str(bm25_max_parallel_workers),),
+            )
         keyword_sql = sql.SQL(MATCH_ANY).format(
             visible=visible_sql, limit=sql.Literal(RECALL_LIMIT)
         )

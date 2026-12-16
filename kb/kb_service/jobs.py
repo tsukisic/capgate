@@ -1,10 +1,13 @@
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 
 import psycopg
 from psycopg.rows import class_row
+from psycopg_pool import AsyncConnectionPool
 
 from .chunks import Chunk
+from .config import DEFAULT_POOL_TIMEOUT_SECONDS
 
 LEASE_SECONDS = 120
 MAX_ATTEMPTS = 3
@@ -29,13 +32,33 @@ class Job:
 
 
 class Jobs:
-    def __init__(self, database_url: str):
+    def __init__(
+        self,
+        database_url: str,
+        *,
+        pool: AsyncConnectionPool | None = None,
+        pool_timeout: float = DEFAULT_POOL_TIMEOUT_SECONDS,
+    ):
         self.database_url = database_url
+        self._pool = pool
+        self._pool_timeout = pool_timeout
+
+    @asynccontextmanager
+    async def _transaction(self):
+        if self._pool is not None:
+            async with (
+                self._pool.connection(timeout=self._pool_timeout) as db,
+                db.transaction(),
+            ):
+                yield db
+        else:
+            async with await psycopg.AsyncConnection.connect(
+                self.database_url, connect_timeout=5
+            ) as db:
+                yield db
 
     async def claim(self) -> Job | None:
-        async with await psycopg.AsyncConnection.connect(
-            self.database_url, connect_timeout=5
-        ) as db:
+        async with self._transaction() as db:
             cursor = db.cursor(row_factory=class_row(Job))
             await cursor.execute(
                 """
@@ -78,9 +101,7 @@ class Jobs:
             return replace(job, tries=job.tries + 1)
 
     async def renew(self, job: Job) -> bool:
-        async with await psycopg.AsyncConnection.connect(
-            self.database_url, connect_timeout=5
-        ) as db:
+        async with self._transaction() as db:
             result = await db.execute(
                 """
                 UPDATE kb.ingest_jobs
@@ -93,9 +114,7 @@ class Jobs:
             return result.rowcount == 1
 
     async def skip_duplicate(self, job: Job) -> bool:
-        async with await psycopg.AsyncConnection.connect(
-            self.database_url, connect_timeout=5
-        ) as db:
+        async with self._transaction() as db:
             if not await lock_attempt(db, job):
                 return True
             published_seq, active = await lock_document(db, job.document_id)
@@ -113,9 +132,7 @@ class Jobs:
         *,
         scanned_page_count: int | None = None,
     ) -> None:
-        async with await psycopg.AsyncConnection.connect(
-            self.database_url, connect_timeout=5
-        ) as db:
+        async with self._transaction() as db:
             if not await lock_attempt(db, job):
                 return
             # Comparing under the document lock prevents a late worker
@@ -168,9 +185,7 @@ class Jobs:
         retry_after: float = 0,
         scanned_page_count: int | None = None,
     ) -> None:
-        async with await psycopg.AsyncConnection.connect(
-            self.database_url, connect_timeout=5
-        ) as db:
+        async with self._transaction() as db:
             if not await lock_attempt(db, job):
                 return
             if not retryable or job.tries >= MAX_ATTEMPTS:
