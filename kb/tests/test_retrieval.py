@@ -16,6 +16,7 @@ from test_ingest import DONE, FAILED, terminal, upload
 
 from kb_service import retrieval
 from kb_service.auth import DELEGATION_METADATA_KEY
+from kb_service.config import DEFAULT_SEARCH_MAX_CHARS
 from kb_service.embeddings import Embeddings
 from kb_service.rerank import Rerank, RerankError, decode_ranking
 from kb_service.server import create_server
@@ -510,14 +511,18 @@ async def test_failed_upload_keeps_search_and_grep_on_previous_version(
 async def test_load_prefers_hit_then_merges_neighbors_and_truncated_hit_can_be_read(
     client, settings
 ):
-    code = "```text\nredis recovery\n" + "命" * 7300 + "\n```\n"
+    code = (
+        "```text\nredis recovery\n"
+        + "命" * (DEFAULT_SEARCH_MAX_CHARS + 1300)
+        + "\n```\n"
+    )
     async with await psycopg.AsyncConnection.connect(settings.database_url) as db:
         document = await seed_document(db, "near/guide.md")
         await seed_version(
             db,
             document,
             [
-                block("前" * 5990, DISTANT_VECTOR, page=1),
+                block("前" * (DEFAULT_SEARCH_MAX_CHARS - 10), DISTANT_VECTOR, page=1),
                 block("redis recovery\nshared\n", page=2),
                 block("shared\nafter\n", DISTANT_VECTOR, overlap=7, page=3),
                 block("different heading", DISTANT_VECTOR, heading="Other", page=4),
@@ -534,7 +539,7 @@ async def test_load_prefers_hit_then_merges_neighbors_and_truncated_hit_can_be_r
 
     (hit,) = (await client("Search", search_request(scope="far/"))).results
     assert hit.truncated
-    assert len(hit.chunk.text) == 6000
+    assert len(hit.chunk.text) == DEFAULT_SEARCH_MAX_CHARS
     assert code.startswith(hit.chunk.text)
     read = await client(
         "Read",
@@ -679,6 +684,40 @@ def test_bm25_consensus_weight_and_fuse_behaviors():
     assert list(tie_fused) == [100, 200]
     assert all(isinstance(score, Fraction) for score in tie_fused.values())
     assert tie_fused[100] == tie_fused[200] == Fraction(1, retrieval.RRF_K + 1)
+
+
+def test_load_passages_default_budget_admits_four_english_chunks():
+    assert DEFAULT_SEARCH_MAX_CHARS == 12000
+    hits = [
+        _make_chunk(
+            idx + 1,
+            version_id=f"v{idx + 1}",
+            path=f"rfc/doc-{idx + 1}.md",
+            ord_=0,
+            heading_path=f"Section {idx + 1}",
+            text=f"passage-{idx + 1} " + ("a" * 2390),
+        )
+        for idx in range(4)
+    ]
+    assert all(len(c.text) == 2400 for c in hits)
+    chunks = {c.key: c for c in hits}
+    scores = {c.id: 1.0 - 0.1 * i for i, c in enumerate(hits)}
+
+    # Under the former 6000-char budget, the 3rd chunk breaks admission (only 2 kept).
+    legacy = retrieval.load_passages(chunks, hits, scores, budget=6000)
+    assert len(legacy) == 2
+
+    # Under the new 12000-char default budget, all 4 English chunks are admitted.
+    admitted = retrieval.load_passages(
+        chunks, hits, scores, budget=DEFAULT_SEARCH_MAX_CHARS
+    )
+    assert [r.chunk.uri for r in admitted] == [
+        "kb://rfc/doc-1.md",
+        "kb://rfc/doc-2.md",
+        "kb://rfc/doc-3.md",
+        "kb://rfc/doc-4.md",
+    ]
+    assert all(not r.truncated for r in admitted)
 
 
 async def wait_for_request(gateway, parent):
