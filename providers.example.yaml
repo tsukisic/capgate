@@ -5,15 +5,15 @@
 # 与底层具体厂商解耦，避免在客户端或套餐中硬编码上游模型 ID；同时保留下方默认能力名以兼容示例迁移与测试。
 
 upstreams:
-  - id: commandcode
-    base_url: https://api.commandcode.ai/provider/v1
+  - id: openai-chat
+    base_url: https://api.openai.com/v1
     protocol: chat
-    api_key_env: COMMANDCODE_API_KEY
+    api_key_env: OPENAI_API_KEY
     max_concurrency: 10
-  - id: commandcode-responses
-    base_url: https://api.commandcode.ai/provider/v1
+  - id: openai-responses
+    base_url: https://api.openai.com/v1
     protocol: responses
-    api_key_env: COMMANDCODE_API_KEY
+    api_key_env: OPENAI_API_KEY
     max_concurrency: 10
   - id: bge
     # Compose 中网关容器经 host.docker.internal 访问宿主机上的服务；直接在宿主机运行时改为 127.0.0.1。
@@ -87,11 +87,11 @@ capabilities:
     #   cached_input_per_mtok: 500000
     #   output_per_mtok: 8000000
     candidates:
-      - upstream: commandcode
-        model: deepseek/deepseek-v4-flash
+      - upstream: openai-chat
+        model: gpt-4.1-mini
         weight: 3
-      - upstream: commandcode-responses
-        model: deepseek/deepseek-v4-flash
+      - upstream: openai-responses
+        model: gpt-4.1-mini
         weight: 1
 
   - name: responses-default
@@ -102,8 +102,8 @@ capabilities:
       max_output_tokens: 16384
       reasoning_levels: ["low", "medium", "high"]
     candidates:
-      - upstream: commandcode-responses
-        model: deepseek/deepseek-v4-flash
+      - upstream: openai-responses
+        model: gpt-4.1-mini
 
   - name: embed-default
     kind: embedding
