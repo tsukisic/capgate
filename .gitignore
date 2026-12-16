@@ -1,6 +1,6 @@
-# 本地计划、施工笔记与参考项目源码
+# 本地计划、临时文档与参考目录
 .planning/
-docs/BUILD_GUIDE.md
+docs/
 reference/
 
 # 凭证与本地配置

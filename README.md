@@ -191,13 +191,7 @@ PYTHONPATH=kb:kb/generated mise exec -- uv run --project kb --locked python -m k
 
 ---
 
-## 文档与仓库索引
-
-- **设计文档**：
-  - [目标设计（docs/DESIGN.md）](docs/DESIGN.md)：核心抽象、协议 IR 映射（[§4.2](docs/DESIGN.md#42-两种协议的映射要点)）、权益水位与委托、MCP 聚合与懒加载（[§6.2](docs/DESIGN.md#62-mcp-v10按套餐过滤-v11诊断与任务查询-v13远程聚合与按需懒加载-v14)）、KB 工具契约（[§6.4](docs/DESIGN.md#64-工具设计-v10任务查询与结构化诊断-v13)）与 Redis / Outbox / Kafka 结算架构。
-  - [演进路线（docs/MVP.md）](docs/MVP.md)：版本边界与里程碑演进记录。
-  - [协作约定（AGENTS.md）](AGENTS.md)：仓库规范与提交约定。
-- **核心包结构**：
+## 仓库结构
 
 | 路径 | 职责 |
 | --- | --- |
