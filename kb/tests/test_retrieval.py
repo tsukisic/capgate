@@ -3,6 +3,7 @@ import json
 import time
 from contextlib import closing
 from dataclasses import replace
+from fractions import Fraction
 from threading import Event
 
 import grpc
@@ -637,6 +638,47 @@ def test_load_passages_keeps_different_versions_and_headingless_boundary_separat
         ("", 0, 0, 0, "L" * 120),
         ("Short", 1, 1, 1, "heading section"),
     ]
+
+
+def test_bm25_consensus_weight_and_fuse_behaviors():
+    # 1. High consensus (overlap >= 0.40) drives weight close to 1.0.
+    high_kw = list(range(1, 51))
+    high_vec = list(range(1, 21)) + list(range(101, 131))  # overlap_ratio = 0.40
+    high_w = retrieval.bm25_consensus_weight(high_kw, high_vec)
+    assert isinstance(high_w, Fraction)
+    assert float(high_w) >= 0.98
+
+    # 2. Zero consensus large sets (e.g. zh->en cross-lingual 50 vs 50 disjoint)
+    # suppress BM25 weight (< 0.05) so Dense top-10 (in fact top-30) stay clean.
+    disjoint_kw = list(range(1001, 1051))
+    disjoint_vec = list(range(1, 51))
+    low_w = retrieval.bm25_consensus_weight(disjoint_kw, disjoint_vec)
+    assert isinstance(low_w, Fraction)
+    assert float(low_w) < 0.05
+    fused_disjoint = retrieval.fuse(disjoint_kw, disjoint_vec)
+    assert list(fused_disjoint)[:10] == disjoint_vec[:10]
+    assert len(fused_disjoint) == retrieval.FUSION_LIMIT
+    assert all(chunk_id in disjoint_vec for chunk_id in fused_disjoint)
+
+    # 3. Sparse exact match (len(keywords) <= 5, disjoint from dense) keeps full weight.
+    sparse_kw = [9001, 9002, 9003, 9004, 9005]
+    assert retrieval.bm25_consensus_weight(sparse_kw, disjoint_vec) == Fraction(1)
+    fused_sparse = retrieval.fuse(sparse_kw, disjoint_vec)
+    assert 9001 in list(fused_sparse)[:2]
+
+    # 4. Vector-degraded single-route recall (vectors=[]) keeps full weight;
+    # empty keywords yields Fraction(0).
+    assert retrieval.bm25_consensus_weight(disjoint_kw, []) == Fraction(1)
+    assert retrieval.bm25_consensus_weight([], disjoint_vec) == Fraction(0)
+    fused_bm25_only = retrieval.fuse(disjoint_kw, [])
+    assert list(fused_bm25_only) == disjoint_kw[: retrieval.FUSION_LIMIT]
+    assert fused_bm25_only[1001] == Fraction(1, retrieval.RRF_K + 1)
+
+    # 5. Exact deterministic Fraction scores and tie-breaking by ascending chunk_id.
+    tie_fused = retrieval.fuse([200], [100])
+    assert list(tie_fused) == [100, 200]
+    assert all(isinstance(score, Fraction) for score in tie_fused.values())
+    assert tie_fused[100] == tie_fused[200] == Fraction(1, retrieval.RRF_K + 1)
 
 
 async def wait_for_request(gateway, parent):

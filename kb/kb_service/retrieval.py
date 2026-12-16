@@ -1,4 +1,5 @@
 import asyncio
+import math
 from bisect import bisect_left
 from dataclasses import dataclass
 from fractions import Fraction
@@ -14,6 +15,9 @@ from .chunks import format_chunk_text
 RECALL_LIMIT = 50
 FUSION_LIMIT = 30
 RRF_K = 60
+BM25_SPARSE_EXACT_LIMIT = 5
+RRF_CONSENSUS_MIDPOINT = 0.20
+RRF_CONSENSUS_STEEPNESS = 20.0
 GREP_LIMIT = 50
 GREP_LINE_CHARS = 1000
 
@@ -294,11 +298,39 @@ async def load(db, scope, read_acl, recall, order, scores, top_k, budget, deadli
     )
 
 
-def fuse(*routes: list[int]) -> dict[int, Fraction]:
+def bm25_consensus_weight(keywords: list[int], vectors: list[int]) -> Fraction:
+    """Scale BM25's RRF weight by dimensionless overlap with dense recall.
+
+    Sparse exact-match hits (e.g. error codes) and vector-degraded queries keep
+    full weight, while large non-overlapping keyword sets (such as cross-lingual
+    noise) are smoothly attenuated so they do not crowd out dense candidates.
+    """
+    if not keywords:
+        return Fraction(0)
+    if not vectors or len(keywords) <= BM25_SPARSE_EXACT_LIMIT:
+        return Fraction(1)
+    overlap_ratio = len(set(keywords) & set(vectors)) / min(
+        len(keywords), len(vectors)
+    )
+    weight = 1.0 / (
+        1.0
+        + math.exp(
+            -RRF_CONSENSUS_STEEPNESS * (overlap_ratio - RRF_CONSENSUS_MIDPOINT)
+        )
+    )
+    return Fraction(round(weight * 1000), 1000)
+
+
+def fuse(keywords: list[int], vectors: list[int]) -> dict[int, Fraction]:
     scores: dict[int, Fraction] = {}
-    for route in routes:
-        for rank, chunk_id in enumerate(route, start=1):
-            scores[chunk_id] = scores.get(chunk_id, 0) + Fraction(1, RRF_K + rank)
+    bm25_weight = bm25_consensus_weight(keywords, vectors)
+    if bm25_weight > 0:
+        for rank, chunk_id in enumerate(keywords, start=1):
+            scores[chunk_id] = scores.get(chunk_id, Fraction(0)) + bm25_weight * Fraction(
+                1, RRF_K + rank
+            )
+    for rank, chunk_id in enumerate(vectors, start=1):
+        scores[chunk_id] = scores.get(chunk_id, Fraction(0)) + Fraction(1, RRF_K + rank)
     ordered = sorted(scores, key=lambda chunk_id: (-scores[chunk_id], chunk_id))
     return {chunk_id: scores[chunk_id] for chunk_id in ordered[:FUSION_LIMIT]}
 
