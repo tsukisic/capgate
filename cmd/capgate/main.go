@@ -30,6 +30,39 @@ import (
 	"github.com/tsukisic/capgate/internal/tools/kb"
 )
 
+const entitlementReadyWait = 3 * time.Second
+
+// waitEntitlementReady bounds startup wait for initial Kafka partition assignment.
+// On timeout or cancellation it logs entitlement_degraded=true and lets HTTP start
+// under the L1/L2 remaining-TTL fallback contract (DESIGN.md §5.2).
+func waitEntitlementReady(ctx context.Context, ready <-chan struct{}, timeout time.Duration, log *slog.Logger, group string) bool {
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
+	}
+	if ready == nil {
+		return true
+	}
+	select {
+	case <-ready:
+		return true
+	default:
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-ready:
+		return true
+	case <-timer.C:
+		log.Warn("entitlement subscriber ready wait timed out; starting degraded",
+			"group", group, "timeout", timeout, "reason", "timeout", "entitlement_degraded", true)
+		return false
+	case <-ctx.Done():
+		log.Warn("entitlement subscriber ready wait canceled; starting degraded",
+			"group", group, "reason", "context_canceled", "error", ctx.Err(), "entitlement_degraded", true)
+		return false
+	}
+}
+
 func validateRuntimeDeps(cfg config.Config) error {
 	if strings.TrimSpace(cfg.Redis.URL) == "" {
 		return errors.New("redis.url: required for capgate")
@@ -172,6 +205,7 @@ func run(configPath string, log *slog.Logger) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
+	waitEntitlementReady(ctx, sub.Ready(), entitlementReadyWait, log, sub.Group())
 	done := make(chan error, 1)
 	go func() { done <- srv.ListenAndServe() }()
 	select {
