@@ -313,6 +313,8 @@ func (l *Ledger) finish(c call.Call, out call.Outcome, status call.RequestStatus
 	}
 	firstOutputMs := milliseconds(c.StartedAt, out.FirstOutputAt)
 	durationMs := out.EndedAt.Sub(c.StartedAt).Milliseconds()
+	// The configured settlement hook writes usage or release events to the outbox in this transaction.
+	// A competing finisher that loses the transition returns silently without invoking it.
 	hook, _ := l.settlementHooks()
 
 	var result FinishResult

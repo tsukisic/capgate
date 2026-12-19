@@ -182,185 +182,19 @@ type keyLookupResult struct {
 func (c *APIKeyCache) ResolveKey(ctx context.Context, rawKey string) (Principal, bool) {
 	digest := sha256.Sum256([]byte(rawKey))
 	hexHash := hex.EncodeToString(digest[:])
-	now := c.now()
-
-	if entry, _, ok := c.l1.Get(hexHash, now); ok {
-		if entry.negative {
-			c.metrics.IncAPIKeyCache("hit_negative")
-			return Principal{}, false
-		}
-		c.metrics.IncAPIKeyCache("hit_positive")
-		return entry.principal, true
+	if result, hit := c.lookupL1(hexHash); hit {
+		return result.principal, result.found
 	}
 
 	ch := c.sf.DoChan(hexHash, func() (any, error) {
-		now := c.now()
-		if entry, _, ok := c.l1.Get(hexHash, now); ok {
-			if entry.negative {
-				c.metrics.IncAPIKeyCache("hit_negative")
-				return keyLookupResult{found: false}, nil
-			}
-			c.metrics.IncAPIKeyCache("hit_positive")
-			return keyLookupResult{principal: entry.principal, found: true}, nil
+		if result, hit := c.lookupL1(hexHash); hit {
+			return result, nil
 		}
-
-		// L2 Redis check: pipeline GET + PTTL + key watermark so L1 inherits L2 remaining TTL
-		// and stale entries are never promoted to L1.
-		if c.redis != nil {
-			l2Ctx, l2Cancel := context.WithTimeout(context.Background(), c.pgFallbackTimeout)
-			pipe := c.redis.Pipeline()
-			redisKey := KeyCacheKey(hexHash)
-			getCmd := pipe.Get(l2Ctx, redisKey)
-			ttlCmd := pipe.PTTL(l2Ctx, redisKey)
-			wmKeyCmd := pipe.Get(l2Ctx, KeyWatermarkKey(hexHash))
-			_, _ = pipe.Exec(l2Ctx)
-			l2Cancel()
-
-			getErr := getCmd.Err()
-			wmKey, wmKeyErr := ParseOptionalWatermark(wmKeyCmd)
-			if getErr == nil && ttlCmd.Err() == nil && wmKeyErr == nil {
-				val := getCmd.Val()
-				remTTL := ttlCmd.Val()
-				if remTTL > 0 {
-					if val == "none" {
-						ttl := min(remTTL, c.negTTL)
-						nowWrite := c.now()
-						c.l1.SetIfFresh(hexHash, cachedKeyEntry{negative: true}, nowWrite.Add(ttl), nowWrite)
-						c.metrics.IncAPIKeyCache("hit_negative")
-						return keyLookupResult{found: false}, nil
-					}
-					var payload redisKeyPayload
-					if json.Unmarshal([]byte(val), &payload) == nil && payload.ConsumerID != "" {
-						stale := wmKey > payload.EntitlementEpoch ||
-							c.l1.IsStale(payload.EntitlementEpoch, c.now(),
-								[2]string{WatermarkScopeKey, hexHash},
-								[2]string{WatermarkScopeConsumer, payload.ConsumerID},
-								[2]string{WatermarkScopePlan, payload.PlanID},
-							)
-						if !stale {
-							wmCtx, wmCancel := context.WithTimeout(context.Background(), c.pgFallbackTimeout)
-							wmPipe := c.redis.Pipeline()
-							wmConsCmd := wmPipe.Get(wmCtx, ConsumerWatermarkKey(payload.ConsumerID))
-							wmPlanCmd := wmPipe.Get(wmCtx, PlanWatermarkKey(payload.PlanID))
-							_, _ = wmPipe.Exec(wmCtx)
-							wmCancel()
-
-							wmCons, wmConsErr := ParseOptionalWatermark(wmConsCmd)
-							wmPlan, wmPlanErr := ParseOptionalWatermark(wmPlanCmd)
-							if wmConsErr != nil || wmPlanErr != nil {
-								c.metrics.IncAPIKeyCache("error")
-								stale = true
-							} else if wmCons > payload.EntitlementEpoch || wmPlan > payload.EntitlementEpoch {
-								stale = true
-							}
-						}
-						if !stale {
-							p := Principal{
-								ProjectID:        payload.ProjectID,
-								ConsumerID:       payload.ConsumerID,
-								CallerID:         payload.CallerID,
-								Kind:             payload.Kind,
-								PlanID:           payload.PlanID,
-								ConsumerVersion:  payload.ConsumerVersion,
-								PlanVersion:      payload.PlanVersion,
-								EntitlementEpoch: payload.EntitlementEpoch,
-							}
-							ttl := min(remTTL, JitterDuration(c.l1TTL))
-							nowWrite := c.now()
-							if c.l1.SetIfFresh(hexHash, cachedKeyEntry{principal: p}, nowWrite.Add(ttl), nowWrite) {
-								c.metrics.IncAPIKeyCache("hit_positive")
-								return keyLookupResult{principal: p, found: true}, nil
-							}
-						}
-					}
-				}
-			} else if !errors.Is(getErr, redis.Nil) {
-				c.metrics.IncAPIKeyCache("error")
-			}
+		if result, hit := c.lookupL2(hexHash); hit {
+			return result, nil
 		}
-
 		c.metrics.IncAPIKeyCache("miss")
-
-		// Fallback to PostgreSQL with explicit timeout.
-		pgCtx, pgCancel := context.WithTimeout(context.Background(), c.pgFallbackTimeout)
-		defer pgCancel()
-
-		var principal Principal
-		res := c.db.WithContext(pgCtx).Raw(`
-			SELECT c.project_id, c.id AS consumer_id, c.id AS caller_id, c.kind,
-			       p.id AS plan_id, c.version AS consumer_version, p.version AS plan_version,
-			       GREATEST(c.entitlement_epoch, p.entitlement_epoch) AS entitlement_epoch
-			FROM capgate.api_keys k
-			JOIN capgate.consumers c ON c.id = k.consumer_id
-			JOIN capgate.plans p ON p.id = c.plan_id AND p.project_id = c.project_id
-			WHERE k.key_hash = ? AND k.revoked_at IS NULL AND c.disabled_at IS NULL
-			  AND c.kind IN ('client', 'end_user')`, digest[:]).Scan(&principal)
-		if res.Error != nil {
-			return keyLookupResult{found: false}, res.Error
-		}
-		if res.RowsAffected == 1 {
-			if c.beforeWriteBack != nil {
-				c.beforeWriteBack(ctx, principal.EntitlementEpoch)
-			}
-			posTTL := JitterDuration(c.negTTL)
-			allowL1 := true
-			if c.redis != nil {
-				if data, err := json.Marshal(redisKeyPayload{
-					ProjectID:        principal.ProjectID,
-					ConsumerID:       principal.ConsumerID,
-					CallerID:         principal.CallerID,
-					Kind:             principal.Kind,
-					PlanID:           principal.PlanID,
-					ConsumerVersion:  principal.ConsumerVersion,
-					PlanVersion:      principal.PlanVersion,
-					EntitlementEpoch: principal.EntitlementEpoch,
-				}); err == nil {
-					wCtx, wCancel := context.WithTimeout(context.Background(), c.pgFallbackTimeout)
-					written, wmErr := CacheSetIfFresh(
-						wCtx, c.redis,
-						KeyCacheKey(hexHash), data, posTTL, principal.EntitlementEpoch,
-						KeyWatermarkKey(hexHash),
-						ConsumerWatermarkKey(principal.ConsumerID),
-						PlanWatermarkKey(principal.PlanID),
-					)
-					if wmErr != nil {
-						c.metrics.IncEntitlementWatermark("error")
-					} else if !written {
-						allowL1 = false
-						c.staleWriteRejections.Add(1)
-						c.metrics.IncEntitlementWatermark("rejected_stale")
-					} else {
-						_ = c.redis.ZRem(wCtx, negKeyLRUKey, hexHash).Err()
-					}
-					wCancel()
-				}
-			}
-			if allowL1 {
-				l1TTL := min(posTTL, JitterDuration(c.l1TTL))
-				nowWrite := c.now()
-				if !c.l1.SetIfFresh(hexHash, cachedKeyEntry{principal: principal}, nowWrite.Add(l1TTL), nowWrite) {
-					c.staleWriteRejections.Add(1)
-					c.metrics.IncEntitlementWatermark("rejected_stale")
-				}
-			}
-			return keyLookupResult{principal: principal, found: true}, nil
-		}
-
-		// Invalid or revoked key: store bounded negative cache entry in Redis and L1.
-		negTTL := c.negTTL
-		if c.redis != nil {
-			wCtx, wCancel := context.WithTimeout(context.Background(), c.pgFallbackTimeout)
-			if err := scriptNegKeySet.Run(wCtx, c.redis,
-				[]string{negKeyLRUKey, KeyCacheKey(hexHash)},
-				hexHash, negTTL.Milliseconds(), c.negMaxEntries,
-			).Err(); err != nil {
-				c.metrics.IncAPIKeyCache("error")
-			}
-			wCancel()
-		}
-		nowWrite := c.now()
-		c.l1.SetIfFresh(hexHash, cachedKeyEntry{negative: true}, nowWrite.Add(negTTL), nowWrite)
-		return keyLookupResult{found: false}, nil
+		return c.loadFromPG(ctx, hexHash, digest)
 	})
 
 	select {
@@ -373,4 +207,191 @@ func (c *APIKeyCache) ResolveKey(ctx context.Context, rawKey string) (Principal,
 	case <-ctx.Done():
 		return Principal{}, false
 	}
+}
+
+// A hit with found=false is a cached rejection and must not fall through to PG.
+func (c *APIKeyCache) lookupL1(hexHash string) (keyLookupResult, bool) {
+	entry, _, ok := c.l1.Get(hexHash, c.now())
+	if !ok {
+		return keyLookupResult{}, false
+	}
+	if entry.negative {
+		c.metrics.IncAPIKeyCache("hit_negative")
+		return keyLookupResult{}, true
+	}
+	c.metrics.IncAPIKeyCache("hit_positive")
+	return keyLookupResult{principal: entry.principal, found: true}, true
+}
+
+func (c *APIKeyCache) lookupL2(hexHash string) (keyLookupResult, bool) {
+	if c.redis == nil {
+		return keyLookupResult{}, false
+	}
+	// L2 Redis check: pipeline GET + PTTL + key watermark so L1 inherits L2 remaining TTL
+	// and stale entries are never promoted to L1.
+	l2Ctx, l2Cancel := context.WithTimeout(context.Background(), c.pgFallbackTimeout)
+	pipe := c.redis.Pipeline()
+	redisKey := KeyCacheKey(hexHash)
+	getCmd := pipe.Get(l2Ctx, redisKey)
+	ttlCmd := pipe.PTTL(l2Ctx, redisKey)
+	wmKeyCmd := pipe.Get(l2Ctx, KeyWatermarkKey(hexHash))
+	_, _ = pipe.Exec(l2Ctx)
+	l2Cancel()
+
+	getErr := getCmd.Err()
+	wmKey, wmKeyErr := ParseOptionalWatermark(wmKeyCmd)
+	if getErr != nil || ttlCmd.Err() != nil || wmKeyErr != nil {
+		if !errors.Is(getErr, redis.Nil) {
+			c.metrics.IncAPIKeyCache("error")
+		}
+		return keyLookupResult{}, false
+	}
+	val := getCmd.Val()
+	remTTL := ttlCmd.Val()
+	if remTTL <= 0 {
+		return keyLookupResult{}, false
+	}
+	if val == "none" {
+		ttl := min(remTTL, c.negTTL)
+		nowWrite := c.now()
+		c.l1.SetIfFresh(hexHash, cachedKeyEntry{negative: true}, nowWrite.Add(ttl), nowWrite)
+		c.metrics.IncAPIKeyCache("hit_negative")
+		return keyLookupResult{}, true
+	}
+	var payload redisKeyPayload
+	if json.Unmarshal([]byte(val), &payload) != nil || payload.ConsumerID == "" {
+		return keyLookupResult{}, false
+	}
+	stale := wmKey > payload.EntitlementEpoch ||
+		c.l1.IsStale(payload.EntitlementEpoch, c.now(),
+			[2]string{WatermarkScopeKey, hexHash},
+			[2]string{WatermarkScopeConsumer, payload.ConsumerID},
+			[2]string{WatermarkScopePlan, payload.PlanID},
+		)
+	if stale || !c.remoteWatermarksAllow(payload) {
+		return keyLookupResult{}, false
+	}
+	p := Principal{
+		ProjectID:        payload.ProjectID,
+		ConsumerID:       payload.ConsumerID,
+		CallerID:         payload.CallerID,
+		Kind:             payload.Kind,
+		PlanID:           payload.PlanID,
+		ConsumerVersion:  payload.ConsumerVersion,
+		PlanVersion:      payload.PlanVersion,
+		EntitlementEpoch: payload.EntitlementEpoch,
+	}
+	ttl := min(remTTL, JitterDuration(c.l1TTL))
+	nowWrite := c.now()
+	if !c.l1.SetIfFresh(hexHash, cachedKeyEntry{principal: p}, nowWrite.Add(ttl), nowWrite) {
+		return keyLookupResult{}, false
+	}
+	c.metrics.IncAPIKeyCache("hit_positive")
+	return keyLookupResult{principal: p, found: true}, true
+}
+
+func (c *APIKeyCache) remoteWatermarksAllow(payload redisKeyPayload) bool {
+	wmCtx, wmCancel := context.WithTimeout(context.Background(), c.pgFallbackTimeout)
+	wmPipe := c.redis.Pipeline()
+	wmConsCmd := wmPipe.Get(wmCtx, ConsumerWatermarkKey(payload.ConsumerID))
+	wmPlanCmd := wmPipe.Get(wmCtx, PlanWatermarkKey(payload.PlanID))
+	_, _ = wmPipe.Exec(wmCtx)
+	wmCancel()
+
+	wmCons, wmConsErr := ParseOptionalWatermark(wmConsCmd)
+	wmPlan, wmPlanErr := ParseOptionalWatermark(wmPlanCmd)
+	if wmConsErr != nil || wmPlanErr != nil {
+		c.metrics.IncAPIKeyCache("error")
+		return false
+	}
+	return wmCons <= payload.EntitlementEpoch && wmPlan <= payload.EntitlementEpoch
+}
+
+func (c *APIKeyCache) loadFromPG(ctx context.Context, hexHash string, digest [sha256.Size]byte) (keyLookupResult, error) {
+	pgCtx, pgCancel := context.WithTimeout(context.Background(), c.pgFallbackTimeout)
+	defer pgCancel()
+
+	var principal Principal
+	res := c.db.WithContext(pgCtx).Raw(`
+			SELECT c.project_id, c.id AS consumer_id, c.id AS caller_id, c.kind,
+			       p.id AS plan_id, c.version AS consumer_version, p.version AS plan_version,
+			       GREATEST(c.entitlement_epoch, p.entitlement_epoch) AS entitlement_epoch
+			FROM capgate.api_keys k
+			JOIN capgate.consumers c ON c.id = k.consumer_id
+			JOIN capgate.plans p ON p.id = c.plan_id AND p.project_id = c.project_id
+			WHERE k.key_hash = ? AND k.revoked_at IS NULL AND c.disabled_at IS NULL
+			  AND c.kind IN ('client', 'end_user')`, digest[:]).Scan(&principal)
+	if res.Error != nil {
+		return keyLookupResult{found: false}, res.Error
+	}
+	if res.RowsAffected != 1 {
+		c.writeBackNegative(hexHash)
+		return keyLookupResult{}, nil
+	}
+	c.writeBackPositive(ctx, hexHash, principal)
+	return keyLookupResult{principal: principal, found: true}, nil
+}
+
+func (c *APIKeyCache) writeBackPositive(ctx context.Context, hexHash string, principal Principal) {
+	if c.beforeWriteBack != nil {
+		c.beforeWriteBack(ctx, principal.EntitlementEpoch)
+	}
+	posTTL := JitterDuration(c.negTTL)
+	allowL1 := true
+	if c.redis != nil {
+		if data, err := json.Marshal(redisKeyPayload{
+			ProjectID:        principal.ProjectID,
+			ConsumerID:       principal.ConsumerID,
+			CallerID:         principal.CallerID,
+			Kind:             principal.Kind,
+			PlanID:           principal.PlanID,
+			ConsumerVersion:  principal.ConsumerVersion,
+			PlanVersion:      principal.PlanVersion,
+			EntitlementEpoch: principal.EntitlementEpoch,
+		}); err == nil {
+			wCtx, wCancel := context.WithTimeout(context.Background(), c.pgFallbackTimeout)
+			written, wmErr := CacheSetIfFresh(
+				wCtx, c.redis,
+				KeyCacheKey(hexHash), data, posTTL, principal.EntitlementEpoch,
+				KeyWatermarkKey(hexHash),
+				ConsumerWatermarkKey(principal.ConsumerID),
+				PlanWatermarkKey(principal.PlanID),
+			)
+			if wmErr != nil {
+				c.metrics.IncEntitlementWatermark("error")
+			} else if !written {
+				allowL1 = false
+				c.staleWriteRejections.Add(1)
+				c.metrics.IncEntitlementWatermark("rejected_stale")
+			} else {
+				_ = c.redis.ZRem(wCtx, negKeyLRUKey, hexHash).Err()
+			}
+			wCancel()
+		}
+	}
+	if allowL1 {
+		l1TTL := min(posTTL, JitterDuration(c.l1TTL))
+		nowWrite := c.now()
+		if !c.l1.SetIfFresh(hexHash, cachedKeyEntry{principal: principal}, nowWrite.Add(l1TTL), nowWrite) {
+			c.staleWriteRejections.Add(1)
+			c.metrics.IncEntitlementWatermark("rejected_stale")
+		}
+	}
+}
+
+func (c *APIKeyCache) writeBackNegative(hexHash string) {
+	// Invalid or revoked key: store bounded negative cache entry in Redis and L1.
+	negTTL := c.negTTL
+	if c.redis != nil {
+		wCtx, wCancel := context.WithTimeout(context.Background(), c.pgFallbackTimeout)
+		if err := scriptNegKeySet.Run(wCtx, c.redis,
+			[]string{negKeyLRUKey, KeyCacheKey(hexHash)},
+			hexHash, negTTL.Milliseconds(), c.negMaxEntries,
+		).Err(); err != nil {
+			c.metrics.IncAPIKeyCache("error")
+		}
+		wCancel()
+	}
+	nowWrite := c.now()
+	c.l1.SetIfFresh(hexHash, cachedKeyEntry{negative: true}, nowWrite.Add(negTTL), nowWrite)
 }
