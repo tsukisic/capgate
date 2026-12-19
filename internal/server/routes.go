@@ -107,6 +107,7 @@ func RegisterRoutesWithOptions(router *gin.Engine, cfg config.Config, db *gorm.D
 	mcpRoutes := router.Group("/mcp", Authenticate(client))
 	v1Routes := router.Group("/v1", Authenticate(modelCaller))
 
+	// Install the settlement hook so the winning terminal transition and its outbox event commit together.
 	settlement.ConfigureLedger(accounting, admitter, cfg, log)
 	accessHandler := admin.NewAccess(db, log).
 		WithEntitlementTopic(cfg.Kafka.WithDefaults().EntitlementTopic).

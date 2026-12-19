@@ -104,7 +104,7 @@ func registerMCPWithOptions(r *gin.RouterGroup, client *kb.Client, accounting *l
 		}
 		server := mcp.NewServer(&mcp.Implementation{Name: "capgate"}, baseOptions)
 		tools.register(server)
-		server.AddReceivingMiddleware(tools.record(r))
+		server.AddReceivingMiddleware(tools.dispatchMiddleware(r))
 		return server
 	}, &mcp.StreamableHTTPOptions{
 		Stateless: true, JSONResponse: true, PropagateRequestCancellation: true, Logger: log,
@@ -159,174 +159,193 @@ func observeToolCall(ctx context.Context, kind string, payload observe.ToolCallI
 	pending.payload = payload
 }
 
-func (tools knowledgeTools) record(r *http.Request) mcp.Middleware {
+func (tools knowledgeTools) dispatchMiddleware(r *http.Request) mcp.Middleware {
 	return func(next mcp.MethodHandler) mcp.MethodHandler {
 		var firstCall atomic.Bool
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-			if method == "prompts/get" {
-				getReq, ok := req.(*mcp.GetPromptRequest)
-				if !ok || getReq.Params == nil {
-					return nil, &jsonrpc.Error{
-						Code:    jsonrpc.CodeInvalidParams,
-						Message: "invalid prompt request",
-					}
-				}
-				if !tools.allowsPrompt(getReq.Params.Name) {
-					if getReq.Params.Name == kbUsageGuidePrompt {
-						return nil, &jsonrpc.Error{
-							Code:    jsonrpc.CodeInvalidParams,
-							Message: "knowledge prompt is not allowed by the consumer plan and grants",
-						}
-					}
-					return nil, &jsonrpc.Error{
-						Code:    jsonrpc.CodeInvalidParams,
-						Message: fmt.Sprintf("unknown prompt %q", getReq.Params.Name),
-					}
-				}
+			switch method {
+			case "prompts/get":
+				return tools.handlePromptsGet(ctx, method, req, next)
+			case "initialize", "server/discover":
+				return tools.handleInitializeOrDiscover(ctx, method, req, next, r)
+			case "tools/list":
+				return tools.handleToolsList(ctx, method, req, next, r)
+			case "tools/call":
+				return tools.handleToolsCall(ctx, method, req, next, r, &firstCall)
+			default:
 				return next(ctx, method, req)
 			}
-			if method == "initialize" || method == "server/discover" {
-				res, err := next(ctx, method, req)
-				if err != nil {
-					return res, err
-				}
-				reqCtx, cancelReq := mergeRequestContext(ctx, r.Context())
-				authorized := tools.authorizedRemoteTools(reqCtx)
-				cancelReq()
-				if len(authorized) > 0 {
-					deferred := useDeferredExposure(tools.exposureMode, tools.onDemandThreshold, len(authorized))
-					instructions := buildMCPInstructions(len(authorized), deferred)
-					switch typed := res.(type) {
-					case *mcp.InitializeResult:
-						typed.Instructions = instructions
-						if typed.Capabilities == nil {
-							typed.Capabilities = &mcp.ServerCapabilities{}
-						}
-						if typed.Capabilities.Tools == nil {
-							typed.Capabilities.Tools = &mcp.ToolCapabilities{}
-						}
-					case *mcp.DiscoverResult:
-						typed.Instructions = instructions
-						if typed.Capabilities == nil {
-							typed.Capabilities = &mcp.ServerCapabilities{}
-						}
-						if typed.Capabilities.Tools == nil {
-							typed.Capabilities.Tools = &mcp.ToolCapabilities{}
-						}
-					}
-				}
-				return res, nil
-			}
-			if method == "tools/list" {
-				res, err := next(ctx, method, req)
-				if err != nil {
-					return res, err
-				}
-				listRes, ok := res.(*mcp.ListToolsResult)
-				if !ok || listRes == nil {
-					return res, nil
-				}
-				reqCtx, cancelReq := mergeRequestContext(ctx, r.Context())
-				authorized := tools.authorizedRemoteTools(reqCtx)
-				cancelReq()
-				if len(authorized) == 0 {
-					return listRes, nil
-				}
-				if useDeferredExposure(tools.exposureMode, tools.onDemandThreshold, len(authorized)) {
-					listRes.Tools = append(listRes.Tools, findToolsSpec(authorized), callToolSpec())
-				} else {
-					for _, spec := range authorized {
-						listRes.Tools = append(listRes.Tools, spec.Tool)
-					}
-				}
-				return listRes, nil
-			}
-			if method != "tools/call" {
-				return next(ctx, method, req)
-			}
-			callReq := req.(*mcp.CallToolRequest)
-			name := callReq.Params.Name
-			if name == findToolsName {
-				if !tools.consumerMayUseRemoteTools() {
-					return toolRejection("remote tool discovery is not allowed by the consumer plan"), nil
-				}
-				reqCtx, cancelReq := mergeRequestContext(ctx, r.Context())
-				authorized := tools.authorizedRemoteTools(reqCtx)
-				cancelReq()
-				return handleFindTools(authorized, callReq.Params.Arguments), nil
-			}
-			if name == callToolName {
-				targetName, innerArgs, err := parseCallToolInput(callReq.Params.Arguments)
-				if err != nil {
-					return toolRejection(err.Error()), nil
-				}
-				reqCtx, cancelReq := mergeRequestContext(ctx, r.Context())
-				defer cancelReq()
-				return tools.executeRemoteTool(reqCtx, r, &firstCall, targetName, innerArgs), nil
-			}
-			if _, _, isRemote := mcproxy.SplitQualifiedName(name); isRemote {
-				reqCtx, cancelReq := mergeRequestContext(ctx, r.Context())
-				defer cancelReq()
-				return tools.executeRemoteTool(reqCtx, r, &firstCall, name, callReq.Params.Arguments), nil
-			}
-			if !tools.allows(name) {
-				return toolRejection("knowledge tool is not allowed by the consumer plan and grants"), nil
-			}
-			if tools.access != nil && tools.slots != nil {
-				leaseCtx, release, ok, err := consumerslots.Acquire(ctx, tools.slots, tools.access.SlotKey, tools.access.SlotLimit, "consumer")
-				if err != nil {
-					return toolRejection("admission_unavailable: admission service is unavailable"), nil
-				}
-				if !ok {
-					return toolRejection("consumer_concurrency: consumer concurrency limit exceeded"), nil
-				}
-				defer release()
-				ctx = leaseCtx
-			}
-			principal := identity.FromContext(r.Context())
-			id := requestid.FromContext(r.Context())
-			// Older protocol versions can batch several calls in one POST.
-			if !firstCall.CompareAndSwap(false, true) {
-				id = rand.Text()
-			}
-			traceID := resolveTraceID(r)
-			invocation := call.Call{
-				ID: id, ToolCallID: rand.Text(), Capability: name,
-				StartedAt: time.Now(),
-			}
-			startCtx, cancel := context.WithTimeout(ctx, ledger.WriteTimeout)
-			err := tools.accounting.StartTool(startCtx, invocation, principal, r.Header.Get("X-Client"), traceID)
-			cancel()
-			if err != nil {
-				tools.log.Error("ledger start tool", "request_id", id, "error", err)
-				result := &mcp.CallToolResult{}
-				result.SetError(errors.New("tool accounting is unavailable, retry shortly"))
-				return result, nil
-			}
-
-			failure := &toolFailure{state: call.RequestRejected}
-			pending := &pendingObservation{}
-			ctx = identity.WithContext(ctx, principal)
-			ctx = context.WithValue(ctx, toolFailureKey{}, failure)
-			ctx = context.WithValue(ctx, pendingObservationKey{}, pending)
-			ctx = withToolName(ctx, name)
-			ctx = requestid.WithContext(ctx, id)
-			ctx = withTraceID(ctx, traceID)
-			result, err := next(ctx, method, req)
-			state := failure.state
-			if response, ok := result.(*mcp.CallToolResult); err == nil && ok && response != nil && !response.IsError {
-				state = call.RequestOK
-			}
-			if finishErr := tools.accounting.FinishWithoutAttempts(invocation, state, time.Now()); finishErr != nil {
-				tools.log.Error("ledger finish tool", "request_id", id, "error", finishErr)
-			}
-			if pending.payload != nil {
-				pending.payload.SetToolCallID(invocation.ToolCallID)
-				tools.observer.Record(ctx, id, pending.kind, pending.payload)
-			}
-			return result, err
 		}
 	}
+}
+
+func (tools knowledgeTools) handlePromptsGet(ctx context.Context, method string, req mcp.Request, next mcp.MethodHandler) (mcp.Result, error) {
+	getReq, ok := req.(*mcp.GetPromptRequest)
+	if !ok || getReq.Params == nil {
+		return nil, &jsonrpc.Error{
+			Code:    jsonrpc.CodeInvalidParams,
+			Message: "invalid prompt request",
+		}
+	}
+	if !tools.allowsPrompt(getReq.Params.Name) {
+		if getReq.Params.Name == kbUsageGuidePrompt {
+			return nil, &jsonrpc.Error{
+				Code:    jsonrpc.CodeInvalidParams,
+				Message: "knowledge prompt is not allowed by the consumer plan and grants",
+			}
+		}
+		return nil, &jsonrpc.Error{
+			Code:    jsonrpc.CodeInvalidParams,
+			Message: fmt.Sprintf("unknown prompt %q", getReq.Params.Name),
+		}
+	}
+	return next(ctx, method, req)
+}
+
+func (tools knowledgeTools) handleInitializeOrDiscover(ctx context.Context, method string, req mcp.Request, next mcp.MethodHandler, r *http.Request) (mcp.Result, error) {
+	res, err := next(ctx, method, req)
+	if err != nil {
+		return res, err
+	}
+	reqCtx, cancelReq := mergeRequestContext(ctx, r.Context())
+	authorized := tools.authorizedRemoteTools(reqCtx)
+	cancelReq()
+	if len(authorized) > 0 {
+		deferred := useDeferredExposure(tools.exposureMode, tools.onDemandThreshold, len(authorized))
+		instructions := buildMCPInstructions(len(authorized), deferred)
+		switch typed := res.(type) {
+		case *mcp.InitializeResult:
+			typed.Instructions = instructions
+			if typed.Capabilities == nil {
+				typed.Capabilities = &mcp.ServerCapabilities{}
+			}
+			if typed.Capabilities.Tools == nil {
+				typed.Capabilities.Tools = &mcp.ToolCapabilities{}
+			}
+		case *mcp.DiscoverResult:
+			typed.Instructions = instructions
+			if typed.Capabilities == nil {
+				typed.Capabilities = &mcp.ServerCapabilities{}
+			}
+			if typed.Capabilities.Tools == nil {
+				typed.Capabilities.Tools = &mcp.ToolCapabilities{}
+			}
+		}
+	}
+	return res, nil
+}
+
+func (tools knowledgeTools) handleToolsList(ctx context.Context, method string, req mcp.Request, next mcp.MethodHandler, r *http.Request) (mcp.Result, error) {
+	res, err := next(ctx, method, req)
+	if err != nil {
+		return res, err
+	}
+	listRes, ok := res.(*mcp.ListToolsResult)
+	if !ok || listRes == nil {
+		return res, nil
+	}
+	reqCtx, cancelReq := mergeRequestContext(ctx, r.Context())
+	authorized := tools.authorizedRemoteTools(reqCtx)
+	cancelReq()
+	if len(authorized) == 0 {
+		return listRes, nil
+	}
+	if useDeferredExposure(tools.exposureMode, tools.onDemandThreshold, len(authorized)) {
+		listRes.Tools = append(listRes.Tools, findToolsSpec(authorized), callToolSpec())
+	} else {
+		for _, spec := range authorized {
+			listRes.Tools = append(listRes.Tools, spec.Tool)
+		}
+	}
+	return listRes, nil
+}
+
+func (tools knowledgeTools) handleToolsCall(ctx context.Context, method string, req mcp.Request, next mcp.MethodHandler, r *http.Request, firstCall *atomic.Bool) (mcp.Result, error) {
+	callReq := req.(*mcp.CallToolRequest)
+	name := callReq.Params.Name
+	if name == findToolsName {
+		if !tools.consumerMayUseRemoteTools() {
+			return toolRejection("remote tool discovery is not allowed by the consumer plan"), nil
+		}
+		reqCtx, cancelReq := mergeRequestContext(ctx, r.Context())
+		authorized := tools.authorizedRemoteTools(reqCtx)
+		cancelReq()
+		return handleFindTools(authorized, callReq.Params.Arguments), nil
+	}
+	if name == callToolName {
+		targetName, innerArgs, err := parseCallToolInput(callReq.Params.Arguments)
+		if err != nil {
+			return toolRejection(err.Error()), nil
+		}
+		reqCtx, cancelReq := mergeRequestContext(ctx, r.Context())
+		defer cancelReq()
+		return tools.executeRemoteTool(reqCtx, r, firstCall, targetName, innerArgs), nil
+	}
+	if _, _, isRemote := mcproxy.SplitQualifiedName(name); isRemote {
+		reqCtx, cancelReq := mergeRequestContext(ctx, r.Context())
+		defer cancelReq()
+		return tools.executeRemoteTool(reqCtx, r, firstCall, name, callReq.Params.Arguments), nil
+	}
+	return tools.handleBuiltinToolCall(ctx, method, req, next, r, firstCall, name)
+}
+
+func (tools knowledgeTools) handleBuiltinToolCall(ctx context.Context, method string, req mcp.Request, next mcp.MethodHandler, r *http.Request, firstCall *atomic.Bool, name string) (mcp.Result, error) {
+	if !tools.allows(name) {
+		return toolRejection("knowledge tool is not allowed by the consumer plan and grants"), nil
+	}
+	if tools.access != nil && tools.slots != nil {
+		leaseCtx, release, ok, err := consumerslots.Acquire(ctx, tools.slots, tools.access.SlotKey, tools.access.SlotLimit, "consumer")
+		if err != nil {
+			return toolRejection("admission_unavailable: admission service is unavailable"), nil
+		}
+		if !ok {
+			return toolRejection("consumer_concurrency: consumer concurrency limit exceeded"), nil
+		}
+		defer release()
+		ctx = leaseCtx
+	}
+	principal := identity.FromContext(r.Context())
+	id := requestid.FromContext(r.Context())
+	// Older protocol versions can batch several calls in one POST.
+	if !firstCall.CompareAndSwap(false, true) {
+		id = rand.Text()
+	}
+	traceID := resolveTraceID(r)
+	invocation := call.Call{
+		ID: id, ToolCallID: rand.Text(), Capability: name,
+		StartedAt: time.Now(),
+	}
+	startCtx, cancel := context.WithTimeout(ctx, ledger.WriteTimeout)
+	err := tools.accounting.StartTool(startCtx, invocation, principal, r.Header.Get("X-Client"), traceID)
+	cancel()
+	if err != nil {
+		tools.log.Error("ledger start tool", "request_id", id, "error", err)
+		result := &mcp.CallToolResult{}
+		result.SetError(errors.New("tool accounting is unavailable, retry shortly"))
+		return result, nil
+	}
+
+	failure := &toolFailure{state: call.RequestRejected}
+	pending := &pendingObservation{}
+	ctx = identity.WithContext(ctx, principal)
+	ctx = context.WithValue(ctx, toolFailureKey{}, failure)
+	ctx = context.WithValue(ctx, pendingObservationKey{}, pending)
+	ctx = withToolName(ctx, name)
+	ctx = requestid.WithContext(ctx, id)
+	ctx = withTraceID(ctx, traceID)
+	result, err := next(ctx, method, req)
+	state := failure.state
+	if response, ok := result.(*mcp.CallToolResult); err == nil && ok && response != nil && !response.IsError {
+		state = call.RequestOK
+	}
+	if finishErr := tools.accounting.FinishWithoutAttempts(invocation, state, time.Now()); finishErr != nil {
+		tools.log.Error("ledger finish tool", "request_id", id, "error", finishErr)
+	}
+	if pending.payload != nil {
+		pending.payload.SetToolCallID(invocation.ToolCallID)
+		tools.observer.Record(ctx, id, pending.kind, pending.payload)
+	}
+	return result, err
 }
 
 func toolRejection(message string) *mcp.CallToolResult {
