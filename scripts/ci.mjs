@@ -64,24 +64,32 @@ export function accepts(required, results) {
     needed ? results[job] === 'success' : ['success', 'skipped'].includes(results[job]));
 }
 
-export function checkMigrations(base, head, cwd) {
+export function changedPaths(base, head, cwd, { threeDot = false } = {}) {
+  const args = threeDot
+    ? ['diff', '--no-renames', '--name-only', '-z', `${base}...${head}`]
+    : ['diff', '--no-renames', '--name-only', '-z', base, head];
+  return execFileSync('git', args, { cwd, encoding: 'utf8' }).split('\0').filter(Boolean);
+}
+
+export function checkMigrations(base, head, cwd, { threeDot = false } = {}) {
   const git = args => execFileSync('git', args, { cwd, encoding: 'utf8' }).split('\0').filter(Boolean);
   const existing = new Set(git(['ls-tree', '-r', '--name-only', '-z', base]).filter(p => /^(migrations|kb\/migrations)\/.*\.sql$/.test(p)));
-  const changed = git(['diff', '--no-renames', '--name-only', '-z', base, head]);
+  const changed = changedPaths(base, head, cwd, { threeDot });
   const modified = changed.filter(p => existing.has(p));
   if (modified.length) throw new Error(`已有迁移只能追加新文件：${modified.join(', ')}`);
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const [command, base, head] = process.argv.slice(2);
+  const [command, base, head, ...flags] = process.argv.slice(2);
+  const threeDot = flags.includes('--three-dot');
   if (command === 'scope') {
-    const paths = execFileSync('git', ['diff', '--no-renames', '--name-only', '-z', base, head], { encoding: 'utf8' }).split('\0').filter(Boolean);
+    const paths = changedPaths(base, head, undefined, { threeDot });
     const required = scope(paths);
     for (const [key, value] of Object.entries(required)) console.log(`${key}=${value}`);
     console.log(`go_deps=${needsGoDeps(paths)}`);
     console.log(`required=${JSON.stringify(required)}`);
   } else if (command === 'migrations') {
-    checkMigrations(base, head);
+    checkMigrations(base, head, undefined, { threeDot });
   } else if (command === 'acceptance') {
     const required = JSON.parse(process.env.SCOPE);
     const needs = JSON.parse(process.env.NEEDS);
