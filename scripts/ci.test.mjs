@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { scope, needsGoDeps, accepts, checkMigrations } from './ci.mjs';
+import { scope, needsGoDeps, accepts, changedPaths, checkMigrations } from './ci.mjs';
 
 test('文档跳过 Go；相关作业失败、取消、意外跳过均拒绝', () => {
   const docs = scope(['README.md', 'docs/DESIGN.md']);
@@ -99,4 +99,52 @@ test('Go 依赖与漏洞门禁仅在 go.mod/go.sum 或基础设施改动时触�
   assert.equal(needsGoDeps(['go.sum']), true);
   assert.equal(needsGoDeps(['mise.toml']), true);
   assert.equal(needsGoDeps(['.github/workflows/ci.yml']), true);
+});
+
+test('PR 分支落后 main 时，三点 diff 不把 main 新增迁移/KB 误算进当前 PR', () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'gateway-ci-diverge-'));
+  const git = (...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+
+  try {
+    git('init');
+    git('config', 'user.email', 'test@example.invalid');
+    git('config', 'user.name', 'test');
+    mkdirSync(join(cwd, 'migrations'), { recursive: true });
+    mkdirSync(join(cwd, 'kb'), { recursive: true });
+    mkdirSync(join(cwd, 'internal/server'), { recursive: true });
+    writeFileSync(join(cwd, 'migrations/00001_init.sql'), '-- +goose Up\nSELECT 1;\n');
+    git('add', '.');
+    git('commit', '-m', 'base');
+
+    // Create a PR branch that only edits Go code.
+    git('checkout', '-b', 'pr-branch');
+    writeFileSync(join(cwd, 'internal/server/mcp.go'), 'package server\n');
+    git('add', 'internal/server/mcp.go');
+    git('commit', '-m', 'pr: go change');
+    const prHead = git('rev-parse', 'HEAD');
+
+    // Advance base branch with a new migration and KB file.
+    git('checkout', '-');
+    writeFileSync(join(cwd, 'migrations/00002_main_only.sql'), '-- +goose Up\nSELECT 2;\n');
+    writeFileSync(join(cwd, 'kb/app.py'), 'x = 1\n');
+    git('add', '.');
+    git('commit', '-m', 'main: add migration and kb');
+    const mainHead = git('rev-parse', 'HEAD');
+
+    // Three-dot diff sees only the PR's own changes and passes migration check.
+    assert.deepEqual(changedPaths(mainHead, prHead, cwd, { threeDot: true }), ['internal/server/mcp.go']);
+    assert.deepEqual(scope(changedPaths(mainHead, prHead, cwd, { threeDot: true })), {
+      go: true, kb: false, proto: false, migrations: false, secrets: true,
+    });
+    assert.doesNotThrow(() => checkMigrations(mainHead, prHead, cwd, { threeDot: true }));
+
+    // Modifying an existing migration or colliding with main's new migration filename still fails.
+    git('checkout', 'pr-branch');
+    writeFileSync(join(cwd, 'migrations/00002_main_only.sql'), '-- +goose Up\nSELECT 99;\n');
+    git('add', 'migrations/00002_main_only.sql');
+    git('commit', '-m', 'pr: colliding migration');
+    assert.throws(() => checkMigrations(mainHead, 'HEAD', cwd, { threeDot: true }), /已有迁移/);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
 });

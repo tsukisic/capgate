@@ -26,15 +26,18 @@ jobs:
         with:
           fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: actions/setup-node@v4.4.0
-        with:
-          node-version: '24.21.0'
       - run: node --test scripts/ci.test.mjs
       - id: scope
         env:
+          EVENT_NAME: ${{ github.event_name }}
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: node scripts/ci.mjs scope "$BASE" "$HEAD" >> "$GITHUB_OUTPUT"
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            node scripts/ci.mjs scope "$BASE" "$HEAD" --three-dot >> "$GITHUB_OUTPUT"
+          else
+            node scripts/ci.mjs scope "$BASE" "$HEAD" >> "$GITHUB_OUTPUT"
+          fi
   go:
     name: Go checks
     needs: scope
@@ -43,7 +46,7 @@ jobs:
     timeout-minutes: 25
     services:
       postgres:
-        image: paradedb/paradedb:v0.26.0-pg17
+        image: postgres:17-alpine
         env:
           POSTGRES_USER: capgate
           POSTGRES_PASSWORD: capgate
@@ -61,6 +64,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4.2.2
       - uses: jdx/mise-action@v2.4.0
+        if: github.event_name == 'push' || needs.scope.outputs.go_deps == 'true'
+        with:
+          install_args: go golangci-lint go:golang.org/x/vuln/cmd/govulncheck
+          cache_key_prefix: mise-v1-go-full
+      - uses: jdx/mise-action@v2.4.0
+        if: github.event_name != 'push' && needs.scope.outputs.go_deps != 'true'
+        with:
+          install_args: go golangci-lint
+          cache_key_prefix: mise-v1-go-code
       - uses: actions/cache@v4
         with:
           path: |
@@ -72,9 +84,13 @@ jobs:
             capgate-go-${{ runner.os }}-
       - name: Run full Go checks (main push or dependency change)
         if: github.event_name == 'push' || needs.scope.outputs.go_deps == 'true'
+        env:
+          MISE_AUTO_INSTALL: "0"
         run: mise run go:check
       - name: Run PR Go checks (skip redundant mod/vuln scan)
         if: github.event_name != 'push' && needs.scope.outputs.go_deps != 'true'
+        env:
+          MISE_AUTO_INSTALL: "0"
         run: mise run go:check:code
   kb:
     name: Python knowledge base
@@ -85,13 +101,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4.2.2
       - uses: jdx/mise-action@v2.4.0
+        with:
+          install_args: python uv
+          cache_key_prefix: mise-v1-kb
       - uses: actions/cache@v4
         with:
           path: ~/.cache/uv
           key: capgate-uv-${{ runner.os }}-${{ hashFiles('kb/uv.lock') }}
           restore-keys: |
             capgate-uv-${{ runner.os }}-
-      - run: mise run kb:check
+      - env:
+          MISE_AUTO_INSTALL: "0"
+        run: mise run kb:check
   proto:
     name: Protobuf generation
     needs: scope
@@ -101,7 +122,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4.2.2
       - uses: jdx/mise-action@v2.4.0
-      - run: mise run proto:check
+        with:
+          install_args: buf go go:google.golang.org/protobuf/cmd/protoc-gen-go go:google.golang.org/grpc/cmd/protoc-gen-go-grpc python uv
+          cache_key_prefix: mise-v1-proto
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/uv
+          key: capgate-uv-${{ runner.os }}-${{ hashFiles('kb/uv.lock') }}
+          restore-keys: |
+            capgate-uv-${{ runner.os }}-
+      - env:
+          MISE_AUTO_INSTALL: "0"
+        run: mise run proto:check
   migrations:
     name: Migration append-only
     needs: scope
@@ -113,13 +145,16 @@ jobs:
         with:
           fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: actions/setup-node@v4.4.0
-        with:
-          node-version: '24.21.0'
       - env:
+          EVENT_NAME: ${{ github.event_name }}
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: node scripts/ci.mjs migrations "$BASE" "$HEAD"
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            node scripts/ci.mjs migrations "$BASE" "$HEAD" --three-dot
+          else
+            node scripts/ci.mjs migrations "$BASE" "$HEAD"
+          fi
   secrets:
     name: Gitleaks
     needs: scope
@@ -136,7 +171,7 @@ jobs:
           key: gitleaks-linux-x64-v8.30.0
       - name: Scan PR changes
         env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before || '' }}
           HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           GITLEAKS="$HOME/.cache/gitleaks-v8.30.0/gitleaks"
@@ -149,7 +184,13 @@ jobs:
             rm -f gitleaks.tar.gz
           fi
           bash scripts/test-gitleaks.sh "$GITLEAKS"
-          "$GITLEAKS" git --redact --log-opts="$BASE..$HEAD" .
+          if [ -z "$BASE" ] \
+            || [ "$BASE" = "0000000000000000000000000000000000000000" ] \
+            || ! git rev-parse --verify "${BASE}^{commit}" >/dev/null 2>&1; then
+            "$GITLEAKS" git --redact --log-opts="-n 1 $HEAD" .
+          else
+            "$GITLEAKS" git --redact --log-opts="$BASE..$HEAD" .
+          fi
   acceptance:
     name: CI acceptance
     if: always()
@@ -158,9 +199,6 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4.2.2
-      - uses: actions/setup-node@v4.4.0
-        with:
-          node-version: '24.21.0'
       - env:
           SCOPE: ${{ needs.scope.outputs.required || '{}' }}
           NEEDS: ${{ toJSON(needs) }}
