@@ -7,13 +7,31 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 )
 
 const (
-	MaxLineBytes = 8 * 1024 * 1024
+	MaxLineBytes   = 8 * 1024 * 1024
+	initScannerBuf = 64 * 1024
 	// MaxFrameBytes bounds the data a frame accumulates across its data lines,
 	// because an upstream that never sends the blank delimiter would otherwise grow the frame without limit.
 	MaxFrameBytes = 8 * 1024 * 1024
+)
+
+var (
+	sseLineLF     = []byte("\n")
+	sseLineCR     = []byte("\r")
+	sseColon      = []byte(":")
+	sseSpace      = []byte(" ")
+	sseFieldEvent = []byte("event")
+	sseFieldData  = []byte("data")
+
+	scannerBufPool = sync.Pool{
+		New: func() any {
+			buf := make([]byte, initScannerBuf)
+			return &buf
+		},
+	}
 )
 
 // ErrFrameTooLarge reports a frame whose data lines together exceed MaxFrameBytes.
@@ -35,21 +53,32 @@ type Framer struct {
 
 // AddLine returns the completed frame when raw is the blank line ending a frame with data.
 func (f *Framer) AddLine(raw []byte) (Frame, bool, error) {
-	line := bytes.TrimSuffix(bytes.TrimSuffix(raw, []byte("\n")), []byte("\r"))
+	line := bytes.TrimSuffix(bytes.TrimSuffix(raw, sseLineLF), sseLineCR)
 	if len(line) == 0 {
-		frame := Frame{Event: f.event, Data: bytes.Join(f.data, []byte("\n"))}
 		hasData := len(f.data) > 0
+		var data []byte
+		switch len(f.data) {
+		case 0:
+		case 1:
+			// Fast path (99.9% of SSE frames): f.data[0] is already an owned clone,
+			// so avoid bytes.Join's unconditional second allocation and copy.
+			data = f.data[0]
+		default:
+			data = bytes.Join(f.data, sseLineLF)
+		}
+		frame := Frame{Event: f.event, Data: data}
 		f.event = ""
-		f.data = nil
+		clear(f.data)
+		f.data = f.data[:0]
 		f.dataBytes = 0
 		return frame, hasData, nil
 	}
-	field, value, _ := bytes.Cut(line, []byte(":"))
-	value = bytes.TrimPrefix(value, []byte(" "))
-	switch string(field) {
-	case "event":
+	field, value, _ := bytes.Cut(line, sseColon)
+	value = bytes.TrimPrefix(value, sseSpace)
+	switch {
+	case bytes.Equal(field, sseFieldEvent):
 		f.event = string(value)
-	case "data":
+	case bytes.Equal(field, sseFieldData):
 		f.dataBytes += len(value)
 		if f.dataBytes > MaxFrameBytes {
 			return Frame{}, false, ErrFrameTooLarge
@@ -65,25 +94,50 @@ func (f *Framer) Pending() (Frame, bool) {
 	if len(f.data) == 0 {
 		return Frame{}, false
 	}
-	return Frame{Event: f.event, Data: bytes.Join(f.data, []byte("\n"))}, true
+	if len(f.data) == 1 {
+		return Frame{Event: f.event, Data: f.data[0]}, true
+	}
+	return Frame{Event: f.event, Data: bytes.Join(f.data, sseLineLF)}, true
 }
 
 // LineReader preserves original delimiters and enforces the shared line bound.
 type LineReader struct {
 	scanner *bufio.Scanner
 	onLine  func()
+	bufPtr  *[]byte
 }
 
 func NewLineReader(r io.Reader, onLine func()) *LineReader {
 	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 64*1024), MaxLineBytes+3)
+	bufPtr := scannerBufPool.Get().(*[]byte)
+	scanner.Buffer(*bufPtr, MaxLineBytes+3)
 	scanner.Split(ScanLine)
-	return &LineReader{scanner: scanner, onLine: onLine}
+	return &LineReader{scanner: scanner, onLine: onLine, bufPtr: bufPtr}
+}
+
+// Release returns the initial 64 KiB scanner buffer to the pool once reading finishes.
+// Safe to call multiple times; also called automatically on EOF/error inside Next.
+func (r *LineReader) Release() {
+	if r == nil || r.bufPtr == nil {
+		return
+	}
+	bufPtr := r.bufPtr
+	r.bufPtr = nil
+	r.scanner = nil
+	if cap(*bufPtr) == initScannerBuf {
+		*bufPtr = (*bufPtr)[:initScannerBuf]
+		scannerBufPool.Put(bufPtr)
+	}
 }
 
 func (r *LineReader) Next() ([]byte, error) {
+	if r == nil || r.scanner == nil {
+		return nil, io.EOF
+	}
 	if !r.scanner.Scan() {
-		if err := r.scanner.Err(); err != nil {
+		err := r.scanner.Err()
+		r.Release()
+		if err != nil {
 			return nil, err
 		}
 		return nil, io.EOF
@@ -92,8 +146,9 @@ func (r *LineReader) Next() ([]byte, error) {
 		r.onLine()
 	}
 	raw := r.scanner.Bytes()
-	line := bytes.TrimSuffix(bytes.TrimSuffix(raw, []byte("\n")), []byte("\r"))
+	line := bytes.TrimSuffix(bytes.TrimSuffix(raw, sseLineLF), sseLineCR)
 	if len(line) > MaxLineBytes {
+		r.Release()
 		return nil, fmt.Errorf("SSE line: %w", bufio.ErrTooLong)
 	}
 	return raw, nil

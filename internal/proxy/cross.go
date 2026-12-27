@@ -46,6 +46,7 @@ func (p *Proxy) forwardCrossProtocol(r *http.Request, candidate route.Candidate,
 			reader = &boundedResponseBodyReader{reader: reader, remaining: p.effectiveMaxResponseBodyBytes()}
 		}
 		lines := sse.NewLineReader(reader, idle.reset)
+		defer lines.Release()
 		var collectedContent bool
 		consume := func(ev ir.Event) error {
 			if ev.StartsOutput() && !firstOut.markOutput() {

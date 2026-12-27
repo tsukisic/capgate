@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tsukisic/capgate/internal/call"
@@ -39,6 +40,8 @@ var (
 	errFirstOutputTimeout        = errors.New("upstream first output timeout")
 	errStreamIdleTimeout         = errors.New("upstream stream idle timeout")
 	errResponseBodyLimitExceeded = errors.New("upstream response body limit exceeded")
+	lineLF                       = []byte("\n")
+	lineCR                       = []byte("\r")
 )
 
 type upstreamSlots interface {
@@ -423,6 +426,8 @@ func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelCa
 	idle := newIdleTimer(cancel, timeout)
 	defer idle.stop()
 	lines := sse.NewLineReader(reader, idle.reset)
+	defer lines.Release()
+	rc := http.NewResponseController(w)
 	decoder := newResponseObserver(a.Protocol)
 	var framer sse.Framer
 	var readErr error
@@ -433,7 +438,7 @@ func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelCa
 			readErr = err
 			break
 		}
-		line := bytes.TrimSuffix(bytes.TrimSuffix(rawLine, []byte("\n")), []byte("\r"))
+		line := bytes.TrimSuffix(bytes.TrimSuffix(rawLine, lineLF), lineCR)
 		frame, complete, err := framer.AddLine(rawLine)
 		if err != nil {
 			return classifyStreamReadFailure(err, idle, firstOut), message, false
@@ -478,7 +483,7 @@ func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelCa
 		}
 		lastEndedLF = len(rawLine) > 0 && rawLine[len(rawLine)-1] == '\n'
 		if len(line) == 0 {
-			if err := http.NewResponseController(w).Flush(); err != nil {
+			if err := rc.Flush(); err != nil {
 				return call.StatusClientWriteError, message, false
 			}
 			if decoder.Failed() {
@@ -522,7 +527,7 @@ func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelCa
 				if _, err := io.WriteString(w, sep); err != nil {
 					return call.StatusClientWriteError, message, false
 				}
-				if err := http.NewResponseController(w).Flush(); err != nil {
+				if err := rc.Flush(); err != nil {
 					return call.StatusClientWriteError, message, false
 				}
 				return call.StatusUpstreamError, message, true
@@ -600,19 +605,31 @@ func (t *firstOutputTimer) expired() bool {
 }
 
 // idleTimer serializes expiry and reset so a late reset cannot revive a timed-out stream.
+// Per-line activity is recorded in a lock-free atomic timestamp; the timer callback
+// lazily re-arms itself for the remaining idle window, avoiding a global timer-heap
+// Reset on every streamed SSE line.
 type idleTimer struct {
-	mu       sync.Mutex
-	timer    *time.Timer
-	timeout  time.Duration
-	stopped  bool
-	timedOut bool
+	mu               sync.Mutex
+	timer            *time.Timer
+	timeout          time.Duration
+	start            time.Time
+	lastActivityNano atomic.Int64
+	stopped          bool
+	timedOut         bool
 }
 
 func newIdleTimer(cancel context.CancelCauseFunc, timeout time.Duration) *idleTimer {
-	idle := &idleTimer{timeout: timeout}
+	idle := &idleTimer{timeout: timeout, start: time.Now()}
+	idle.mu.Lock()
 	idle.timer = time.AfterFunc(timeout, func() {
 		idle.mu.Lock()
 		if idle.stopped {
+			idle.mu.Unlock()
+			return
+		}
+		elapsed := max(time.Since(idle.start)-time.Duration(idle.lastActivityNano.Load()), 0)
+		if remaining := idle.timeout - elapsed; remaining > 0 {
+			idle.timer.Reset(remaining)
 			idle.mu.Unlock()
 			return
 		}
@@ -620,14 +637,11 @@ func newIdleTimer(cancel context.CancelCauseFunc, timeout time.Duration) *idleTi
 		idle.mu.Unlock()
 		cancel(errStreamIdleTimeout)
 	})
+	idle.mu.Unlock()
 	return idle
 }
 func (idle *idleTimer) reset() {
-	idle.mu.Lock()
-	defer idle.mu.Unlock()
-	if !idle.timedOut && !idle.stopped {
-		idle.timer.Reset(idle.timeout)
-	}
+	idle.lastActivityNano.Store(int64(time.Since(idle.start)))
 }
 func (idle *idleTimer) expired() bool {
 	idle.mu.Lock()
@@ -637,11 +651,8 @@ func (idle *idleTimer) expired() bool {
 func (idle *idleTimer) stop() {
 	idle.mu.Lock()
 	idle.stopped = true
-	timer := idle.timer
+	idle.timer.Stop()
 	idle.mu.Unlock()
-	if timer != nil {
-		timer.Stop()
-	}
 }
 
 func newResponseObserver(proto protocol.Protocol) responseObserver {

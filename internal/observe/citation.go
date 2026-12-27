@@ -12,6 +12,9 @@ import (
 
 const (
 	kbScheme = "kb://"
+	// kbSchemeCarry is the maximum prefix of kbScheme that can remain unmatched
+	// at the end of buf when kbScheme itself is absent (len("kb://") - 1 = 4).
+	kbSchemeCarry = len(kbScheme) - 1
 	// maxCitationWindow bounds the buffered answer tail. A legal knowledge path
 	// is at most 1024 bytes, so the window holds at most one pending reference;
 	// the answer body itself is never retained.
@@ -74,33 +77,55 @@ func outOrEmpty(citations []Citation) []Citation {
 	return append([]Citation(nil), citations...)
 }
 
+var kbSchemeBytes = []byte(kbScheme)
+
 func (e *CitationExtractor) scan(final bool) {
 	for {
-		index := bytes.Index(e.buf, []byte(kbScheme))
+		index := bytes.Index(e.buf, kbSchemeBytes)
 		if index < 0 {
-			e.trim()
+			e.trimNoScheme(final)
 			return
 		}
 		if index > 0 {
-			e.buf = e.buf[index:]
+			e.shift(index)
 		}
 		ref, consumed, state := parseCitation(e.buf, final)
 		if state == parseIncomplete {
 			if len(e.buf) > maxCitationWindow {
 				// No legal path or fragment is this long, so the candidate is not a reference.
-				e.buf = e.buf[len(kbScheme):]
+				e.shift(len(kbScheme))
 				continue
 			}
 			return
 		}
 		e.record(ref)
-		e.buf = e.buf[consumed:]
+		e.shift(consumed)
 	}
 }
 
-func (e *CitationExtractor) trim() {
-	if len(e.buf) > maxCitationWindow {
-		e.buf = e.buf[len(e.buf)-maxCitationWindow:]
+func (e *CitationExtractor) shift(n int) {
+	if n <= 0 {
+		return
+	}
+	if n >= len(e.buf) {
+		e.buf = e.buf[:0]
+		return
+	}
+	rem := copy(e.buf, e.buf[n:])
+	e.buf = e.buf[:rem]
+}
+
+// trimNoScheme compacts buf to at most kbSchemeCarry (4) trailing bytes when no
+// "kb://" exists in buf, preventing both repeated backing-array growth and
+// O(maxCitationWindow) rescans on every streamed token.
+func (e *CitationExtractor) trimNoScheme(final bool) {
+	if final {
+		e.buf = e.buf[:0]
+		return
+	}
+	if len(e.buf) > kbSchemeCarry {
+		rem := copy(e.buf, e.buf[len(e.buf)-kbSchemeCarry:])
+		e.buf = e.buf[:rem]
 	}
 }
 
