@@ -394,17 +394,19 @@ func TestDualInstanceEntitlementBroadcastUnderOneSecond(t *testing.T) {
 	}
 
 	close(releaseCarol)
-	<-inFlightDone
+	if code := <-inFlightDone; code != http.StatusUnauthorized {
+		t.Fatalf("suspended carol request must fail closed after bounded recheck, got %d", code)
+	}
 	gwA.keyCache.WithBeforeWriteBackHook(nil)
 
 	if gwA.keyCache.StaleWriteRejections() < 1 {
 		t.Fatalf("expected gw-a keyCache to reject stale write-back, count=%d", gwA.keyCache.StaleWriteRejections())
 	}
-	if exists, _ := rdb.Exists(ctx, identity.KeyCacheKey(carolHex)).Result(); exists != 0 {
-		t.Fatal("carol stale key entry resurrected in Redis")
+	if val, err := rdb.Get(ctx, identity.KeyCacheKey(carolHex)).Result(); err != nil || val != "none" {
+		t.Fatalf("expected disabled carol negative marker none (not stale v7), got %q err=%v", val, err)
 	}
-	if gwA.keyCache.HasL1Entry(carolKey.Key) {
-		t.Fatal("carol stale key entry resurrected in gw-a L1")
+	if p, ok := gwA.keyCache.ResolveKey(ctx, carolKey.Key); ok {
+		t.Fatalf("carol stale key resurrected in gw-a: %+v", p)
 	}
 	// Immediate follow-up requests on both gw-a and gw-b MUST return 401.
 	for _, gw := range []*testGatewayInstance{gwA, gwB} {

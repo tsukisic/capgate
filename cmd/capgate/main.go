@@ -126,6 +126,7 @@ func run(configPath string, log *slog.Logger) error {
 	wmTTL := entitlement.WatermarkTTL(redisCfg.EntitlementL2TTL, redisCfg.NegativeKeyTTL, redisCfg.PGFallbackTimeout)
 	keyCache := identity.NewAPIKeyCache(db, rdb, identity.KeyCacheConfig{
 		L1TTL:                 redisCfg.EntitlementL1TTL,
+		L2TTL:                 redisCfg.EntitlementL2TTL,
 		NegativeKeyTTL:        redisCfg.NegativeKeyTTL,
 		NegativeKeyMaxEntries: redisCfg.NegativeKeyMaxEntries,
 		PGFallbackTimeout:     redisCfg.PGFallbackTimeout,

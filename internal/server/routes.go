@@ -61,6 +61,7 @@ func RegisterRoutesWithOptions(router *gin.Engine, cfg config.Config, db *gorm.D
 		if keyCache == nil {
 			keyCache = identity.NewAPIKeyCache(db, opts.Redis, identity.KeyCacheConfig{
 				L1TTL:                 redisCfg.EntitlementL1TTL,
+				L2TTL:                 redisCfg.EntitlementL2TTL,
 				NegativeKeyTTL:        redisCfg.NegativeKeyTTL,
 				NegativeKeyMaxEntries: redisCfg.NegativeKeyMaxEntries,
 				PGFallbackTimeout:     redisCfg.PGFallbackTimeout,

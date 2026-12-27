@@ -91,15 +91,25 @@ type WatermarkEntry struct {
 	ExpiresAt time.Time
 }
 
+const (
+	watermarkPruneMinEntries = 4096
+	watermarkPruneInterval   = time.Minute
+)
+
 // WatermarkMap stores expiring monotonic watermarks keyed by "<kind>:<id>".
 // Callers must guard access with their cache mutex so L1 reads, writes, and
 // invalidations share one atomic critical section.
 type WatermarkMap struct {
-	entries map[string]WatermarkEntry
+	entries       map[string]WatermarkEntry
+	nextPruneAt   int
+	nextPruneTime time.Time
 }
 
 func NewWatermarkMap() *WatermarkMap {
-	return &WatermarkMap{entries: make(map[string]WatermarkEntry)}
+	return &WatermarkMap{
+		entries:     make(map[string]WatermarkEntry),
+		nextPruneAt: watermarkPruneMinEntries,
+	}
 }
 
 func watermarkMapKey(kind, id string) string {
@@ -124,9 +134,7 @@ func (m *WatermarkMap) Advance(kind, id string, epoch int64, now time.Time, ttl 
 		}
 	}
 	m.entries[key] = WatermarkEntry{Epoch: epoch, ExpiresAt: exp}
-	if len(m.entries) > 4096 {
-		m.pruneExpired(now)
-	}
+	m.pruneIfNeeded(now)
 	return true
 }
 
@@ -156,6 +164,24 @@ func (m *WatermarkMap) IsStale(epoch int64, now time.Time, scopes ...[2]string) 
 		}
 	}
 	return false
+}
+
+func (m *WatermarkMap) pruneIfNeeded(now time.Time) {
+	n := len(m.entries)
+	if n <= watermarkPruneMinEntries {
+		return
+	}
+	if m.nextPruneAt < watermarkPruneMinEntries {
+		m.nextPruneAt = watermarkPruneMinEntries
+	}
+	sizeDue := n > m.nextPruneAt
+	timeDue := !m.nextPruneTime.IsZero() && !now.Before(m.nextPruneTime)
+	if !sizeDue && !timeDue {
+		return
+	}
+	m.pruneExpired(now)
+	m.nextPruneAt = max(watermarkPruneMinEntries, len(m.entries)*2)
+	m.nextPruneTime = now.Add(watermarkPruneInterval)
 }
 
 func (m *WatermarkMap) pruneExpired(now time.Time) {

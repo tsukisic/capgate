@@ -21,6 +21,7 @@ import (
 // KeyCacheConfig configures API key L1/L2 caching and bounded negative cache limits.
 type KeyCacheConfig struct {
 	L1TTL                 time.Duration
+	L2TTL                 time.Duration
 	NegativeKeyTTL        time.Duration
 	NegativeKeyMaxEntries int
 	PGFallbackTimeout     time.Duration
@@ -30,6 +31,9 @@ type KeyCacheConfig struct {
 func (cfg KeyCacheConfig) withDefaults() KeyCacheConfig {
 	if cfg.L1TTL == 0 {
 		cfg.L1TTL = 30 * time.Second
+	}
+	if cfg.L2TTL == 0 {
+		cfg.L2TTL = 10 * time.Minute
 	}
 	if cfg.NegativeKeyTTL == 0 {
 		cfg.NegativeKeyTTL = 60 * time.Second
@@ -41,7 +45,7 @@ func (cfg KeyCacheConfig) withDefaults() KeyCacheConfig {
 		cfg.PGFallbackTimeout = 2 * time.Second
 	}
 	if cfg.WatermarkTTL == 0 {
-		cfg.WatermarkTTL = WatermarkTTL(10*time.Minute, cfg.NegativeKeyTTL, cfg.PGFallbackTimeout)
+		cfg.WatermarkTTL = WatermarkTTL(cfg.L2TTL, cfg.NegativeKeyTTL, cfg.PGFallbackTimeout)
 	}
 	return cfg
 }
@@ -97,6 +101,7 @@ type APIKeyCache struct {
 	metrics              *metrics.Metrics
 	l1                   *WatermarkLRU[cachedKeyEntry]
 	l1TTL                time.Duration
+	l2TTL                time.Duration
 	negTTL               time.Duration
 	negMaxEntries        int
 	pgFallbackTimeout    time.Duration
@@ -114,6 +119,7 @@ func NewAPIKeyCache(db *gorm.DB, rdb *redis.Client, cfg KeyCacheConfig, m *metri
 		metrics:           m,
 		l1:                NewWatermarkLRU(cfg.NegativeKeyMaxEntries, cfg.WatermarkTTL, WatermarkScopeKey, keyEntryWatermarkMeta),
 		l1TTL:             cfg.L1TTL,
+		l2TTL:             cfg.L2TTL,
 		negTTL:            cfg.NegativeKeyTTL,
 		negMaxEntries:     cfg.NegativeKeyMaxEntries,
 		pgFallbackTimeout: cfg.PGFallbackTimeout,
@@ -311,8 +317,9 @@ func (c *APIKeyCache) loadFromPG(ctx context.Context, hexHash string, digest [sh
 	pgCtx, pgCancel := context.WithTimeout(context.Background(), c.pgFallbackTimeout)
 	defer pgCancel()
 
-	var principal Principal
-	res := c.db.WithContext(pgCtx).Raw(`
+	for attempt := range 2 {
+		var principal Principal
+		res := c.db.WithContext(pgCtx).Raw(`
 			SELECT c.project_id, c.id AS consumer_id, c.id AS caller_id, c.kind,
 			       p.id AS plan_id, c.version AS consumer_version, p.version AS plan_version,
 			       GREATEST(c.entitlement_epoch, p.entitlement_epoch) AS entitlement_epoch
@@ -321,23 +328,31 @@ func (c *APIKeyCache) loadFromPG(ctx context.Context, hexHash string, digest [sh
 			JOIN capgate.plans p ON p.id = c.plan_id AND p.project_id = c.project_id
 			WHERE k.key_hash = ? AND k.revoked_at IS NULL AND c.disabled_at IS NULL
 			  AND c.kind IN ('client', 'end_user')`, digest[:]).Scan(&principal)
-	if res.Error != nil {
-		return keyLookupResult{found: false}, res.Error
+		if res.Error != nil {
+			return keyLookupResult{found: false}, res.Error
+		}
+		if res.RowsAffected != 1 {
+			c.writeBackNegative(hexHash)
+			return keyLookupResult{}, nil
+		}
+		if !c.writeBackPositive(ctx, hexHash, principal, attempt == 0) {
+			return keyLookupResult{principal: principal, found: true}, nil
+		}
 	}
-	if res.RowsAffected != 1 {
-		c.writeBackNegative(hexHash)
-		return keyLookupResult{}, nil
-	}
-	c.writeBackPositive(ctx, hexHash, principal)
-	return keyLookupResult{principal: principal, found: true}, nil
+	// Still stale after one bounded PostgreSQL re-query: fail closed without
+	// poisoning the negative cache for this write-back race.
+	return keyLookupResult{found: false}, nil
 }
 
-func (c *APIKeyCache) writeBackPositive(ctx context.Context, hexHash string, principal Principal) {
-	if c.beforeWriteBack != nil {
+// writeBackPositive writes the principal to L2 and L1 and reports whether either
+// monotonic watermark rejected it as stale.
+func (c *APIKeyCache) writeBackPositive(ctx context.Context, hexHash string, principal Principal, callHook bool) bool {
+	if callHook && c.beforeWriteBack != nil {
 		c.beforeWriteBack(ctx, principal.EntitlementEpoch)
 	}
-	posTTL := JitterDuration(c.negTTL)
+	posTTL := JitterDuration(c.l2TTL)
 	allowL1 := true
+	stale := false
 	if c.redis != nil {
 		if data, err := json.Marshal(redisKeyPayload{
 			ProjectID:        principal.ProjectID,
@@ -361,6 +376,7 @@ func (c *APIKeyCache) writeBackPositive(ctx context.Context, hexHash string, pri
 				c.metrics.IncEntitlementWatermark("error")
 			} else if !written {
 				allowL1 = false
+				stale = true
 				c.staleWriteRejections.Add(1)
 				c.metrics.IncEntitlementWatermark("rejected_stale")
 			} else {
@@ -373,10 +389,12 @@ func (c *APIKeyCache) writeBackPositive(ctx context.Context, hexHash string, pri
 		l1TTL := min(posTTL, JitterDuration(c.l1TTL))
 		nowWrite := c.now()
 		if !c.l1.SetIfFresh(hexHash, cachedKeyEntry{principal: principal}, nowWrite.Add(l1TTL), nowWrite) {
+			stale = true
 			c.staleWriteRejections.Add(1)
 			c.metrics.IncEntitlementWatermark("rejected_stale")
 		}
 	}
+	return stale
 }
 
 func (c *APIKeyCache) writeBackNegative(hexHash string) {
