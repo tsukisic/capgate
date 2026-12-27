@@ -197,7 +197,12 @@ func (a *Admission) admitDelegated(ctx context.Context, req Request) (Result, *L
 			// perform best-effort idempotent cleanup for this request_id.
 			if req.ReserveAmount > 0 {
 				cleanCtx, cleanCancel := context.WithTimeout(context.Background(), a.writeTimeout)
-				_ = a.Settle(cleanCtx, req.ConsumerID, []string{req.RequestID}, 0, 0)
+				if settleErr := a.Settle(cleanCtx, req.ConsumerID, []string{req.RequestID}, 0, 0); settleErr != nil && a.log != nil {
+					a.log.Warn("rollback delegated settle failed",
+						"consumer_id", req.ConsumerID,
+						"request_id", req.RequestID,
+						"error", settleErr)
+				}
 				cleanCancel()
 			}
 			a.metrics.IncAdmission("unavailable")

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"log/slog"
+	"sync"
 
 	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
@@ -38,11 +39,21 @@ type Options struct {
 	MCPManager       *mcproxy.Manager
 }
 
-func RegisterRoutes(router *gin.Engine, cfg config.Config, db *gorm.DB, knowledge *kb.Client, accounting *ledger.Ledger, log *slog.Logger) {
-	RegisterRoutesWithOptions(router, cfg, db, knowledge, accounting, log, Options{})
+// RegisterRoutes registers all HTTP routes and returns an idempotent cleanup
+// function that closes any MCP manager created internally by the router.
+func RegisterRoutes(router *gin.Engine, cfg config.Config, db *gorm.DB, knowledge *kb.Client, accounting *ledger.Ledger, log *slog.Logger) func() {
+	return RegisterRoutesWithOptions(router, cfg, db, knowledge, accounting, log, Options{})
 }
 
-func RegisterRoutesWithOptions(router *gin.Engine, cfg config.Config, db *gorm.DB, knowledge *kb.Client, accounting *ledger.Ledger, log *slog.Logger, opts Options) {
+// RegisterRoutesWithOptions registers all HTTP routes and returns an idempotent
+// cleanup function. It closes the MCP manager only when this call created it;
+// a manager supplied through opts.MCPManager remains owned by the caller.
+func RegisterRoutesWithOptions(router *gin.Engine, cfg config.Config, db *gorm.DB, knowledge *kb.Client, accounting *ledger.Ledger, log *slog.Logger, opts Options) func() {
+	_, cleanup := registerRoutesWithOptions(router, cfg, db, knowledge, accounting, log, opts)
+	return cleanup
+}
+
+func registerRoutesWithOptions(router *gin.Engine, cfg config.Config, db *gorm.DB, knowledge *kb.Client, accounting *ledger.Ledger, log *slog.Logger, opts Options) (*mcproxy.Manager, func()) {
 	var (
 		client      identity.Resolver
 		modelCaller identity.Resolver
@@ -131,8 +142,10 @@ func RegisterRoutesWithOptions(router *gin.Engine, cfg config.Config, db *gorm.D
 	registerKB(kbRoutes, knowledge, accounting, log, signer, slots)
 	recorder := observe.NewRecorder(db, log)
 	mcpManager := opts.MCPManager
+	var ownedMCPManager *mcproxy.Manager
 	if mcpManager == nil && len(cfg.MCPUpstreams) > 0 {
 		mcpManager = mcproxy.New(cfg.MCPUpstreams, log)
+		ownedMCPManager = mcpManager
 	}
 	registerMCPWithOptions(mcpRoutes, knowledge, accounting, log, mcpOptions{
 		signer:            signer,
@@ -162,4 +175,14 @@ func RegisterRoutesWithOptions(router *gin.Engine, cfg config.Config, db *gorm.D
 		v1.WithAdmission(admitter)
 	}
 	v1.Register(v1Routes)
+
+	var cleanupOnce sync.Once
+	cleanup := func() {
+		cleanupOnce.Do(func() {
+			if ownedMCPManager != nil {
+				ownedMCPManager.Close()
+			}
+		})
+	}
+	return mcpManager, cleanup
 }

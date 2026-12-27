@@ -206,6 +206,29 @@ func TestGetUsageReturnsAIMetrics(t *testing.T) {
 	}
 }
 
+func TestGetUsageNilDBReturns503(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		entry *ledger.Ledger
+	}{
+		{name: "nil ledger"},
+		{name: "ledger without db", entry: ledger.New(nil)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := New(tc.entry, config.Config{}, slog.New(slog.DiscardHandler))
+			rec := httptest.NewRecorder()
+			h.GetUsage(rec, httptest.NewRequest(http.MethodGet, "/admin/usage?consumer_id=alice&day=2026-12-05", nil))
+			if rec.Code != http.StatusServiceUnavailable {
+				t.Fatalf("status = %d, want 503 (body=%s)", rec.Code, rec.Body.String())
+			}
+			var body map[string]string
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || body["error"] != "usage is unavailable" {
+				t.Fatalf("body = %q, err = %v", rec.Body.String(), err)
+			}
+		})
+	}
+}
+
 func TestGetUsageIncludesPartialDeliveredStreamWithoutUsage(t *testing.T) {
 	db := pgtest.Open(t)
 	ctx := t.Context()

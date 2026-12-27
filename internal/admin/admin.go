@@ -238,6 +238,10 @@ func (h *Handler) GetUsage(w http.ResponseWriter, r *http.Request) {
 	if db == nil && h.ledger != nil {
 		db = h.ledger.DB()
 	}
+	if db == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "usage is unavailable"})
+		return
+	}
 	items, err := rollup.QueryDaily(r.Context(), db, consumerID, day)
 	if err != nil {
 		h.queryFailed(w, r, err)

@@ -133,7 +133,8 @@ func TestRoutesGolden(t *testing.T) {
 			}
 			r := NewWithMetrics(log, nil, m)
 			accounting := ledger.New(nil)
-			RegisterRoutesWithOptions(r, tc.cfg, nil, nil, accounting, log, tc.opts)
+			cleanup := RegisterRoutesWithOptions(r, tc.cfg, nil, nil, accounting, log, tc.opts)
+			defer cleanup()
 
 			got := routeSnapshot(r)
 			if !slices.Equal(got, tc.want) {
