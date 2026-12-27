@@ -4,7 +4,7 @@ CapGate 是一个用 Go 编写的多租户分布式 AI 能力网关（配合 Pyt
 
 - **双协议模型路由与跨协议转换**：提供 `/v1/chat/completions` 与 `/v1/responses` 双入口，支持同协议透传与基于统一 IR 的跨协议转换；`/v1/embeddings` 与 `/v1/rerank` 接入向量与重排模型。路由支持主备顺序（`ordered`）与平滑加权轮询（`weighted`，Nginx SWRR）、429/5xx 冷却降权、软前缀缓存亲和（`auto` / `within_turn` / `session` / `off`）及首段有效输出提交前自动切备（提交后断流严禁切备拼流）。
 - **分布式准入与零差额异步结算**：Redis Lua 原子准入（消费者/上游并发租约、TPM 限流、余额预留）与长流续租；PostgreSQL 乐观锁状态机 + 事务性 Outbox + Kafka (`usage.v1`) 分区串行批量 CTE 结算（Settler）与日汇总（Rollup），配合只读单快照核账接口 `GET /admin/reconcile` 保障账实一致。
-- **多租户隔离、即时撤权与单跳委托**：API Key 鉴权与套餐能力过滤，采用两级权益水位缓存（L1 LRU + L2 Redis + Kafka `entitlement.v1` 独立消费组、KIP-345 静态成员与 15m Lookback 启动追赶）；网关与知识库服务之间通过单跳 EdDSA（Ed25519）委托令牌、独立服务并发槽（防嵌套死锁）和全 RPC 显式文档 ACL 实现零存在性泄漏隔离。
+- **多租户隔离、即时撤权与单跳委托**：API Key 鉴权与套餐能力过滤，采用两级权益水位缓存（L1 LRU + L2 Redis + Kafka `entitlement.v1` 独立消费组、KIP-345 静态成员与 15m Lookback 启动追赶）；网关与知识库服务之间通过单跳 EdDSA（Ed25519）委托令牌、独立服务并发槽（防嵌套死锁）和全 RPC 显式文档 ACL 实施隔离（跨项目点查及 `List`/`Search`/`Grep` 保持零存在性泄漏，同项目 `Read`/`GetJob` 点查显式区分无权 `403` 与不存在 `404`）。
 - **私有知识库（KB）与无状态远程 MCP 聚合**：`/mcp` 以无状态 Streamable HTTP 统一暴露渐进式知识库工具（`list_knowledge` / `search_knowledge` / `grep_knowledge` / `read_document` / `save_knowledge` / `get_job_status`）与远程 MCP 上游工具，支持按需懒加载折叠（`find_tools` / `call_tool`）与按次微单位计费；`/api/kb/*` 支持 Markdown、纯文本、HTML 及带文字层 PDF（单文件上限 30 MiB）子进程隔离解析，内置 ParadeDB BM25 + pgvector HNSW + 双路共识平滑 RRF + 标题感知 Rerank + 标题边界段落装载。
 - **端到端可观测性**：统一贯通 `X-Request-Id` 与 `X-Trace-Id`（兼容 W3C `traceparent`），通过 `GET /admin/traces/{trace_id}` 聚合 `/v1 × /mcp` 调用链与 `kb://` 引用观测，提供 `/healthz`、`/readyz` 与 Prometheus `/metrics`。
 

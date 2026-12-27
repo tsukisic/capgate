@@ -31,7 +31,7 @@ const (
 	UsageEventTypeWalletSync = "wallet_sync"
 )
 
-// UsageEvent is the usage.v1 Kafka payload contract (DESIGN.md §9.1).
+// UsageEvent is the usage.v1 Kafka payload contract.
 type UsageEvent struct {
 	EventID         string    `json:"event_id"`
 	EventType       string    `json:"event_type,omitempty"`
@@ -107,7 +107,7 @@ const (
 	EntitlementActionGrantDeleted     = entitlement.ActionGrantDeleted
 )
 
-// EntitlementEvent is the entitlement.v1 Kafka payload contract (DESIGN.md §5.2, §9.1).
+// EntitlementEvent is the entitlement.v1 Kafka payload contract.
 type EntitlementEvent = entitlement.Event
 
 // NewEventID generates a globally unique event identifier.
