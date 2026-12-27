@@ -20,6 +20,13 @@ import (
 
 const kafkaImage = "apache/kafka:3.9.1"
 
+var (
+	sharedOnce    sync.Once
+	sharedBrokers []string
+	sharedErr     error
+	sharedLeaseMu sync.Mutex
+)
+
 // Restartable controls a single-node KRaft Kafka container whose broker process
 // can be stopped and restarted cleanly while keeping the same host:port and KRaft log.
 type Restartable struct {
@@ -84,11 +91,149 @@ func (r *Restartable) Terminate() {
 	}
 }
 
-// Start launches a single-node KRaft Kafka container and returns its broker addresses.
+// Start returns a clean single-node KRaft Kafka broker backed by a shared
+// per-package container. Cleanup deletes all user topics and consumer groups
+// after each test finishes so tests stay isolated without paying repeated JVM
+// cold-start costs.
 func Start(t *testing.T) []string {
 	t.Helper()
-	brokers, _ := StartControllable(t)
-	return brokers
+	if testing.Short() {
+		t.Skip("skipping Kafka container integration test in -short mode")
+	}
+	brokers := getSharedKafka(t)
+	sharedLeaseMu.Lock()
+	t.Cleanup(func() {
+		defer sharedLeaseMu.Unlock()
+		if err := resetBrokerState(brokers); err != nil {
+			t.Errorf("reset shared kafka state: %v", err)
+		}
+	})
+	if err := resetBrokerState(brokers); err != nil {
+		t.Fatalf("prepare clean shared kafka state: %v", err)
+	}
+	return append([]string(nil), brokers...)
+}
+
+func getSharedKafka(t *testing.T) []string {
+	t.Helper()
+	sharedOnce.Do(func() {
+		ctx := context.Background()
+		container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
+			Image:        kafkaImage,
+			ExposedPorts: []string{"9092/tcp"},
+			Entrypoint:   []string{"sh"},
+			Cmd:          []string{"-c", "while [ ! -s /tmp/testcontainers_start.sh ]; do sleep 0.1; done; exec sh /tmp/testcontainers_start.sh"},
+			Env: map[string]string{
+				"KAFKA_NODE_ID":                                  "1",
+				"KAFKA_PROCESS_ROLES":                            "broker,controller",
+				"KAFKA_CONTROLLER_QUORUM_VOTERS":                 "1@localhost:9093",
+				"KAFKA_CONTROLLER_LISTENER_NAMES":                "CONTROLLER",
+				"KAFKA_LISTENERS":                                "PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093",
+				"KAFKA_LISTENER_SECURITY_PROTOCOL_MAP":           "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT",
+				"KAFKA_INTER_BROKER_LISTENER_NAME":               "PLAINTEXT",
+				"KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR":         "1",
+				"KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR": "1",
+				"KAFKA_TRANSACTION_STATE_LOG_MIN_ISR":            "1",
+				"KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS":         "0",
+				"KAFKA_AUTO_CREATE_TOPICS_ENABLE":                "false",
+				"CLUSTER_ID":                                     "MkU3OEVBNTcwNTJENDM2Qk",
+			},
+			LifecycleHooks: []testcontainers.ContainerLifecycleHooks{{
+				PostStarts: []testcontainers.ContainerHook{
+					func(ctx context.Context, c testcontainers.Container) error {
+						host, err := c.Host(ctx)
+						if err != nil {
+							return err
+						}
+						port, err := c.MappedPort(ctx, "9092/tcp")
+						if err != nil {
+							return err
+						}
+						script := fmt.Sprintf("#!/bin/sh\nexport KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://%s:%s\nexec /etc/kafka/docker/run\n", host, port.Port())
+						return c.CopyToContainer(ctx, []byte(script), "/tmp/testcontainers_start.sh", 0o755)
+					},
+				},
+			}},
+			WaitingFor: wait.ForLog("Kafka Server started").WithStartupTimeout(60 * time.Second),
+			Started:    true,
+		})
+		if err != nil {
+			sharedErr = fmt.Errorf("start shared kafka container: %w", err)
+			return
+		}
+		// Ryuk automatically terminates this shared per-package container when the test binary exits.
+		host, err := container.Host(ctx)
+		if err != nil {
+			sharedErr = fmt.Errorf("read shared kafka host: %w", err)
+			return
+		}
+		port, err := container.MappedPort(ctx, "9092/tcp")
+		if err != nil {
+			sharedErr = fmt.Errorf("read shared kafka port: %w", err)
+			return
+		}
+		broker := fmt.Sprintf("%s:%s", host, port.Port())
+		if strings.TrimSpace(broker) == "" {
+			sharedErr = errors.New("empty shared kafka broker address")
+			return
+		}
+		sharedBrokers = []string{broker}
+	})
+	if sharedErr != nil {
+		t.Fatal(sharedErr)
+	}
+	return sharedBrokers
+}
+
+func filterUserTopics(details kadm.TopicDetails) []string {
+	var names []string
+	for name, detail := range details {
+		if detail.IsInternal || strings.HasPrefix(name, "__") {
+			continue
+		}
+		names = append(names, name)
+	}
+	return names
+}
+
+func resetBrokerState(brokers []string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cl, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
+	if err != nil {
+		return err
+	}
+	defer cl.Close()
+	adm := kadm.NewClient(cl)
+
+	// Delete consumer groups first so no stale offsets survive across tests.
+	if groups, err := adm.ListGroups(ctx); err == nil {
+		names := groups.Groups()
+		if len(names) > 0 {
+			_, _ = adm.DeleteGroups(ctx, names...)
+		}
+	}
+
+	details, err := adm.ListTopics(ctx)
+	if err != nil {
+		return err
+	}
+	userTopics := filterUserTopics(details)
+	if len(userTopics) == 0 {
+		return nil
+	}
+	if _, err := adm.DeleteTopics(ctx, userTopics...); err != nil {
+		return err
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		remaining, err := adm.ListTopics(ctx)
+		if err == nil && len(filterUserTopics(remaining)) == 0 {
+			return nil
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return fmt.Errorf("timed out waiting for deleted kafka topics %v to disappear", userTopics)
 }
 
 // StartControllable launches a single-node KRaft Kafka container and returns its broker

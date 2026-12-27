@@ -68,9 +68,10 @@ func (failedBody) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
 func (failedBody) Close() error             { return nil }
 
 func TestV1BodyReadErrors(t *testing.T) {
+	t.Parallel()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	r := New(log, func(context.Context) error { return nil })
-	mountTestV1(r, NewV1(log, route.New(config.Config{}), proxy.New(upstreamslots.New(nil)), ledger.New(pgtest.Open(t))))
+	mountTestV1(r, NewV1(log, route.New(config.Config{}), proxy.New(upstreamslots.New(nil)), ledger.New(nil)))
 	for _, path := range []string{"/v1/chat/completions", "/v1/responses"} {
 		for _, tc := range []struct {
 			name    string
@@ -128,9 +129,10 @@ func TestStreamUsageInjection(t *testing.T) {
 }
 
 func TestChatParseErrorLocation(t *testing.T) {
+	t.Parallel()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	router := New(log, func(context.Context) error { return nil })
-	mountTestV1(router, NewV1(log, route.New(config.Config{}), proxy.New(upstreamslots.New(nil)), ledger.New(pgtest.Open(t))))
+	mountTestV1(router, NewV1(log, route.New(config.Config{}), proxy.New(upstreamslots.New(nil)), ledger.New(nil)))
 	writer := httptest.NewRecorder()
 	router.ServeHTTP(writer, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"m","messages":[{"role":"user","content":[{"type":"unknown"}]}]}`)))
 	if writer.Code != 400 || !strings.Contains(writer.Body.String(), "messages[0]: content: [0].type") {

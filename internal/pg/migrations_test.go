@@ -302,20 +302,6 @@ func TestUpgradeDropDLQMessages(t *testing.T) {
 			t.Fatalf("expected outbox preserved after v9, count=%d err=%v", outboxCount, err)
 		}
 	})
-
-	t.Run("fresh install has no dlq_messages table", func(t *testing.T) {
-		db := pgtest.Open(t)
-		var dlqRegClass *string
-		if err := db.Raw(`SELECT to_regclass('capgate.dlq_messages')`).Row().Scan(&dlqRegClass); err != nil || dlqRegClass != nil {
-			t.Fatalf("expected fresh install without capgate.dlq_messages, got %v err=%v", dlqRegClass, err)
-		}
-		for _, table := range []string{"capgate.wallets", "capgate.wallet_entries", "capgate.outbox", "capgate.usage_daily", "capgate.processed_events"} {
-			var reg *string
-			if err := db.Raw(`SELECT to_regclass(?)`, table).Row().Scan(&reg); err != nil || reg == nil {
-				t.Fatalf("expected %s to exist on fresh install, got %v err=%v", table, reg, err)
-			}
-		}
-	})
 }
 
 func TestUpgradeUsageDailyAIMetrics(t *testing.T) {

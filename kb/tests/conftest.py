@@ -98,6 +98,13 @@ def database_url():
         "--env",
         "POSTGRES_DB=capgate",
         POSTGRES_IMAGE,
+        "postgres",
+        "-c",
+        "fsync=off",
+        "-c",
+        "synchronous_commit=off",
+        "-c",
+        "full_page_writes=off",
     )
     try:
         address = docker("port", container, "5432/tcp")

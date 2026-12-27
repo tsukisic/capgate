@@ -278,7 +278,7 @@ func TestMCPRemoteStatefulNeedsInputOversizeAndNoReplay(t *testing.T) {
 			n := flakyCalls.Add(1)
 			if n == 1 {
 				select {
-				case <-time.After(500 * time.Millisecond):
+				case <-time.After(250 * time.Millisecond):
 				case <-ctx.Done():
 					return nil, ctx.Err()
 				}
@@ -291,7 +291,7 @@ func TestMCPRemoteStatefulNeedsInputOversizeAndNoReplay(t *testing.T) {
 	mgr := mcproxy.New([]config.MCPUpstream{
 		{ID: "stateful", URL: stateful.URL, Timeout: 2 * time.Second},
 		{ID: "inter", URL: interactive.URL, Timeout: 2 * time.Second},
-		{ID: "flaky", URL: flaky.URL, Timeout: 120 * time.Millisecond, MaxResponseBytes: 256},
+		{ID: "flaky", URL: flaky.URL, Timeout: 60 * time.Millisecond, MaxResponseBytes: 256},
 	}, log)
 	t.Cleanup(mgr.Close)
 

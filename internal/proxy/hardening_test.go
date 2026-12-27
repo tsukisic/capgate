@@ -43,17 +43,18 @@ func newHardeningProxy(cands ...route.Candidate) *Proxy {
 }
 
 func TestUpstreamAuthErrorsFailoverAndConvergeTo502(t *testing.T) {
-	t.Setenv("TEST_HARDENING_KEY", "fixture")
+	t.Parallel()
 
 	for _, authStatus := range []int{http.StatusUnauthorized, http.StatusForbidden} {
 		t.Run(fmt.Sprintf("http_%d_failover_and_single_502", authStatus), func(t *testing.T) {
+			t.Parallel()
 			const secretLeak = "sk-secret-provider-key-leaked"
 			authBad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(authStatus)
 				_, _ = fmt.Fprintf(w, `{"error":{"message":"invalid key %s"}}`, secretLeak)
 			}))
-			defer authBad.Close()
+			t.Cleanup(authBad.Close)
 
 			// 1. Multi-candidate failover across same-protocol Chat, Responses, Embedding, Rerank & cross-protocol.
 			cases := []struct {
@@ -149,7 +150,7 @@ func TestUpstreamAuthErrorsFailoverAndConvergeTo502(t *testing.T) {
 }
 
 func TestUpstream408Failover(t *testing.T) {
-	t.Setenv("TEST_HARDENING_KEY", "fixture")
+	t.Parallel()
 
 	bad408 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusRequestTimeout)
@@ -187,7 +188,7 @@ func TestUpstream408Failover(t *testing.T) {
 }
 
 func TestAllPath429RetryAfter(t *testing.T) {
-	t.Setenv("TEST_HARDENING_KEY", "fixture")
+	t.Parallel()
 
 	paths := []struct {
 		name   string
@@ -282,7 +283,7 @@ func TestAllPath429RetryAfter(t *testing.T) {
 }
 
 func TestFirstOutputTimeoutKeepAliveCooldownAnd504(t *testing.T) {
-	t.Setenv("TEST_HARDENING_KEY", "fixture")
+	t.Parallel()
 
 	// Server that sends ": keep-alive\n\n" comments every 10ms without ever emitting substantive output.
 	fakeAlive := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -502,7 +503,7 @@ func TestFirstOutputTimeoutKeepAliveCooldownAnd504(t *testing.T) {
 }
 
 func TestInStreamRateLimitErrorPreAndPostCommit(t *testing.T) {
-	t.Setenv("TEST_HARDENING_KEY", "fixture")
+	t.Parallel()
 
 	type rlVariant struct {
 		name      string
@@ -682,7 +683,7 @@ func (f failingLeaseSlots) AcquireUpstream(ctx context.Context, upstream string)
 }
 
 func TestDispatchRequestDeadlineAfterPriorAttemptReturns504(t *testing.T) {
-	t.Setenv("TEST_HARDENING_KEY", "secret")
+	t.Parallel()
 
 	first429 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -806,7 +807,7 @@ func TestDispatchRequestDeadlineAfterPriorAttemptReturns504(t *testing.T) {
 }
 
 func TestUncommittedPendingNonErrorFrameEOFFailsOverCleanly(t *testing.T) {
-	t.Setenv("TEST_HARDENING_KEY", "secret")
+	t.Parallel()
 
 	// Primary sends a tool-call chunk WITHOUT the trailing blank delimiter and closes TCP before commit.
 	// It must NOT mark FirstOutputAt or HasToolCall and must seamlessly fail over to backup.
@@ -843,7 +844,7 @@ func TestUncommittedPendingNonErrorFrameEOFFailsOverCleanly(t *testing.T) {
 }
 
 func TestAuthError401ShortCircuitsHungBodyAndFailsOverImmediately(t *testing.T) {
-	t.Setenv("TEST_HARDENING_KEY", "secret")
+	t.Parallel()
 
 	hungRelease := make(chan struct{})
 	defer close(hungRelease)
@@ -889,7 +890,7 @@ func TestAuthError401ShortCircuitsHungBodyAndFailsOverImmediately(t *testing.T) 
 }
 
 func TestPostCommitInStreamRateLimitEOFWithoutTrailingBlankLine(t *testing.T) {
-	t.Setenv("TEST_HARDENING_KEY", "secret")
+	t.Parallel()
 
 	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -938,6 +939,7 @@ func TestPostCommitInStreamRateLimitEOFWithoutTrailingBlankLine(t *testing.T) {
 }
 
 func TestRetryAfterStrictValidationAnd200SSEPropagation(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
 	futureDate := now.Add(25 * time.Second).Format(http.TimeFormat)
 	pastDate := now.Add(-10 * time.Second).Format(http.TimeFormat)
@@ -973,7 +975,6 @@ func TestRetryAfterStrictValidationAnd200SSEPropagation(t *testing.T) {
 	}
 
 	// Verify HTTP 200 SSE with Retry-After: 17 propagates to attempt, cooldown, and exhausted 429 response.
-	t.Setenv("TEST_HARDENING_KEY", "secret")
 	sse200 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Retry-After", "17")

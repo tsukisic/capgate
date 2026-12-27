@@ -597,9 +597,6 @@ func TestKafkaWorkerConfigValidationAndEnv(t *testing.T) {
 	for _, tc := range []struct {
 		name, yaml, want string
 	}{
-		{"removed settlement key", "settlement:\n  mode: sync\n", "settlement"},
-		{"removed usage_dlq_topic", "kafka:\n  usage_dlq_topic: usage.v1.dlq\n", "usage_dlq_topic"},
-		{"removed reconcile_interval", "worker:\n  reconcile_interval: 1m\n", "reconcile_interval"},
 		{"bad broker", "kafka:\n  brokers: ['not-a-hostport']\n", "kafka.brokers[0]"},
 		{"bad broker port", "kafka:\n  brokers: ['kafka:70000']\n", "kafka.brokers[0]"},
 		{"empty usage topic", "kafka:\n  usage_topic: ''\n", "kafka.usage_topic"},

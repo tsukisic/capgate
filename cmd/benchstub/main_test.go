@@ -18,6 +18,7 @@ import (
 )
 
 func TestHealthzAndStatsReset(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(newStubServer(stubConfig{chunks: 2, promptTokens: 10, completionTokens: 5}))
 	defer srv.Close()
 
@@ -77,6 +78,7 @@ func TestHealthzAndStatsReset(t *testing.T) {
 }
 
 func TestChatCompletionsNonStreamingAndStreaming(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(newStubServer(stubConfig{
 		chunks:           3,
 		promptTokens:     120,
@@ -187,6 +189,7 @@ func TestChatCompletionsNonStreamingAndStreaming(t *testing.T) {
 }
 
 func TestResponsesNonStreamingAndStreaming(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(newStubServer(stubConfig{
 		chunks:           2,
 		promptTokens:     88,
@@ -281,6 +284,7 @@ func TestResponsesNonStreamingAndStreaming(t *testing.T) {
 }
 
 func TestEmbeddingsAndRerankAndPathPrefixOverride(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(newStubServer(stubConfig{
 		chunks:           2,
 		promptTokens:     64,
@@ -337,6 +341,7 @@ func TestEmbeddingsAndRerankAndPathPrefixOverride(t *testing.T) {
 }
 
 func TestClientCancellationReleasesInFlight(t *testing.T) {
+	t.Parallel()
 	stub := newStubServer(stubConfig{firstByteDelay: 2 * time.Second, chunks: 4})
 	srv := httptest.NewServer(stub)
 	defer srv.Close()

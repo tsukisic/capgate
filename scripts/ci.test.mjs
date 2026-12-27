@@ -9,9 +9,9 @@ import { scope, needsGoDeps, accepts, changedPaths, checkMigrations } from './ci
 test('文档跳过 Go；相关作业失败、取消、意外跳过均拒绝', () => {
   const docs = scope(['README.md', 'docs/DESIGN.md']);
   assert.deepEqual(docs, { go: false, kb: false, proto: false, migrations: false, secrets: true });
-  assert.equal(accepts(docs, { scope: 'success', go: 'skipped', kb: 'skipped', proto: 'skipped', migrations: 'skipped', secrets: 'success' }), true);
+  assert.equal(accepts(docs, { scope: 'success', go_lint: 'skipped', go_test: 'skipped', kb: 'skipped', proto: 'skipped', migrations: 'skipped', secrets: 'success' }), true);
   const required = scope(['internal/server/server.go', 'migrations/00002_next.sql']);
-  const success = { scope: 'success', go: 'success', kb: 'skipped', proto: 'skipped', migrations: 'success', secrets: 'success' };
+  const success = { scope: 'success', go_lint: 'success', go_test: 'success', kb: 'skipped', proto: 'skipped', migrations: 'success', secrets: 'success' };
   assert.equal(accepts(required, success), true);
   for (const job of Object.keys(success).filter(job => success[job] === 'success')) {
     for (const result of ['failure', 'cancelled', 'skipped', undefined]) {
@@ -81,7 +81,7 @@ test('知识库与契约按路径触发，汇总要求相关作业成功', () =>
   }
   const required = scope(['proto/knowledge/v1/knowledge.proto']);
   const results = {
-    scope: 'success', go: 'skipped', kb: 'success',
+    scope: 'success', go_lint: 'skipped', go_test: 'skipped', kb: 'success',
     proto: 'success', migrations: 'skipped', secrets: 'success',
   };
   assert.equal(accepts(required, results), true);
