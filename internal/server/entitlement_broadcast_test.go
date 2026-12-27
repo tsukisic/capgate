@@ -433,10 +433,11 @@ func TestStaticMembershipImmediateReconnectAfterDisconnect(t *testing.T) {
 
 	cfg := config.Config{
 		Redis: config.RedisConfig{
-			URL:              redisURL,
-			EntitlementL1TTL: 30 * time.Second,
-			EntitlementL2TTL: 10 * time.Minute,
-			NegativeKeyTTL:   60 * time.Second,
+			URL:               redisURL,
+			EntitlementL1TTL:  30 * time.Second,
+			EntitlementL2TTL:  10 * time.Minute,
+			NegativeKeyTTL:    60 * time.Second,
+			PGFallbackTimeout: 15 * time.Second,
 		}.WithDefaults(),
 		Kafka: config.KafkaConfig{
 			Brokers:          brokers,

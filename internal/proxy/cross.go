@@ -84,6 +84,7 @@ func (p *Proxy) forwardCrossProtocol(r *http.Request, candidate route.Candidate,
 			}
 			if errors.Is(err, errPendingBufferLimitExceeded) {
 				a.FirstOutputAt = nil
+				a.HasToolCall = false
 				return call.StatusUpstreamError
 			}
 			if errors.Is(err, errResponseBodyLimitExceeded) {
@@ -100,6 +101,7 @@ func (p *Proxy) forwardCrossProtocol(r *http.Request, candidate route.Candidate,
 		if err := output.Close(); err != nil {
 			if errors.Is(err, errPendingBufferLimitExceeded) {
 				a.FirstOutputAt = nil
+				a.HasToolCall = false
 				return call.StatusUpstreamError
 			}
 			return call.StatusClientWriteError

@@ -157,6 +157,7 @@ func (d *Decoder) decode(w response, emit func(ir.Event)) error {
 // Decode reads SSE until a complete DONE frame. emit runs synchronously.
 func Decode(r io.Reader, emit func(ir.Event)) error {
 	reader := sse.NewReader(r)
+	defer reader.Release()
 	var decoder Decoder
 	for {
 		frame, err := reader.Next()

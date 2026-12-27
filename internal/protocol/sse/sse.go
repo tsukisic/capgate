@@ -163,6 +163,13 @@ func NewReader(r io.Reader) *Reader { return NewReaderFromLines(NewLineReader(r,
 
 func NewReaderFromLines(lines *LineReader) *Reader { return &Reader{lines: lines} }
 
+// Release returns the underlying LineReader scanner buffer to the pool.
+func (r *Reader) Release() {
+	if r != nil && r.lines != nil {
+		r.lines.Release()
+	}
+}
+
 // Next returns io.EOF when no complete data frame remains.
 func (r *Reader) Next() (Frame, error) {
 	for {
@@ -172,6 +179,7 @@ func (r *Reader) Next() (Frame, error) {
 		}
 		frame, complete, err := r.framer.AddLine(raw)
 		if err != nil {
+			r.Release()
 			return Frame{}, err
 		}
 		if complete {

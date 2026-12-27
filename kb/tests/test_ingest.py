@@ -307,9 +307,7 @@ async def test_changed_embedding_model_rebuilds_index(client, gateway, settings)
         "BAAI/bge-m3-v2",
     )
     assert len(gateway.requests) == 4
-    (doc,) = (
-        await client("List", pb.ListRequest(prefix="notes/unconfigured-model"))
-    ).documents
+    (doc,) = [d for d in (await list_path(client)).documents if d.path == unc_path]
     assert doc.active_version_seq == doc.latest_version_seq == 2
     cold_page = await client("Read", pb.ReadRequest(uri=f"kb://{unc_path}"))
     assert cold_page.chunks[0].text == "cold same content"
