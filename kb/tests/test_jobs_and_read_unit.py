@@ -192,6 +192,7 @@ def seed_job(
     document_id="doc-1",
     content_sha256=DIGEST,
     source_type="text",
+    blob_path="blob",
     tries=1,
     lease_valid=True,
     state="running",
@@ -220,7 +221,7 @@ def seed_job(
         document_id=document_id,
         seq=seq,
         content_sha256=content_sha256,
-        blob_path="blob",
+        blob_path=blob_path,
         source_type=source_type,
         title="Guide",
         path="notes/guide.md",
@@ -260,14 +261,14 @@ class FakeEmbeddings:
         return self.model, ["[1,0]"] * len(chunks)
 
 
-def seed_empty_document(db):
-    db.documents["doc-1"] = {
+def seed_empty_document(db, document_id="doc-1"):
+    db.documents[document_id] = {
         "active_version_id": None,
         "published_seq": 0,
         "tags": [],
         "deleted_at": None,
     }
-    return "doc-1"
+    return document_id
 
 
 def test_settings_from_env_reads_and_strips_embedding_model(monkeypatch, tmp_path):
@@ -302,7 +303,7 @@ async def test_lock_document_returns_digest_source_type_and_embedding_model():
     assert await lock_document(empty, "doc-1") == (2, None)
 
 
-async def test_skip_duplicate_matches_full_triple_and_legacy_fallback():
+async def test_skip_duplicate_matches_full_triple_and_defers_unknown_model():
     db = FakeJobDB()
     seed_document(db, embedding_model="model-a")
     jobs = Jobs("unused", pool=FakePool(db))
@@ -317,17 +318,20 @@ async def test_skip_duplicate_matches_full_triple_and_legacy_fallback():
     assert db.versions["ver-new"]["status"] == "indexing"
     assert db.jobs["new-model"]["state"] == "running"
 
-    legacy_none = seed_job(db, job_id="legacy-none", version_id="ver-none", seq=4)
-    assert await jobs.skip_duplicate(legacy_none) is True
-    assert db.versions["ver-none"]["status"] == "skipped"
+    unknown_none = seed_job(db, job_id="unknown-none", version_id="ver-none", seq=4)
+    assert await jobs.skip_duplicate(unknown_none) is False
+    assert db.versions["ver-none"]["status"] == "indexing"
+    assert db.jobs["unknown-none"]["state"] == "running"
 
-    legacy_empty = seed_job(db, job_id="legacy-empty", version_id="ver-empty", seq=5)
-    assert await jobs.skip_duplicate(legacy_empty, embedding_model="") is True
-    assert db.versions["ver-empty"]["status"] == "skipped"
+    unknown_empty = seed_job(db, job_id="unknown-empty", version_id="ver-empty", seq=5)
+    assert await jobs.skip_duplicate(unknown_empty, embedding_model="") is False
+    assert db.versions["ver-empty"]["status"] == "indexing"
+    assert db.jobs["unknown-empty"]["state"] == "running"
 
     expired = seed_job(
         db, job_id="expired", version_id="ver-expired", seq=6, lease_valid=False
     )
+    assert await jobs.skip_duplicate(expired) is True
     assert await jobs.skip_duplicate(expired, embedding_model="model-b") is True
     assert db.versions["ver-expired"]["status"] == "indexing"
     assert db.jobs["expired"]["state"] == "running"
@@ -367,7 +371,7 @@ async def test_publish_compares_digest_source_and_model_triple():
     assert len(db.chunks) == 2
 
 
-async def test_worker_same_model_reupload_skips_without_embedding(
+async def test_worker_unconfigured_same_model_reupload_skips_in_publish(
     monkeypatch, tmp_path
 ):
     db = FakeJobDB()
@@ -384,13 +388,13 @@ async def test_worker_same_model_reupload_skips_without_embedding(
 
     await worker.ingest(first)
     assert len(embeddings.calls) == 1
-    assert worker._last_embedding_model == "model-a"
+    assert not hasattr(worker, "_last_embedding_model")
     assert db.versions["ver-1"]["status"] == "ready"
     assert db.documents["doc-1"]["active_version_id"] == "ver-1"
 
     duplicate = seed_job(db, job_id="duplicate", version_id="ver-2", seq=2)
     await worker.ingest(duplicate)
-    assert len(embeddings.calls) == 1
+    assert len(embeddings.calls) == 2
     assert db.versions["ver-2"]["status"] == "skipped"
     assert db.documents["doc-1"]["active_version_id"] == "ver-1"
     assert len(db.chunks) == 1
@@ -416,13 +420,111 @@ async def test_worker_configured_model_switch_rebuilds_index(monkeypatch, tmp_pa
     await worker.ingest(job)
     assert len(embeddings.calls) == 1
     assert embeddings.calls[0]["chunks"] == [chunk]
-    assert worker._last_embedding_model == "model-b"
+    assert not hasattr(worker, "_last_embedding_model")
     assert db.versions["ver-2"]["status"] == "ready"
     assert db.versions["ver-2"]["embedding_model"] == "model-b"
     assert db.versions["ver-2"]["scanned_page_count"] == 3
     assert db.documents["doc-1"]["active_version_id"] == "ver-2"
     assert db.documents["doc-1"]["published_seq"] == 2
     assert len(db.chunks) == 1
+
+
+async def test_worker_unconfigured_cold_start_model_switch_rebuilds(
+    monkeypatch, tmp_path
+):
+    db = FakeJobDB()
+    seed_document(db, embedding_model="model-a")
+    job = seed_job(db, job_id="unconfigured-switch", version_id="ver-2", seq=2)
+    chunk = Chunk(0, "Heading", "same body", None, None)
+
+    async def fake_parse_document(kind, blob):
+        return SimpleNamespace(chunks=[chunk], scanned_page_count=None)
+
+    monkeypatch.setattr(worker_module, "parse_document", fake_parse_document)
+    embeddings = FakeEmbeddings(model="model-b")
+    worker = Worker(make_settings(tmp_path), embeddings, pool=FakePool(db))
+
+    await worker.ingest(job)
+    assert len(embeddings.calls) == 1
+    assert db.versions["ver-2"]["status"] == "ready"
+    assert db.versions["ver-2"]["embedding_model"] == "model-b"
+    assert db.documents["doc-1"]["active_version_id"] == "ver-2"
+    assert len(db.chunks) == 1
+
+
+async def test_worker_configured_matching_model_skips_without_embedding(
+    monkeypatch, tmp_path
+):
+    db = FakeJobDB()
+    seed_document(db, embedding_model="model-a")
+    job = seed_job(db, job_id="configured-skip", version_id="ver-2", seq=2)
+    embeddings = FakeEmbeddings(model="model-a")
+    worker = Worker(
+        make_settings(tmp_path, embedding_model="model-a"),
+        embeddings,
+        pool=FakePool(db),
+    )
+
+    async def fail_if_parsed(*args):
+        raise AssertionError("configured matching model must skip before parsing")
+
+    monkeypatch.setattr(worker_module, "parse_document", fail_if_parsed)
+    await worker.ingest(job)
+    assert embeddings.calls == []
+    assert db.versions["ver-2"]["status"] == "skipped"
+    assert db.jobs["configured-skip"]["state"] == "done"
+    assert db.documents["doc-1"]["active_version_id"] == "ver-1"
+
+
+async def test_worker_concurrent_ingests_do_not_share_embedding_model(
+    monkeypatch, tmp_path
+):
+    db = FakeJobDB()
+    seed_empty_document(db, "doc-1")
+    seed_empty_document(db, "doc-2")
+    first = seed_job(
+        db,
+        job_id="parallel-1",
+        version_id="ver-p1",
+        document_id="doc-1",
+        blob_path="body-1",
+        seq=1,
+    )
+    second = seed_job(
+        db,
+        job_id="parallel-2",
+        version_id="ver-p2",
+        document_id="doc-2",
+        blob_path="body-2",
+        seq=1,
+    )
+
+    async def fake_parse_document(kind, blob):
+        return SimpleNamespace(
+            chunks=[Chunk(0, "", blob.name, None, None)], scanned_page_count=None
+        )
+
+    class PerDocumentEmbeddings(FakeEmbeddings):
+        async def embed(
+            self, chunks, title, parent_request_id, *, delegation_token=None
+        ):
+            self.calls.append({"chunks": chunks, "title": title})
+            await asyncio.sleep(0)
+            model = {"body-1": "model-1", "body-2": "model-2"}[chunks[0].text]
+            return model, ["[1,0]"] * len(chunks)
+
+    monkeypatch.setattr(worker_module, "parse_document", fake_parse_document)
+    embeddings = PerDocumentEmbeddings()
+    worker = Worker(make_settings(tmp_path), embeddings, pool=FakePool(db))
+
+    await asyncio.gather(worker.ingest(first), worker.ingest(second))
+    assert not hasattr(worker, "_last_embedding_model")
+    assert len(embeddings.calls) == 2
+    assert db.versions["ver-p1"]["embedding_model"] == "model-1"
+    assert db.versions["ver-p2"]["embedding_model"] == "model-2"
+    assert db.documents["doc-1"]["active_version_id"] == "ver-p1"
+    assert db.documents["doc-2"]["active_version_id"] == "ver-p2"
+    assert len(db.chunks) == 2
 
 
 async def test_worker_embedding_error_preserves_active_version(monkeypatch, tmp_path):

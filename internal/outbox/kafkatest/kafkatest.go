@@ -15,6 +15,7 @@ import (
 	"github.com/testcontainers/testcontainers-go/wait"
 	"github.com/tsukisic/capgate/internal/outbox"
 	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
@@ -104,11 +105,11 @@ func Start(t *testing.T) []string {
 	sharedLeaseMu.Lock()
 	t.Cleanup(func() {
 		defer sharedLeaseMu.Unlock()
-		if err := resetBrokerState(brokers); err != nil {
+		if err := resetBrokerState(t, brokers); err != nil {
 			t.Errorf("reset shared kafka state: %v", err)
 		}
 	})
-	if err := resetBrokerState(brokers); err != nil {
+	if err := resetBrokerState(t, brokers); err != nil {
 		t.Fatalf("prepare clean shared kafka state: %v", err)
 	}
 	return append([]string(nil), brokers...)
@@ -196,7 +197,50 @@ func filterUserTopics(details kadm.TopicDetails) []string {
 	return names
 }
 
-func resetBrokerState(brokers []string) error {
+func deleteBrokerGroups(t *testing.T, ctx context.Context, adm *kadm.Client, names []string) error {
+	t.Helper()
+	pending := names
+	deadline := time.Now().Add(2 * time.Second)
+	for len(pending) > 0 {
+		responses, err := adm.DeleteGroups(ctx, pending...)
+		if err != nil {
+			return fmt.Errorf("delete kafka consumer groups: %w", err)
+		}
+		var retry []string
+		for _, name := range pending {
+			response, ok := responses[name]
+			if !ok {
+				return fmt.Errorf("delete kafka consumer group %q: missing response", name)
+			}
+			switch {
+			case response.Err == nil, errors.Is(response.Err, kerr.GroupIDNotFound):
+			case errors.Is(response.Err, kerr.NonEmptyGroup):
+				retry = append(retry, name)
+			default:
+				return fmt.Errorf("delete kafka consumer group %q: %w", name, response.Err)
+			}
+		}
+		if len(retry) == 0 {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			// Static-membership groups remain non-empty until their broker
+			// session timeout; report instead of failing shared cleanup.
+			t.Logf("kafkatest: consumer groups still active after retries: %v", retry)
+			return nil
+		}
+		pending = retry
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	return nil
+}
+
+func resetBrokerState(t *testing.T, brokers []string) error {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	cl, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
@@ -207,11 +251,12 @@ func resetBrokerState(brokers []string) error {
 	adm := kadm.NewClient(cl)
 
 	// Delete consumer groups first so no stale offsets survive across tests.
-	if groups, err := adm.ListGroups(ctx); err == nil {
-		names := groups.Groups()
-		if len(names) > 0 {
-			_, _ = adm.DeleteGroups(ctx, names...)
-		}
+	groups, err := adm.ListGroups(ctx)
+	if err != nil {
+		return fmt.Errorf("list kafka consumer groups: %w", err)
+	}
+	if err := deleteBrokerGroups(t, ctx, adm, groups.Groups()); err != nil {
+		return err
 	}
 
 	details, err := adm.ListTopics(ctx)

@@ -350,9 +350,20 @@ func (c *APIKeyCache) writeBackPositive(ctx context.Context, hexHash string, pri
 	if callHook && c.beforeWriteBack != nil {
 		c.beforeWriteBack(ctx, principal.EntitlementEpoch)
 	}
+	scopes := [3][2]string{
+		{WatermarkScopeKey, hexHash},
+		{WatermarkScopeConsumer, principal.ConsumerID},
+		{WatermarkScopePlan, principal.PlanID},
+	}
+	if c.l1.IsStale(principal.EntitlementEpoch, c.now(), scopes[:]...) {
+		c.staleWriteRejections.Add(1)
+		c.metrics.IncEntitlementWatermark("rejected_stale")
+		return true
+	}
 	posTTL := JitterDuration(c.l2TTL)
 	allowL1 := true
 	stale := false
+	redisWritten := false
 	if c.redis != nil {
 		if data, err := json.Marshal(redisKeyPayload{
 			ProjectID:        principal.ProjectID,
@@ -380,6 +391,7 @@ func (c *APIKeyCache) writeBackPositive(ctx context.Context, hexHash string, pri
 				c.staleWriteRejections.Add(1)
 				c.metrics.IncEntitlementWatermark("rejected_stale")
 			} else {
+				redisWritten = true
 				_ = c.redis.ZRem(wCtx, negKeyLRUKey, hexHash).Err()
 			}
 			wCancel()
@@ -392,6 +404,16 @@ func (c *APIKeyCache) writeBackPositive(ctx context.Context, hexHash string, pri
 			stale = true
 			c.staleWriteRejections.Add(1)
 			c.metrics.IncEntitlementWatermark("rejected_stale")
+			if redisWritten {
+				higher := c.l1.HigherWatermarks(principal.EntitlementEpoch, c.now(), scopes[:]...)
+				if len(higher) > 0 {
+					pCtx, pCancel := context.WithTimeout(context.Background(), c.pgFallbackTimeout)
+					if _, err := AdvanceLocalWatermarks(pCtx, c.redis, higher, KeyCacheKey(hexHash)); err != nil {
+						c.metrics.IncEntitlementWatermark("error")
+					}
+					pCancel()
+				}
+			}
 		}
 	}
 	return stale

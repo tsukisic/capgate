@@ -83,6 +83,27 @@ func (w *bufferedResponse) Write(data []byte) (int, error) {
 	return w.target.Write(data)
 }
 
+// flushWriter flushes the deepest response writer while honoring its FlushError
+// method. Gin's ResponseWriter exposes an error-less Flusher that would otherwise
+// hide write-deadline failures from http.ResponseController.
+func flushWriter(w http.ResponseWriter) error {
+	cur := w
+	for cur != nil {
+		if w, ok := cur.(interface{ WriteHeaderNow() }); ok {
+			w.WriteHeaderNow()
+		}
+		if _, ok := cur.(interface{ FlushError() error }); ok {
+			return http.NewResponseController(cur).Flush()
+		}
+		unwrapper, ok := cur.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			break
+		}
+		cur = unwrapper.Unwrap()
+	}
+	return http.NewResponseController(w).Flush()
+}
+
 func (w *bufferedResponse) FlushError() error {
 	if w.phase == deliveryPending {
 		return nil
@@ -91,7 +112,7 @@ func (w *bufferedResponse) FlushError() error {
 		return err
 	}
 	defer w.clearWriteDeadline()
-	return http.NewResponseController(w.target).Flush()
+	return flushWriter(w.target)
 }
 
 func (w *bufferedResponse) setWriteDeadline() error {
@@ -131,7 +152,7 @@ func (w *bufferedResponse) commit() error {
 		return err
 	}
 	// Flushes made while pending were no-ops, so the first committed content is flushed here.
-	if err := http.NewResponseController(w.target).Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+	if err := flushWriter(w.target); err != nil && !errors.Is(err, http.ErrNotSupported) {
 		return err
 	}
 	return nil

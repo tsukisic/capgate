@@ -4,6 +4,7 @@ import (
 	"context"
 	_ "embed"
 	"errors"
+	"fmt"
 	"strconv"
 	"time"
 
@@ -14,6 +15,52 @@ import (
 var cacheSetIfFreshLua string
 
 var scriptCacheSetIfFresh = redis.NewScript(cacheSetIfFreshLua)
+
+//go:embed lua/advance_watermarks.lua
+var advanceWatermarksLua string
+
+var scriptAdvanceWatermarks = redis.NewScript(advanceWatermarksLua)
+
+// WatermarkAdvanceResult reports the outcome of pushing local watermarks to Redis.
+type WatermarkAdvanceResult struct {
+	AdvancedCount      int64
+	DeletedCount       int64
+	EffectiveWatermark int64
+}
+
+// AdvanceLocalWatermarks atomically advances Redis monotonic watermarks to the
+// supplied local epochs (never regressing existing higher watermarks) and
+// conditionally deletes targetKeys whose stored version is strictly below the
+// effective watermark.
+func AdvanceLocalWatermarks(ctx context.Context, rdb *redis.Client, watermarks []ActiveWatermark, targetKeys ...string) (WatermarkAdvanceResult, error) {
+	if rdb == nil || len(watermarks) == 0 {
+		return WatermarkAdvanceResult{}, nil
+	}
+	keys := make([]string, 0, len(watermarks)+len(targetKeys))
+	args := make([]any, 0, 1+2*len(watermarks))
+	args = append(args, len(watermarks))
+	for _, wm := range watermarks {
+		keys = append(keys, WatermarkKey(wm.Kind+":"+wm.ID))
+		ttl := wm.RemainingTTL.Milliseconds()
+		if ttl <= 0 {
+			ttl = 1
+		}
+		args = append(args, wm.Epoch, ttl)
+	}
+	keys = append(keys, targetKeys...)
+	raw, err := scriptAdvanceWatermarks.Run(ctx, rdb, keys, args...).Int64Slice()
+	if err != nil {
+		return WatermarkAdvanceResult{}, err
+	}
+	if len(raw) != 3 {
+		return WatermarkAdvanceResult{}, fmt.Errorf("identity: unexpected advance_watermarks.lua result length %d", len(raw))
+	}
+	return WatermarkAdvanceResult{
+		AdvancedCount:      raw[0],
+		DeletedCount:       raw[1],
+		EffectiveWatermark: raw[2],
+	}, nil
+}
 
 // Watermark scope identifiers shared by L1/L2 caches and entitlement.v1 broadcasts.
 const (

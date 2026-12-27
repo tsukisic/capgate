@@ -6,11 +6,13 @@ import (
 	"database/sql/driver"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/redis/go-redis/v9"
 	"github.com/tsukisic/capgate/internal/entitlement"
 	"github.com/tsukisic/capgate/internal/identity"
 	"github.com/tsukisic/capgate/internal/metrics"
@@ -361,5 +363,97 @@ func TestCacheSingleflightKeyIncludesPermissionVersions(t *testing.T) {
 	}
 	if pg.QueryCount() != len(principals) {
 		t.Fatalf("PG query count = %d, want %d", pg.QueryCount(), len(principals))
+	}
+}
+
+func TestCacheLocalStalePrecheckRejectsBeforeRedis(t *testing.T) {
+	fakeRedis := testkit.NewFakeRedis()
+	rdb := fakeRedis.Client()
+	defer func() { _ = rdb.Close() }()
+
+	pg := testkit.NewFakePG(t, nil)
+	pg.Push(entRow(2, 7))
+	pg.Push(entRow(2, 7))
+	cache := entitlement.NewCache(pg.DB(), rdb, entitlement.CacheConfig{}, metrics.New())
+	cache.AdvanceLocalWatermark(identity.WatermarkScopeConsumer, "alice", 10)
+	snap, err := cache.Load(t.Context(), entPrincipal())
+	if snap != nil || !errors.Is(err, entitlement.ErrStaleWatermark) {
+		t.Fatalf("local stale write-back must fail closed, got snap=%+v err=%v", snap, err)
+	}
+	if pg.QueryCount() != 2 || cache.StaleWriteRejections() != 2 {
+		t.Fatalf("queries=%d stale=%d, want 2/2", pg.QueryCount(), cache.StaleWriteRejections())
+	}
+	if writes := fakeRedis.Writes(); len(writes) != 0 {
+		t.Fatalf("local stale write-back wrote Redis: %+v", writes)
+	}
+	if _, exists := fakeRedis.Value(entitlement.CacheKey("alice")); exists {
+		t.Fatal("local stale entitlement was stored in Redis")
+	}
+}
+
+func TestCacheConcurrentLocalWatermarkAdvancePushesWatermarkAndEvicts(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		overwriteNewer    bool
+		wantKeyStillStore bool
+	}{
+		{name: "stale written record is deleted"},
+		{name: "newer stored epoch is preserved", overwriteNewer: true, wantKeyStillStore: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeRedis := testkit.NewFakeRedis()
+			rdb := fakeRedis.Client()
+			defer func() { _ = rdb.Close() }()
+			pg := testkit.NewFakePG(t, nil)
+			pg.Push(entRow(2, 7))
+			pg.Push(entRow(2, 7))
+			cache := entitlement.NewCache(pg.DB(), rdb, entitlement.CacheConfig{}, metrics.New())
+
+			newerPayload, err := json.Marshal(entitlement.CachedRecord{
+				ProjectID: "alpha", ConsumerID: "alice", PlanID: "plan-a", Version: 12,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var advanced atomic.Bool
+			fakeRedis.AfterCommand(func(cmd redis.Cmder) {
+				if cmd.Name() != "evalsha" && cmd.Name() != "eval" {
+					return
+				}
+				args := cmd.Args()
+				if len(args) < 4 || fmt.Sprint(args[3]) != entitlement.CacheKey("alice") {
+					return
+				}
+				if !advanced.CompareAndSwap(false, true) {
+					return
+				}
+				if tc.overwriteNewer {
+					if err := rdb.Set(t.Context(), entitlement.CacheKey("alice"), newerPayload, time.Minute).Err(); err != nil {
+						t.Errorf("overwrite newer entitlement payload: %v", err)
+					}
+				}
+				cache.AdvanceLocalWatermark(identity.WatermarkScopeConsumer, "alice", 10)
+			})
+
+			snap, err := cache.Load(t.Context(), entPrincipal())
+			if snap != nil || !errors.Is(err, entitlement.ErrStaleWatermark) {
+				t.Fatalf("concurrent local stale write-back must fail closed, got snap=%+v err=%v", snap, err)
+			}
+			if pg.QueryCount() != 2 || cache.StaleWriteRejections() != 2 {
+				t.Fatalf("queries=%d stale=%d, want 2/2", pg.QueryCount(), cache.StaleWriteRejections())
+			}
+			wm, ok := fakeRedis.Value(identity.ConsumerWatermarkKey("alice"))
+			if !ok || wm != "10" {
+				t.Fatalf("Redis consumer watermark = %q ok=%t, want 10", wm, ok)
+			}
+			value, exists := fakeRedis.Value(entitlement.CacheKey("alice"))
+			if tc.wantKeyStillStore {
+				if !exists || value != string(newerPayload) {
+					t.Fatalf("newer Redis entitlement was deleted or changed: exists=%t value=%q", exists, value)
+				}
+			} else if exists {
+				t.Fatalf("stale Redis entitlement was not deleted: %q", value)
+			}
+		})
 	}
 }

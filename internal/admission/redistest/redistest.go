@@ -33,6 +33,13 @@ end
 return 0
 `)
 
+var renewLockScript = redis.NewScript(`
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+	return redis.call("PEXPIRE", KEYS[1], ARGV[2])
+end
+return 0
+`)
+
 var (
 	sharedOnce sync.Once
 	sharedInst *sharedRedis
@@ -56,13 +63,16 @@ func Start(t *testing.T) (*redis.Client, string) {
 	}
 	inst := getSharedRedis(t)
 	dbIndex, owner := inst.leaseDB(t)
+	stopRenewal := inst.startLeaseRenewal(dbIndex, owner)
 	redisURL, err := withDBIndex(inst.baseURL, dbIndex)
 	if err != nil {
+		stopRenewal()
 		inst.releaseDB(dbIndex, owner)
 		t.Fatalf("build redis url for db %d: %v", dbIndex, err)
 	}
 	client, err := newClient(redisURL)
 	if err != nil {
+		stopRenewal()
 		inst.releaseDB(dbIndex, owner)
 		t.Fatalf("connect redis db %d: %v", dbIndex, err)
 	}
@@ -70,13 +80,12 @@ func Start(t *testing.T) (*redis.Client, string) {
 	defer cancel()
 	if err := client.FlushDB(ctx).Err(); err != nil {
 		_ = client.Close()
+		stopRenewal()
 		inst.releaseDB(dbIndex, owner)
 		t.Fatalf("flush redis db %d on acquire: %v", dbIndex, err)
 	}
 	t.Cleanup(func() {
-		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cleanCancel()
-		_ = client.FlushDB(cleanCtx).Err()
+		stopRenewal()
 		_ = client.Close()
 		inst.releaseDB(dbIndex, owner)
 	})
@@ -227,6 +236,56 @@ func (s *sharedRedis) leaseDB(t *testing.T) (int, string) {
 	}
 }
 
+func (s *sharedRedis) startLeaseRenewal(db int, owner string) func() {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		renewLockLoop(ctx, dbLockTTL/3, func(ctx context.Context) (bool, error) {
+			rCtx, rCancel := context.WithTimeout(ctx, 2*time.Second)
+			defer rCancel()
+			renewed, err := renewLockScript.Run(rCtx, s.coord, []string{dbLockKey(db)}, owner, dbLockTTL.Milliseconds()).Int()
+			return renewed == 1, err
+		})
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			cancel()
+			<-done
+		})
+	}
+}
+
+func renewLockLoop(ctx context.Context, interval time.Duration, renew func(context.Context) (bool, error)) {
+	if interval <= 0 {
+		interval = time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	runRenewLockTicks(ctx, ticker.C, renew)
+}
+
+func runRenewLockTicks(ctx context.Context, ticks <-chan time.Time, renew func(context.Context) (bool, error)) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case _, ok := <-ticks:
+			if !ok {
+				return
+			}
+			renewed, err := renew(ctx)
+			if err != nil {
+				continue
+			}
+			if !renewed {
+				return
+			}
+		}
+	}
+}
+
 func (s *sharedRedis) releaseDB(db int, owner string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -249,6 +308,13 @@ func withDBIndex(rawURL string, db int) (string, error) {
 		return "", fmt.Errorf("invalid redis url %q", rawURL)
 	}
 	u.Path = "/" + strconv.Itoa(db)
+	query := u.Query()
+	for key := range query {
+		if strings.EqualFold(key, "db") {
+			query.Del(key)
+		}
+	}
+	u.RawQuery = query.Encode()
 	return u.String(), nil
 }
 

@@ -333,6 +333,12 @@ func (p *Proxy) dispatchCandidate(delivery *bufferedResponse, r *http.Request, c
 		clientOutput
 		protocol.StreamFailureWriter
 	}
+	if !c.Stream {
+		// Cross-protocol non-streaming responses collect the full JSON body in
+		// the pending buffer; the response body cap, not the streaming pending
+		// cap, bounds that delivery.
+		delivery.maxPendingBytes = int(p.effectiveMaxResponseBodyBytes())
+	}
 	if c.Protocol == protocol.ProtocolChat {
 		output = chat.NewOutput(delivery, c.Stream, c.ID, c.Capability, c.StartedAt.Unix())
 	} else {

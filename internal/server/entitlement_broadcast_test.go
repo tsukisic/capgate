@@ -127,10 +127,11 @@ func TestDualInstanceEntitlementBroadcastUnderOneSecond(t *testing.T) {
 
 	cfg := config.Config{
 		Redis: config.RedisConfig{
-			URL:              redisURL,
-			EntitlementL1TTL: 30 * time.Second,
-			EntitlementL2TTL: 10 * time.Minute,
-			NegativeKeyTTL:   60 * time.Second,
+			URL:               redisURL,
+			EntitlementL1TTL:  30 * time.Second,
+			EntitlementL2TTL:  10 * time.Minute,
+			NegativeKeyTTL:    60 * time.Second,
+			PGFallbackTimeout: 15 * time.Second,
 		}.WithDefaults(),
 		Kafka: config.KafkaConfig{
 			Brokers:          brokers,
@@ -151,12 +152,12 @@ func TestDualInstanceEntitlementBroadcastUnderOneSecond(t *testing.T) {
 	cfg.Auth.Delegation.PrivateKey = priv
 
 	log := slog.New(slog.DiscardHandler)
-	gwA := newTestGatewayInstance(t, "gw-a", cfg, db, rdb, log)
-	gwB := newTestGatewayInstance(t, "gw-b", cfg, db, rdb, log)
+	gwA := newTestGatewayInstance(t, "dual-gw-a", cfg, db, rdb, log)
+	gwB := newTestGatewayInstance(t, "dual-gw-b", cfg, db, rdb, log)
 	defer gwA.sub.Close()
 	defer gwB.sub.Close()
 
-	if gwA.sub.Group() != "capgate-gw-a" || gwB.sub.Group() != "capgate-gw-b" {
+	if gwA.sub.Group() != "capgate-dual-gw-a" || gwB.sub.Group() != "capgate-dual-gw-b" {
 		t.Fatalf("unexpected consumer groups: A=%q B=%q", gwA.sub.Group(), gwB.sub.Group())
 	}
 
@@ -449,8 +450,8 @@ func TestStaticMembershipImmediateReconnectAfterDisconnect(t *testing.T) {
 	cfg.Auth.Delegation.PrivateKey = priv
 
 	log := slog.New(slog.DiscardHandler)
-	gwA := newTestGatewayInstance(t, "gw-a", cfg, db, rdb, log)
-	gwB1 := newTestGatewayInstance(t, "gw-b", cfg, db, rdb, log)
+	gwA := newTestGatewayInstance(t, "static-gw-a", cfg, db, rdb, log)
+	gwB1 := newTestGatewayInstance(t, "static-gw-b", cfg, db, rdb, log)
 	defer gwA.sub.Close()
 
 	prod, err := outbox.NewProducer(cfg.Kafka)
@@ -523,7 +524,7 @@ func TestStaticMembershipImmediateReconnectAfterDisconnect(t *testing.T) {
 
 	// Reconnect immediately with the exact same instanceID ("gw-b").
 	reconnectStart := time.Now()
-	gwB2 := newTestGatewayInstance(t, "gw-b", cfg, db, rdb, log)
+	gwB2 := newTestGatewayInstance(t, "static-gw-b", cfg, db, rdb, log)
 	defer gwB2.sub.Close()
 	b2Ctx, b2Cancel := context.WithCancel(ctx)
 	b2Done := make(chan struct{}, 1)

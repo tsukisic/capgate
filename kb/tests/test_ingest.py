@@ -225,6 +225,11 @@ async def test_changed_embedding_model_rebuilds_index(client, gateway, settings)
         except asyncio.CancelledError:
             pass
 
+    def changed_model(body):
+        status, headers, payload = gateway.success(body)
+        payload["model"] = "BAAI/bge-m3-v2"
+        return status, headers, payload
+
     path = "notes/model.md"
     first_workers = asyncio.create_task(worker.run_workers(settings))
     try:
@@ -239,11 +244,6 @@ async def test_changed_embedding_model_rebuilds_index(client, gateway, settings)
         "BAAI/bge-m3",
     )
 
-    def changed_model(body):
-        status, headers, payload = gateway.success(body)
-        payload["model"] = "BAAI/bge-m3-v2"
-        return status, headers, payload
-
     gateway.respond = changed_model
     switched_settings = replace(settings, embedding_model="BAAI/bge-m3-v2")
     second_workers = asyncio.create_task(worker.run_workers(switched_settings))
@@ -255,7 +255,7 @@ async def test_changed_embedding_model_rebuilds_index(client, gateway, settings)
 
     assert (await version(settings.database_url, second))[:3] == (
         "ready",
-        2,
+        1,
         "BAAI/bge-m3-v2",
     )
     (document,) = (await list_path(client)).documents
@@ -263,6 +263,56 @@ async def test_changed_embedding_model_rebuilds_index(client, gateway, settings)
     assert len(gateway.requests) == 2
     page = await client("Read", pb.ReadRequest(uri=f"kb://{path}"))
     assert page.chunks[0].text == "same content"
+
+    # Configured model matches the active index: skip_duplicate skips before embedding.
+    third_workers = asyncio.create_task(worker.run_workers(switched_settings))
+    try:
+        third = await upload(client, path, "same content", parent="third")
+        assert (await terminal(client, third)).state == DONE
+    finally:
+        await stop(third_workers)
+    assert (await version(settings.database_url, third))[:2] == ("skipped", 1)
+    (document,) = (await list_path(client)).documents
+    assert document.active_version_seq == 2
+    assert document.latest_version_seq == 3
+    assert len(gateway.requests) == 2
+
+    # Unconfigured cold start (KB_EMBEDDING_MODEL="") still rebuilds after a
+    # gateway model switch because duplicate detection is deferred to publish.
+    gateway.respond = gateway.success
+    unconfigured_settings = replace(settings, embedding_model="")
+    cold_workers = asyncio.create_task(worker.run_workers(unconfigured_settings))
+    unc_path = "notes/unconfigured-model.md"
+    try:
+        cold_first = await upload(
+            client, unc_path, "cold same content", parent="cold-1"
+        )
+        assert (await terminal(client, cold_first)).state == DONE
+    finally:
+        await stop(cold_workers)
+    assert len(gateway.requests) == 3
+
+    gateway.respond = changed_model
+    switch_workers = asyncio.create_task(worker.run_workers(unconfigured_settings))
+    try:
+        cold_second = await upload(
+            client, unc_path, "cold same content", parent="cold-2"
+        )
+        assert (await terminal(client, cold_second)).state == DONE
+    finally:
+        await stop(switch_workers)
+    assert (await version(settings.database_url, cold_second))[:3] == (
+        "ready",
+        1,
+        "BAAI/bge-m3-v2",
+    )
+    assert len(gateway.requests) == 4
+    (doc,) = (
+        await client("List", pb.ListRequest(prefix="notes/unconfigured-model"))
+    ).documents
+    assert doc.active_version_seq == doc.latest_version_seq == 2
+    cold_page = await client("Read", pb.ReadRequest(uri=f"kb://{unc_path}"))
+    assert cold_page.chunks[0].text == "cold same content"
 
 
 async def test_failed_embedding_preserves_active_version(
@@ -504,10 +554,14 @@ async def test_read_continues_only_in_the_requested_version(
 ):
     start_workers()
     path = "notes/versioned.md"
-    assert (await terminal(client, await upload(client, path, "# A\n\nfirst"))).state == DONE
+    assert (
+        await terminal(client, await upload(client, path, "# A\n\nfirst"))
+    ).state == DONE
     first = await client("Read", pb.ReadRequest(uri=f"kb://{path}"))
     assert first.version_seq == 1
-    assert (await terminal(client, await upload(client, path, "# B\n\nsecond"))).state == DONE
+    assert (
+        await terminal(client, await upload(client, path, "# B\n\nsecond"))
+    ).state == DONE
 
     with pytest.raises(grpc.aio.AioRpcError) as changed:
         await client("Read", pb.ReadRequest(uri=f"kb://{path}", version_seq=1))
@@ -726,9 +780,7 @@ async def test_expired_worker_and_older_job_finishing_late_preserve_fence(
         (third_id,),
     )
     assert not await jobs.renew(third)
-    await jobs.publish(
-        third, [Chunk(0, "", "stale write", None, None)], [vec], "stale"
-    )
+    await jobs.publish(third, [Chunk(0, "", "stale write", None, None)], [vec], "stale")
     await jobs.fail(third, "stale error", retryable=False)
     assert await jobs.skip_duplicate(third) is True
     # The job and version stay in running/indexing awaiting reclaim, not mutated by expired worker.

@@ -235,6 +235,7 @@ async def settings(database_url, tmp_path, gateway, delegation_keypair):
         gateway.url,
         "127.0.0.1:0",
         delegation_public_keys={"k1": pub},
+        embedding_model="BAAI/bge-m3",
     )
 
 

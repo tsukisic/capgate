@@ -6,10 +6,12 @@ import (
 	"database/sql/driver"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/redis/go-redis/v9"
 	"github.com/tsukisic/capgate/internal/identity"
 	"github.com/tsukisic/capgate/internal/metrics"
 	"github.com/tsukisic/capgate/internal/testkit"
@@ -294,4 +296,92 @@ func TestKeyCacheRedisTransientErrorDegradesInsteadOfStaleFailClosed(t *testing.
 			t.Fatalf("queries=%d stale=%d, want 2/2", pg.QueryCount(), cache.StaleWriteRejections())
 		}
 	})
+}
+
+func TestKeyCacheLocalStalePrecheckRejectsBeforeRedis(t *testing.T) {
+	fakeRedis := testkit.NewFakeRedis()
+	rdb := fakeRedis.Client()
+	defer func() { _ = rdb.Close() }()
+
+	pg := testkit.NewFakePG(t, nil)
+	pg.Push(keyPrincipalRow(testPrincipal(7, 1)))
+	pg.Push(keyPrincipalRow(testPrincipal(7, 1)))
+	cache := identity.NewAPIKeyCache(pg.DB(), rdb, identity.KeyCacheConfig{}, metrics.New())
+	cache.AdvanceLocalWatermark(identity.WatermarkScopeConsumer, "alice", 10)
+	const rawKey = "gw_precheck_local_stale"
+	if p, ok := cache.ResolveKey(t.Context(), rawKey); ok || p.ConsumerID != "" {
+		t.Fatalf("local stale write-back must fail closed, got ok=%t p=%+v", ok, p)
+	}
+	if pg.QueryCount() != 2 || cache.StaleWriteRejections() != 2 {
+		t.Fatalf("queries=%d stale=%d, want 2/2", pg.QueryCount(), cache.StaleWriteRejections())
+	}
+	if writes := fakeRedis.Writes(); len(writes) != 0 {
+		t.Fatalf("local stale write-back wrote Redis: %+v", writes)
+	}
+	if _, exists := fakeRedis.Value(identity.KeyCacheKey(keyHashHex(rawKey))); exists {
+		t.Fatal("local stale key was stored in Redis")
+	}
+}
+
+func TestKeyCacheConcurrentLocalWatermarkAdvancePushesWatermarkAndEvicts(t *testing.T) {
+	const rawKey = "gw_concurrent_local_watermark"
+	hexHash := keyHashHex(rawKey)
+	for _, tc := range []struct {
+		name              string
+		overwriteNewer    bool
+		wantKeyStillStore bool
+	}{
+		{name: "stale written key is deleted"},
+		{name: "newer stored epoch is preserved", overwriteNewer: true, wantKeyStillStore: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeRedis := testkit.NewFakeRedis()
+			rdb := fakeRedis.Client()
+			defer func() { _ = rdb.Close() }()
+			pg := testkit.NewFakePG(t, nil)
+			pg.Push(keyPrincipalRow(testPrincipal(7, 1)))
+			pg.Push(keyPrincipalRow(testPrincipal(7, 1)))
+			cache := identity.NewAPIKeyCache(pg.DB(), rdb, identity.KeyCacheConfig{}, metrics.New())
+
+			var advanced atomic.Bool
+			const newerPayload = `{"project_id":"alpha","consumer_id":"alice","caller_id":"alice","kind":"end_user","plan_id":"plan-a","consumer_version":1,"plan_version":1,"entitlement_epoch":12}`
+			fakeRedis.AfterCommand(func(cmd redis.Cmder) {
+				if cmd.Name() != "evalsha" && cmd.Name() != "eval" {
+					return
+				}
+				args := cmd.Args()
+				if len(args) < 4 || fmt.Sprint(args[3]) != identity.KeyCacheKey(hexHash) {
+					return
+				}
+				if !advanced.CompareAndSwap(false, true) {
+					return
+				}
+				if tc.overwriteNewer {
+					if err := rdb.Set(t.Context(), identity.KeyCacheKey(hexHash), newerPayload, time.Minute).Err(); err != nil {
+						t.Errorf("overwrite newer key payload: %v", err)
+					}
+				}
+				cache.AdvanceLocalWatermark(identity.WatermarkScopeConsumer, "alice", 10)
+			})
+
+			if p, ok := cache.ResolveKey(t.Context(), rawKey); ok || p.ConsumerID != "" {
+				t.Fatalf("concurrent local stale write-back must fail closed, got ok=%t p=%+v", ok, p)
+			}
+			if pg.QueryCount() != 2 || cache.StaleWriteRejections() != 2 {
+				t.Fatalf("queries=%d stale=%d, want 2/2", pg.QueryCount(), cache.StaleWriteRejections())
+			}
+			wm, ok := fakeRedis.Value(identity.ConsumerWatermarkKey("alice"))
+			if !ok || wm != "10" {
+				t.Fatalf("Redis consumer watermark = %q ok=%t, want 10", wm, ok)
+			}
+			value, exists := fakeRedis.Value(identity.KeyCacheKey(hexHash))
+			if tc.wantKeyStillStore {
+				if !exists || value != newerPayload {
+					t.Fatalf("newer Redis cache entry was deleted or changed: exists=%t value=%q", exists, value)
+				}
+			} else if exists {
+				t.Fatalf("stale Redis cache entry was not deleted: %q", value)
+			}
+		})
+	}
 }

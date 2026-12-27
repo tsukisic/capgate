@@ -36,8 +36,9 @@ const (
 )
 
 var (
-	errFirstOutputTimeout = errors.New("upstream first output timeout")
-	errStreamIdleTimeout  = errors.New("upstream stream idle timeout")
+	errFirstOutputTimeout        = errors.New("upstream first output timeout")
+	errStreamIdleTimeout         = errors.New("upstream stream idle timeout")
+	errResponseBodyLimitExceeded = errors.New("upstream response body limit exceeded")
 )
 
 type upstreamSlots interface {
@@ -339,15 +340,39 @@ func writeUpstreamHeaders(w http.ResponseWriter, resp *http.Response) {
 	w.WriteHeader(resp.StatusCode)
 }
 
-func copyBody(w http.ResponseWriter, reader io.Reader, status int, a *call.Attempt, observe func([]byte, *call.Attempt) bool) call.Status {
-	return copyBodyLimited(w, reader, status, a, observe, defaultMaxResponseBodyBytes)
+func (p *Proxy) effectiveMaxResponseBodyBytes() int64 {
+	if p.maxResponseBodyBytes <= 0 {
+		return defaultMaxResponseBodyBytes
+	}
+	return p.maxResponseBodyBytes
 }
 
 func (p *Proxy) copyBody(w http.ResponseWriter, reader io.Reader, status int, a *call.Attempt, observe func([]byte, *call.Attempt) bool) call.Status {
-	if p.maxResponseBodyBytes <= 0 {
-		return copyBody(w, reader, status, a, observe)
+	return copyBodyLimited(w, reader, status, a, observe, p.effectiveMaxResponseBodyBytes())
+}
+
+// boundedResponseBodyReader fails with errResponseBodyLimitExceeded as soon as
+// the upstream has produced more than the configured cumulative byte budget.
+type boundedResponseBodyReader struct {
+	reader    io.Reader
+	remaining int64
+}
+
+func (r *boundedResponseBodyReader) Read(p []byte) (int, error) {
+	if r.remaining == 0 {
+		var probe [1]byte
+		n, err := r.reader.Read(probe[:])
+		if n > 0 {
+			return 0, errResponseBodyLimitExceeded
+		}
+		return 0, err
 	}
-	return copyBodyLimited(w, reader, status, a, observe, p.maxResponseBodyBytes)
+	if int64(len(p)) > r.remaining {
+		p = p[:r.remaining]
+	}
+	n, err := r.reader.Read(p)
+	r.remaining -= int64(n)
+	return n, err
 }
 
 func copyBodyLimited(w http.ResponseWriter, reader io.Reader, status int, a *call.Attempt, observe func([]byte, *call.Attempt) bool, maxBytes int64) call.Status {
@@ -444,6 +469,9 @@ func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelCa
 		}
 		if _, err := w.Write(rawLine); err != nil {
 			if errors.Is(err, errPendingBufferLimitExceeded) {
+				if !isCommitted(w) {
+					a.FirstOutputAt = nil
+				}
 				return call.StatusUpstreamError, message, false
 			}
 			return call.StatusClientWriteError, message, false

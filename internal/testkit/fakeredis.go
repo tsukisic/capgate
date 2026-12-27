@@ -4,8 +4,10 @@ package testkit
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -28,12 +30,13 @@ type fakeRedisEntry struct {
 
 // FakeRedis is an in-memory subset of Redis exposed through a go-redis Hook.
 type FakeRedis struct {
-	mu       sync.Mutex
-	data     map[string]fakeRedisEntry
-	writes   []FakeRedisWrite
-	failAll  error
-	now      func() time.Time
-	commands int
+	mu           sync.Mutex
+	data         map[string]fakeRedisEntry
+	writes       []FakeRedisWrite
+	failAll      error
+	now          func() time.Time
+	commands     int
+	afterCommand func(redis.Cmder)
 }
 
 // NewFakeRedis returns an empty in-process Redis fake.
@@ -49,6 +52,14 @@ func (f *FakeRedis) Client() *redis.Client {
 	c := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"})
 	c.AddHook(f)
 	return c
+}
+
+// AfterCommand registers a callback invoked after each single command is
+// processed outside the fake lock, enabling deterministic interleaving tests.
+func (f *FakeRedis) AfterCommand(fn func(redis.Cmder)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.afterCommand = fn
 }
 
 // FailAll makes every subsequent command and pipeline return err.
@@ -94,8 +105,12 @@ func (f *FakeRedis) DialHook(next redis.DialHook) redis.DialHook {
 func (f *FakeRedis) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	return func(_ context.Context, cmd redis.Cmder) error {
 		f.mu.Lock()
-		defer f.mu.Unlock()
 		f.processLocked(cmd)
+		cb := f.afterCommand
+		f.mu.Unlock()
+		if cb != nil {
+			cb(cmd)
+		}
 		return nil
 	}
 }
@@ -104,9 +119,15 @@ func (f *FakeRedis) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 func (f *FakeRedis) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
 	return func(_ context.Context, cmds []redis.Cmder) error {
 		f.mu.Lock()
-		defer f.mu.Unlock()
 		for _, cmd := range cmds {
 			f.processLocked(cmd)
+		}
+		cb := f.afterCommand
+		f.mu.Unlock()
+		if cb != nil {
+			for _, cmd := range cmds {
+				cb(cmd)
+			}
 		}
 		return nil
 	}
@@ -180,13 +201,18 @@ func (f *FakeRedis) processLocked(cmd redis.Cmder) {
 func (f *FakeRedis) evalLocked(cmd redis.Cmder) {
 	args := cmd.Args()
 	numKeys, ok := toInt64(args[2])
-	if !ok || numKeys < 1 || len(args) < int(3+numKeys+3) {
+	if !ok || numKeys < 1 || len(args) < int(3+numKeys) {
 		cmd.SetErr(fmt.Errorf("fakeredis: malformed eval arguments"))
 		return
 	}
 	keys := args[3 : 3+numKeys]
 	scriptArgs := args[3+numKeys:]
-	if argString(keys, 0) == "key:neg:lru" {
+	switch {
+	case argString(keys, 0) == "key:neg:lru":
+		if len(keys) < 2 || len(scriptArgs) < 2 {
+			cmd.SetErr(fmt.Errorf("fakeredis: malformed neg_key_set arguments"))
+			return
+		}
 		targetKey := argString(keys, 1)
 		ttlMs, _ := toInt64(scriptArgs[1])
 		ttl := time.Duration(ttlMs) * time.Millisecond
@@ -199,8 +225,18 @@ func (f *FakeRedis) evalLocked(cmd redis.Cmder) {
 		})
 		cmd.(*redis.Cmd).SetVal(int64(1))
 		return
+	case strings.HasPrefix(argString(keys, 0), "ent:wm:"):
+		f.evalAdvanceWatermarksLocked(cmd, keys, scriptArgs)
+		return
+	case strings.HasPrefix(argString(keys, 0), "capgate:testdb:lock:"):
+		f.evalRenewLockLocked(cmd, keys, scriptArgs)
+		return
 	}
 
+	if len(scriptArgs) < 3 {
+		cmd.SetErr(fmt.Errorf("fakeredis: malformed cache_set_if_fresh arguments"))
+		return
+	}
 	targetKey := argString(keys, 0)
 	payload := argString(scriptArgs, 0)
 	ttlMs, _ := toInt64(scriptArgs[1])
@@ -225,6 +261,120 @@ func (f *FakeRedis) evalLocked(cmd redis.Cmder) {
 		TTL:    ttl,
 		Epoch:  epoch,
 	})
+	cmd.(*redis.Cmd).SetVal(int64(1))
+}
+
+func (f *FakeRedis) evalAdvanceWatermarksLocked(cmd redis.Cmder, keys, scriptArgs []any) {
+	if len(scriptArgs) == 0 {
+		cmd.SetErr(fmt.Errorf("fakeredis: malformed advance_watermarks arguments"))
+		return
+	}
+	wmCountRaw, ok := toInt64(scriptArgs[0])
+	if !ok || wmCountRaw < 1 || int(wmCountRaw) > len(keys) {
+		cmd.SetErr(fmt.Errorf("fakeredis: malformed advance_watermarks arguments"))
+		return
+	}
+	wmCount := int(wmCountRaw)
+	epochs := make([]int64, wmCount)
+	ttls := make([]int64, wmCount)
+	switch len(scriptArgs) {
+	case 1 + 2*wmCount:
+		for i := range wmCount {
+			epoch, epochOK := toInt64(scriptArgs[1+2*i])
+			ttl, ttlOK := toInt64(scriptArgs[2+2*i])
+			if !epochOK || !ttlOK || ttl <= 0 {
+				cmd.(*redis.Cmd).SetVal([]any{int64(0), int64(0), int64(0)})
+				return
+			}
+			epochs[i] = epoch
+			ttls[i] = ttl
+		}
+	case 3:
+		epoch, epochOK := toInt64(scriptArgs[1])
+		ttl, ttlOK := toInt64(scriptArgs[2])
+		if !epochOK || !ttlOK || ttl <= 0 {
+			cmd.(*redis.Cmd).SetVal([]any{int64(0), int64(0), int64(0)})
+			return
+		}
+		for i := range wmCount {
+			epochs[i] = epoch
+			ttls[i] = ttl
+		}
+	default:
+		cmd.SetErr(fmt.Errorf("fakeredis: malformed advance_watermarks arguments"))
+		return
+	}
+	var advanced, effective int64
+	for i := range wmCount {
+		wmKey := argString(keys, i)
+		var cur int64
+		entry, exists := f.lookupLocked(wmKey)
+		if exists {
+			cur, _ = strconv.ParseInt(entry.value, 10, 64)
+		}
+		ttl := time.Duration(ttls[i]) * time.Millisecond
+		if epochs[i] > cur {
+			f.storeLocked(wmKey, strconv.FormatInt(epochs[i], 10), ttl)
+			advanced++
+			cur = epochs[i]
+		} else if exists && entry.expiresAt.Sub(f.now()) < ttl {
+			entry.expiresAt = f.now().Add(ttl)
+			f.data[wmKey] = entry
+		}
+		if cur > effective {
+			effective = cur
+		}
+	}
+	var deleted int64
+	for i := wmCount; i < len(keys); i++ {
+		cacheKey := argString(keys, i)
+		entry, exists := f.lookupLocked(cacheKey)
+		if !exists || entry.value == "none" {
+			continue
+		}
+		cachedVersion, versionOK := cachePayloadVersion(entry.value)
+		if !versionOK || cachedVersion < effective {
+			delete(f.data, cacheKey)
+			deleted++
+		}
+	}
+	cmd.(*redis.Cmd).SetVal([]any{advanced, deleted, effective})
+}
+
+func cachePayloadVersion(raw string) (int64, bool) {
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+		return 0, false
+	}
+	for _, field := range []string{"version", "entitlement_epoch"} {
+		if value, ok := payload[field]; ok {
+			if number, ok := value.(float64); ok {
+				return int64(number), true
+			}
+		}
+	}
+	return 0, false
+}
+
+func (f *FakeRedis) evalRenewLockLocked(cmd redis.Cmder, keys, scriptArgs []any) {
+	key := argString(keys, 0)
+	owner := argString(scriptArgs, 0)
+	if len(scriptArgs) < 2 {
+		cmd.SetErr(fmt.Errorf("fakeredis: malformed renew lock arguments"))
+		return
+	}
+	ttlMs, ttlOK := toInt64(scriptArgs[1])
+	if !ttlOK || ttlMs <= 0 {
+		cmd.SetErr(fmt.Errorf("fakeredis: malformed renew lock arguments"))
+		return
+	}
+	entry, exists := f.lookupLocked(key)
+	if !exists || entry.value != owner {
+		cmd.(*redis.Cmd).SetVal(int64(0))
+		return
+	}
+	entry.expiresAt = f.now().Add(time.Duration(ttlMs) * time.Millisecond)
+	f.data[key] = entry
 	cmd.(*redis.Cmd).SetVal(int64(1))
 }
 

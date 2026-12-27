@@ -32,7 +32,6 @@ class Worker:
         )
         self.embeddings = embeddings
         self.expected_embedding_model = settings.embedding_model
-        self._last_embedding_model: str | None = None
 
     async def run(self) -> None:
         while True:
@@ -70,8 +69,7 @@ class Worker:
         try:
             if await self.jobs.skip_duplicate(
                 job,
-                embedding_model=self.expected_embedding_model
-                or self._last_embedding_model,
+                embedding_model=self.expected_embedding_model,
             ):
                 return
             parsed = await parse_document(
@@ -85,7 +83,6 @@ class Worker:
                 job.parent_request_id,
                 delegation_token=job.delegation,
             )
-            self._last_embedding_model = model
             await self.jobs.publish(
                 job, chunks, vectors, model, scanned_page_count=scanned_page_count
             )

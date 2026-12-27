@@ -119,19 +119,19 @@ class Jobs:
         async with self._transaction() as db:
             if not await lock_attempt(db, job):
                 return True
+            if not embedding_model:
+                # Without an explicitly configured model we cannot know whether
+                # the active index used the same embeddings, so defer to publish
+                # after the gateway returns the authoritative model.
+                return False
             published_seq, active = await lock_document(db, job.document_id)
             if active is None:
                 return False
-            if embedding_model:
-                matched = active == (
-                    job.content_sha256,
-                    job.source_type,
-                    embedding_model,
-                )
-            else:
-                # Callers that do not know the active embedding model keep the
-                # original digest/parser duplicate contract.
-                matched = active[:2] == (job.content_sha256, job.source_type)
+            matched = active == (
+                job.content_sha256,
+                job.source_type,
+                embedding_model,
+            )
             if not matched:
                 return False
             await mark_skipped(db, job, published_seq)

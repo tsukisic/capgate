@@ -130,8 +130,8 @@ class Settings:
     rerank_model: str = DEFAULT_RERANK_MODEL
     rerank_enabled: bool = True
     embed_max_batch: int = DEFAULT_EMBED_MAX_BATCH
-    # Expected embedding model for duplicate detection; empty keeps the
-    # digest/parser compatibility path unless the worker adopts an observed one.
+    # Expected embedding model for duplicate pre-check; empty defers duplicate
+    # detection until the gateway returns the authoritative model in publish.
     embedding_model: str = ""
     search_pool_min_size: int = DEFAULT_SEARCH_POOL_MIN_SIZE
     search_pool_max_size: int = DEFAULT_SEARCH_POOL_MAX_SIZE

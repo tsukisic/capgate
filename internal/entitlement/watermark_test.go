@@ -53,19 +53,20 @@ func TestDeterministicAntiResurrectionSuspendedV7VsBroadcastV8(t *testing.T) {
 	db.Exec(`INSERT INTO capgate.api_keys (id, consumer_id, key_hash, key_prefix) VALUES ('key-bob-1', 'bob', ?, 'test-bob-v7')`, bobDigest[:])
 
 	m := metrics.New()
-	wmTTL := entitlement.WatermarkTTL(10*time.Minute, 60*time.Second, 2*time.Second)
+	const pgFallbackTimeout = 15 * time.Second
+	wmTTL := entitlement.WatermarkTTL(10*time.Minute, 60*time.Second, pgFallbackTimeout)
 	entCache := entitlement.NewCache(db, rdb, entitlement.CacheConfig{
 		L1TTL:             30 * time.Second,
 		L1Size:            64,
 		L2TTL:             10 * time.Minute,
-		PGFallbackTimeout: 2 * time.Second,
+		PGFallbackTimeout: pgFallbackTimeout,
 		WatermarkTTL:      wmTTL,
 	}, m)
 	keyCache := identity.NewAPIKeyCache(db, rdb, identity.KeyCacheConfig{
 		L1TTL:                 30 * time.Second,
 		NegativeKeyTTL:        60 * time.Second,
 		NegativeKeyMaxEntries: 64,
-		PGFallbackTimeout:     2 * time.Second,
+		PGFallbackTimeout:     pgFallbackTimeout,
 		WatermarkTTL:          wmTTL,
 	}, m)
 

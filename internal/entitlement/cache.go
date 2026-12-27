@@ -331,6 +331,15 @@ func (c *Cache) writeBack(ctx context.Context, rec CachedRecord, callHook bool) 
 	if callHook && c.beforeWriteBack != nil {
 		c.beforeWriteBack(ctx, rec.Version)
 	}
+	scopes := [2][2]string{
+		{identity.WatermarkScopeConsumer, cid},
+		{identity.WatermarkScopePlan, rec.PlanID},
+	}
+	if c.l1.IsStale(rec.Version, c.now(), scopes[:]...) {
+		c.staleWriteRejections.Add(1)
+		c.metrics.IncEntitlementWatermark("rejected_stale")
+		return true
+	}
 
 	wCtx, wCancel := context.WithTimeout(context.Background(), c.pgFallbackTimeout)
 	defer wCancel()
@@ -346,6 +355,7 @@ func (c *Cache) writeBack(ctx context.Context, rec CachedRecord, callHook bool) 
 		}
 	}
 	l2TTL := identity.JitterDuration(c.l2TTL)
+	redisWritten := false
 	if c.redis != nil {
 		if data, err := json.Marshal(rec); err == nil {
 			written, wmErr := identity.CacheSetIfFresh(
@@ -360,6 +370,8 @@ func (c *Cache) writeBack(ctx context.Context, rec CachedRecord, callHook bool) 
 				c.staleWriteRejections.Add(1)
 				c.metrics.IncEntitlementWatermark("rejected_stale")
 				return true
+			} else {
+				redisWritten = true
 			}
 		}
 	}
@@ -368,6 +380,14 @@ func (c *Cache) writeBack(ctx context.Context, rec CachedRecord, callHook bool) 
 	if !c.l1.SetIfFresh(cid, rec, nowWrite.Add(l1TTL), nowWrite) {
 		c.staleWriteRejections.Add(1)
 		c.metrics.IncEntitlementWatermark("rejected_stale")
+		if redisWritten {
+			higher := c.l1.HigherWatermarks(rec.Version, c.now(), scopes[:]...)
+			if len(higher) > 0 {
+				if _, err := identity.AdvanceLocalWatermarks(wCtx, c.redis, higher, CacheKey(cid)); err != nil {
+					c.metrics.IncEntitlementWatermark("error")
+				}
+			}
+		}
 		return true
 	}
 	return false

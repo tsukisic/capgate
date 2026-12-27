@@ -42,6 +42,9 @@ func (p *Proxy) forwardCrossProtocol(r *http.Request, candidate route.Candidate,
 		}
 		idle := newIdleTimer(cancel, p.idleTimeout)
 		defer idle.stop()
+		if !stream {
+			reader = &boundedResponseBodyReader{reader: reader, remaining: p.effectiveMaxResponseBodyBytes()}
+		}
 		lines := sse.NewLineReader(reader, idle.reset)
 		var collectedContent bool
 		consume := func(ev ir.Event) error {
@@ -79,6 +82,10 @@ func (p *Proxy) forwardCrossProtocol(r *http.Request, candidate route.Candidate,
 				return call.StatusUpstreamFirstOutputTimeout
 			}
 			if errors.Is(err, errPendingBufferLimitExceeded) {
+				a.FirstOutputAt = nil
+				return call.StatusUpstreamError
+			}
+			if errors.Is(err, errResponseBodyLimitExceeded) {
 				return call.StatusUpstreamError
 			}
 			if _, ok := errors.AsType[deliveryError](err); ok {
@@ -91,6 +98,7 @@ func (p *Proxy) forwardCrossProtocol(r *http.Request, candidate route.Candidate,
 		}
 		if err := output.Close(); err != nil {
 			if errors.Is(err, errPendingBufferLimitExceeded) {
+				a.FirstOutputAt = nil
 				return call.StatusUpstreamError
 			}
 			return call.StatusClientWriteError

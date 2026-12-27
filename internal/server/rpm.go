@@ -159,10 +159,17 @@ func (l *RPMLimiter) sweepIdleLocked(now time.Time) {
 		return
 	}
 	for id, b := range l.buckets {
-		if now.Sub(b.last) >= l.idleTTL {
-			l.order.Remove(b.elem)
-			delete(l.buckets, id)
+		elapsed := now.Sub(b.last)
+		if elapsed < l.idleTTL {
+			continue
 		}
+		// Keep buckets whose refill has not completed yet: evicting them would
+		// hand the next request a fresh full burst ahead of the configured rate.
+		if b.tokens+elapsed.Seconds()*l.ratePerSecond < float64(l.burst) {
+			continue
+		}
+		l.order.Remove(b.elem)
+		delete(l.buckets, id)
 	}
 }
 

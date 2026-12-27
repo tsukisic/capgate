@@ -287,3 +287,49 @@ func TestV1RPMExceededRejectsStormBeforeLedgerAndRedis(t *testing.T) {
 		t.Fatalf("metrics missing %q:\n%s", wantMetric, scrape.Body.String())
 	}
 }
+
+func TestRPMLimiterIdleEvictionWaitsForBucketRefill(t *testing.T) {
+	now := time.Unix(8000, 0)
+	limiter := NewRPMLimiter(1, 100,
+		WithRPMClock(func() time.Time { return now }),
+		WithRPMIdleTTL(10*time.Minute),
+	)
+	for range 100 {
+		if allowed, _ := limiter.Allow("alice"); !allowed {
+			t.Fatal("burst request denied")
+		}
+	}
+	if allowed, _ := limiter.Allow("alice"); allowed {
+		t.Fatal("over-burst request allowed")
+	}
+	original := limiter.buckets["alice"]
+
+	// At 1 rpm, 10 idle minutes only refills ~10 tokens, not the full burst.
+	now = now.Add(10 * time.Minute)
+	allowedCount := 0
+	for range 150 {
+		if allowed, _ := limiter.Allow("alice"); allowed {
+			allowedCount++
+		} else {
+			break
+		}
+	}
+	if allowedCount < 9 || allowedCount > 11 {
+		t.Fatalf("allowed after 10m idle = %d, want about 10 (not a rebuilt burst of 100)", allowedCount)
+	}
+	if limiter.buckets["alice"] != original {
+		t.Fatal("partially refilled bucket was swept before reaching full burst")
+	}
+
+	// Another 100 idle minutes fully refills the bucket, making it sweepable.
+	now = now.Add(100 * time.Minute)
+	if allowed, _ := limiter.Allow("alice"); !allowed {
+		t.Fatal("fully refilled bucket request denied")
+	}
+	if limiter.buckets["alice"] == original {
+		t.Fatal("fully refilled idle bucket was not swept")
+	}
+	if tokens := limiter.buckets["alice"].tokens; tokens < 98 || tokens > 100 {
+		t.Fatalf("swept bucket was not recreated near full burst: tokens=%v", tokens)
+	}
+}
