@@ -46,6 +46,7 @@ type V1 struct {
 	metrics    *metrics.Metrics
 	slots      consumerslots.ConsumerSlots
 	admission  *admission.Admission
+	rpmLimiter *RPMLimiter
 }
 
 func NewV1(log *slog.Logger, routes *route.Router, forwarder *proxy.Proxy, accounting *ledger.Ledger) *V1 {
@@ -62,6 +63,12 @@ func (v *V1) WithConsumerSlots(slots consumerslots.ConsumerSlots) *V1 {
 
 func (v *V1) WithAdmission(admitter *admission.Admission) *V1 {
 	v.admission = admitter
+	return v
+}
+
+// WithRPMLimiter attaches the in-process per-consumer RPM fast-reject limiter.
+func (v *V1) WithRPMLimiter(l *RPMLimiter) *V1 {
+	v.rpmLimiter = l
 	return v
 }
 
@@ -181,6 +188,25 @@ func (v *V1) handleCall(parse func([]byte) (proxy.Request, string, error)) gin.H
 			protocol.WriteError(c.Writer, http.StatusBadRequest, "capability_kind_mismatch", message)
 			return
 		}
+		principal := identity.FromContext(ctx)
+		// Reject rate-limited tenants before any ledger write, Redis lease, or
+		// consumer-slot acquisition. Delegated service callbacks have already
+		// been rebound to the effective consumer by verifyServiceDelegation, so
+		// they share that consumer's bucket.
+		if v.rpmLimiter != nil {
+			allowed, retryAfter := v.rpmLimiter.Allow(principal.ConsumerID)
+			if !allowed {
+				if retryAfter < 1 {
+					retryAfter = 1
+				}
+				c.Header("Retry-After", strconv.Itoa(retryAfter))
+				if v.metrics != nil {
+					v.metrics.IncAdmission("rpm_exceeded")
+				}
+				protocol.WriteError(c.Writer, http.StatusTooManyRequests, "rpm_exceeded", "requests per minute limit exceeded")
+				return
+			}
+		}
 		if v.admission != nil && access != nil {
 			v.handleAdmittedCall(c, body, request, capability, access)
 			return
@@ -195,7 +221,6 @@ func (v *V1) handleCall(parse func([]byte) (proxy.Request, string, error)) gin.H
 			defer release()
 		}
 		price := capability.Price
-		principal := identity.FromContext(ctx)
 		traceID := resolveTraceID(c.Request)
 		invocation := call.Call{
 			ID: requestid.FromContext(ctx), Protocol: request.Protocol,

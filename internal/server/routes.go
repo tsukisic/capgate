@@ -37,6 +37,7 @@ type Options struct {
 	APIKeyCache      *identity.APIKeyCache
 	EntitlementCache *entitlement.Cache
 	MCPManager       *mcproxy.Manager
+	RPMLimiter       *RPMLimiter
 }
 
 // RegisterRoutes registers all HTTP routes and returns an idempotent cleanup
@@ -173,6 +174,13 @@ func registerRoutesWithOptions(router *gin.Engine, cfg config.Config, db *gorm.D
 		WithMetrics(opts.Metrics)
 	if admitter != nil {
 		v1.WithAdmission(admitter)
+	}
+	rpmLimiter := opts.RPMLimiter
+	if rpmLimiter == nil && cfg.Admission.RPM > 0 {
+		rpmLimiter = NewRPMLimiter(cfg.Admission.RPM, cfg.Admission.RPMBurst)
+	}
+	if rpmLimiter != nil {
+		v1.WithRPMLimiter(rpmLimiter)
 	}
 	v1.Register(v1Routes)
 
