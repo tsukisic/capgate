@@ -29,6 +29,8 @@ type clientOutput interface {
 
 type deliveryError struct{ error }
 
+func (e deliveryError) Unwrap() error { return e.error }
+
 // forwardCrossProtocol decodes upstream events into IR and encodes them in the client protocol.
 func (p *Proxy) forwardCrossProtocol(r *http.Request, candidate route.Candidate, body []byte, source eventReader, stream bool, output clientOutput, extractor *observe.CitationExtractor) call.Outcome {
 	var message string
@@ -65,6 +67,9 @@ func (p *Proxy) forwardCrossProtocol(r *http.Request, candidate route.Candidate,
 				return nil
 			}
 			if err := output.Consume(ev); err != nil {
+				if errors.Is(err, errPendingBufferLimitExceeded) {
+					return err
+				}
 				return deliveryError{err}
 			}
 			return nil
@@ -72,6 +77,9 @@ func (p *Proxy) forwardCrossProtocol(r *http.Request, candidate route.Candidate,
 		if err := source.Read(lines, consume); err != nil {
 			if errors.Is(err, errFirstOutputTimeout) {
 				return call.StatusUpstreamFirstOutputTimeout
+			}
+			if errors.Is(err, errPendingBufferLimitExceeded) {
+				return call.StatusUpstreamError
 			}
 			if _, ok := errors.AsType[deliveryError](err); ok {
 				return call.StatusClientWriteError
@@ -82,6 +90,9 @@ func (p *Proxy) forwardCrossProtocol(r *http.Request, candidate route.Candidate,
 			return classifyStreamReadFailure(err, idle, firstOut)
 		}
 		if err := output.Close(); err != nil {
+			if errors.Is(err, errPendingBufferLimitExceeded) {
+				return call.StatusUpstreamError
+			}
 			return call.StatusClientWriteError
 		}
 		if collectedContent {

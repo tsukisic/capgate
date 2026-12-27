@@ -21,7 +21,7 @@ type RerankLimits struct {
 func (p *Proxy) forwardRerank(w http.ResponseWriter, r *http.Request, candidate route.Candidate, body []byte, limits RerankLimits) call.Outcome {
 	return p.attemptUpstream(r, candidate, body, false, func(resp *http.Response, reader io.Reader, _ context.CancelCauseFunc, _ *firstOutputTimer, attempt *call.Attempt) call.Status {
 		writeUpstreamHeaders(w, resp)
-		return copyBody(w, reader, resp.StatusCode, attempt, limits.observe)
+		return p.copyBody(w, reader, resp.StatusCode, attempt, limits.observe)
 	})
 }
 
