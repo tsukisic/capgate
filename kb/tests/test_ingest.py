@@ -4,6 +4,7 @@ import os
 import sys
 import time
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from threading import Event
 
 import grpc
@@ -214,6 +215,54 @@ async def test_duplicate_tags_delete_and_restore(
     assert doc.active_version_seq == doc.latest_version_seq == 3
     assert len(gateway.requests) == 2
     assert gateway.requests[1][1]["X-Parent-Request-Id"] == "update"
+
+
+async def test_changed_embedding_model_rebuilds_index(client, gateway, settings):
+    async def stop(task):
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    path = "notes/model.md"
+    first_workers = asyncio.create_task(worker.run_workers(settings))
+    try:
+        first = await upload(client, path, "same content", parent="first")
+        assert (await terminal(client, first)).state == DONE
+    finally:
+        await stop(first_workers)
+    assert len(gateway.requests) == 1
+    assert (await version(settings.database_url, first))[:3] == (
+        "ready",
+        1,
+        "BAAI/bge-m3",
+    )
+
+    def changed_model(body):
+        status, headers, payload = gateway.success(body)
+        payload["model"] = "BAAI/bge-m3-v2"
+        return status, headers, payload
+
+    gateway.respond = changed_model
+    switched_settings = replace(settings, embedding_model="BAAI/bge-m3-v2")
+    second_workers = asyncio.create_task(worker.run_workers(switched_settings))
+    try:
+        second = await upload(client, path, "same content", parent="second")
+        assert (await terminal(client, second)).state == DONE
+    finally:
+        await stop(second_workers)
+
+    assert (await version(settings.database_url, second))[:3] == (
+        "ready",
+        2,
+        "BAAI/bge-m3-v2",
+    )
+    (document,) = (await list_path(client)).documents
+    assert document.active_version_seq == document.latest_version_seq == 2
+    assert len(gateway.requests) == 2
+    page = await client("Read", pb.ReadRequest(uri=f"kb://{path}"))
+    assert page.chunks[0].text == "same content"
 
 
 async def test_failed_embedding_preserves_active_version(

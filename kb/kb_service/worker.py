@@ -31,6 +31,8 @@ class Worker:
             pool_timeout=settings.pool_timeout_seconds,
         )
         self.embeddings = embeddings
+        self.expected_embedding_model = settings.embedding_model
+        self._last_embedding_model: str | None = None
 
     async def run(self) -> None:
         while True:
@@ -66,7 +68,11 @@ class Worker:
     async def ingest(self, job: Job) -> None:
         scanned_page_count = None
         try:
-            if await self.jobs.skip_duplicate(job):
+            if await self.jobs.skip_duplicate(
+                job,
+                embedding_model=self.expected_embedding_model
+                or self._last_embedding_model,
+            ):
                 return
             parsed = await parse_document(
                 job.source_type, self.storage_dir / job.blob_path
@@ -79,6 +85,7 @@ class Worker:
                 job.parent_request_id,
                 delegation_token=job.delegation,
             )
+            self._last_embedding_model = model
             await self.jobs.publish(
                 job, chunks, vectors, model, scanned_page_count=scanned_page_count
             )
