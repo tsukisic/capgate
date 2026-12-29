@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -335,5 +336,28 @@ func TestDecodeMCPToolObservation(t *testing.T) {
 	}
 	if decoded.Kind != KindMCPTool || decoded.MCPTool == nil || *decoded.MCPTool != *payload {
 		t.Fatalf("decoded = %+v, want %+v", decoded, payload)
+	}
+}
+
+func TestCitationExtractorSingleDeltaDenseRefsAndTailCarry(t *testing.T) {
+	t.Parallel()
+	var b strings.Builder
+	for range 20000 {
+		b.WriteString("see kb://docs/dup.md#chunk-1 ")
+	}
+	b.WriteString("and kb://docs/final.md)kb")
+	got := citationTexts(extractCitations(b.String(), "://docs/split.md#chunk-2."))
+	want := []string{
+		"kb://docs/dup.md#chunk-1",
+		"kb://docs/final.md",
+		"kb://docs/split.md#chunk-2",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("citations = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("citation[%d] = %q, want %q", i, got[i], want[i])
+		}
 	}
 }

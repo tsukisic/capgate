@@ -12,6 +12,9 @@ import (
 
 const (
 	kbScheme = "kb://"
+	// kbSchemeCarry is the maximum prefix of kbScheme that can remain unmatched
+	// at the end of buf when kbScheme itself is absent (len("kb://") - 1 = 4).
+	kbSchemeCarry = len(kbScheme) - 1
 	// maxCitationWindow bounds the buffered answer tail. A legal knowledge path
 	// is at most 1024 bytes, so the window holds at most one pending reference;
 	// the answer body itself is never retained.
@@ -74,34 +77,51 @@ func outOrEmpty(citations []Citation) []Citation {
 	return append([]Citation(nil), citations...)
 }
 
+var kbSchemeBytes = []byte(kbScheme)
+
 func (e *CitationExtractor) scan(final bool) {
+	pos := 0
 	for {
-		index := bytes.Index(e.buf, []byte(kbScheme))
+		rem := e.buf[pos:]
+		index := bytes.Index(rem, kbSchemeBytes)
 		if index < 0 {
-			e.trim()
+			if final {
+				e.buf = e.buf[:0]
+				return
+			}
+			keepFrom := max(len(e.buf)-kbSchemeCarry, pos)
+			e.compactFrom(keepFrom)
 			return
 		}
-		if index > 0 {
-			e.buf = e.buf[index:]
-		}
-		ref, consumed, state := parseCitation(e.buf, final)
+		pos += index
+		rem = e.buf[pos:]
+		ref, consumed, state := parseCitation(rem, final)
 		if state == parseIncomplete {
-			if len(e.buf) > maxCitationWindow {
+			if len(rem) > maxCitationWindow {
 				// No legal path or fragment is this long, so the candidate is not a reference.
-				e.buf = e.buf[len(kbScheme):]
+				pos += len(kbScheme)
 				continue
 			}
+			e.compactFrom(pos)
 			return
 		}
 		e.record(ref)
-		e.buf = e.buf[consumed:]
+		pos += consumed
 	}
 }
 
-func (e *CitationExtractor) trim() {
-	if len(e.buf) > maxCitationWindow {
-		e.buf = e.buf[len(e.buf)-maxCitationWindow:]
+// compactFrom shifts the unconsumed tail e.buf[pos:] to index 0 at most once
+// per scan, avoiding quadratic copying on large deltas with many references.
+func (e *CitationExtractor) compactFrom(pos int) {
+	if pos <= 0 {
+		return
 	}
+	if pos >= len(e.buf) {
+		e.buf = e.buf[:0]
+		return
+	}
+	rem := copy(e.buf, e.buf[pos:])
+	e.buf = e.buf[:rem]
 }
 
 func (e *CitationExtractor) record(ref Citation) {

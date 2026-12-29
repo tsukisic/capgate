@@ -2,6 +2,7 @@ package entitlement_test
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -87,11 +88,14 @@ func TestTwoLevelEntitlementCacheAndL1InheritsL2TTL(t *testing.T) {
 	}
 	guard := &staticWatermarkGuard{allow: false}
 	cacheC := entitlement.NewCache(db, rdb, cfg, metrics.New()).WithWatermarkGuard(guard)
-	if _, err := cacheC.Load(ctx, principal); err != nil {
-		t.Fatal(err)
+	if snap, err := cacheC.Load(ctx, principal); snap != nil || !errors.Is(err, entitlement.ErrStaleWatermark) {
+		t.Fatalf("guard-rejected load must fail closed, got snap=%+v err=%v", snap, err)
 	}
-	if guard.calls.Load() != 1 {
-		t.Fatalf("watermark guard calls = %d, want 1", guard.calls.Load())
+	if guard.calls.Load() != 2 {
+		t.Fatalf("watermark guard calls = %d, want 2 (initial + bounded retry)", guard.calls.Load())
+	}
+	if got := cacheC.StaleWriteRejections(); got != 2 {
+		t.Fatalf("StaleWriteRejections = %d, want 2", got)
 	}
 	if _, ok := cacheC.L1Expiry("alice"); ok {
 		t.Fatal("watermark-rejected entry should not be written to L1")

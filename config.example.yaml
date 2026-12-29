@@ -41,6 +41,12 @@ proxy:
   first_output_timeout: 45s
   max_idle_conns_per_host: 128
 
+# 进程内租户级 RPM 令牌桶快拒（可选；默认关闭，按 consumer_id 维度在写 PG 账本前拦截）。
+# rpm 为每租户每分钟请求数；rpm_burst 为突发容量，0 时默认 max(1, min(rpm, ceil(rpm/6)))。
+# admission:
+#   rpm: 0
+#   rpm_burst: 0
+
 # 远程无状态 Streamable HTTP MCP 按需懒加载阈值（可选；具体 mcp_upstreams 渠道清单在 providers 文件中声明）。
 # on_demand_threshold 默认 10（范围 0..10000，可通过 CAPGATE_MCP_ON_DEMAND_THRESHOLD 覆盖）；
 # 消费者已授权远程工具数 > 阈值时，tools/list 自动以 find_tools + call_tool 替代完整 schema；设为 0 关闭自动折叠。

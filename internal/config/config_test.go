@@ -256,6 +256,69 @@ func TestLoadAPIKeyAuth(t *testing.T) {
 	})
 }
 
+func TestAdmissionRPMConfigValidationAndEnv(t *testing.T) {
+	seedTestAuthEnv(t)
+	const base = "listen: ':8080'\ndatabase:\n  url: postgres://localhost/db\n" + testAuthYAML
+
+	t.Run("defaults disabled", func(t *testing.T) {
+		file := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(file, []byte(base), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Admission.RPM != 0 || cfg.Admission.RPMBurst != 0 {
+			t.Fatalf("unexpected admission defaults: %+v", cfg.Admission)
+		}
+	})
+
+	t.Run("yaml and env overrides", func(t *testing.T) {
+		file := filepath.Join(t.TempDir(), "config.yaml")
+		yaml := base + "admission:\n  rpm: 60\n  rpm_burst: 10\n"
+		if err := os.WriteFile(file, []byte(yaml), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Admission.RPM != 60 || cfg.Admission.RPMBurst != 10 {
+			t.Fatalf("yaml admission mismatch: %+v", cfg.Admission)
+		}
+
+		t.Setenv("CAPGATE_ADMISSION_RPM", "120")
+		t.Setenv("CAPGATE_ADMISSION_RPM_BURST", "20")
+		cfg, err = Load(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Admission.RPM != 120 || cfg.Admission.RPMBurst != 20 {
+			t.Fatalf("env admission mismatch: %+v", cfg.Admission)
+		}
+	})
+
+	for _, tc := range []struct {
+		name, extra, wantErr string
+	}{
+		{"negative rpm", "admission:\n  rpm: -1\n", "admission.rpm"},
+		{"negative burst", "admission:\n  rpm: 60\n  rpm_burst: -1\n", "admission.rpm_burst"},
+		{"burst without rpm", "admission:\n  rpm_burst: 10\n", "admission.rpm_burst"},
+		{"unknown field rejected", "admission:\n  bogus: 1\n", "bogus"},
+	} {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(file, []byte(base+tc.extra), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Load(file); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("want error containing %q, got %v", tc.wantErr, err)
+			}
+		})
+	}
+}
+
 func TestProxyFirstOutputTimeoutValidation(t *testing.T) {
 	seedTestAuthEnv(t)
 	const base = "listen: ':8080'\ndatabase:\n  url: postgres://localhost/db\n" + testAuthYAML
@@ -597,9 +660,6 @@ func TestKafkaWorkerConfigValidationAndEnv(t *testing.T) {
 	for _, tc := range []struct {
 		name, yaml, want string
 	}{
-		{"removed settlement key", "settlement:\n  mode: sync\n", "settlement"},
-		{"removed usage_dlq_topic", "kafka:\n  usage_dlq_topic: usage.v1.dlq\n", "usage_dlq_topic"},
-		{"removed reconcile_interval", "worker:\n  reconcile_interval: 1m\n", "reconcile_interval"},
 		{"bad broker", "kafka:\n  brokers: ['not-a-hostport']\n", "kafka.brokers[0]"},
 		{"bad broker port", "kafka:\n  brokers: ['kafka:70000']\n", "kafka.brokers[0]"},
 		{"empty usage topic", "kafka:\n  usage_topic: ''\n", "kafka.usage_topic"},

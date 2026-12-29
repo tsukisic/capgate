@@ -64,7 +64,7 @@ func (p *Proxy) DispatchCandidates(w http.ResponseWriter, r *http.Request, c cal
 				break
 			}
 			// Fail-closed when distributed admission backend is unavailable.
-			delivery = newBufferedResponse(w)
+			delivery = p.newDelivery(w)
 			result = candidateResult{
 				Status:       call.StatusUpstreamError,
 				ErrorMessage: string(gatewayErrorAdmissionUnavailable),
@@ -76,7 +76,7 @@ func (p *Proxy) DispatchCandidates(w http.ResponseWriter, r *http.Request, c cal
 		if !acquired {
 			continue
 		}
-		delivery = newBufferedResponse(w)
+		delivery = p.newDelivery(w)
 		last = candidate
 		lastIdx = i
 		var leaseLost bool
@@ -116,7 +116,7 @@ func (p *Proxy) DispatchCandidates(w http.ResponseWriter, r *http.Request, c cal
 			result.Status = call.StatusClientCanceled
 			return result.Outcome
 		}
-		delivery = newBufferedResponse(w)
+		delivery = p.newDelivery(w)
 	} else if delivery.phase != deliveryCommitted && result.Status != call.StatusSucceeded && r.Context().Err() != nil {
 		// Re-attribute pre-commit failures if the request-level context terminated
 		// after an earlier attempt (e.g. while waiting on cooldown observer or slot acquisition),
@@ -141,7 +141,7 @@ func (p *Proxy) DispatchCandidates(w http.ResponseWriter, r *http.Request, c cal
 	succeededBeforeFinish := result.Status == call.StatusSucceeded
 	if !clientGone(r.Context()) {
 		shutdown := errors.Is(context.Cause(r.Context()), call.ErrShutdown)
-		if err := finishDelivery(w, delivery, c, request, candidates, last, result, shutdown); err != nil {
+		if err := finishDelivery(p, w, delivery, c, request, candidates, last, result, shutdown); err != nil {
 			result.Status = call.StatusClientWriteError
 			if len(attempts) > 0 {
 				attempts[len(attempts)-1].Status = call.StatusClientWriteError
@@ -207,7 +207,7 @@ func continueCandidates(out call.Outcome, committed bool) bool {
 }
 
 // finishDelivery is the sole client error boundary. Failed private output is discarded.
-func finishDelivery(w http.ResponseWriter, delivery *bufferedResponse, c call.Call, request Request, candidates []route.Candidate, candidate route.Candidate, result candidateResult, shutdown bool) error {
+func finishDelivery(p *Proxy, w http.ResponseWriter, delivery *bufferedResponse, c call.Call, request Request, candidates []route.Candidate, candidate route.Candidate, result candidateResult, shutdown bool) error {
 	out := result.Outcome
 	if delivery.phase == deliveryCommitted {
 		if c.Stream && out.Status != call.StatusSucceeded && out.Status != call.StatusClientWriteError && !result.upstreamErrorDelivered && result.failure != nil {
@@ -275,7 +275,7 @@ func finishDelivery(w http.ResponseWriter, delivery *bufferedResponse, c call.Ca
 			}
 		}
 	}
-	response := newBufferedResponse(w)
+	response := p.newDelivery(w)
 	if status == http.StatusTooManyRequests {
 		if retryAfter == "" {
 			retryAfter = "1"
@@ -332,6 +332,12 @@ func (p *Proxy) dispatchCandidate(delivery *bufferedResponse, r *http.Request, c
 	var output interface {
 		clientOutput
 		protocol.StreamFailureWriter
+	}
+	if !c.Stream {
+		// Cross-protocol non-streaming responses collect the full JSON body in
+		// the pending buffer; the response body cap, not the streaming pending
+		// cap, bounds that delivery.
+		delivery.maxPendingBytes = int(p.effectiveMaxResponseBodyBytes())
 	}
 	if c.Protocol == protocol.ProtocolChat {
 		output = chat.NewOutput(delivery, c.Stream, c.ID, c.Capability, c.StartedAt.Unix())

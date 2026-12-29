@@ -466,71 +466,76 @@ class Knowledge(knowledge_pb2_grpc.KnowledgeServicer):
         bytes_left = MAX_READ_BYTES
 
         async with (
+            retrieval_deadline(context) as deadline,
             self.database(context) as db,
-            db.cursor(name="read_chunks") as cursor,
         ):
-            await cursor.execute(
-                """
-                SELECT d.tags, v.seq, c.ord, c.heading_path, c.text, c.page_start, c.page_end
-                FROM kb.documents AS d
-                JOIN kb.document_versions AS v ON v.id = d.active_version_id
-                LEFT JOIN kb.chunks AS c
-                    ON c.version_id = d.active_version_id AND c.ord >= %s
-                WHERE d.project_id = %s AND d.path = %s AND d.deleted_at IS NULL
-                  AND d.active_version_id IS NOT NULL
-                ORDER BY c.ord
-                """,
-                (request.from_chunk, auth.project_id, path),
-            )
-            cursor.itersize = 8
-            found_document = False
-            async for (
-                doc_tags,
-                seq,
-                ord_,
-                heading,
-                content,
-                page_start,
-                page_end,
-            ) in cursor:
+            await set_statement_timeout(db, deadline)
+            async with db.cursor(name="read_chunks") as cursor:
+                await cursor.execute(
+                    """
+                    SELECT d.tags, v.seq, c.ord, c.heading_path, c.text, c.page_start, c.page_end
+                    FROM kb.documents AS d
+                    JOIN kb.document_versions AS v ON v.id = d.active_version_id
+                    LEFT JOIN kb.chunks AS c
+                        ON c.version_id = d.active_version_id AND c.ord >= %s
+                    WHERE d.project_id = %s AND d.path = %s AND d.deleted_at IS NULL
+                      AND d.active_version_id IS NOT NULL
+                    ORDER BY c.ord
+                    """,
+                    (request.from_chunk, auth.project_id, path),
+                )
+                cursor.itersize = 8
+                found_document = False
+                async for (
+                    doc_tags,
+                    seq,
+                    ord_,
+                    heading,
+                    content,
+                    page_start,
+                    page_end,
+                ) in cursor:
+                    if not found_document:
+                        found_document = True
+                        if not can_read_document(auth.acl.read, path, doc_tags):
+                            await context.abort(
+                                grpc.StatusCode.PERMISSION_DENIED, "read access denied"
+                            )
+                        # The pointer and chunks come from one snapshot, so every
+                        # chunk in this response belongs to this version.
+                        if (
+                            request.HasField("version_seq")
+                            and request.version_seq != seq
+                        ):
+                            await context.abort(
+                                grpc.StatusCode.FAILED_PRECONDITION,
+                                f"document changed to version {seq}; read again from chunk 0",
+                            )
+                        response.version_seq = seq
+                    if ord_ is None:
+                        break
+                    chunk = pb.DocumentChunk(
+                        uri=request.uri,
+                        heading_path=heading,
+                        text=content,
+                        page_start=page_start,
+                        page_end=page_end,
+                    )
+                    # Include room for the repeated field framing.
+                    wire_size = chunk.ByteSize() + 8
+                    if response.chunks and (
+                        len(content) > budget or wire_size > bytes_left
+                    ):
+                        response.next_chunk = ord_
+                        break
+                    response.chunks.append(chunk)
+                    # An indivisible first chunk can exceed the requested budget.
+                    bytes_left -= wire_size
+                    budget -= len(content)
                 if not found_document:
-                    found_document = True
-                    if not can_read_document(auth.acl.read, path, doc_tags):
-                        await context.abort(
-                            grpc.StatusCode.PERMISSION_DENIED, "read access denied"
-                        )
-                    # The pointer and chunks come from one snapshot, so every
-                    # chunk in this response belongs to this version.
-                    if request.HasField("version_seq") and request.version_seq != seq:
-                        await context.abort(
-                            grpc.StatusCode.FAILED_PRECONDITION,
-                            f"document changed to version {seq}; read again from chunk 0",
-                        )
-                    response.version_seq = seq
-                if ord_ is None:
-                    break
-                chunk = pb.DocumentChunk(
-                    uri=request.uri,
-                    heading_path=heading,
-                    text=content,
-                    page_start=page_start,
-                    page_end=page_end,
-                )
-                # Include room for the repeated field framing.
-                wire_size = chunk.ByteSize() + 8
-                if response.chunks and (
-                    len(content) > budget or wire_size > bytes_left
-                ):
-                    response.next_chunk = ord_
-                    break
-                response.chunks.append(chunk)
-                # An indivisible first chunk can exceed the requested budget.
-                bytes_left -= wire_size
-                budget -= len(content)
-            if not found_document:
-                await context.abort(
-                    grpc.StatusCode.NOT_FOUND, "active document not found"
-                )
+                    await context.abort(
+                        grpc.StatusCode.NOT_FOUND, "active document not found"
+                    )
         return response
 
     async def _read_outline(self, auth, path: str, request, context):

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"sync/atomic"
@@ -45,6 +46,10 @@ func (cfg CacheConfig) withDefaults() CacheConfig {
 	}
 	return cfg
 }
+
+// ErrStaleWatermark reports that a PostgreSQL entitlement re-read remained
+// behind a monotonic cache watermark after one bounded retry.
+var ErrStaleWatermark = errors.New("entitlement: stale watermark after bounded pg recheck")
 
 // CacheKey returns the L2 Redis key for a consumer's entitlement snapshot.
 func CacheKey(consumerID string) string { return "ent:" + consumerID }
@@ -184,13 +189,15 @@ func (c *Cache) L1Expiry(consumerID string) (time.Time, bool) {
 // Load resolves the consumer's entitlement snapshot via L1 -> L2 -> PostgreSQL.
 // Delegated callbacks must continue calling LoadDelegated directly against PostgreSQL.
 func (c *Cache) Load(ctx context.Context, principal identity.Principal) (*Snapshot, error) {
-	cid := principal.ConsumerID
 	if snap, hit, err := c.lookupL1(principal); hit {
 		return snap, err
 	}
 	c.metrics.IncEntitlementCache("l1", "miss")
 
-	ch := c.sf.DoChan(cid, func() (any, error) {
+	sfKey := fmt.Sprintf("%s\x00%s\x00%s\x00%d\x00%d\x00%d",
+		principal.ProjectID, principal.ConsumerID, principal.PlanID,
+		principal.ConsumerVersion, principal.PlanVersion, principal.EntitlementEpoch)
+	ch := c.sf.DoChan(sfKey, func() (any, error) {
 		// A second miss here belongs to the same lookup.
 		if snap, hit, err := c.lookupL1(principal); hit {
 			return snap, err
@@ -288,48 +295,67 @@ func (c *Cache) loadFromPG(ctx context.Context, principal identity.Principal) (*
 	pgCtx, pgCancel := context.WithTimeout(context.Background(), c.pgFallbackTimeout)
 	defer pgCancel()
 
-	snap, err := Load(pgCtx, c.db, principal)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			c.metrics.IncEntitlementCache("pg", "miss")
-		} else {
-			c.metrics.IncEntitlementCache("pg", "error")
+	for attempt := range 2 {
+		snap, err := Load(pgCtx, c.db, principal)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				c.metrics.IncEntitlementCache("pg", "miss")
+			} else {
+				c.metrics.IncEntitlementCache("pg", "error")
+			}
+			return nil, err
 		}
-		return nil, err
-	}
-	c.metrics.IncEntitlementCache("pg", "hit")
+		c.metrics.IncEntitlementCache("pg", "hit")
 
-	rec := CachedRecord{
-		ProjectID:       principal.ProjectID,
-		ConsumerID:      principal.ConsumerID,
-		PlanID:          principal.PlanID,
-		ConsumerVersion: principal.ConsumerVersion,
-		PlanVersion:     principal.PlanVersion,
-		Version:         snap.EntitlementEpoch,
-		Plan:            snap.Plan,
-		Grants:          snap.Grants,
+		rec := CachedRecord{
+			ProjectID:       principal.ProjectID,
+			ConsumerID:      principal.ConsumerID,
+			PlanID:          principal.PlanID,
+			ConsumerVersion: principal.ConsumerVersion,
+			PlanVersion:     principal.PlanVersion,
+			Version:         snap.EntitlementEpoch,
+			Plan:            snap.Plan,
+			Grants:          snap.Grants,
+		}
+		if !c.writeBack(ctx, rec, attempt == 0) {
+			return snap, nil
+		}
 	}
-	c.writeBack(ctx, rec)
-	return snap, nil
+	return nil, ErrStaleWatermark
 }
 
-func (c *Cache) writeBack(ctx context.Context, rec CachedRecord) {
+// writeBack persists rec to L2 then L1 and reports whether a monotonic
+// watermark rejected the write as stale.
+func (c *Cache) writeBack(ctx context.Context, rec CachedRecord, callHook bool) bool {
 	cid := rec.ConsumerID
-	if c.beforeWriteBack != nil {
+	if callHook && c.beforeWriteBack != nil {
 		c.beforeWriteBack(ctx, rec.Version)
+	}
+	scopes := [2][2]string{
+		{identity.WatermarkScopeConsumer, cid},
+		{identity.WatermarkScopePlan, rec.PlanID},
+	}
+	if c.l1.IsStale(rec.Version, c.now(), scopes[:]...) {
+		c.staleWriteRejections.Add(1)
+		c.metrics.IncEntitlementWatermark("rejected_stale")
+		return true
 	}
 
 	wCtx, wCancel := context.WithTimeout(context.Background(), c.pgFallbackTimeout)
 	defer wCancel()
 
 	if c.watermark != nil {
-		if ok, wmErr := c.watermark.AllowWrite(wCtx, cid, rec.Version); wmErr != nil || !ok {
+		ok, wmErr := c.watermark.AllowWrite(wCtx, cid, rec.Version)
+		if wmErr != nil {
+			c.metrics.IncEntitlementWatermark("error")
+		} else if !ok {
 			c.staleWriteRejections.Add(1)
 			c.metrics.IncEntitlementWatermark("rejected_stale")
-			return
+			return true
 		}
 	}
 	l2TTL := identity.JitterDuration(c.l2TTL)
+	redisWritten := false
 	if c.redis != nil {
 		if data, err := json.Marshal(rec); err == nil {
 			written, wmErr := identity.CacheSetIfFresh(
@@ -343,7 +369,9 @@ func (c *Cache) writeBack(ctx context.Context, rec CachedRecord) {
 			} else if !written {
 				c.staleWriteRejections.Add(1)
 				c.metrics.IncEntitlementWatermark("rejected_stale")
-				return
+				return true
+			} else {
+				redisWritten = true
 			}
 		}
 	}
@@ -352,7 +380,17 @@ func (c *Cache) writeBack(ctx context.Context, rec CachedRecord) {
 	if !c.l1.SetIfFresh(cid, rec, nowWrite.Add(l1TTL), nowWrite) {
 		c.staleWriteRejections.Add(1)
 		c.metrics.IncEntitlementWatermark("rejected_stale")
+		if redisWritten {
+			higher := c.l1.HigherWatermarks(rec.Version, c.now(), scopes[:]...)
+			if len(higher) > 0 {
+				if _, err := identity.AdvanceLocalWatermarks(wCtx, c.redis, higher, CacheKey(cid)); err != nil {
+					c.metrics.IncEntitlementWatermark("error")
+				}
+			}
+		}
+		return true
 	}
+	return false
 }
 
 type recordMatchAction int

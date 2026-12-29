@@ -98,6 +98,13 @@ def database_url():
         "--env",
         "POSTGRES_DB=capgate",
         POSTGRES_IMAGE,
+        "postgres",
+        "-c",
+        "fsync=off",
+        "-c",
+        "synchronous_commit=off",
+        "-c",
+        "full_page_writes=off",
     )
     try:
         address = docker("port", container, "5432/tcp")
@@ -228,6 +235,7 @@ async def settings(database_url, tmp_path, gateway, delegation_keypair):
         gateway.url,
         "127.0.0.1:0",
         delegation_public_keys={"k1": pub},
+        embedding_model="BAAI/bge-m3",
     )
 
 

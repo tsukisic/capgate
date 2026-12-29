@@ -13,12 +13,20 @@ agg AS (
     FROM ins
     GROUP BY consumer_id
 ),
+locked AS (
+    SELECT w.consumer_id
+    FROM capgate.wallets w
+    JOIN agg ON agg.consumer_id = w.consumer_id
+    ORDER BY w.consumer_id
+    FOR UPDATE OF w
+),
 upd AS (
     UPDATE capgate.wallets w
     SET balance = w.balance + agg.total,
         version = w.version + 1,
         updated_at = now()
     FROM agg
+    JOIN locked ON locked.consumer_id = agg.consumer_id
     WHERE w.consumer_id = agg.consumer_id
     RETURNING w.consumer_id, w.balance, w.version
 )

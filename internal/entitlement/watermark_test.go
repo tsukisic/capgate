@@ -53,19 +53,20 @@ func TestDeterministicAntiResurrectionSuspendedV7VsBroadcastV8(t *testing.T) {
 	db.Exec(`INSERT INTO capgate.api_keys (id, consumer_id, key_hash, key_prefix) VALUES ('key-bob-1', 'bob', ?, 'test-bob-v7')`, bobDigest[:])
 
 	m := metrics.New()
-	wmTTL := entitlement.WatermarkTTL(10*time.Minute, 60*time.Second, 2*time.Second)
+	const pgFallbackTimeout = 15 * time.Second
+	wmTTL := entitlement.WatermarkTTL(10*time.Minute, 60*time.Second, pgFallbackTimeout)
 	entCache := entitlement.NewCache(db, rdb, entitlement.CacheConfig{
 		L1TTL:             30 * time.Second,
 		L1Size:            64,
 		L2TTL:             10 * time.Minute,
-		PGFallbackTimeout: 2 * time.Second,
+		PGFallbackTimeout: pgFallbackTimeout,
 		WatermarkTTL:      wmTTL,
 	}, m)
 	keyCache := identity.NewAPIKeyCache(db, rdb, identity.KeyCacheConfig{
 		L1TTL:                 30 * time.Second,
 		NegativeKeyTTL:        60 * time.Second,
 		NegativeKeyMaxEntries: 64,
-		PGFallbackTimeout:     2 * time.Second,
+		PGFallbackTimeout:     pgFallbackTimeout,
 		WatermarkTTL:          wmTTL,
 	}, m)
 
@@ -219,12 +220,12 @@ func TestDeterministicAntiResurrectionSuspendedV7VsBroadcastV8(t *testing.T) {
 	close(releaseEnt)
 
 	kr := <-keyDone
-	if !kr.ok || kr.p.EntitlementEpoch != 7 {
-		t.Fatalf("expected suspended in-flight v7 key read to finish returning v7, got ok=%t p=%+v", kr.ok, kr.p)
+	if kr.ok || kr.p.ConsumerID != "" {
+		t.Fatalf("expected suspended in-flight v7 key read to fail closed after bounded recheck, got ok=%t p=%+v", kr.ok, kr.p)
 	}
 	er := <-entDone
-	if er.err != nil || er.snap == nil || er.snap.EntitlementEpoch != 7 {
-		t.Fatalf("expected suspended in-flight v7 entitlement read to finish returning v7, got snap=%+v err=%v", er.snap, er.err)
+	if er.snap != nil || !errors.Is(er.err, sql.ErrNoRows) {
+		t.Fatalf("expected suspended in-flight v7 entitlement read to fail closed with sql.ErrNoRows, got snap=%+v err=%v", er.snap, er.err)
 	}
 
 	// Verify BOTH caches rejected the stale v7 write-back and wrote NOTHING to L1 or L2.
@@ -234,14 +235,14 @@ func TestDeterministicAntiResurrectionSuspendedV7VsBroadcastV8(t *testing.T) {
 	if got := entCache.StaleWriteRejections(); got != 1 {
 		t.Fatalf("entCache StaleWriteRejections = %d, want 1", got)
 	}
-	if exists, _ := rdb.Exists(ctx, identity.KeyCacheKey(aliceHex)).Result(); exists != 0 {
-		t.Fatal("stale v7 API key entry was resurrected in Redis L2")
+	if val, err := rdb.Get(ctx, identity.KeyCacheKey(aliceHex)).Result(); err != nil || val != "none" {
+		t.Fatalf("expected revoked alice key negative marker none (not stale v7), got %q err=%v", val, err)
 	}
 	if exists, _ := rdb.Exists(ctx, entitlement.CacheKey("alice")).Result(); exists != 0 {
 		t.Fatal("stale v7 entitlement entry was resurrected in Redis L2")
 	}
-	if keyCache.HasL1Entry(aliceKey) {
-		t.Fatal("stale v7 API key entry was resurrected in L1")
+	if p, ok := keyCache.ResolveKey(ctx, aliceKey); ok {
+		t.Fatalf("stale v7 API key entry was resurrected: %+v", p)
 	}
 	if _, ok := entCache.L1Expiry("alice"); ok {
 		t.Fatal("stale v7 entitlement entry was resurrected in L1")
@@ -317,16 +318,19 @@ func TestDeterministicAntiResurrectionSuspendedV7VsBroadcastV8(t *testing.T) {
 	}
 
 	close(releaseBob)
-	<-bobDone
+	br := <-bobDone
+	if br.ok || br.p.ConsumerID != "" {
+		t.Fatalf("revoked bob key must fail closed after bounded recheck, got ok=%t p=%+v", br.ok, br.p)
+	}
 
 	if got := keyCache.StaleWriteRejections(); got != 2 {
 		t.Fatalf("keyCache StaleWriteRejections = %d, want 2", got)
 	}
-	if exists, _ := rdb.Exists(ctx, identity.KeyCacheKey(bobHex)).Result(); exists != 0 {
-		t.Fatal("revoked bob key resurrected in Redis L2")
+	if val, err := rdb.Get(ctx, identity.KeyCacheKey(bobHex)).Result(); err != nil || val != "none" {
+		t.Fatalf("expected revoked bob key negative marker none (not stale v7), got %q err=%v", val, err)
 	}
-	if keyCache.HasL1Entry(bobKey) {
-		t.Fatal("revoked bob key resurrected in L1")
+	if p, ok := keyCache.ResolveKey(ctx, bobKey); ok {
+		t.Fatalf("revoked bob key resurrected: %+v", p)
 	}
 
 	keyCache.WithBeforeWriteBackHook(nil)

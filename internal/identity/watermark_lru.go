@@ -7,6 +7,14 @@ import (
 	"time"
 )
 
+// ActiveWatermark describes an active in-process monotonic watermark above a query epoch.
+type ActiveWatermark struct {
+	Kind         string
+	ID           string
+	Epoch        int64
+	RemainingTTL time.Duration
+}
+
 // WatermarkMeta describes the monotonic epoch and watermark scopes of a cached L1 value.
 // When Skip is true (e.g. negative API key entries), watermark staleness checks and
 // watermark-driven evictions are skipped.
@@ -125,6 +133,37 @@ func (c *WatermarkLRU[V]) IsStale(epoch int64, now time.Time, scopes ...[2]strin
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.wm.IsStale(epoch, now, scopes...)
+}
+
+// HigherWatermarks returns active watermarks among scopes whose epoch strictly
+// exceeds epoch, along with their remaining retention.
+func (c *WatermarkLRU[V]) HigherWatermarks(epoch int64, now time.Time, scopes ...[2]string) []ActiveWatermark {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]ActiveWatermark, 0, len(scopes))
+	for _, s := range scopes {
+		if s[0] == "" || s[1] == "" {
+			continue
+		}
+		key := watermarkMapKey(s[0], s[1])
+		cur, ok := c.wm.entries[key]
+		if !ok {
+			continue
+		}
+		if !now.Before(cur.ExpiresAt) {
+			delete(c.wm.entries, key)
+			continue
+		}
+		if cur.Epoch > epoch {
+			out = append(out, ActiveWatermark{
+				Kind:         s[0],
+				ID:           s[1],
+				Epoch:        cur.Epoch,
+				RemainingTTL: cur.ExpiresAt.Sub(now),
+			})
+		}
+	}
+	return out
 }
 
 // AdvanceWatermark raises the watermark for (kind, id) and evicts any entries

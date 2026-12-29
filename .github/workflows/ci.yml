@@ -38,8 +38,47 @@ jobs:
           else
             node scripts/ci.mjs scope "$BASE" "$HEAD" >> "$GITHUB_OUTPUT"
           fi
-  go:
-    name: Go checks
+  go_lint:
+    name: Go lint & vuln
+    needs: scope
+    if: needs.scope.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GOFLAGS: -mod=readonly
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+            ~/.cache/golangci-lint
+          key: capgate-go-lint-${{ runner.os }}-${{ hashFiles('go.sum', '.golangci.yml') }}
+          restore-keys: |
+            capgate-go-lint-${{ runner.os }}-
+            capgate-go-${{ runner.os }}-
+      - uses: jdx/mise-action@v2.4.0
+        if: github.event_name == 'push' || needs.scope.outputs.go_deps == 'true'
+        with:
+          install_args: go golangci-lint go:golang.org/x/vuln/cmd/govulncheck
+          cache_key_prefix: mise-v1-go-full
+      - uses: jdx/mise-action@v2.4.0
+        if: github.event_name != 'push' && needs.scope.outputs.go_deps != 'true'
+        with:
+          install_args: go golangci-lint
+          cache_key_prefix: mise-v1-go-code
+      - name: Run Go fmt and golangci-lint
+        env:
+          MISE_AUTO_INSTALL: "0"
+        run: mise run go:lint
+      - name: Run Go mod and govulncheck (main push or dependency change)
+        if: github.event_name == 'push' || needs.scope.outputs.go_deps == 'true'
+        env:
+          MISE_AUTO_INSTALL: "0"
+        run: mise run go:deps
+  go_test:
+    name: Go tests
     needs: scope
     if: needs.scope.outputs.go == 'true'
     runs-on: ubuntu-latest
@@ -51,47 +90,46 @@ jobs:
           POSTGRES_USER: capgate
           POSTGRES_PASSWORD: capgate
           POSTGRES_DB: capgate
+          POSTGRES_INITDB_ARGS: --nosync
         ports:
           - 5432:5432
         options: >-
           --health-cmd "pg_isready -U capgate -d postgres"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
+          --health-interval 1s
+          --health-timeout 2s
+          --health-retries 20
+      redis:
+        image: redis:7.4-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 1s
+          --health-timeout 2s
+          --health-retries 20
     env:
       GOFLAGS: -mod=readonly
-      CAPGATE_TEST_PG_DSN: postgres://capgate:capgate@127.0.0.1:5432/postgres?sslmode=disable
+      CAPGATE_TEST_PG_DSN: postgres://capgate:capgate@127.0.0.1:5432/postgres?sslmode=disable&synchronous_commit=off
+      CAPGATE_TEST_REDIS_URL: redis://127.0.0.1:6379/0
     steps:
       - uses: actions/checkout@v4.2.2
-      - uses: jdx/mise-action@v2.4.0
-        if: github.event_name == 'push' || needs.scope.outputs.go_deps == 'true'
-        with:
-          install_args: go golangci-lint go:golang.org/x/vuln/cmd/govulncheck
-          cache_key_prefix: mise-v1-go-full
-      - uses: jdx/mise-action@v2.4.0
-        if: github.event_name != 'push' && needs.scope.outputs.go_deps != 'true'
-        with:
-          install_args: go golangci-lint
-          cache_key_prefix: mise-v1-go-code
       - uses: actions/cache@v4
         with:
           path: |
             ~/go/pkg/mod
             ~/.cache/go-build
-            ~/.cache/golangci-lint
-          key: capgate-go-${{ runner.os }}-${{ hashFiles('go.sum', '.golangci.yml') }}
+          key: capgate-go-test-${{ runner.os }}-${{ hashFiles('go.sum') }}
           restore-keys: |
+            capgate-go-test-${{ runner.os }}-
             capgate-go-${{ runner.os }}-
-      - name: Run full Go checks (main push or dependency change)
-        if: github.event_name == 'push' || needs.scope.outputs.go_deps == 'true'
+      - uses: jdx/mise-action@v2.4.0
+        with:
+          install_args: go
+          cache_key_prefix: mise-v1-go-test
+      - name: Run Go tests
         env:
           MISE_AUTO_INSTALL: "0"
-        run: mise run go:check
-      - name: Run PR Go checks (skip redundant mod/vuln scan)
-        if: github.event_name != 'push' && needs.scope.outputs.go_deps != 'true'
-        env:
-          MISE_AUTO_INSTALL: "0"
-        run: mise run go:check:code
+        run: mise run go:test
   kb:
     name: Python knowledge base
     needs: scope
@@ -194,7 +232,7 @@ jobs:
   acceptance:
     name: CI acceptance
     if: always()
-    needs: [scope, go, kb, proto, migrations, secrets]
+    needs: [scope, go_lint, go_test, kb, proto, migrations, secrets]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

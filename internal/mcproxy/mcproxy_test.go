@@ -47,6 +47,7 @@ func newStatelessMCPServer(t *testing.T, register func(*mcp.Server), wrap func(h
 }
 
 func TestPaginatedListToolsCacheAndPartialDegradation(t *testing.T) {
+	t.Parallel()
 	var pageCalls atomic.Int32
 	// Manual stateless JSON-RPC server to control exact NextCursor pagination across 3 pages.
 	paginated := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -89,8 +90,8 @@ func TestPaginatedListToolsCacheAndPartialDegradation(t *testing.T) {
 	t.Cleanup(broken.Close)
 
 	mgr := New([]config.MCPUpstream{
-		{ID: "broken", URL: broken.URL, Timeout: 2 * time.Second, CatalogTTL: 200 * time.Millisecond},
-		{ID: "paged", URL: paginated.URL, Timeout: 2 * time.Second, CatalogTTL: 200 * time.Millisecond},
+		{ID: "broken", URL: broken.URL, Timeout: 2 * time.Second, CatalogTTL: 50 * time.Millisecond},
+		{ID: "paged", URL: paginated.URL, Timeout: 2 * time.Second, CatalogTTL: 50 * time.Millisecond},
 	}, slog.New(slog.DiscardHandler))
 	t.Cleanup(mgr.Close)
 
@@ -125,7 +126,7 @@ func TestPaginatedListToolsCacheAndPartialDegradation(t *testing.T) {
 	}
 
 	// After TTL expires, refreshes cleanly.
-	time.Sleep(250 * time.Millisecond)
+	time.Sleep(80 * time.Millisecond)
 	_ = mgr.ListTools(t.Context())
 	if got := pageCalls.Load(); got != 6 {
 		t.Fatalf("expected refresh after TTL expiry (6 calls), got %d", got)
@@ -133,6 +134,7 @@ func TestPaginatedListToolsCacheAndPartialDegradation(t *testing.T) {
 }
 
 func TestStatefulPeerRejected(t *testing.T) {
+	t.Parallel()
 	statefulInit := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Mcp-Session-Id", "sess-123")
 		w.Header().Set("Content-Type", "application/json")
@@ -264,6 +266,7 @@ func TestCredentialsTraceIsolationAndCrossOriginRedirectBlocked(t *testing.T) {
 }
 
 func TestReadBoundedExactAndOverflow(t *testing.T) {
+	t.Parallel()
 	// Exact max bytes succeeds.
 	data, err := readBounded(io.NopCloser(bytes.NewReader([]byte("0123456789"))), 10)
 	if err != nil || string(data) != "0123456789" {
@@ -276,6 +279,7 @@ func TestReadBoundedExactAndOverflow(t *testing.T) {
 }
 
 func TestOversizeResponseChunkedSSEAndContentLength(t *testing.T) {
+	t.Parallel()
 	const limit = 256
 	// 1. Real chunked JSON response (Content-Length omitted via Flush).
 	chunked := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -353,6 +357,7 @@ func TestOversizeResponseChunkedSSEAndContentLength(t *testing.T) {
 }
 
 func TestStatefulDiscoverFallbackRejected(t *testing.T) {
+	t.Parallel()
 	// server/discover emits Mcp-Session-Id; fallback initialize omits it.
 	// Gateway MUST still reject the upstream as stateful and not cache the session.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -386,6 +391,7 @@ func TestStatefulDiscoverFallbackRejected(t *testing.T) {
 }
 
 func TestModernProtocolCatalogTTLAndFailureBackoff(t *testing.T) {
+	t.Parallel()
 	var round atomic.Int32
 	var listHits atomic.Int32
 	modern := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -427,8 +433,8 @@ func TestModernProtocolCatalogTTLAndFailureBackoff(t *testing.T) {
 	t.Cleanup(failing.Close)
 
 	mgr := New([]config.MCPUpstream{
-		{ID: "modern", URL: modern.URL, Timeout: 2 * time.Second, CatalogTTL: 120 * time.Millisecond},
-		{ID: "failing", URL: failing.URL, Timeout: 2 * time.Second, CatalogTTL: 120 * time.Millisecond},
+		{ID: "modern", URL: modern.URL, Timeout: 2 * time.Second, CatalogTTL: 50 * time.Millisecond},
+		{ID: "failing", URL: failing.URL, Timeout: 2 * time.Second, CatalogTTL: 50 * time.Millisecond},
 	}, slog.New(slog.DiscardHandler))
 	t.Cleanup(mgr.Close)
 
@@ -441,9 +447,9 @@ func TestModernProtocolCatalogTTLAndFailureBackoff(t *testing.T) {
 		t.Fatalf("filtered discovery must not touch unauthorized failing upstream, hits=%d", failHits.Load())
 	}
 
-	// After gateway CatalogTTL (120ms), must refresh even though upstream returned ttlMs=60000.
+	// After gateway CatalogTTL (50ms), must refresh even though upstream returned ttlMs=60000.
 	round.Store(2)
-	time.Sleep(150 * time.Millisecond)
+	time.Sleep(80 * time.Millisecond)
 	got2 := mgr.ListToolsForUpstreams(t.Context(), []string{"modern"})
 	if len(got2) != 2 || got2[0].QualifiedName != "modern__t_2_a" || got2[1].QualifiedName != "modern__t_2_b" {
 		t.Fatalf("round 2 tools should honor gateway CatalogTTL despite server ttlMs=60000: %+v", got2)
@@ -465,6 +471,7 @@ func TestModernProtocolCatalogTTLAndFailureBackoff(t *testing.T) {
 }
 
 func TestTimeoutIsolationZeroAutoReplayAndSessionRebuildOnTransportError(t *testing.T) {
+	t.Parallel()
 	var slowCalls atomic.Int32
 	var fastDone atomic.Bool
 	var initCount atomic.Int32
@@ -525,19 +532,19 @@ func TestTimeoutIsolationZeroAutoReplayAndSessionRebuildOnTransportError(t *test
 	}
 	baseInits := initCount.Load()
 
-	// Concurrent request B (400ms) and request A (100ms timeout):
-	// A MUST return promptly near 100ms without blocking on B or tearing down the shared session.
+	// Concurrent request B (200ms) and request A (50ms timeout):
+	// A MUST return promptly near 50ms without blocking on B or tearing down the shared session.
 	bDone := make(chan error, 1)
 	go func() {
-		res, err := mgr.CallTool(t.Context(), "svc", "sleep", map[string]any{"ms": 400}, "")
+		res, err := mgr.CallTool(t.Context(), "svc", "sleep", map[string]any{"ms": 200}, "")
 		if err == nil && res.Result != nil && !res.Result.IsError {
 			fastDone.Store(true)
 		}
 		bDone <- err
 	}()
-	time.Sleep(30 * time.Millisecond)
+	time.Sleep(20 * time.Millisecond)
 
-	aCtx, aCancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	aCtx, aCancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	aStart := time.Now()
 	_, aErr := mgr.CallTool(aCtx, "svc", "sleep", map[string]any{"ms": 2000}, "")
 	aElapsed := time.Since(aStart)
@@ -546,7 +553,7 @@ func TestTimeoutIsolationZeroAutoReplayAndSessionRebuildOnTransportError(t *test
 	if !errors.Is(aErr, context.DeadlineExceeded) {
 		t.Fatalf("request A err = %v, want context.DeadlineExceeded", aErr)
 	}
-	if aElapsed >= 300*time.Millisecond {
+	if aElapsed >= 150*time.Millisecond {
 		t.Fatalf("request A blocked for %v waiting on concurrent request B", aElapsed)
 	}
 	if err := <-bDone; err != nil || !fastDone.Load() {

@@ -40,14 +40,14 @@ func (EventReader) Read(lines *sse.LineReader, consume func(ir.Event) error) err
 				deliveryErr = consume(ev)
 			}
 		})
+		if deliveryErr != nil {
+			return deliveryErr
+		}
 		if err != nil {
 			return err
 		}
 		if upstreamErr != nil {
 			return upstreamErr
-		}
-		if deliveryErr != nil {
-			return deliveryErr
 		}
 	}
 }

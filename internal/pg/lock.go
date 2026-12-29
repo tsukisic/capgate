@@ -3,6 +3,9 @@ package pg
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
+	"errors"
+	"fmt"
 	"time"
 
 	"gorm.io/gorm"
@@ -26,7 +29,10 @@ func DetachedTimeout(ctx context.Context, timeout time.Duration) (context.Contex
 //
 // When another session holds key, it returns (false, nil) without invoking fn.
 // Unlock uses a detached bounded context so cancellation of ctx still releases the lock.
-func WithAdvisoryLock(ctx context.Context, db *gorm.DB, key int64, unlockTimeout time.Duration, fn func(context.Context) error) (bool, error) {
+// If unlock fails, the dedicated connection is marked bad and closed instead of being
+// returned to the pool while possibly still holding the session-level lock; the unlock
+// error is joined with fn's error and returned to the caller.
+func WithAdvisoryLock(ctx context.Context, db *gorm.DB, key int64, unlockTimeout time.Duration, fn func(context.Context) error) (locked bool, err error) {
 	sqlDB, err := db.DB()
 	if err != nil {
 		return false, err
@@ -37,11 +43,11 @@ func WithAdvisoryLock(ctx context.Context, db *gorm.DB, key int64, unlockTimeout
 	}
 	defer func() { _ = conn.Close() }()
 
-	var locked bool
-	if err := conn.QueryRowContext(ctx, tryAdvisoryLockSQL, key).Scan(&locked); err != nil {
-		return false, err
+	var acquired bool
+	if queryErr := conn.QueryRowContext(ctx, tryAdvisoryLockSQL, key).Scan(&acquired); queryErr != nil {
+		return false, queryErr
 	}
-	if !locked {
+	if !acquired {
 		return false, nil
 	}
 	if unlockTimeout <= 0 {
@@ -50,7 +56,18 @@ func WithAdvisoryLock(ctx context.Context, db *gorm.DB, key int64, unlockTimeout
 	defer func() {
 		unlockCtx, cancel := DetachedTimeout(ctx, unlockTimeout)
 		defer cancel()
-		_, _ = conn.ExecContext(unlockCtx, advisoryUnlockSQL, key)
+		var unlocked bool
+		unlockErr := conn.QueryRowContext(unlockCtx, advisoryUnlockSQL, key).Scan(&unlocked)
+		if unlockErr == nil && !unlocked {
+			unlockErr = fmt.Errorf("advisory lock %d was not held at unlock time", key)
+		}
+		if unlockErr == nil {
+			return
+		}
+		// Per database/sql, returning driver.ErrBadConn from Conn.Raw discards
+		// the underlying driver connection when conn.Close runs.
+		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		err = errors.Join(err, fmt.Errorf("advisory unlock %d: %w", key, unlockErr))
 	}()
 
 	return true, fn(ctx)

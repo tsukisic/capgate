@@ -113,12 +113,26 @@ class Jobs:
             )
             return result.rowcount == 1
 
-    async def skip_duplicate(self, job: Job) -> bool:
+    async def skip_duplicate(
+        self, job: Job, *, embedding_model: str | None = None
+    ) -> bool:
         async with self._transaction() as db:
             if not await lock_attempt(db, job):
                 return True
+            if not embedding_model:
+                # Without an explicitly configured model we cannot know whether
+                # the active index used the same embeddings, so defer to publish
+                # after the gateway returns the authoritative model.
+                return False
             published_seq, active = await lock_document(db, job.document_id)
-            if active != (job.content_sha256, job.source_type):
+            if active is None:
+                return False
+            matched = active == (
+                job.content_sha256,
+                job.source_type,
+                embedding_model,
+            )
+            if not matched:
                 return False
             await mark_skipped(db, job, published_seq)
             return True
@@ -138,7 +152,7 @@ class Jobs:
             # Comparing under the document lock prevents a late worker
             # from publishing over a version that finished or was skipped first.
             published_seq, active = await lock_document(db, job.document_id)
-            if active == (job.content_sha256, job.source_type):
+            if active == (job.content_sha256, job.source_type, model):
                 await mark_skipped(db, job, published_seq)
                 return
 
@@ -228,8 +242,9 @@ async def lock_attempt(db, job: Job) -> bool:
 async def lock_document(db, document_id: str):
     """Lock the document and return its publication fence and active source.
 
-    The active source is the digest and parser type of the active version:
-    identical bytes parsed by a different parser produce different content.
+    The active source is the digest, parser type and embedding model of the
+    active version: identical bytes parsed by a different parser or embedded by
+    a different model produce different index content.
 
     The pointer is read from the locked row, then the immutable active version
     is fetched in a fresh snapshot in case the lock waited for a publisher.
@@ -242,11 +257,11 @@ async def lock_document(db, document_id: str):
     if active_id is None:
         return published_seq, None
     result = await db.execute(
-        "SELECT content_sha256, source_type FROM kb.document_versions WHERE id = %s",
+        "SELECT content_sha256, source_type, embedding_model FROM kb.document_versions WHERE id = %s",
         (active_id,),
     )
-    digest, source_type = await result.fetchone()
-    return published_seq, (bytes(digest), source_type)
+    digest, source_type, embedding_model = await result.fetchone()
+    return published_seq, (bytes(digest), source_type, embedding_model)
 
 
 async def transition_states(

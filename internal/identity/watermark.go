@@ -4,6 +4,7 @@ import (
 	"context"
 	_ "embed"
 	"errors"
+	"fmt"
 	"strconv"
 	"time"
 
@@ -14,6 +15,52 @@ import (
 var cacheSetIfFreshLua string
 
 var scriptCacheSetIfFresh = redis.NewScript(cacheSetIfFreshLua)
+
+//go:embed lua/advance_watermarks.lua
+var advanceWatermarksLua string
+
+var scriptAdvanceWatermarks = redis.NewScript(advanceWatermarksLua)
+
+// WatermarkAdvanceResult reports the outcome of pushing local watermarks to Redis.
+type WatermarkAdvanceResult struct {
+	AdvancedCount      int64
+	DeletedCount       int64
+	EffectiveWatermark int64
+}
+
+// AdvanceLocalWatermarks atomically advances Redis monotonic watermarks to the
+// supplied local epochs (never regressing existing higher watermarks) and
+// conditionally deletes targetKeys whose stored version is strictly below the
+// effective watermark.
+func AdvanceLocalWatermarks(ctx context.Context, rdb *redis.Client, watermarks []ActiveWatermark, targetKeys ...string) (WatermarkAdvanceResult, error) {
+	if rdb == nil || len(watermarks) == 0 {
+		return WatermarkAdvanceResult{}, nil
+	}
+	keys := make([]string, 0, len(watermarks)+len(targetKeys))
+	args := make([]any, 0, 1+2*len(watermarks))
+	args = append(args, len(watermarks))
+	for _, wm := range watermarks {
+		keys = append(keys, WatermarkKey(wm.Kind+":"+wm.ID))
+		ttl := wm.RemainingTTL.Milliseconds()
+		if ttl <= 0 {
+			ttl = 1
+		}
+		args = append(args, wm.Epoch, ttl)
+	}
+	keys = append(keys, targetKeys...)
+	raw, err := scriptAdvanceWatermarks.Run(ctx, rdb, keys, args...).Int64Slice()
+	if err != nil {
+		return WatermarkAdvanceResult{}, err
+	}
+	if len(raw) != 3 {
+		return WatermarkAdvanceResult{}, fmt.Errorf("identity: unexpected advance_watermarks.lua result length %d", len(raw))
+	}
+	return WatermarkAdvanceResult{
+		AdvancedCount:      raw[0],
+		DeletedCount:       raw[1],
+		EffectiveWatermark: raw[2],
+	}, nil
+}
 
 // Watermark scope identifiers shared by L1/L2 caches and entitlement.v1 broadcasts.
 const (
@@ -91,15 +138,25 @@ type WatermarkEntry struct {
 	ExpiresAt time.Time
 }
 
+const (
+	watermarkPruneMinEntries = 4096
+	watermarkPruneInterval   = time.Minute
+)
+
 // WatermarkMap stores expiring monotonic watermarks keyed by "<kind>:<id>".
 // Callers must guard access with their cache mutex so L1 reads, writes, and
 // invalidations share one atomic critical section.
 type WatermarkMap struct {
-	entries map[string]WatermarkEntry
+	entries       map[string]WatermarkEntry
+	nextPruneAt   int
+	nextPruneTime time.Time
 }
 
 func NewWatermarkMap() *WatermarkMap {
-	return &WatermarkMap{entries: make(map[string]WatermarkEntry)}
+	return &WatermarkMap{
+		entries:     make(map[string]WatermarkEntry),
+		nextPruneAt: watermarkPruneMinEntries,
+	}
 }
 
 func watermarkMapKey(kind, id string) string {
@@ -124,9 +181,7 @@ func (m *WatermarkMap) Advance(kind, id string, epoch int64, now time.Time, ttl 
 		}
 	}
 	m.entries[key] = WatermarkEntry{Epoch: epoch, ExpiresAt: exp}
-	if len(m.entries) > 4096 {
-		m.pruneExpired(now)
-	}
+	m.pruneIfNeeded(now)
 	return true
 }
 
@@ -156,6 +211,24 @@ func (m *WatermarkMap) IsStale(epoch int64, now time.Time, scopes ...[2]string) 
 		}
 	}
 	return false
+}
+
+func (m *WatermarkMap) pruneIfNeeded(now time.Time) {
+	n := len(m.entries)
+	if n <= watermarkPruneMinEntries {
+		return
+	}
+	if m.nextPruneAt < watermarkPruneMinEntries {
+		m.nextPruneAt = watermarkPruneMinEntries
+	}
+	sizeDue := n > m.nextPruneAt
+	timeDue := !m.nextPruneTime.IsZero() && !now.Before(m.nextPruneTime)
+	if !sizeDue && !timeDue {
+		return
+	}
+	m.pruneExpired(now)
+	m.nextPruneAt = max(watermarkPruneMinEntries, len(m.entries)*2)
+	m.nextPruneTime = now.Add(watermarkPruneInterval)
 }
 
 func (m *WatermarkMap) pruneExpired(now time.Time) {

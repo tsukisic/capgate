@@ -34,7 +34,7 @@ const entitlementReadyWait = 3 * time.Second
 
 // waitEntitlementReady bounds startup wait for initial Kafka partition assignment.
 // On timeout or cancellation it logs entitlement_degraded=true and lets HTTP start
-// under the L1/L2 remaining-TTL fallback contract (DESIGN.md §5.2).
+// under the L1/L2 remaining-TTL fallback contract.
 func waitEntitlementReady(ctx context.Context, ready <-chan struct{}, timeout time.Duration, log *slog.Logger, group string) bool {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
@@ -126,6 +126,7 @@ func run(configPath string, log *slog.Logger) error {
 	wmTTL := entitlement.WatermarkTTL(redisCfg.EntitlementL2TTL, redisCfg.NegativeKeyTTL, redisCfg.PGFallbackTimeout)
 	keyCache := identity.NewAPIKeyCache(db, rdb, identity.KeyCacheConfig{
 		L1TTL:                 redisCfg.EntitlementL1TTL,
+		L2TTL:                 redisCfg.EntitlementL2TTL,
 		NegativeKeyTTL:        redisCfg.NegativeKeyTTL,
 		NegativeKeyMaxEntries: redisCfg.NegativeKeyMaxEntries,
 		PGFallbackTimeout:     redisCfg.PGFallbackTimeout,

@@ -18,20 +18,37 @@ depends = ["go:check", "kb:check", "proto:check", "ci:check"]
 description = "本地快环检查（无需 Docker）：Go 格式、vet、lint、-short 单测与 CI 规则"
 depends = ["go:check:fast", "ci:check"]
 
+[tasks."go:lint"]
+description = "Go 格式与静态检查（golangci-lint 已内置 govet）"
+run = [
+    "golangci-lint fmt --diff ./...",
+    "golangci-lint run ./...",
+]
+
+[tasks."go:test"]
+description = "Go 全量竞态测试（含容器集成测试）"
+run = "go test -race -shuffle=on -count=1 ./..."
+
+[tasks."go:deps"]
+description = "Go 依赖完整性与漏洞扫描"
+run = [
+    "go mod tidy -diff",
+    "go mod verify",
+    "govulncheck ./...",
+]
+
 [tasks."go:check:fast"]
 description = "无需 Docker 的 Go 秒级快环检查"
 run = [
     "golangci-lint fmt --diff ./...",
-    "go vet ./...",
     "golangci-lint run ./...",
     "go test -short -race -shuffle=on -count=1 ./...",
 ]
 
 [tasks."go:check:code"]
-description = "Go PR 门禁（格式、vet、lint 与全量容器竞态测试；无依赖改动时跳过 mod/vuln 扫描）"
+description = "Go PR 门禁（格式、lint 与全量容器竞态测试；无依赖改动时跳过 mod/vuln 扫描）"
 run = [
     "golangci-lint fmt --diff ./...",
-    "go vet ./...",
     "golangci-lint run ./...",
     "go test -race -shuffle=on -count=1 ./...",
 ]
@@ -40,7 +57,6 @@ run = [
 description = "Go 全量门禁（含容器集成测试、依赖完整性与漏洞扫描）"
 run = [
     "golangci-lint fmt --diff ./...",
-    "go vet ./...",
     "golangci-lint run ./...",
     "go test -race -shuffle=on -count=1 ./...",
     "go mod tidy -diff",

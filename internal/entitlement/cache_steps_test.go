@@ -148,21 +148,40 @@ func TestCacheWatermarkWriteBack(t *testing.T) {
 			}
 			ent := entitlement.NewCache(db, rdb, entitlement.CacheConfig{}, m)
 			keys := identity.NewAPIKeyCache(db, rdb, identity.KeyCacheConfig{}, m)
-			if snap, err := ent.Load(ctx, p); err != nil || snap == nil {
-				t.Fatalf("snapshot: %v %v", snap, err)
+			snap, loadErr := ent.Load(ctx, p)
+			if wantL1 {
+				if loadErr != nil || snap == nil {
+					t.Fatalf("snapshot: %v %v", snap, loadErr)
+				}
+			} else if snap != nil || !errors.Is(loadErr, entitlement.ErrStaleWatermark) {
+				t.Fatalf("persistent stale must fail closed: snap=%+v err=%v", snap, loadErr)
 			}
-			if principal, ok := keys.ResolveKey(ctx, cacheKey); !ok || principal.ConsumerID != p.ConsumerID {
-				t.Fatalf("principal: %+v", principal)
+			principal, keyOK := keys.ResolveKey(ctx, cacheKey)
+			if wantL1 {
+				if !keyOK || principal.ConsumerID != p.ConsumerID {
+					t.Fatalf("principal: %+v", principal)
+				}
+			} else if keyOK {
+				t.Fatalf("persistent stale key must fail closed: %+v", principal)
 			}
 			_, cached := ent.L1Expiry(p.ConsumerID)
 			if cached != wantL1 || keys.HasL1Entry(cacheKey) != wantL1 {
 				t.Fatalf("L1 entitlement=%t key=%t want %t", cached, keys.HasL1Entry(cacheKey), wantL1)
 			}
-			want := []string{`capgate_entitlement_watermark_total{result="` + outcome + `"} 2`, `capgate_apikey_cache_total{result="miss"} 1`, `capgate_entitlement_cache_total{result="miss",tier="l1"} 1`, `capgate_entitlement_cache_total{result="hit",tier="pg"} 1`}
+			want := []string{`capgate_apikey_cache_total{result="miss"} 1`, `capgate_entitlement_cache_total{result="miss",tier="l1"} 1`}
 			if wantL1 {
-				want = append(want, `capgate_apikey_cache_total{result="error"} 1`, `capgate_entitlement_cache_total{result="error",tier="l2"} 1`)
+				want = append(want,
+					`capgate_entitlement_watermark_total{result="error"} 2`,
+					`capgate_entitlement_cache_total{result="hit",tier="pg"} 1`,
+					`capgate_apikey_cache_total{result="error"} 1`,
+					`capgate_entitlement_cache_total{result="error",tier="l2"} 1`,
+				)
 			} else {
-				want = append(want, `capgate_entitlement_cache_total{result="miss",tier="l2"} 1`)
+				want = append(want,
+					`capgate_entitlement_watermark_total{result="rejected_stale"} 4`,
+					`capgate_entitlement_cache_total{result="hit",tier="pg"} 2`,
+					`capgate_entitlement_cache_total{result="miss",tier="l2"} 1`,
+				)
 			}
 			checkCacheCounters(t, m, want...)
 		})

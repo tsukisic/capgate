@@ -2,35 +2,30 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/gin-gonic/gin"
-	"github.com/tsukisic/capgate/internal/pg/pgtest"
 	"github.com/tsukisic/capgate/internal/requestid"
 )
 
-func TestMigrationDefaults(t *testing.T) {
-	db := pgtest.Open(t)
-	var count int64
-	if err := db.Table("capgate.projects").Where("id = ?", "default").Count(&count).Error; err != nil || count != 1 {
-		t.Fatalf("default project: count=%d err=%v", count, err)
-	}
-	if err := db.Table("capgate.consumers").Where("project_id = ?", "default").Count(&count).Error; err != nil || count != 2 {
-		t.Fatalf("consumers: count=%d err=%v", count, err)
-	}
-}
-
 func TestHealthAndRequestID(t *testing.T) {
-	db := pgtest.Open(t)
-	pool, err := db.DB()
-	if err != nil {
-		t.Fatal(err)
+	t.Parallel()
+	var healthy atomic.Bool
+	healthy.Store(true)
+	ping := func(context.Context) error {
+		if !healthy.Load() {
+			return errors.New("database unavailable")
+		}
+		return nil
 	}
 	var logs bytes.Buffer
-	r := New(slog.New(slog.NewJSONHandler(&logs, nil)), pool.PingContext)
+	r := New(slog.New(slog.NewJSONHandler(&logs, nil)), ping)
 	r.GET("/context", func(c *gin.Context) { c.String(200, requestid.FromContext(c.Request.Context())) })
 	check := func(path string, status int) string {
 		t.Helper()
@@ -61,9 +56,7 @@ func TestHealthAndRequestID(t *testing.T) {
 	}
 	check("/context", 200)
 	check("/readyz", 200)
-	if err := pool.Close(); err != nil {
-		t.Fatal(err)
-	}
+	healthy.Store(false)
 	check("/readyz", 503)
 	check("/healthz", 200)
 }

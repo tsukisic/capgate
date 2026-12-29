@@ -44,11 +44,12 @@ func fallbackCandidate(url string, proto protocol.Protocol) route.Candidate {
 }
 
 func TestFallbackReplay(t *testing.T) {
-	t.Setenv("TEST_FALLBACK_KEY", "fixture")
+	t.Parallel()
 	for _, entry := range []protocol.Protocol{protocol.ProtocolChat, protocol.ProtocolResponses} {
 		for _, target := range []protocol.Protocol{protocol.ProtocolChat, protocol.ProtocolResponses} {
 			for _, stream := range []bool{true, false} {
 				t.Run(fmt.Sprintf("%s/%s/%t", entry, target, stream), func(t *testing.T) {
+					t.Parallel()
 					path := "../protocol/responses/testdata/text.sse"
 					if target == protocol.ProtocolChat {
 						path = "../protocol/chat/testdata/chat/text.sse"
@@ -57,18 +58,18 @@ func TestFallbackReplay(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(data) }))
-					defer good.Close()
+					var good *httptest.Server
 					// Cross-protocol always requests a stream. Same-protocol non-stream uses a complete body.
 					if !stream && entry == target {
-						good.Close()
 						body := `{"choices":[{"message":{"content":"hello"},"finish_reason":"stop"}]}`
 						if target == protocol.ProtocolResponses {
 							body = `{"id":"r","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]}]}`
 						}
 						good = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(body)) }))
-						defer good.Close()
+					} else {
+						good = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(data) }))
 					}
+					t.Cleanup(good.Close)
 					request := fallbackRequest(t, entry, stream)
 					invocation := call.Call{ID: "test", Protocol: entry, Stream: stream, StartedAt: time.Unix(1, 0)}
 					candidate := fallbackCandidate(good.URL, target)
@@ -79,6 +80,7 @@ func TestFallbackReplay(t *testing.T) {
 					}
 					for _, fault := range []string{"connect", "headers", "429", "500", "eof", "cross-connect", "cross-headers", "cross-429", "cross-500", "cross-eof"} {
 						t.Run(fault, func(t *testing.T) {
+							t.Parallel()
 							failedProtocol := entry
 							if strings.HasPrefix(fault, "cross-") {
 								if entry == protocol.ProtocolChat {
@@ -89,12 +91,14 @@ func TestFallbackReplay(t *testing.T) {
 								fault = strings.TrimPrefix(fault, "cross-")
 							}
 
+							unblock := make(chan struct{})
 							bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 								switch fault {
 								case "headers":
 									select {
+									case <-unblock:
 									case <-r.Context().Done():
-									case <-time.After(100 * time.Millisecond):
+									case <-time.After(2 * time.Second):
 									}
 								case "429":
 									w.WriteHeader(429)
@@ -102,13 +106,18 @@ func TestFallbackReplay(t *testing.T) {
 									w.WriteHeader(500)
 								}
 							}))
-							defer bad.Close()
+							defer func() {
+								close(unblock)
+								bad.Close()
+							}()
 							url := bad.URL
 							if fault == "connect" {
 								bad.Close()
 							}
 							p := newTestProxy()
-							p.client.Transport.(*http.Transport).ResponseHeaderTimeout = 20 * time.Millisecond
+							if fault == "headers" {
+								p.client.Transport.(*http.Transport).ResponseHeaderTimeout = 100 * time.Millisecond
+							}
 							writer := httptest.NewRecorder()
 							out := p.DispatchCandidates(writer, httptest.NewRequest("POST", "/", nil), invocation, []route.Candidate{fallbackCandidate(url, failedProtocol), candidate}, request)
 							if len(out.Attempts) != 2 || out.Status != call.StatusSucceeded || writer.Body.String() != baseline.Body.String() {
@@ -127,7 +136,7 @@ func TestFallbackReplay(t *testing.T) {
 }
 
 func TestFallbackStops(t *testing.T) {
-	t.Setenv("TEST_FALLBACK_KEY", "fixture")
+	t.Parallel()
 	for _, status := range []int{400, 500} {
 		hits := 0
 		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -150,7 +159,7 @@ func TestFallbackStops(t *testing.T) {
 }
 
 func TestFallbackPendingAndCancel(t *testing.T) {
-	t.Setenv("TEST_FALLBACK_KEY", "fixture")
+	t.Parallel()
 	started := make(chan struct{})
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n")
@@ -200,7 +209,7 @@ func (w observedWriter) Write(data []byte) (int, error) {
 }
 
 func TestNoClientWritesBeforeContent(t *testing.T) {
-	t.Setenv("TEST_FALLBACK_KEY", "fixture")
+	t.Parallel()
 	for _, entry := range []protocol.Protocol{protocol.ProtocolChat, protocol.ProtocolResponses} {
 		t.Run(string(entry), func(t *testing.T) {
 			pending := make(chan struct{})
@@ -237,7 +246,7 @@ func TestNoClientWritesBeforeContent(t *testing.T) {
 }
 
 func TestNonStreamObservationFailurePassesThrough(t *testing.T) {
-	t.Setenv("TEST_FALLBACK_KEY", "fixture")
+	t.Parallel()
 	// choices has a legal JSON value with a shape unknown to the observer.
 	body := `{"choices":"provider-extension","opaque":true}`
 	var observer chat.Observer
@@ -260,7 +269,7 @@ func TestNonStreamObservationFailurePassesThrough(t *testing.T) {
 }
 
 func TestFinalTransportErrorReplacesPrivateOutput(t *testing.T) {
-	t.Setenv("TEST_FALLBACK_KEY", "fixture")
+	t.Parallel()
 	for _, entry := range []protocol.Protocol{protocol.ProtocolChat, protocol.ProtocolResponses} {
 		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n")
@@ -276,7 +285,7 @@ func TestFinalTransportErrorReplacesPrivateOutput(t *testing.T) {
 }
 
 func TestCrossUpstreamRejectionKeepsStatus(t *testing.T) {
-	t.Setenv("TEST_FALLBACK_KEY", "fixture")
+	t.Parallel()
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = fmt.Fprint(w, `{"error":{"message":"temperature out of range"}}`)
@@ -291,7 +300,7 @@ func TestCrossUpstreamRejectionKeepsStatus(t *testing.T) {
 }
 
 func TestDeadlineBeforeContentDeliversError(t *testing.T) {
-	t.Setenv("TEST_FALLBACK_KEY", "fixture")
+	t.Parallel()
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Reading the body lets the server notice the client closing the connection.
 		_, _ = io.Copy(io.Discard, r.Body)
@@ -323,7 +332,7 @@ func (w *flushRecorder) Flush() {
 }
 
 func TestFirstCommittedContentIsFlushed(t *testing.T) {
-	t.Setenv("TEST_FALLBACK_KEY", "fixture")
+	t.Parallel()
 	release := make(chan struct{})
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"first\"}}]}\n\n")
@@ -349,7 +358,7 @@ func TestFirstCommittedContentIsFlushed(t *testing.T) {
 }
 
 func TestFallbackBeforeResponsesDelivery(t *testing.T) {
-	t.Setenv("TEST_FALLBACK_KEY", "fixture")
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		stream bool

@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tsukisic/capgate/internal/call"
@@ -26,17 +27,21 @@ import (
 )
 
 const (
-	responseHeaderTimeout     = 60 * time.Second
-	streamIdleTimeout         = 120 * time.Second
-	defaultFirstOutputTimeout = 45 * time.Second
-	maxIdleConns              = 512
-	maxIdleConnsPerHost       = 128
-	idleConnTimeout           = 90 * time.Second
+	responseHeaderTimeout       = 60 * time.Second
+	streamIdleTimeout           = 120 * time.Second
+	defaultFirstOutputTimeout   = 45 * time.Second
+	defaultMaxResponseBodyBytes = 32 << 20
+	maxIdleConns                = 512
+	maxIdleConnsPerHost         = 128
+	idleConnTimeout             = 90 * time.Second
 )
 
 var (
-	errFirstOutputTimeout = errors.New("upstream first output timeout")
-	errStreamIdleTimeout  = errors.New("upstream stream idle timeout")
+	errFirstOutputTimeout        = errors.New("upstream first output timeout")
+	errStreamIdleTimeout         = errors.New("upstream stream idle timeout")
+	errResponseBodyLimitExceeded = errors.New("upstream response body limit exceeded")
+	lineLF                       = []byte("\n")
+	lineCR                       = []byte("\r")
 )
 
 type upstreamSlots interface {
@@ -51,12 +56,15 @@ type UpstreamLeaseSlots interface {
 }
 
 type Proxy struct {
-	slots              upstreamSlots
-	leaseSlots         UpstreamLeaseSlots
-	attemptObserver    func(ctx context.Context, capability string, attempt call.Attempt)
-	client             *http.Client
-	idleTimeout        time.Duration
-	firstOutputTimeout time.Duration
+	slots                upstreamSlots
+	leaseSlots           UpstreamLeaseSlots
+	attemptObserver      func(ctx context.Context, capability string, attempt call.Attempt)
+	client               *http.Client
+	idleTimeout          time.Duration
+	firstOutputTimeout   time.Duration
+	maxResponseBodyBytes int64
+	maxPendingBytes      int
+	writeTimeout         time.Duration
 }
 
 // New configures the HTTP client and the upstream slots used for every attempt.
@@ -73,10 +81,13 @@ func New(slots upstreamSlots) *Proxy {
 		},
 	}
 	return &Proxy{
-		slots:              slots,
-		client:             client,
-		idleTimeout:        streamIdleTimeout,
-		firstOutputTimeout: defaultFirstOutputTimeout,
+		slots:                slots,
+		client:               client,
+		idleTimeout:          streamIdleTimeout,
+		firstOutputTimeout:   defaultFirstOutputTimeout,
+		maxResponseBodyBytes: defaultMaxResponseBodyBytes,
+		maxPendingBytes:      defaultMaxPendingBytes,
+		writeTimeout:         defaultWriteTimeout,
 	}
 }
 
@@ -137,7 +148,7 @@ func (p *Proxy) forwardSameProtocolDetailed(w http.ResponseWriter, r *http.Reque
 		}
 		writeUpstreamHeaders(w, resp)
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 || !c.Stream {
-			return copyBody(w, reader, resp.StatusCode, a, func(data []byte, a *call.Attempt) bool {
+			return p.copyBody(w, reader, resp.StatusCode, a, func(data []byte, a *call.Attempt) bool {
 				return observeModelBody(data, a, extractor)
 			})
 		}
@@ -221,6 +232,9 @@ func finishAttempt(parentCtx context.Context, firstOut *firstOutputTimer, a call
 		errMsg = call.ErrLeaseLost.Error()
 	case errors.Is(parentCtx.Err(), context.DeadlineExceeded):
 		a.Status = call.StatusRequestTimeout
+	case a.Status == call.StatusClientWriteError:
+		// Preserve an explicit client write/flush failure (including a write
+		// deadline) even when the server also cancels the request context.
 	case parentCtx.Err() != nil:
 		a.Status = call.StatusClientCanceled
 	case a.Status != call.StatusSucceeded && a.FirstOutputAt == nil && firstOut.expired():
@@ -329,16 +343,55 @@ func writeUpstreamHeaders(w http.ResponseWriter, resp *http.Response) {
 	w.WriteHeader(resp.StatusCode)
 }
 
-func copyBody(w http.ResponseWriter, reader io.Reader, status int, a *call.Attempt, observe func([]byte, *call.Attempt) bool) call.Status {
-	data, readErr := io.ReadAll(reader)
+func (p *Proxy) effectiveMaxResponseBodyBytes() int64 {
+	if p.maxResponseBodyBytes <= 0 {
+		return defaultMaxResponseBodyBytes
+	}
+	return p.maxResponseBodyBytes
+}
+
+func (p *Proxy) copyBody(w http.ResponseWriter, reader io.Reader, status int, a *call.Attempt, observe func([]byte, *call.Attempt) bool) call.Status {
+	return copyBodyLimited(w, reader, status, a, observe, p.effectiveMaxResponseBodyBytes())
+}
+
+// boundedResponseBodyReader fails with errResponseBodyLimitExceeded as soon as
+// the upstream has produced more than the configured cumulative byte budget.
+type boundedResponseBodyReader struct {
+	reader    io.Reader
+	remaining int64
+}
+
+func (r *boundedResponseBodyReader) Read(p []byte) (int, error) {
+	if r.remaining == 0 {
+		var probe [1]byte
+		n, err := r.reader.Read(probe[:])
+		if n > 0 {
+			return 0, errResponseBodyLimitExceeded
+		}
+		return 0, err
+	}
+	if int64(len(p)) > r.remaining {
+		p = p[:r.remaining]
+	}
+	n, err := r.reader.Read(p)
+	r.remaining -= int64(n)
+	return n, err
+}
+
+func copyBodyLimited(w http.ResponseWriter, reader io.Reader, status int, a *call.Attempt, observe func([]byte, *call.Attempt) bool, maxBytes int64) call.Status {
 	if status < 200 || status >= 300 {
+		data, _ := io.ReadAll(io.LimitReader(reader, maxErrorBodyBytes))
 		if _, err := w.Write(data); err != nil {
+			if errors.Is(err, errPendingBufferLimitExceeded) {
+				return call.StatusUpstreamError
+			}
 			return call.StatusClientWriteError
 		}
 		return call.StatusUpstreamError
 	}
 	// Read and decode the complete response before committing the client response.
-	if readErr != nil || !observe(data, a) {
+	data, readErr := io.ReadAll(io.LimitReader(reader, maxBytes+1))
+	if readErr != nil || int64(len(data)) > maxBytes || !observe(data, a) {
 		return call.StatusUpstreamError
 	}
 
@@ -346,6 +399,9 @@ func copyBody(w http.ResponseWriter, reader io.Reader, status int, a *call.Attem
 		return call.StatusClientWriteError
 	}
 	if _, err := w.Write(data); err != nil {
+		if errors.Is(err, errPendingBufferLimitExceeded) {
+			return call.StatusUpstreamError
+		}
 		return call.StatusClientWriteError
 	}
 	return call.StatusSucceeded
@@ -370,6 +426,8 @@ func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelCa
 	idle := newIdleTimer(cancel, timeout)
 	defer idle.stop()
 	lines := sse.NewLineReader(reader, idle.reset)
+	defer lines.Release()
+	rc := http.NewResponseController(w)
 	decoder := newResponseObserver(a.Protocol)
 	var framer sse.Framer
 	var readErr error
@@ -380,7 +438,7 @@ func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelCa
 			readErr = err
 			break
 		}
-		line := bytes.TrimSuffix(bytes.TrimSuffix(rawLine, []byte("\n")), []byte("\r"))
+		line := bytes.TrimSuffix(bytes.TrimSuffix(rawLine, lineLF), lineCR)
 		frame, complete, err := framer.AddLine(rawLine)
 		if err != nil {
 			return classifyStreamReadFailure(err, idle, firstOut), message, false
@@ -415,11 +473,17 @@ func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelCa
 			}
 		}
 		if _, err := w.Write(rawLine); err != nil {
+			if errors.Is(err, errPendingBufferLimitExceeded) {
+				if !isCommitted(w) {
+					a.FirstOutputAt = nil
+				}
+				return call.StatusUpstreamError, message, false
+			}
 			return call.StatusClientWriteError, message, false
 		}
 		lastEndedLF = len(rawLine) > 0 && rawLine[len(rawLine)-1] == '\n'
 		if len(line) == 0 {
-			if err := http.NewResponseController(w).Flush(); err != nil {
+			if err := rc.Flush(); err != nil {
 				return call.StatusClientWriteError, message, false
 			}
 			if decoder.Failed() {
@@ -463,7 +527,7 @@ func copyStream(w http.ResponseWriter, reader io.Reader, cancel context.CancelCa
 				if _, err := io.WriteString(w, sep); err != nil {
 					return call.StatusClientWriteError, message, false
 				}
-				if err := http.NewResponseController(w).Flush(); err != nil {
+				if err := rc.Flush(); err != nil {
 					return call.StatusClientWriteError, message, false
 				}
 				return call.StatusUpstreamError, message, true
@@ -541,19 +605,31 @@ func (t *firstOutputTimer) expired() bool {
 }
 
 // idleTimer serializes expiry and reset so a late reset cannot revive a timed-out stream.
+// Per-line activity is recorded in a lock-free atomic timestamp; the timer callback
+// lazily re-arms itself for the remaining idle window, avoiding a global timer-heap
+// Reset on every streamed SSE line.
 type idleTimer struct {
-	mu       sync.Mutex
-	timer    *time.Timer
-	timeout  time.Duration
-	stopped  bool
-	timedOut bool
+	mu               sync.Mutex
+	timer            *time.Timer
+	timeout          time.Duration
+	start            time.Time
+	lastActivityNano atomic.Int64
+	stopped          bool
+	timedOut         bool
 }
 
 func newIdleTimer(cancel context.CancelCauseFunc, timeout time.Duration) *idleTimer {
-	idle := &idleTimer{timeout: timeout}
+	idle := &idleTimer{timeout: timeout, start: time.Now()}
+	idle.mu.Lock()
 	idle.timer = time.AfterFunc(timeout, func() {
 		idle.mu.Lock()
 		if idle.stopped {
+			idle.mu.Unlock()
+			return
+		}
+		elapsed := max(time.Since(idle.start)-time.Duration(idle.lastActivityNano.Load()), 0)
+		if remaining := idle.timeout - elapsed; remaining > 0 {
+			idle.timer.Reset(remaining)
 			idle.mu.Unlock()
 			return
 		}
@@ -561,14 +637,11 @@ func newIdleTimer(cancel context.CancelCauseFunc, timeout time.Duration) *idleTi
 		idle.mu.Unlock()
 		cancel(errStreamIdleTimeout)
 	})
+	idle.mu.Unlock()
 	return idle
 }
 func (idle *idleTimer) reset() {
-	idle.mu.Lock()
-	defer idle.mu.Unlock()
-	if !idle.timedOut && !idle.stopped {
-		idle.timer.Reset(idle.timeout)
-	}
+	idle.lastActivityNano.Store(int64(time.Since(idle.start)))
 }
 func (idle *idleTimer) expired() bool {
 	idle.mu.Lock()
@@ -578,11 +651,8 @@ func (idle *idleTimer) expired() bool {
 func (idle *idleTimer) stop() {
 	idle.mu.Lock()
 	idle.stopped = true
-	timer := idle.timer
+	idle.timer.Stop()
 	idle.mu.Unlock()
-	if timer != nil {
-		timer.Stop()
-	}
 }
 
 func newResponseObserver(proto protocol.Protocol) responseObserver {

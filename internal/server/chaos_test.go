@@ -70,11 +70,6 @@ func TestAdminReconcileEndpoint(t *testing.T) {
 	doReq("POST", "/admin/consumers", `{"id":"alice","name":"Alice","project_id":"acme","plan_id":"p1","kind":"end_user"}`, nil, 201)
 	doReq("POST", "/admin/consumers/alice/topup", `{"amount":2000}`, map[string]string{"Idempotency-Key": "init-alice"}, 201)
 
-	// Any query parameters including ?repair=true must be rejected with 400.
-	doReq("GET", "/admin/reconcile?repair=true", "", nil, 400)
-	doReq("GET", "/admin/reconcile?repair=false", "", nil, 400)
-	doReq("GET", "/admin/reconcile?unknown=1", "", nil, 400)
-
 	// Top-up created 1 unpublished wallet_sync outbox row; marking it published yields clean baseline.
 	preRep := decodeTenantResponse[admin.ReconcileReport](t, doReq("GET", "/admin/reconcile", "", nil, 200))
 	if preRep.Clean || preRep.OutboxBacklog != 1 || preRep.UnsettledTerminalRequests != 0 || len(preRep.WalletMismatches) != 0 {

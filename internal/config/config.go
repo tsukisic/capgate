@@ -205,6 +205,13 @@ type ProxyConfig struct {
 	MaxIdleConnsPerHost int           `mapstructure:"max_idle_conns_per_host"`
 }
 
+// AdmissionConfig configures the in-process per-consumer RPM fast reject.
+// Zero RPM disables the limiter.
+type AdmissionConfig struct {
+	RPM      int `mapstructure:"rpm"`
+	RPMBurst int `mapstructure:"rpm_burst"`
+}
+
 // WithDefaults fills unset zero-valued ProxyConfig fields with production defaults.
 func (p ProxyConfig) WithDefaults() ProxyConfig {
 	if p.FirstOutputTimeout == 0 {
@@ -225,17 +232,18 @@ type Config struct {
 		ReadinessWait      time.Duration `mapstructure:"readiness_wait"`
 		DrainTimeout       time.Duration `mapstructure:"drain_timeout"`
 	} `mapstructure:"lifecycle"`
-	Proxy         ProxyConfig   `mapstructure:"proxy"`
-	Redis         RedisConfig   `mapstructure:"redis"`
-	Kafka         KafkaConfig   `mapstructure:"kafka"`
-	Worker        WorkerConfig  `mapstructure:"worker"`
-	Upstreams     []Upstream    `mapstructure:"upstreams"`
-	Capabilities  []Capability  `mapstructure:"capabilities"`
-	MCPUpstreams  []MCPUpstream `mapstructure:"mcp_upstreams"`
-	MCP           MCPConfig     `mapstructure:"mcp"`
-	ProvidersFile string        `mapstructure:"providers_file"`
-	Listen        string        `mapstructure:"listen"`
-	InstanceID    string        `mapstructure:"instance_id"`
+	Proxy         ProxyConfig     `mapstructure:"proxy"`
+	Admission     AdmissionConfig `mapstructure:"admission"`
+	Redis         RedisConfig     `mapstructure:"redis"`
+	Kafka         KafkaConfig     `mapstructure:"kafka"`
+	Worker        WorkerConfig    `mapstructure:"worker"`
+	Upstreams     []Upstream      `mapstructure:"upstreams"`
+	Capabilities  []Capability    `mapstructure:"capabilities"`
+	MCPUpstreams  []MCPUpstream   `mapstructure:"mcp_upstreams"`
+	MCP           MCPConfig       `mapstructure:"mcp"`
+	ProvidersFile string          `mapstructure:"providers_file"`
+	Listen        string          `mapstructure:"listen"`
+	InstanceID    string          `mapstructure:"instance_id"`
 	Database      struct {
 		URL             string        `mapstructure:"url"`
 		MaxOpenConns    int           `mapstructure:"max_open_conns"`
@@ -280,6 +288,8 @@ func Load(path string) (Config, error) {
 		"lifecycle.drain_timeout":        "120s",
 		"proxy.first_output_timeout":     proxyDefaults.FirstOutputTimeout,
 		"proxy.max_idle_conns_per_host":  proxyDefaults.MaxIdleConnsPerHost,
+		"admission.rpm":                  0,
+		"admission.rpm_burst":            0,
 		"redis.pool_size":                redisDefaults.PoolSize,
 		"redis.dial_timeout":             redisDefaults.DialTimeout,
 		"redis.read_timeout":             redisDefaults.ReadTimeout,
@@ -319,6 +329,7 @@ func Load(path string) (Config, error) {
 		"kb.address",
 		"mcp.on_demand_threshold",
 		"proxy.first_output_timeout", "proxy.max_idle_conns_per_host",
+		"admission.rpm", "admission.rpm_burst",
 		"redis.url", "redis.pool_size", "redis.dial_timeout", "redis.read_timeout", "redis.write_timeout",
 		"redis.lease_ttl", "redis.renew_interval",
 		"redis.entitlement_l1_ttl", "redis.entitlement_l1_size", "redis.entitlement_l2_ttl",
@@ -583,10 +594,23 @@ func (c Config) validate() error {
 	if c.Proxy.MaxIdleConnsPerHost < 1 || c.Proxy.MaxIdleConnsPerHost > 4096 {
 		return fmt.Errorf("proxy.max_idle_conns_per_host: must be 1..4096")
 	}
-	for _, fn := range []func() error{c.validateRedis, c.validateKafka, c.validateWorker, c.validateMCP} {
+	for _, fn := range []func() error{c.validateAdmission, c.validateRedis, c.validateKafka, c.validateWorker, c.validateMCP} {
 		if err := fn(); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func (c Config) validateAdmission() error {
+	if c.Admission.RPM < 0 {
+		return fmt.Errorf("admission.rpm: must be >= 0")
+	}
+	if c.Admission.RPMBurst < 0 {
+		return fmt.Errorf("admission.rpm_burst: must be >= 0")
+	}
+	if c.Admission.RPM == 0 && c.Admission.RPMBurst > 0 {
+		return fmt.Errorf("admission.rpm_burst: requires admission.rpm > 0")
 	}
 	return nil
 }

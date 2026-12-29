@@ -130,6 +130,9 @@ class Settings:
     rerank_model: str = DEFAULT_RERANK_MODEL
     rerank_enabled: bool = True
     embed_max_batch: int = DEFAULT_EMBED_MAX_BATCH
+    # Expected embedding model for duplicate pre-check; empty defers duplicate
+    # detection until the gateway returns the authoritative model in publish.
+    embedding_model: str = ""
     search_pool_min_size: int = DEFAULT_SEARCH_POOL_MIN_SIZE
     search_pool_max_size: int = DEFAULT_SEARCH_POOL_MAX_SIZE
     worker_pool_min_size: int = DEFAULT_WORKER_POOL_MIN_SIZE
@@ -207,6 +210,7 @@ class Settings:
                 embed_max_batch=positive_integer(
                     "KB_EMBED_MAX_BATCH", DEFAULT_EMBED_MAX_BATCH
                 ),
+                embedding_model=os.getenv("KB_EMBEDDING_MODEL", "").strip(),
                 search_pool_min_size=positive_integer(
                     "KB_SEARCH_POOL_MIN_SIZE", DEFAULT_SEARCH_POOL_MIN_SIZE
                 ),

@@ -127,10 +127,11 @@ func TestDualInstanceEntitlementBroadcastUnderOneSecond(t *testing.T) {
 
 	cfg := config.Config{
 		Redis: config.RedisConfig{
-			URL:              redisURL,
-			EntitlementL1TTL: 30 * time.Second,
-			EntitlementL2TTL: 10 * time.Minute,
-			NegativeKeyTTL:   60 * time.Second,
+			URL:               redisURL,
+			EntitlementL1TTL:  30 * time.Second,
+			EntitlementL2TTL:  10 * time.Minute,
+			NegativeKeyTTL:    60 * time.Second,
+			PGFallbackTimeout: 15 * time.Second,
 		}.WithDefaults(),
 		Kafka: config.KafkaConfig{
 			Brokers:          brokers,
@@ -151,12 +152,12 @@ func TestDualInstanceEntitlementBroadcastUnderOneSecond(t *testing.T) {
 	cfg.Auth.Delegation.PrivateKey = priv
 
 	log := slog.New(slog.DiscardHandler)
-	gwA := newTestGatewayInstance(t, "gw-a", cfg, db, rdb, log)
-	gwB := newTestGatewayInstance(t, "gw-b", cfg, db, rdb, log)
+	gwA := newTestGatewayInstance(t, "dual-gw-a", cfg, db, rdb, log)
+	gwB := newTestGatewayInstance(t, "dual-gw-b", cfg, db, rdb, log)
 	defer gwA.sub.Close()
 	defer gwB.sub.Close()
 
-	if gwA.sub.Group() != "capgate-gw-a" || gwB.sub.Group() != "capgate-gw-b" {
+	if gwA.sub.Group() != "capgate-dual-gw-a" || gwB.sub.Group() != "capgate-dual-gw-b" {
 		t.Fatalf("unexpected consumer groups: A=%q B=%q", gwA.sub.Group(), gwB.sub.Group())
 	}
 
@@ -394,17 +395,19 @@ func TestDualInstanceEntitlementBroadcastUnderOneSecond(t *testing.T) {
 	}
 
 	close(releaseCarol)
-	<-inFlightDone
+	if code := <-inFlightDone; code != http.StatusUnauthorized {
+		t.Fatalf("suspended carol request must fail closed after bounded recheck, got %d", code)
+	}
 	gwA.keyCache.WithBeforeWriteBackHook(nil)
 
 	if gwA.keyCache.StaleWriteRejections() < 1 {
 		t.Fatalf("expected gw-a keyCache to reject stale write-back, count=%d", gwA.keyCache.StaleWriteRejections())
 	}
-	if exists, _ := rdb.Exists(ctx, identity.KeyCacheKey(carolHex)).Result(); exists != 0 {
-		t.Fatal("carol stale key entry resurrected in Redis")
+	if val, err := rdb.Get(ctx, identity.KeyCacheKey(carolHex)).Result(); err != nil || val != "none" {
+		t.Fatalf("expected disabled carol negative marker none (not stale v7), got %q err=%v", val, err)
 	}
-	if gwA.keyCache.HasL1Entry(carolKey.Key) {
-		t.Fatal("carol stale key entry resurrected in gw-a L1")
+	if p, ok := gwA.keyCache.ResolveKey(ctx, carolKey.Key); ok {
+		t.Fatalf("carol stale key resurrected in gw-a: %+v", p)
 	}
 	// Immediate follow-up requests on both gw-a and gw-b MUST return 401.
 	for _, gw := range []*testGatewayInstance{gwA, gwB} {
@@ -430,10 +433,11 @@ func TestStaticMembershipImmediateReconnectAfterDisconnect(t *testing.T) {
 
 	cfg := config.Config{
 		Redis: config.RedisConfig{
-			URL:              redisURL,
-			EntitlementL1TTL: 30 * time.Second,
-			EntitlementL2TTL: 10 * time.Minute,
-			NegativeKeyTTL:   60 * time.Second,
+			URL:               redisURL,
+			EntitlementL1TTL:  30 * time.Second,
+			EntitlementL2TTL:  10 * time.Minute,
+			NegativeKeyTTL:    60 * time.Second,
+			PGFallbackTimeout: 15 * time.Second,
 		}.WithDefaults(),
 		Kafka: config.KafkaConfig{
 			Brokers:          brokers,
@@ -447,8 +451,8 @@ func TestStaticMembershipImmediateReconnectAfterDisconnect(t *testing.T) {
 	cfg.Auth.Delegation.PrivateKey = priv
 
 	log := slog.New(slog.DiscardHandler)
-	gwA := newTestGatewayInstance(t, "gw-a", cfg, db, rdb, log)
-	gwB1 := newTestGatewayInstance(t, "gw-b", cfg, db, rdb, log)
+	gwA := newTestGatewayInstance(t, "static-gw-a", cfg, db, rdb, log)
+	gwB1 := newTestGatewayInstance(t, "static-gw-b", cfg, db, rdb, log)
 	defer gwA.sub.Close()
 
 	prod, err := outbox.NewProducer(cfg.Kafka)
@@ -521,7 +525,7 @@ func TestStaticMembershipImmediateReconnectAfterDisconnect(t *testing.T) {
 
 	// Reconnect immediately with the exact same instanceID ("gw-b").
 	reconnectStart := time.Now()
-	gwB2 := newTestGatewayInstance(t, "gw-b", cfg, db, rdb, log)
+	gwB2 := newTestGatewayInstance(t, "static-gw-b", cfg, db, rdb, log)
 	defer gwB2.sub.Close()
 	b2Ctx, b2Cancel := context.WithCancel(ctx)
 	b2Done := make(chan struct{}, 1)

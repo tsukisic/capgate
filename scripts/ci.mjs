@@ -60,8 +60,10 @@ export function scope(paths) {
 
 export function accepts(required, results) {
   if (results.scope !== 'success') return false;
+  const expand = job => (job === 'go' ? ['go_lint', 'go_test'] : [job]);
   return Object.entries(required).every(([job, needed]) =>
-    needed ? results[job] === 'success' : ['success', 'skipped'].includes(results[job]));
+    expand(job).every(name =>
+      needed ? results[name] === 'success' : ['success', 'skipped'].includes(results[name])));
 }
 
 export function changedPaths(base, head, cwd, { threeDot = false } = {}) {

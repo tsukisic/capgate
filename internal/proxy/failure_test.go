@@ -22,11 +22,12 @@ import (
 )
 
 func TestStreamFailureDelivery(t *testing.T) {
-	t.Setenv("TEST_FALLBACK_KEY", "fixture")
+	t.Parallel()
 	for _, entry := range []protocol.Protocol{protocol.ProtocolChat, protocol.ProtocolResponses} {
 		for _, upstream := range []protocol.Protocol{protocol.ProtocolChat, protocol.ProtocolResponses} {
 			for _, fault := range []string{"eof", "idle", "error", "deadline", "shutdown", "client", "line", "frame"} {
 				t.Run(fmt.Sprintf("%s/%s/%s", entry, upstream, fault), func(t *testing.T) {
+					t.Parallel()
 					path := "../protocol/responses/testdata/text.sse"
 					if upstream == protocol.ProtocolChat {
 						path = "../protocol/chat/testdata/chat/text.sse"
@@ -194,11 +195,12 @@ func TestStreamFailureDelivery(t *testing.T) {
 }
 
 func TestFailuresBeforeOutputFallback(t *testing.T) {
-	t.Setenv("TEST_FALLBACK_KEY", "fixture")
+	t.Parallel()
 	for _, entry := range []protocol.Protocol{protocol.ProtocolChat, protocol.ProtocolResponses} {
 		for _, upstream := range []protocol.Protocol{protocol.ProtocolChat, protocol.ProtocolResponses} {
 			for _, fault := range []string{"eof", "idle", "error"} {
 				t.Run(fmt.Sprintf("%s/%s/%s", entry, upstream, fault), func(t *testing.T) {
+					t.Parallel()
 					path := "../protocol/responses/testdata/text.sse"
 					if upstream == protocol.ProtocolChat {
 						path = "../protocol/chat/testdata/chat/text.sse"
@@ -243,7 +245,7 @@ func TestFailuresBeforeOutputFallback(t *testing.T) {
 }
 
 func TestFailureSequenceCountsUnfinishedFrame(t *testing.T) {
-	t.Setenv("TEST_FALLBACK_KEY", "fixture")
+	t.Parallel()
 	data, err := os.ReadFile("../protocol/responses/testdata/text.sse")
 	if err != nil {
 		t.Fatal(err)

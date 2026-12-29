@@ -35,7 +35,7 @@ const (
 	DefaultLookbackDuration = 15 * time.Minute
 )
 
-// Event is the entitlement.v1 Kafka payload contract (DESIGN.md §5.2, §9.1).
+// Event is the entitlement.v1 Kafka payload contract.
 // Re-exported as outbox.EntitlementEvent via a type alias.
 type Event struct {
 	EventID    string    `json:"event_id"`
