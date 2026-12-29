@@ -98,7 +98,7 @@ func TestFallbackReplay(t *testing.T) {
 									select {
 									case <-unblock:
 									case <-r.Context().Done():
-									case <-time.After(100 * time.Millisecond):
+									case <-time.After(2 * time.Second):
 									}
 								case "429":
 									w.WriteHeader(429)
@@ -115,7 +115,9 @@ func TestFallbackReplay(t *testing.T) {
 								bad.Close()
 							}
 							p := newTestProxy()
-							p.client.Transport.(*http.Transport).ResponseHeaderTimeout = 10 * time.Millisecond
+							if fault == "headers" {
+								p.client.Transport.(*http.Transport).ResponseHeaderTimeout = 100 * time.Millisecond
+							}
 							writer := httptest.NewRecorder()
 							out := p.DispatchCandidates(writer, httptest.NewRequest("POST", "/", nil), invocation, []route.Candidate{fallbackCandidate(url, failedProtocol), candidate}, request)
 							if len(out.Attempts) != 2 || out.Status != call.StatusSucceeded || writer.Body.String() != baseline.Body.String() {

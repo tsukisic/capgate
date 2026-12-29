@@ -80,53 +80,48 @@ func outOrEmpty(citations []Citation) []Citation {
 var kbSchemeBytes = []byte(kbScheme)
 
 func (e *CitationExtractor) scan(final bool) {
+	pos := 0
 	for {
-		index := bytes.Index(e.buf, kbSchemeBytes)
+		rem := e.buf[pos:]
+		index := bytes.Index(rem, kbSchemeBytes)
 		if index < 0 {
-			e.trimNoScheme(final)
+			if final {
+				e.buf = e.buf[:0]
+				return
+			}
+			keepFrom := max(len(e.buf)-kbSchemeCarry, pos)
+			e.compactFrom(keepFrom)
 			return
 		}
-		if index > 0 {
-			e.shift(index)
-		}
-		ref, consumed, state := parseCitation(e.buf, final)
+		pos += index
+		rem = e.buf[pos:]
+		ref, consumed, state := parseCitation(rem, final)
 		if state == parseIncomplete {
-			if len(e.buf) > maxCitationWindow {
+			if len(rem) > maxCitationWindow {
 				// No legal path or fragment is this long, so the candidate is not a reference.
-				e.shift(len(kbScheme))
+				pos += len(kbScheme)
 				continue
 			}
+			e.compactFrom(pos)
 			return
 		}
 		e.record(ref)
-		e.shift(consumed)
+		pos += consumed
 	}
 }
 
-func (e *CitationExtractor) shift(n int) {
-	if n <= 0 {
+// compactFrom shifts the unconsumed tail e.buf[pos:] to index 0 at most once
+// per scan, avoiding quadratic copying on large deltas with many references.
+func (e *CitationExtractor) compactFrom(pos int) {
+	if pos <= 0 {
 		return
 	}
-	if n >= len(e.buf) {
+	if pos >= len(e.buf) {
 		e.buf = e.buf[:0]
 		return
 	}
-	rem := copy(e.buf, e.buf[n:])
+	rem := copy(e.buf, e.buf[pos:])
 	e.buf = e.buf[:rem]
-}
-
-// trimNoScheme compacts buf to at most kbSchemeCarry (4) trailing bytes when no
-// "kb://" exists in buf, preventing both repeated backing-array growth and
-// O(maxCitationWindow) rescans on every streamed token.
-func (e *CitationExtractor) trimNoScheme(final bool) {
-	if final {
-		e.buf = e.buf[:0]
-		return
-	}
-	if len(e.buf) > kbSchemeCarry {
-		rem := copy(e.buf, e.buf[len(e.buf)-kbSchemeCarry:])
-		e.buf = e.buf[:rem]
-	}
 }
 
 func (e *CitationExtractor) record(ref Citation) {
